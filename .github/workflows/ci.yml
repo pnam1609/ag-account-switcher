@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Check Duplicate Push Run
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Determine whether CI jobs should run
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "push" ] && [ "${REF_NAME}" = "develop" ]; then
+            if OPEN_PRS="$(gh api "repos/${REPO}/pulls?state=open&head=${OWNER}:develop" --jq 'length')"; then
+              if [[ "${OPEN_PRS}" =~ ^[0-9]+$ ]] && [ "${OPEN_PRS}" -gt 0 ]; then
+                echo "Open PR already exists for ${OWNER}:develop (${OPEN_PRS} open) — skipping duplicate branch-push CI jobs."
+                echo "should_run=false" >> "${GITHUB_OUTPUT}"
+                exit 0
+              fi
+            else
+              echo "::warning::Could not query open PRs for ${OWNER}:develop; running full CI jobs as fallback."
+            fi
+          fi
+          echo "should_run=true" >> "${GITHUB_OUTPUT}"
+
+  rust:
+    name: Rust Core (${{ matrix.os }})
+    needs: preflight
+    if: needs.preflight.outputs.should_run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          prefix-key: ci-rust-${{ matrix.os }}
+
+      - name: Check formatting (cargo fmt)
+        working-directory: core
+        run: cargo fmt --check
+
+      - name: Lint (cargo clippy -D warnings)
+        working-directory: core
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust test suite
+        working-directory: core
+        run: cargo test
+
+  extension:
+    name: Extension & QA (${{ matrix.os }})
+    needs: preflight
+    if: needs.preflight.outputs.should_run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Install extension dependencies
+        working-directory: extension
+        run: npm ci
+
+      - name: Typecheck extension
+        working-directory: extension
+        run: npm run typecheck
+
+      - name: Production esbuild bundle
+        working-directory: extension
+        run: npm run compile -- --production
+
+      - name: Setup Rust toolchain (for QA integration)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts (for QA integration)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          prefix-key: ci-ext-rust-${{ matrix.os }}
+
+      - name: Build and stage ag-switcher-core for QA
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd core && cargo build --release)
+          mkdir -p extension/bin
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            cp core/target/release/ag-switcher-core.exe extension/bin/ag-switcher-core.exe
+          else
+            cp core/target/release/ag-switcher-core extension/bin/ag-switcher-core
+            chmod +x extension/bin/ag-switcher-core
+          fi
+
+      - name: Run Extension QA & Dirty Stress Suite
+        working-directory: extension
+        run: npm test
