@@ -1,0 +1,136 @@
+/* ============================================================================
+ * Antigravity Account Switcher v2 — Activity & Cost Explorer Surface Overrides
+ * Loaded alongside `sidebar.css` (or standalone) on `<body data-surface="explorer">`.
+ * 100% VS Code Semantic Theme Tokens. Zero hardcoded hex / rgb / rgba literals.
+ * ============================================================================ */
+
+body[data-surface='explorer'] {
+  background: var(--vscode-editor-background);
+}
+
+.explorer-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 20px 24px 28px;
+}
+
+.explorer-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ag-border-subtle);
+}
+
+.explorer-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.explorer-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ag-fg-primary);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.explorer-sub {
+  font-size: 11px;
+  color: var(--ag-fg-muted);
+}
+
+.explorer-refresh-btn {
+  padding: 6px 10px;
+  font-size: 11px;
+}
+
+body[data-surface='explorer'] .kpi-card {
+  padding: 12px 14px;
+}
+
+body[data-surface='explorer'] .kpi-val {
+  font-size: 18px;
+}
+
+body[data-surface='explorer'] .panel-card {
+  padding: 14px 16px;
+}
+
+body[data-surface='explorer'] .vol-well {
+  height: 132px;
+}
+
+.explorer-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.thread-row.is-explorer {
+  padding: 7px 0;
+  border-bottom: 1px solid var(--ag-border-subtle);
+}
+
+.thread-row.is-explorer:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.thread-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.thread-sub {
+  font-size: 10px;
+  color: var(--ag-fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.thread-metrics {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+  font-family: var(--ag-font-mono);
+}
+
+.thread-tok {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ag-fg-primary);
+}
+
+.thread-cost {
+  font-size: 10px;
+  color: var(--ag-fg-muted);
+}
+
+@container ag-surface (min-width: 640px) {
+  .explorer-split {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  }
+}
+
+@container ag-surface (max-width: 420px) {
+  .explorer-shell {
+    padding: 12px 12px 20px;
+  }
+}
