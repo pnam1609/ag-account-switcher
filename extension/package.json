@@ -1,0 +1,31 @@
+{
+  "name": "ag-account-switcher",
+  "displayName": "AG Account Switcher — Auto-Switch for Antigravity",
+  "description": "Minimalist multi-account switcher, active-thread auto-switch, clean IDE restart, and token activity explorer for VS Code & Antigravity IDE — powered by a Rust core sidecar.",
+  "version": "1.0.0",
+  "publisher": "pnam1609",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pnam1609/ag-account-switcher.git"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "compile": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "vscode:prepublish": "npm run typecheck && node esbuild.mjs --production"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.90.0",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2"
+  }
+}

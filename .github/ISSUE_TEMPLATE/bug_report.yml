@@ -1,0 +1,86 @@
+name: Bug Report
+description: Report a bug in AG Account Switcher (Extension or Rust Core)
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Never paste raw OAuth tokens, refresh tokens, or unredacted `state.vscdb` contents.**
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the bug and what you expected to happen.
+      placeholder: Switching accounts while a chat thread was streaming...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to reliably reproduce the issue.
+      value: |
+        1. Open AG Account Switcher sidebar...
+        2. Click / run command...
+        3. Observe error...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Area
+      options:
+        - Sidebar UI (Accounts / Activity Tab)
+        - Activity & Cost Explorer
+        - Zero-Interrupt Switching / Clean IDE Restart
+        - Auto-Switch on Low Quota
+        - OAuth Login / Token Import / Vault
+        - SQLite / Credential Sync
+        - Windows / WSL Sync
+        - Packaging / Installation
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Architecture
+      options:
+        - Windows (x64)
+        - Windows (arm64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+        - Linux (x64)
+        - Linux (arm64)
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Editor & Extension Versions
+      description: Include VS Code / Antigravity IDE version and extension version.
+      placeholder: "Antigravity IDE 2.43.0 / VS Code 1.98.0 · ag-account-switcher 1.0.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Output Channel Logs
+      description: Enable `antigravitySwitcher.diagnosticMode`, reproduce the issue, and paste relevant lines from the **Antigravity Switcher** Output Channel (confirm no secrets are included).
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Privacy & Security Check
+      options:
+        - label: I confirmed this report contains no OAuth tokens or refresh tokens.
+          required: true

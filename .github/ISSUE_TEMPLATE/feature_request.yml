@@ -1,0 +1,46 @@
+name: Feature Request
+description: Propose a new capability or UX improvement for AG Account Switcher
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We welcome thoughtful proposals that fit **AG Account Switcher**'s lightweight, native-first VS Code & Antigravity IDE philosophy.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow friction or missing capability are you experiencing?
+      placeholder: When working across multiple client workspaces...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the ideal behavior, CLI/IPC surface, or UI adjustment.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary Area
+      options:
+        - Switching, Clean IDE Restart & Auto-Switch Engine
+        - 2-Tab Sidebar UI / Activity Explorer
+        - OAuth / Vault / Keyring / WSL
+        - Documentation / CI / Packaging
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.
+    validations:
+      required: false

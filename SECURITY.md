@@ -1,0 +1,65 @@
+# Security Policy
+
+## Supported Versions
+
+Security updates are provided for the latest minor release on `main`:
+
+| Version | Supported |
+| :--- | :--- |
+| `1.x` | Yes |
+| `< 1.0.0` | No |
+
+## Reporting a Vulnerability
+
+**Please do not report security vulnerabilities through public GitHub issues.**
+
+Instead, please report suspected vulnerabilities privately using **GitHub Security Advisories** (`Security` → `Report a vulnerability` in this repository). Include:
+
+- A clear description of the issue and potential impact (token leakage, privilege escalation, XSS/CSP bypass, SQLite corruption).
+- Minimal reproduction steps or a proof-of-concept.
+- OS, VS Code / Antigravity IDE version, and `ag-switcher-core --version` output.
+
+We aim to acknowledge reports within **48 hours** and provide a coordinated remediation plan within **7 days**.
+
+---
+
+## Security Architecture & Threat Model
+
+**AG Account Switcher** handles sensitive Google OAuth refresh tokens and access tokens. The following security invariants are enforced by design across both the Rust sidecar (`core/`) and the VS Code Extension Host (`extension/`):
+
+### 1. Encrypted Local Account Vault (`~/.antigravity-switcher/`)
+- **Cipher & Profile-Bound AAD (`agsv3:`):** Every OAuth `access_token`, `refresh_token`, and `id_token` (across `Standard`, `Unified 2.40+`, and `Enterprise GCP` tracks) is encrypted at rest using **AES-256-GCM** (`core/src/vault/cipher.rs`) with a fresh 96-bit CSPRNG nonce (`OsRng`) per write and Authenticated Associated Data (**AAD**) binding each ciphertext to its owning `profile_id`.
+- **Key Derivation (RFC 5869 HKDF-SHA256):** The 256-bit AEAD key is derived via **HKDF-SHA256** (`salt = "ag-account-switcher.vault.salt.v3"`, `info = "ag-account-switcher.vault.aead.v3"`) over the local hardware identifier.
+- **Atomic File Writes & Permissions:** Profile and manifest updates write to a unique temporary file with restricted `0600` permissions on Unix and atomically rename into place under a bounded cross-process advisory lockfile (`.vault.lock`).
+- **Deletion Hygiene:** Removing an account deletes its encrypted file immediately and records only an irreversible 16-hex-char SHA-256 **token digest** (`tombstone_digests`, never the raw token) in `index.json` so background auto-capture cannot resurrect deleted accounts.
+
+### 2. Native OS Keyring Drivers (`core/src/targets/keyring_store.rs`)
+- Credentials synchronized to Antigravity IDE, Desktop App `2.40+`, and `agy` CLI use native platform secret stores behind `trait SecretStoreBackend`:
+  - **Windows:** Official `windows-sys` Win32 Credential Manager bindings (`CredReadW` / `CredWriteW`).
+  - **macOS:** Native `security-framework` Keychain APIs (`get_generic_password` / `set_generic_password`).
+  - **Linux:** `secret-tool` (`libsecret`) over `stdin` with restricted `0600` file-store fallback when headless.
+
+### 3. Strict `execFile` `--json` IPC, PKCE OAuth2 & Automatic Secret Redaction
+- Interactive browser logins enforce **OAuth2 Authorization Code + PKCE (`S256`)** and CSRF `state` verification on loopback `127.0.0.1:<ephemeral>` (`core/src/auth/mod.rs`).
+- The Extension Host invokes `ag-switcher-core` strictly via `child_process.execFile` / `spawn` with explicit argument arrays (`shell: false`, zero shell interpolation).
+- **Zero Secrets in OS Process `argv`:** Sensitive inputs (`add-token`, manual OAuth callbacks, `copy-token` clipboard piping) flow exclusively over child `stdin` pipes so they never appear in `ps`, `Task Manager`, or OS process audit logs.
+- **Zero Secrets in Output DTOs & Logs:** `core/src/protocol.rs` exposes only redacted `AccountView` DTOs. Raw OAuth tokens, refresh tokens, and Bearer headers are stripped/redacted via `core/src/utils/redact.rs` before reaching `stdout`, `OutputChannel`, tooltips, or notifications.
+
+### 4. Marketplace-Safe Detached Relaunch (`prepare-relaunch` / `finish-relaunch`)
+- Clean IDE restarts close the editor strictly via `vscode.commands.executeCommand('workbench.action.quit')` (never force-killing the host IDE) and coordinate post-exit credential injection via a bounded (`300s` handoff TTL), nonce-verified `~/.antigravity-switcher/.relaunch.json` file stored under `.vault.lock` containing zero raw OAuth secrets.
+
+### 5. Strict Webview Content Security Policy (CSP)
+- Both the 2-Tab Sidebar `WebviewView` and the `Activity & Cost Explorer` panel enforce a strict CSP:
+  ```text
+  default-src 'none';
+  style-src ${webview.cspSource};
+  script-src 'nonce-${nonce}';
+  font-src ${webview.cspSource};
+  img-src ${webview.cspSource} data:;
+  ```
+- **Zero `'unsafe-inline'`** scripts or styles; fresh cryptographic `nonce` per render; `localResourceRoots` restricted strictly to `media/` and `dist/`.
+- All dynamic values (emails, workspace titles, conversation titles, error messages) are escaped or rendered via safe DOM APIs (`textContent`) — never raw unescaped `innerHTML`.
+- All native Status Bar tooltips enforce `isTrusted = false` (`supportThemeIcons = true`, `supportHtml = true` strictly for a single XML-escaped `<img src="data:image/svg+xml;base64,...">` card rendered inside Chromium's script-disabled image document) to prevent `command:` URI injection or XSS from hostile metadata.
+
+### 6. Offline-Only SQLite Safety (`core/src/targets/vscdb_store.rs`)
+- `state.vscdb` mutations (`stage_profile_in_vscdb`, `sync_offline_onboarding_stores`) execute strictly while the target IDE is closed (during `finish-relaunch` after IDE exit or when updating a stopped client), never while Electron Main Process caches `state.vscdb` in RAM. Before mutating any `state.vscdb`, the Rust core creates a `.vscdb.backup` snapshot, configures `busy_timeout(2000ms)`, and commits inside an `IMMEDIATE` transaction.

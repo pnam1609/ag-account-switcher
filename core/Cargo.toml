@@ -1,0 +1,59 @@
+[package]
+name = "ag-switcher-core"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Lightweight cross-platform Rust core sidecar for Antigravity Account Switcher VS Code / IDE extension"
+license = "MIT"
+repository = "https://github.com/pnam1609/ag-account-switcher"
+homepage = "https://github.com/pnam1609/ag-account-switcher#readme"
+
+[lib]
+name = "ag_switcher_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ag-switcher-core"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = "0.10.3"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5.0"
+hkdf = "0.12"
+machine-uid = "0.5.4"
+prost = "0.13"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sysinfo = "0.31"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "io-std", "sync", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+uuid = { version = "1.10", features = ["v4"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[dev-dependencies]
+tempfile = "3.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

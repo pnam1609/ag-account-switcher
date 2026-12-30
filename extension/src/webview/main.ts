@@ -1,0 +1,3 @@
+(() => {
+  // Webview bundle entrypoint scaffold.
+})();

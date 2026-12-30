@@ -1,0 +1,16 @@
+node_modules/
+out/
+dist/
+core/target/
+extension/bin/
+extension/dist/
+extension/node_modules/
+.vscode-test/
+.worktrees/
+*.vsix
+*.log
+.DS_Store
+Thumbs.db
+.env
+.env.*
+!.env.example
