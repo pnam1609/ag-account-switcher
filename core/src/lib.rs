@@ -1,7 +1,10 @@
+pub mod auth;
 pub mod codec;
 pub mod domain;
+pub mod policy;
 pub mod protocol;
 pub mod spec;
 pub mod targets;
+pub mod telemetry;
 pub mod utils;
 pub mod vault;
