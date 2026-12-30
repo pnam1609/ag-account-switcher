@@ -1,8 +1,7 @@
 //! Async `tokio::process`-backed WSL (`wsl.exe`) safety probe and credential forwarder.
 
 use crate::domain::AccountProfile;
-#[cfg(target_os = "windows")]
-use crate::targets::keyring_store::build_standard_slot_wire;
+use crate::targets::keyring_store::{build_standard_slot_wire, build_unified_slot_wire};
 use std::collections::HashSet;
 #[cfg(target_os = "windows")]
 use std::time::Duration;
@@ -15,14 +14,120 @@ const PROC_SCAN_SH: &str = r#"
 for entry in /proc/[0-9]*; do
   [ "$entry" = "/proc/$$" ] && continue
   comm_val=$(cat "$entry/comm" 2>/dev/null) || continue
-  if [ "$comm_val" = "agy" ]; then exit 10; fi
-  argv0=$(tr '\0' '\n' < "$entry/cmdline" 2>/dev/null | head -n 1)
-  case "$argv0" in
-    agy|*/agy) exit 10 ;;
-  esac
+  cmdline_flat=$(tr '\0' ' ' < "$entry/cmdline" 2>/dev/null) || continue
+  is_agy=0
+  if [ "$comm_val" = "agy" ]; then
+    is_agy=1
+  else
+    argv0=$(tr '\0' '\n' < "$entry/cmdline" 2>/dev/null | head -n 1)
+    case "$argv0" in
+      agy|*/agy) is_agy=1 ;;
+    esac
+  fi
+  if [ "$is_agy" = "1" ]; then
+    case "$cmdline_flat" in
+      *--hub*|*--hub-port*|*--standalone*|*--subclient_type*|*--lsp*|*language_server*) continue ;;
+    esac
+    exit 10
+  fi
 done
 exit 0
 "#;
+
+#[cfg(target_os = "windows")]
+const WSL_ATOMIC_SYNC_SH: &str = r#"
+umask 077
+IFS= read -r uni_line || exit 1
+IFS= read -r std_line || exit 1
+IFS= read -r acc_line || exit 1
+IFS= read -r uni_flag || exit 1
+IFS= read -r legacy_line || true
+mkdir -p "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/antigravity" || exit 1
+write_atom() {
+  tmp="$1.tmp.$$"
+  printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$1"
+}
+write_atom "$HOME/.gemini/jetski-standalone-oauth-token-unified" "$uni_line" || exit 1
+write_atom "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" "$uni_line" || exit 1
+write_atom "$HOME/.gemini/antigravity/antigravity-oauth-token-unified" "$uni_line" || exit 1
+write_atom "$HOME/.gemini/jetski-standalone-oauth-token" "$std_line" || exit 1
+write_atom "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" "$std_line" || exit 1
+write_atom "$HOME/.gemini/antigravity/antigravity-oauth-token" "$std_line" || exit 1
+write_atom "$HOME/.gemini/google_accounts.json" "$acc_line" || exit 1
+if [ "$uni_flag" = "1" ]; then
+  write_atom "$HOME/.gemini/antigravity-unified-session" "1" || exit 1
+else
+  rm -f "$HOME/.gemini/antigravity-unified-session"
+fi
+if [ -n "$legacy_line" ]; then
+  write_atom "$HOME/.gemini/oauth_creds.json" "$legacy_line" || exit 1
+else
+  rm -f "$HOME/.gemini/oauth_creds.json"
+fi
+"#;
+
+/// Complete single-line-framed credential bundle piped over `stdin` into running WSL distros
+/// so headless Linux `agy` CLI (`v1.6.5+` `compositeTokenStorage`) sees synchronized Unified +
+/// Standard + `antigravity-cli` file-fallback slots with zero secrets in `argv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WslSyncBundle {
+    pub unified_json: String,
+    pub standard_json: String,
+    pub accounts_json: String,
+    pub has_unified: bool,
+    pub oauth_creds_json: Option<String>,
+}
+
+impl WslSyncBundle {
+    pub fn from_profile(profile: &AccountProfile) -> Result<Self, String> {
+        let unified_json = build_unified_slot_wire(None, profile, false)?;
+        let standard_json = build_standard_slot_wire(profile, false)?;
+        let has_unified = profile.unified_grant().is_some();
+        let accounts_json = serde_json::to_string(&serde_json::json!({
+            "active": profile.email,
+            "old": []
+        }))
+        .map_err(|e| format!("Failed serializing WSL google_accounts.json: {}", e))?;
+
+        let oauth_creds_json = if let Some((_, std_grant)) = profile.standard_slot_grant() {
+            let expiry_ms = if std_grant.expires_at > 10_000_000_000 {
+                std_grant.expires_at
+            } else {
+                std_grant.expires_at.saturating_mul(1000)
+            };
+            Some(
+                serde_json::to_string(&serde_json::json!({
+                    "access_token": std_grant.access_token,
+                    "refresh_token": std_grant.refresh_token,
+                    "token_type": "Bearer",
+                    "expiry_date": expiry_ms,
+                    "id_token": std_grant.id_token,
+                }))
+                .map_err(|e| format!("Failed serializing WSL oauth_creds.json: {}", e))?,
+            )
+        } else {
+            None
+        };
+
+        Ok(Self {
+            unified_json,
+            standard_json,
+            accounts_json,
+            has_unified,
+            oauth_creds_json,
+        })
+    }
+
+    pub fn to_stdin_payload(&self) -> Vec<u8> {
+        let flag = if self.has_unified { "1" } else { "0" };
+        let legacy = self.oauth_creds_json.as_deref().unwrap_or("");
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            self.unified_json, self.standard_json, self.accounts_json, flag, legacy
+        )
+        .into_bytes()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WslCliSafety {
@@ -157,7 +262,8 @@ pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
     WslCliSafety::Idle
 }
 
-/// Synchronize `~/.gemini` fallback files into any **already running** WSL distribution (never boots stopped distros).
+/// Synchronize `~/.gemini` Unified + Standard + `antigravity-cli` fallback files into any
+/// **already running** WSL distribution (never boots stopped distros).
 #[cfg(target_os = "windows")]
 pub async fn sync_credentials_to_wsl_async(profile: &AccountProfile) -> Result<usize, String> {
     let distros = list_active_distros_async().await.unwrap_or_default();
@@ -165,33 +271,19 @@ pub async fn sync_credentials_to_wsl_async(profile: &AccountProfile) -> Result<u
         return Ok(0);
     }
 
-    let token_json = build_standard_slot_wire(profile, false)?;
-    let accounts_json = serde_json::json!({
-        "active": profile.email,
-        "old": []
-    })
-    .to_string();
+    let payload = WslSyncBundle::from_profile(profile)?.to_stdin_payload();
 
     let mut synced_count = 0usize;
     for distro in distros {
-        let write_token_cmd = "umask 077 && mkdir -p \"$HOME/.gemini/antigravity-cli\" \"$HOME/.gemini/antigravity\" && cat > \"$HOME/.gemini/jetski-standalone-oauth-token\" && cp \"$HOME/.gemini/jetski-standalone-oauth-token\" \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" && cp \"$HOME/.gemini/jetski-standalone-oauth-token\" \"$HOME/.gemini/antigravity/antigravity-oauth-token\"";
-        let ok_tok = exec_wsl_async(
-            &["-d", &distro, "--", "sh", "-c", write_token_cmd],
-            Some(token_json.as_bytes()),
-            Duration::from_secs(3),
+        let ok = exec_wsl_async(
+            &["-d", &distro, "--", "sh", "-c", WSL_ATOMIC_SYNC_SH],
+            Some(&payload),
+            Duration::from_secs(4),
         )
         .await
         .is_ok_and(|o| o.status.success());
 
-        let write_acc_cmd = "umask 077 && mkdir -p \"$HOME/.gemini\" && cat > \"$HOME/.gemini/google_accounts.json\"";
-        let _ = exec_wsl_async(
-            &["-d", &distro, "--", "sh", "-c", write_acc_cmd],
-            Some(accounts_json.as_bytes()),
-            Duration::from_secs(2),
-        )
-        .await;
-
-        if ok_tok {
+        if ok {
             synced_count += 1;
         }
     }
@@ -230,5 +322,101 @@ mod tests {
             parse_wsl_distro_lines(&utf16_bytes),
             vec!["Ubuntu-24.04".to_string(), "Debian".to_string()]
         );
+    }
+
+    #[test]
+    fn builds_complete_wsl_sync_bundle_across_standard_unified_and_dual_accounts() {
+        use crate::domain::{GrantTrack, OAuthGrant};
+        use crate::targets::keyring_store::parse_stored_grant_wire;
+        use std::collections::BTreeMap;
+
+        let mk_grant = |rt: &str| OAuthGrant {
+            access_token: "ya29.test_access".into(),
+            refresh_token: rt.into(),
+            expires_in: 3600,
+            expires_at: 1_900_000_000,
+            token_type: "Bearer".into(),
+            id_token: None,
+        };
+
+        // 1. Standard-only -> unified slot MUST be `token: null`, has_unified = false
+        let mut std_grants = BTreeMap::new();
+        std_grants.insert(GrantTrack::Standard, mk_grant("1//0g_std"));
+        let std_profile = AccountProfile {
+            id: "acc-std".into(),
+            email: "std@gmail.com".into(),
+            display_name: None,
+            project_id: None,
+            preferred_track: GrantTrack::Standard,
+            grants: std_grants,
+            telemetry: None,
+            quota: None,
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            created_at: 1,
+            last_used: 1,
+        };
+        let b_std = WslSyncBundle::from_profile(&std_profile).unwrap();
+        assert!(!b_std.has_unified);
+        assert!(b_std.oauth_creds_json.is_some());
+        assert!(
+            parse_stored_grant_wire(&b_std.unified_json, GrantTrack::Unified)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            parse_stored_grant_wire(&b_std.standard_json, GrantTrack::Standard)
+                .unwrap()
+                .unwrap()
+                .refresh_token,
+            "1//0g_std"
+        );
+
+        // 2. Unified-only -> unified slot populated, standard slot `token: null`, oauth_creds_json = None
+        let mut uni_grants = BTreeMap::new();
+        uni_grants.insert(GrantTrack::Unified, mk_grant("1//0g_uni"));
+        let uni_profile = AccountProfile {
+            preferred_track: GrantTrack::Unified,
+            grants: uni_grants,
+            email: "uni@gmail.com".into(),
+            ..std_profile.clone()
+        };
+        let b_uni = WslSyncBundle::from_profile(&uni_profile).unwrap();
+        assert!(b_uni.has_unified);
+        assert!(b_uni.oauth_creds_json.is_none());
+        assert_eq!(
+            parse_stored_grant_wire(&b_uni.unified_json, GrantTrack::Unified)
+                .unwrap()
+                .unwrap()
+                .refresh_token,
+            "1//0g_uni"
+        );
+        assert!(
+            parse_stored_grant_wire(&b_uni.standard_json, GrantTrack::Standard)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Dual-channel -> both Unified and Standard populated, single-line framing intact
+        let mut dual_grants = BTreeMap::new();
+        dual_grants.insert(GrantTrack::Standard, mk_grant("1//0g_dual_std"));
+        dual_grants.insert(GrantTrack::Unified, mk_grant("1//0g_dual_uni"));
+        let dual_profile = AccountProfile {
+            preferred_track: GrantTrack::Unified,
+            grants: dual_grants,
+            email: "dual@gmail.com".into(),
+            ..std_profile
+        };
+        let b_dual = WslSyncBundle::from_profile(&dual_profile).unwrap();
+        assert!(b_dual.has_unified);
+        let payload = String::from_utf8(b_dual.to_stdin_payload()).unwrap();
+        let lines: Vec<&str> = payload.lines().collect();
+        assert_eq!(
+            lines.len(),
+            5,
+            "WSL stdin bundle must emit exactly 5 single-line records"
+        );
+        assert_eq!(lines[3], "1");
     }
 }

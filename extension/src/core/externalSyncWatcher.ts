@@ -17,6 +17,15 @@ export interface ExternalSyncEvent {
 const FOCUSED_HEARTBEAT_MS = 3_000;
 const UNFOCUSED_HEARTBEAT_MS = 15_000;
 const FS_DEBOUNCE_MS = 350;
+const PEER_SIGNAL_FILE = '.relaunch-peers.json';
+const PEER_SIGNAL_MAX_AGE_SEC = 60;
+
+interface PeerQuitSignalPayload {
+  nonce?: unknown;
+  created_at_unix?: unknown;
+  peer_root_pids?: unknown;
+  peer_tree_pids?: unknown;
+}
 
 function clientSig(c: ClientRuntimeStatus): string {
   return `${c.active_account_id ?? ''}|${(c.active_email ?? '').toLowerCase()}|${c.token_fingerprint ?? ''}`;
@@ -45,6 +54,7 @@ export class ExternalSyncWatcher implements vscode.Disposable {
   private paused = false;
   private suppressVaultUntilMs = 0;
   private pendingVaultChange = false;
+  private lastHandledPeerNonce = '';
   private isFocused = vscode.window.state.focused;
 
   constructor(
@@ -52,6 +62,7 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     private readonly output: vscode.OutputChannel,
     private readonly isEnabled: () => boolean,
     private readonly onExternalChange: (evt: ExternalSyncEvent) => Promise<void>,
+    private readonly onPeerQuitRequested?: (nonce: string) => Promise<void> | void,
   ) {}
 
   public start(initialStatus?: ActiveClientsStatus): void {
@@ -90,19 +101,97 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     this.scheduleCheck(50, vaultChanged);
   }
 
+  private resolveVaultDir(home = os.homedir()): string {
+    const envDir = process.env.AG_SWITCHER_VAULT_DIR?.trim();
+    return envDir && envDir.length > 0 ? envDir : path.join(home, '.antigravity-switcher');
+  }
+
+  /**
+   * Checks `~/.antigravity-switcher/.relaunch-peers.json` with 0ms debounce so a peer open IDE
+   * (e.g. Antigravity IDE alongside VS Code) quits gracefully via official `workbench.action.quit`
+   * during Coordinated Multi-IDE Clean Restart — preserving Hot Exit & multi-window layouts.
+   */
+  public checkPeerRelaunchSignal(
+    currentPid = process.pid,
+    parentPid = process.ppid,
+  ): boolean {
+    if (this.paused || !this.onPeerQuitRequested) {
+      return false;
+    }
+
+    const signalPath = path.join(this.resolveVaultDir(), PEER_SIGNAL_FILE);
+    let raw: string;
+    try {
+      if (!fs.existsSync(signalPath)) {
+        return false;
+      }
+      raw = fs.readFileSync(signalPath, 'utf8');
+    } catch {
+      return false;
+    }
+
+    let parsed: PeerQuitSignalPayload;
+    try {
+      parsed = JSON.parse(raw) as PeerQuitSignalPayload;
+    } catch {
+      return false;
+    }
+
+    const nonce = typeof parsed.nonce === 'string' ? parsed.nonce.trim() : '';
+    if (!nonce || nonce === this.lastHandledPeerNonce) {
+      return false;
+    }
+
+    const createdAt = typeof parsed.created_at_unix === 'number' ? parsed.created_at_unix : NaN;
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const ageSec = nowUnix - createdAt;
+    if (!Number.isFinite(ageSec) || ageSec < -5 || ageSec > PEER_SIGNAL_MAX_AGE_SEC) {
+      return false;
+    }
+
+    const treePids = Array.isArray(parsed.peer_tree_pids) ? parsed.peer_tree_pids : [];
+    const rootPids = Array.isArray(parsed.peer_root_pids) ? parsed.peer_root_pids : [];
+    const matchesTree = treePids.includes(currentPid);
+    const matchesRoot =
+      rootPids.includes(currentPid) ||
+      (typeof parentPid === 'number' && parentPid > 1 && rootPids.includes(parentPid));
+
+    if (!matchesTree && !matchesRoot) {
+      return false;
+    }
+
+    this.lastHandledPeerNonce = nonce;
+    this.paused = true;
+    void Promise.resolve(this.onPeerQuitRequested(nonce)).catch(() => undefined);
+    return true;
+  }
+
   private attachFileWatchers(): void {
     const home = os.homedir();
-    const watchTargets: Array<{ dir: string; isVault: boolean; filter?: (name: string) => boolean }> = [
+    const vaultDir = this.resolveVaultDir(home);
+    try {
+      fs.mkdirSync(vaultDir, { recursive: true });
+    } catch {
+      // Ignore if read-only; heartbeat still operates safely
+    }
+
+    const watchTargets: Array<{
+      dir: string;
+      isVault: boolean;
+      isVaultRoot?: boolean;
+      filter?: (name: string) => boolean;
+    }> = [
       { dir: path.join(home, '.gemini'), isVault: false },
       { dir: path.join(home, '.gemini', 'antigravity-cli'), isVault: false },
       { dir: path.join(home, '.gemini', 'antigravity'), isVault: false },
       {
-        dir: path.join(home, '.antigravity-switcher'),
+        dir: vaultDir,
         isVault: true,
-        filter: (name) => name === 'index.json',
+        isVaultRoot: true,
+        filter: (name) => name === 'index.json' || name === PEER_SIGNAL_FILE,
       },
       {
-        dir: path.join(home, '.antigravity-switcher', 'accounts'),
+        dir: path.join(vaultDir, 'accounts'),
         isVault: true,
         filter: (name) => name.endsWith('.json') && !name.includes('.tmp.'),
       },
@@ -123,11 +212,22 @@ export class ExternalSyncWatcher implements vscode.Disposable {
           continue;
         }
         const watcher = fs.watch(target.dir, { persistent: false }, (_eventType, filename) => {
+          const nameStr = filename ? filename.toString() : '';
+          if (
+            target.isVaultRoot &&
+            (!nameStr || nameStr === PEER_SIGNAL_FILE || nameStr.includes('relaunch-peers'))
+          ) {
+            if (this.checkPeerRelaunchSignal()) {
+              return;
+            }
+            if (nameStr === PEER_SIGNAL_FILE) {
+              return;
+            }
+          }
           if (!this.isEnabled() || this.paused) {
             return;
           }
-          if (target.filter && filename) {
-            const nameStr = filename.toString();
+          if (target.filter && nameStr) {
             if (!target.filter(nameStr)) {
               return;
             }
@@ -154,6 +254,9 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     }
     const interval = this.isFocused ? FOCUSED_HEARTBEAT_MS : UNFOCUSED_HEARTBEAT_MS;
     this.heartbeatTimer = setInterval(() => {
+      if (this.checkPeerRelaunchSignal()) {
+        return;
+      }
       if (this.isEnabled() && !this.paused) {
         void this.runCheck();
       }

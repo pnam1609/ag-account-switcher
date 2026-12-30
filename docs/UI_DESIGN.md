@@ -81,7 +81,8 @@ Zero hardcoded UI chrome hex colors are allowed in extension CSS or TypeScript. 
    - **Row 2 (`Restart IDE ⓘ`):** Toggle switch + `Restart IDE` label + **`ⓘ` Info Trigger** (`#restartInfoBtn`).
    - **`Restart IDE ⓘ` Explanation Popover (`#restartInfoPopover`):** Triggered via click (`aria-expanded`, dismissible with `Escape` or outside click):
      - Heading: **`Clean IDE Restart on Switch`**
-     - Body: *"Closes and reopens VS Code / Antigravity cleanly on manual switch to suppress Welcome modals, preserve unsaved files, and auto-resume active chats. When off, reloads in-place without closing windows (Welcome modal may appear)."*
+     - Body: *"Restarts open VS Code and Antigravity windows cleanly on manual switch. Unsaved files are preserved, Welcome prompts are skipped, and running AI tasks continue automatically on the new account. When off, reloads in-place without closing windows (running tasks may stop and a Welcome prompt may appear)."*
+     - Note (with warning icon): *"Note: You will be asked to confirm if an active terminal command, task, or debug session would be interrupted."*
 3. **Contextual Queued Notice Strip *(only when active)*:** Single-line notice shown while `Safe` mode waits for a streaming chat thread (`Queued → bob.pro (1 active thread)` + `[Now]` override link).
 4. **Active Account Hero Card:**
    - **Identity Row:** `6px` green active dot + truncated email (`min-width: 0; ellipsis`) + pastel `TierPill` (`Ultra`) + right-aligned credits (`1,240 credits`, hidden at `<= 260px` to preserve email readability) + **`[🔑]` Copy Token** icon button (`copy-account-token`, zero-leak OS clipboard piping).

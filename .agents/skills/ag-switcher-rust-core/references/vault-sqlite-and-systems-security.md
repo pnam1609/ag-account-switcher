@@ -40,9 +40,9 @@ Distilled from `trailofbits/skills/{rust-review,insecure-defaults}`, `getsentry/
 - **Hard Slot-to-Client Binding (`agy 1.6.5+`):**
   - `gemini:antigravity-unified` is **always** refreshed with `884354919052-...` whenever `"token"` is non-null.
   - `gemini:antigravity` is **always** refreshed with Standard `1071006060591-...`, loaded **only** when `gemini:antigravity-unified` has `"token": null` (or is absent).
-- **Mandatory Cross-Slot Nulling:**
-  - When switching to a **Standard-only** account (`profile.unified_grant().is_none()`), write `{"token": null, "aicode_scope_sign_out_attempted_at": <ts>}` to `gemini:antigravity-unified` and remove `~/.gemini/antigravity-unified-session`.
-  - When switching to a **Unified-only** account (`profile.standard_slot_grant().is_none()`), write `{"token": null}` to `gemini:antigravity` and `~/.gemini/jetski-standalone-oauth-token`.
+- **Mandatory Cross-Slot Nulling (OS Keyring + `~/.gemini` + WSL File-Fallback Parity):**
+  - When switching to a **Standard-only** account (`profile.unified_grant().is_none()`), write `{"token": null, "aicode_scope_sign_out_attempted_at": <ts>}` to `gemini:antigravity-unified` **and** all `*-oauth-token-unified` fallback files (`jetski-standalone-oauth-token-unified`, `antigravity-cli/antigravity-oauth-token-unified`, `antigravity/antigravity-oauth-token-unified`), and remove `antigravity-unified-session` on both Host and WSL.
+  - When switching to a **Unified-only** account (`profile.standard_slot_grant().is_none()`), write `{"token": null}` to `gemini:antigravity` and Standard fallback files (`jetski-standalone-oauth-token`, `antigravity-cli/antigravity-oauth-token`, `antigravity/antigravity-oauth-token`), and remove stale `oauth_creds.json` on both Host and WSL.
 
 ---
 

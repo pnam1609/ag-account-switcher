@@ -14,6 +14,8 @@ const DAEMON_DIR: &str = "daemon";
 const GUARD_POLL_INTERVAL_MS: u64 = 120;
 const GUARD_POST_HUB_SETTLE_MS: u64 = 240;
 
+/// `CascadeRunStatus::CASCADE_RUN_STATUS_IDLE = 1`
+const CASCADE_RUN_STATUS_IDLE: u64 = 1;
 /// `CascadeRunStatus::CASCADE_RUN_STATUS_RUNNING = 2`
 const CASCADE_RUN_STATUS_RUNNING: u64 = 2;
 /// `ExecutorTerminationReason::EXECUTOR_TERMINATION_REASON_USER_CANCELED = 2`
@@ -148,6 +150,46 @@ pub fn patch_summary_proto_as_interrupted_running(raw: &[u8]) -> Result<Vec<u8>,
     out.extend_from_slice(&codec::encode_varint_tag(21, 1));
     out.extend_from_slice(&codec::encode_varint_tag(25, 1));
 
+    Ok(out)
+}
+
+/// Temporarily mark a `CascadeTrajectorySummary` blob as `IDLE (1)` (clearing `not_fully_idle`,
+/// `killed`, and `interrupted` while preserving title, `step_count`, `trajectory_id`, and all
+/// workspace metadata losslessly) so an earlier-booting sibling IDE's `Store.Init()` does NOT
+/// hijack a cascade owned by a later-booting IDE during staggered multi-IDE relaunch.
+pub fn patch_summary_proto_as_temporarily_idle(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len().saturating_add(8));
+    let mut offset = 0usize;
+
+    while offset < raw.len() {
+        let field_start = offset;
+        let (tag, after_tag) = read_varint_checked(raw, offset)?;
+        let wire_type = (tag & 7) as u8;
+        let field_num = u32::try_from(tag >> 3).unwrap_or(u32::MAX);
+        let field_end = skip_field_checked(raw, after_tag, wire_type)?;
+
+        match (field_num, wire_type) {
+            (5 | 21 | 23 | 25, 0) => {}
+            (28, 0) => {
+                let (reason, _) = read_varint_checked(raw, after_tag)?;
+                let normalized = if reason == EXECUTOR_TERMINATION_REASON_USER_CANCELED {
+                    EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL
+                } else {
+                    reason
+                };
+                out.extend_from_slice(&codec::encode_varint_tag(28, normalized));
+            }
+            _ => {
+                if let Some(slice) = raw.get(field_start..field_end) {
+                    out.extend_from_slice(slice);
+                }
+            }
+        }
+
+        offset = field_end;
+    }
+
+    out.extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_IDLE));
     Ok(out)
 }
 
@@ -414,21 +456,61 @@ pub fn preserve_interrupted_cascades_in_dir(
     ag_dir: &Path,
     cascade_ids: &[String],
 ) -> Result<usize, String> {
+    apply_staggered_cascade_checkpoint_in_dir(ag_dir, cascade_ids, &[])
+}
+
+/// Atomically stamp `active_ids` as `CASCADE_RUN_STATUS_RUNNING` (`not_fully_idle = true`) while
+/// temporarily holding `demoted_idle_ids` at `CASCADE_RUN_STATUS_IDLE` (`not_fully_idle = false`)
+/// across both `conversation_summaries.db` and `agyhub_summaries_proto.pb`.
+///
+/// Used by Per-Host Staggered Checkpoint Handoff during Multi-IDE Clean Restart: because `agy.exe`'s
+/// `jetbox_summaries_store.(*Store).Init()` reads `agyhub_summaries_proto.pb` without `--add-dir`
+/// workspace filtering, each IDE is launched with ONLY its own cascades marked `RUNNING` until its
+/// `daemon/hub_<port>.json` registration confirms `Store.Init()` has completed.
+pub fn apply_staggered_cascade_checkpoint(
+    active_ids: &[String],
+    demoted_idle_ids: &[String],
+) -> Result<usize, String> {
+    let Some(ag_dir) = default_antigravity_data_dir() else {
+        return Ok(0);
+    };
+    apply_staggered_cascade_checkpoint_in_dir(&ag_dir, active_ids, demoted_idle_ids)
+}
+
+pub fn apply_staggered_cascade_checkpoint_in_dir(
+    ag_dir: &Path,
+    active_ids: &[String],
+    demoted_idle_ids: &[String],
+) -> Result<usize, String> {
     let mut valid_ids: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for raw in cascade_ids {
+    let mut seen_active: HashSet<String> = HashSet::new();
+    for raw in active_ids {
         let trimmed = raw.trim();
-        if is_valid_cascade_id(trimmed) && seen.insert(trimmed.to_string()) {
+        if is_valid_cascade_id(trimmed) && seen_active.insert(trimmed.to_string()) {
             valid_ids.push(trimmed.to_string());
         }
     }
-    if valid_ids.is_empty() || !ag_dir.exists() {
+
+    let mut valid_demoted: Vec<String> = Vec::new();
+    let mut seen_demoted: HashSet<String> = HashSet::new();
+    for raw in demoted_idle_ids {
+        let trimmed = raw.trim();
+        if is_valid_cascade_id(trimmed)
+            && !seen_active.contains(trimmed)
+            && seen_demoted.insert(trimmed.to_string())
+        {
+            valid_demoted.push(trimmed.to_string());
+        }
+    }
+
+    if (valid_ids.is_empty() && valid_demoted.is_empty()) || !ag_dir.exists() {
         return Ok(0);
     }
 
     // 1. Update `conversation_summaries.db` (if present) and collect patched `raw_summary` blobs
     //    keyed by `cascade_id` so `agyhub_summaries_proto.pb` stays 100% consistent with SQLite.
     let mut patched_from_sqlite: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut demoted_from_sqlite: Vec<(String, Vec<u8>)> = Vec::new();
     let sqlite_path = ag_dir.join(SUMMARIES_SQLITE_FILE);
     if sqlite_path.exists() {
         if let Ok(conn) = Connection::open(&sqlite_path) {
@@ -470,6 +552,35 @@ pub fn preserve_interrupted_cascades_in_dir(
                     patched_from_sqlite.push((cid.clone(), patched_blob));
                 }
             }
+
+            for cid in &valid_demoted {
+                let row: Option<Option<Vec<u8>>> = conn
+                    .query_row(
+                        "SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ?",
+                        params![cid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+
+                if let Some(raw_opt) = row {
+                    if let Some(ref blob) = raw_opt.filter(|b| !b.is_empty()) {
+                        if let Ok(idle_blob) = patch_summary_proto_as_temporarily_idle(blob) {
+                            let _ = conn.execute(
+                                "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, killed = 0, raw_summary = ? WHERE conversation_id = ?",
+                                params![&idle_blob, cid],
+                            );
+                            demoted_from_sqlite.push((cid.clone(), idle_blob));
+                            continue;
+                        }
+                    }
+                    let _ = conn.execute(
+                        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, killed = 0 WHERE conversation_id = ?",
+                        params![cid],
+                    );
+                }
+            }
         }
     }
 
@@ -483,8 +594,10 @@ pub fn preserve_interrupted_cascades_in_dir(
     };
 
     let target_set: HashSet<&str> = valid_ids.iter().map(String::as_str).collect();
+    let demoted_set: HashSet<&str> = valid_demoted.iter().map(String::as_str).collect();
     let mut out_pb = Vec::with_capacity(existing_pb.len().saturating_add(1024));
     let mut patched_in_pb: HashSet<String> = HashSet::new();
+    let mut demoted_in_pb = 0usize;
     let mut mtime_updated_in_pb: HashSet<String> = HashSet::new();
 
     // Parse existing `SummariesState` losslessly; if corrupt, bail out safely without clobbering.
@@ -522,6 +635,16 @@ pub fn preserve_interrupted_cascades_in_dir(
                 };
                 out_pb.extend_from_slice(&encode_summaries_map_entry(&key, &patched));
                 patched_in_pb.insert(key);
+            } else if demoted_set.contains(key.as_str()) {
+                let idle_blob = if let Some((_, sql_idle)) =
+                    demoted_from_sqlite.iter().find(|(id, _)| id == &key)
+                {
+                    sql_idle.clone()
+                } else {
+                    patch_summary_proto_as_temporarily_idle(&val)?
+                };
+                out_pb.extend_from_slice(&encode_summaries_map_entry(&key, &idle_blob));
+                demoted_in_pb += 1;
             } else if let Some(raw_slice) = existing_pb.get(field_start..field_end) {
                 out_pb.extend_from_slice(raw_slice);
             }
@@ -570,7 +693,7 @@ pub fn preserve_interrupted_cascades_in_dir(
         }
     }
 
-    if !patched_in_pb.is_empty() {
+    if !patched_in_pb.is_empty() || demoted_in_pb > 0 {
         write_file_atomic(&pb_path, &out_pb)?;
     }
 
@@ -681,32 +804,67 @@ pub fn all_cascades_marked_running_in_pb(ag_dir: &Path, cascade_ids: &[String]) 
     verified.len() == targets.len()
 }
 
+/// Fast check verifying that NONE of `demoted_ids` in `agyhub_summaries_proto.pb` carries active
+/// `RUNNING` flags (preventing an already-booted IDE's periodic flush from re-exposing its cascade
+/// as `RUNNING` while the next IDE in a staggered multi-IDE relaunch is booting).
+pub fn no_cascades_marked_running_in_pb(ag_dir: &Path, demoted_ids: &[String]) -> bool {
+    let demoted: HashSet<&str> = demoted_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| is_valid_cascade_id(s))
+        .collect();
+    if demoted.is_empty() {
+        return true;
+    }
+
+    let pb_path = ag_dir.join(SUMMARIES_PROTO_FILE);
+    let Ok(pb) = fs::read(pb_path) else {
+        return true;
+    };
+
+    let mut offset = 0usize;
+    while offset < pb.len() {
+        let Ok((tag, after_tag)) = read_varint_checked(&pb, offset) else {
+            return false;
+        };
+        let wire_type = (tag & 7) as u8;
+        let field_num = u32::try_from(tag >> 3).unwrap_or(u32::MAX);
+        let Ok(field_end) = skip_field_checked(&pb, after_tag, wire_type) else {
+            return false;
+        };
+
+        if field_num == 1 && wire_type == 2 {
+            if let Ok((len_u64, content_start)) = read_varint_checked(&pb, after_tag) {
+                if let Ok(len) = usize::try_from(len_u64) {
+                    if let Some(end) = content_start.checked_add(len) {
+                        if let Some(entry_bytes) = pb.get(content_start..end) {
+                            if let Ok((key, val)) = parse_map_entry_string_bytes(entry_bytes) {
+                                if demoted.contains(key.as_str())
+                                    && summary_proto_has_active_running_flags(&val)
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        offset = field_end;
+    }
+
+    true
+}
+
 /// Guard the preserved `RUNNING` checkpoints in `agyhub_summaries_proto.pb` & `conversation_summaries.db`
 /// during the `~3–7s` window while the relaunched IDE boots its Extension Host and spawns its new
 /// `agy --hub` subprocess.
-///
-/// Why this is needed:
-/// When a second IDE (e.g. VS Code alongside Antigravity IDE) is open simultaneously, the sibling
-/// IDE's live `agy --hub` holds stale in-memory `IDLE` state for conversations that ran on the
-/// restarted IDE and periodically flushes its full 1,450-record snapshot back to `agyhub_summaries_proto.pb`,
-/// clobbering our one-shot pre-relaunch write before the new `agy --hub` boots (`~6.5s` later).
-/// Watching and re-applying whenever clobbered until the new `daemon/hub_<port>.json` appears
-/// guarantees the newly spawned `agy --hub` reads `RUNNING` on startup.
 pub fn guard_interrupted_cascades_until_new_hub_starts(
     cascade_ids: &[String],
     baseline_hub_files: &HashSet<String>,
     max_wait: Duration,
 ) -> usize {
-    let Some(ag_dir) = default_antigravity_data_dir() else {
-        return 0;
-    };
-    guard_interrupted_cascades_in_dir(
-        &ag_dir,
-        cascade_ids,
-        baseline_hub_files,
-        max_wait,
-        Duration::from_millis(GUARD_POLL_INTERVAL_MS),
-    )
+    guard_staggered_cascades_until_new_hub_starts(cascade_ids, &[], baseline_hub_files, 1, max_wait)
 }
 
 pub fn guard_interrupted_cascades_in_dir(
@@ -716,29 +874,78 @@ pub fn guard_interrupted_cascades_in_dir(
     max_wait: Duration,
     poll_interval: Duration,
 ) -> usize {
-    let valid_ids: Vec<String> = cascade_ids
+    guard_staggered_cascades_in_dir(
+        ag_dir,
+        cascade_ids,
+        &[],
+        baseline_hub_files,
+        1,
+        max_wait,
+        poll_interval,
+    )
+}
+
+pub fn guard_staggered_cascades_until_new_hub_starts(
+    active_ids: &[String],
+    demoted_idle_ids: &[String],
+    baseline_hub_files: &HashSet<String>,
+    expected_new_hubs: usize,
+    max_wait: Duration,
+) -> usize {
+    let Some(ag_dir) = default_antigravity_data_dir() else {
+        return 0;
+    };
+    guard_staggered_cascades_in_dir(
+        &ag_dir,
+        active_ids,
+        demoted_idle_ids,
+        baseline_hub_files,
+        expected_new_hubs,
+        max_wait,
+        Duration::from_millis(GUARD_POLL_INTERVAL_MS),
+    )
+}
+
+pub fn guard_staggered_cascades_in_dir(
+    ag_dir: &Path,
+    active_ids: &[String],
+    demoted_idle_ids: &[String],
+    baseline_hub_files: &HashSet<String>,
+    expected_new_hubs: usize,
+    max_wait: Duration,
+    poll_interval: Duration,
+) -> usize {
+    let valid_active: Vec<String> = active_ids
         .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| is_valid_cascade_id(s))
         .collect();
-    if valid_ids.is_empty() || !ag_dir.exists() {
+    let valid_demoted: Vec<String> = demoted_idle_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_valid_cascade_id(s) && !valid_active.contains(s))
+        .collect();
+
+    if (valid_active.is_empty() && valid_demoted.is_empty()) || !ag_dir.exists() {
         return 0;
     }
 
+    let required_new_hubs = expected_new_hubs.max(1);
     let deadline = Instant::now() + max_wait;
     let mut reapplied = 0usize;
-    let mut new_hub_seen_at: Option<Instant> = None;
+    let mut target_hubs_seen_at: Option<Instant> = None;
 
     while Instant::now() < deadline {
-        if !all_cascades_marked_running_in_pb(ag_dir, &valid_ids)
-            && preserve_interrupted_cascades_in_dir(ag_dir, &valid_ids)
-                .map(|n| n > 0)
-                .unwrap_or(false)
+        let active_ok = all_cascades_marked_running_in_pb(ag_dir, &valid_active);
+        let demoted_ok = no_cascades_marked_running_in_pb(ag_dir, &valid_demoted);
+        if (!active_ok || !demoted_ok)
+            && apply_staggered_cascade_checkpoint_in_dir(ag_dir, &valid_active, &valid_demoted)
+                .is_ok()
         {
             reapplied = reapplied.saturating_add(1);
         }
 
-        match new_hub_seen_at {
+        match target_hubs_seen_at {
             Some(seen_at) => {
                 if seen_at.elapsed() >= Duration::from_millis(GUARD_POST_HUB_SETTLE_MS) {
                     break;
@@ -746,8 +953,12 @@ pub fn guard_interrupted_cascades_in_dir(
             }
             None => {
                 let current_hubs = snapshot_hub_discovery_files_in_dir(ag_dir);
-                if current_hubs.iter().any(|f| !baseline_hub_files.contains(f)) {
-                    new_hub_seen_at = Some(Instant::now());
+                let new_count = current_hubs
+                    .iter()
+                    .filter(|f| !baseline_hub_files.contains(*f))
+                    .count();
+                if new_count >= required_new_hubs {
+                    target_hubs_seen_at = Some(Instant::now());
                 }
             }
         }
@@ -1053,5 +1264,100 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(std::str::from_utf8(&decoded_tid).unwrap(), real_traj_id);
+    }
+
+    #[test]
+    fn staggered_handoff_isolates_dual_ide_cascades_and_prevents_cross_ide_hijack() {
+        let tmp = TempDir::new().unwrap();
+        let ag_dir = tmp.path();
+        let conv_dir = ag_dir.join(CONVERSATIONS_DIR);
+        let daemon_dir = ag_dir.join(DAEMON_DIR);
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(&daemon_dir).unwrap();
+
+        let vscode_cid = "11111111-2222-3333-4444-555555555555";
+        let ag_ide_cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        fs::write(conv_dir.join(format!("{}.db", vscode_cid)), b"db-a").unwrap();
+        fs::write(conv_dir.join(format!("{}.db", ag_ide_cid)), b"db-b").unwrap();
+
+        // Seed initial `.pb` where both cascades were RUNNING before multi-IDE quit
+        let mut blob_a = codec::encode_string_tag(1, "VS Code Active Thread");
+        blob_a.extend_from_slice(&codec::encode_varint_tag(2, 18));
+        blob_a.extend_from_slice(&codec::encode_string_tag(4, vscode_cid));
+        blob_a.extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING));
+        blob_a.extend_from_slice(&codec::encode_varint_tag(21, 1));
+
+        let mut blob_b = codec::encode_string_tag(1, "Antigravity IDE Active Thread");
+        blob_b.extend_from_slice(&codec::encode_varint_tag(2, 27));
+        blob_b.extend_from_slice(&codec::encode_string_tag(4, ag_ide_cid));
+        blob_b.extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING));
+        blob_b.extend_from_slice(&codec::encode_varint_tag(21, 1));
+
+        let mut initial_pb = encode_summaries_map_entry(vscode_cid, &blob_a);
+        initial_pb.extend_from_slice(&encode_summaries_map_entry(ag_ide_cid, &blob_b));
+        fs::write(ag_dir.join(SUMMARIES_PROTO_FILE), &initial_pb).unwrap();
+
+        // Stage 1 (Host 0 = VS Code boots): ONLY vscode_cid may be RUNNING; ag_ide_cid MUST be IDLE!
+        apply_staggered_cascade_checkpoint_in_dir(
+            ag_dir,
+            &[vscode_cid.to_string()],
+            &[ag_ide_cid.to_string()],
+        )
+        .unwrap();
+        assert!(all_cascades_marked_running_in_pb(
+            ag_dir,
+            &[vscode_cid.to_string()]
+        ));
+        assert!(no_cascades_marked_running_in_pb(
+            ag_dir,
+            &[ag_ide_cid.to_string()]
+        ));
+
+        // Simulate VS Code's new hub registering `hub_61001.json`
+        fs::write(daemon_dir.join("hub_61001.json"), b"{}").unwrap();
+
+        // Stage 2 (Host 1 = Antigravity IDE boots): promote ag_ide_cid -> RUNNING, demote vscode_cid -> IDLE,
+        // and simulate VS Code's live hub flushing `vscode_cid = RUNNING, ag_ide_cid = IDLE` mid-boot!
+        let baseline_stage2 = snapshot_hub_discovery_files_in_dir(ag_dir);
+        apply_staggered_cascade_checkpoint_in_dir(
+            ag_dir,
+            &[ag_ide_cid.to_string()],
+            &[vscode_cid.to_string()],
+        )
+        .unwrap();
+
+        let ag_dir_bg = ag_dir.to_path_buf();
+        let clobber_a = blob_a.clone();
+        let clobber_b_idle = patch_summary_proto_as_temporarily_idle(&blob_b).unwrap();
+        let bg = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            let mut vscode_flush = encode_summaries_map_entry(vscode_cid, &clobber_a);
+            vscode_flush
+                .extend_from_slice(&encode_summaries_map_entry(ag_ide_cid, &clobber_b_idle));
+            fs::write(ag_dir_bg.join(SUMMARIES_PROTO_FILE), &vscode_flush).unwrap();
+            thread::sleep(Duration::from_millis(120));
+            fs::write(ag_dir_bg.join(DAEMON_DIR).join("hub_62002.json"), b"{}").unwrap();
+        });
+
+        let reapplied = guard_staggered_cascades_in_dir(
+            ag_dir,
+            &[ag_ide_cid.to_string()],
+            &[vscode_cid.to_string()],
+            &baseline_stage2,
+            1,
+            Duration::from_secs(3),
+            Duration::from_millis(35),
+        );
+        bg.join().unwrap();
+
+        assert!(reapplied >= 1);
+        assert!(all_cascades_marked_running_in_pb(
+            ag_dir,
+            &[ag_ide_cid.to_string()]
+        ));
+        assert!(no_cascades_marked_running_in_pb(
+            ag_dir,
+            &[vscode_cid.to_string()]
+        ));
     }
 }

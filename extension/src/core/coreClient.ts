@@ -12,6 +12,7 @@ import type {
   FallbackRecommendation,
   HubStatusResponse,
   ImportSummary,
+  InspectRelaunchInterruptsResponse,
   ListResponse,
   OAuthAuthUrlEvent,
   OAuthLoginResult,
@@ -214,6 +215,16 @@ export class CoreClient {
       args.push('--auto');
     }
     return this.execJson<SwitchResponse>(args, 45_000);
+  }
+
+  public inspectRelaunchInterrupts(
+    hostPid: number,
+    targets: 'all' | 'ide' | 'classic' | 'agy' = 'all',
+  ): Promise<InspectRelaunchInterruptsResponse> {
+    return this.execJson<InspectRelaunchInterruptsResponse>(
+      ['inspect-relaunch-interrupts', '--host-pid', String(hostPid), '--targets', targets],
+      2_000,
+    );
   }
 
   public prepareRelaunch(

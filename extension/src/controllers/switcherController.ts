@@ -33,10 +33,52 @@ import { appendSafeLog } from '../utils/logger';
 import { redactSecrets } from '../utils/redact';
 import { ConfigStore } from './configStore';
 import { DeferredSwitchController, type SwitchTarget } from './deferredSwitchController';
+import {
+  promptRestartConfirmation,
+  RelaunchInterruptGuard,
+} from './relaunchInterruptGuard';
+
+export function detectCurrentHostTarget(
+  appName = vscode.env.appName,
+  execPath = process.execPath,
+): 'ide' | 'classic' {
+  const lowerApp = (appName ?? '').toLowerCase();
+  const normExec = (execPath ?? '').replace(/\\/g, '/').toLowerCase();
+  const isAntigravityIde =
+    lowerApp.includes('antigravity ide') ||
+    lowerApp.includes('antigravity-ide') ||
+    normExec.includes('antigravity ide') ||
+    normExec.includes('antigravity-ide') ||
+    normExec.includes('antigravity_ide');
+  if (isAntigravityIde) {
+    return 'ide';
+  }
+  const isClassicDesktop =
+    lowerApp.includes('antigravity') ||
+    normExec.endsWith('/antigravity.exe') ||
+    normExec.includes('/antigravity.app/') ||
+    normExec.endsWith('/programs/antigravity/antigravity');
+  return isClassicDesktop ? 'classic' : 'ide';
+}
+
+export function doesTargetIncludeCurrentHost(
+  target: SwitchTarget,
+  appName = vscode.env.appName,
+  execPath = process.execPath,
+): boolean {
+  if (target === 'all') {
+    return true;
+  }
+  if (target === 'agy') {
+    return false;
+  }
+  return target === detectCurrentHostTarget(appName, execPath);
+}
 
 export class SwitcherController implements vscode.Disposable {
   private readonly deferred: DeferredSwitchController;
   private readonly externalWatcher: ExternalSyncWatcher;
+  private readonly interruptGuard: RelaunchInterruptGuard;
 
   private pollTimer: NodeJS.Timeout | undefined;
   private quitFallbackTimer: NodeJS.Timeout | undefined;
@@ -101,7 +143,9 @@ export class SwitcherController implements vscode.Disposable {
       output,
       () => this.config.isLiveExternalSyncEnabled(),
       (evt) => this.handleExternalSync(evt),
+      (nonce) => this.handlePeerRelaunchQuit(nonce),
     );
+    this.interruptGuard = new RelaunchInterruptGuard(core);
   }
 
   public getLastList(): ListResponse | null {
@@ -283,11 +327,8 @@ export class SwitcherController implements vscode.Disposable {
       return;
     }
 
-    const targetIncludesCurrentHost =
-      target === 'all' ||
-      target === 'ide' ||
-      (target === 'classic' && vscode.env.appName.toLowerCase().includes('antigravity'));
-    const shouldCleanRestart =
+    const targetIncludesCurrentHost = doesTargetIncludeCurrentHost(target);
+    let useCleanRestart =
       !isAuto &&
       !strategyOverride &&
       targetIncludesCurrentHost &&
@@ -296,18 +337,34 @@ export class SwitcherController implements vscode.Disposable {
     const strategy =
       strategyOverride ?? (isAuto ? this.config.getAutoSwitchConfig().threadMode : 'force');
     this.isBusy = true;
-    this.switchingAccountId = account.id;
-    this.pendingSwitchEmail = account.email;
-    this.externalWatcher.setPaused(true);
-    this.preferredDisplayTarget = target !== 'all' ? target : undefined;
-
-    this.statusBar.setLoading(shouldCleanRestart ? 'Restarting IDE…' : 'Switching…');
-    this.pushSnapshots();
 
     let quitArmed = false;
+    let switchCommitted = false;
 
     try {
-      if (shouldCleanRestart) {
+      if (useCleanRestart) {
+        const interruptReport = await this.interruptGuard.inspectBeforeRestart(target);
+        if (interruptReport.items.length > 0) {
+          const decision = await promptRestartConfirmation(account.email, interruptReport);
+          if (decision === 'cancel') {
+            return;
+          }
+          if (decision === 'in_place') {
+            useCleanRestart = false;
+          }
+        }
+      }
+
+      switchCommitted = true;
+      this.switchingAccountId = account.id;
+      this.pendingSwitchEmail = account.email;
+      this.externalWatcher.setPaused(true);
+      this.preferredDisplayTarget = target !== 'all' ? target : undefined;
+
+      this.statusBar.setLoading(useCleanRestart ? 'Restarting IDE…' : 'Switching…');
+      this.pushSnapshots();
+
+      if (useCleanRestart) {
         const prep = await this.core.prepareRelaunch(
           account.id,
           process.pid,
@@ -319,7 +376,7 @@ export class SwitcherController implements vscode.Disposable {
         }
         appendSafeLog(
           this.output,
-          `[Switch] Armed clean IDE restart -> ${prep.email} (host=${prep.host_kind} pid=${prep.host_root_pid})`,
+          `[Switch] Armed clean IDE restart -> ${prep.email} (host=${prep.host_kind} pid=${prep.host_root_pid} peers=${prep.peer_host_count ?? 0})`,
         );
         quitArmed = true;
         await vscode.commands.executeCommand('workbench.action.quit');
@@ -395,7 +452,9 @@ export class SwitcherController implements vscode.Disposable {
         this.isBusy = false;
         this.switchingAccountId = null;
         this.pendingSwitchEmail = '';
-        await this.refreshState(false);
+        if (switchCommitted) {
+          await this.refreshState(false);
+        }
         this.externalWatcher.setPaused(false);
       }
     }
@@ -414,6 +473,32 @@ export class SwitcherController implements vscode.Disposable {
 
   public cancelDeferredSwitch(): void {
     this.deferred.clear();
+  }
+
+  private async handlePeerRelaunchQuit(nonce: string): Promise<void> {
+    if (this.isBusy) {
+      return;
+    }
+    this.isBusy = true;
+    this.externalWatcher.setPaused(true);
+    this.statusBar.setLoading('Restarting IDE…');
+    this.pushSnapshots();
+    appendSafeLog(
+      this.output,
+      `[Switch] Coordinated multi-IDE clean restart received (nonce=${nonce.slice(0, 8)}) — quitting cleanly via workbench.action.quit`,
+    );
+    try {
+      await vscode.commands.executeCommand('workbench.action.quit');
+    } finally {
+      if (this.quitFallbackTimer) {
+        clearTimeout(this.quitFallbackTimer);
+      }
+      this.quitFallbackTimer = setTimeout(() => {
+        this.quitFallbackTimer = undefined;
+        this.isBusy = false;
+        this.externalWatcher.setPaused(false);
+      }, 3_000);
+    }
   }
 
   public async removeAccount(account: AccountView): Promise<void> {
@@ -778,6 +863,7 @@ export class SwitcherController implements vscode.Disposable {
     if (this.quitFallbackTimer) clearTimeout(this.quitFallbackTimer);
     this.deferred.dispose();
     this.externalWatcher.dispose();
+    this.interruptGuard.dispose();
   }
 }
 

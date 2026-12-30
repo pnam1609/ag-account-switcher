@@ -124,7 +124,11 @@ function renderControlPod(
     `</div>` +
     `<div id="restartInfoPopover" class="info-popover${restartInfoOpen ? '' : ' hidden'}" role="region" aria-label="Clean IDE Restart details">` +
     `<div class="info-pop-title">Clean IDE Restart on Switch</div>` +
-    `<p class="info-pop-body">Closes and reopens VS Code / Antigravity cleanly on manual switch to suppress Welcome modals, preserve unsaved files, and auto-resume active chats. When off, reloads in-place without closing windows (Welcome modal may appear).</p>` +
+    `<p class="info-pop-body">Restarts open VS Code and Antigravity windows cleanly on manual switch. Unsaved files are preserved, Welcome prompts are skipped, and running AI tasks continue automatically on the new account. When off, reloads in-place without closing windows (running tasks may stop and a Welcome prompt may appear).</p>` +
+    `<div class="info-pop-note" role="note">` +
+    `<span class="info-pop-note-icon" aria-hidden="true">${ICON_WARN}</span>` +
+    `<span class="info-pop-note-text">Note: You will be asked to confirm if an active terminal command, task, or debug session would be interrupted.</span>` +
+    `</div>` +
     `</div>` +
     `</section>`
   );

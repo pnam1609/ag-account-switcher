@@ -286,14 +286,23 @@ pub async fn get_hub_running_cascades(
 }
 
 /// Snapshot the `cascade_id`s of any chat turns currently `CASCADE_RUN_STATUS_RUNNING` on
-/// descendant `agy --hub` instances belonging to `host_root_pid`.
-/// Uses a tight `800ms` timeout and fails open to `Vec::new()` so IDE restart latency stays instant.
-pub async fn collect_running_cascade_ids_for_host_root(host_root_pid: u32) -> Vec<String> {
+/// descendant `agy --hub` instances belonging to `host_root_pid`, alongside the count of
+/// descendant hubs on that host that owned those active turns.
+/// Uses a tight `800ms` timeout and fails open to `(Vec::new(), 1)` so IDE restart latency stays instant.
+pub async fn collect_running_cascades_and_hub_count_for_host_root(
+    host_root_pid: u32,
+) -> (Vec<String>, usize) {
     let Some(dir) = daemon_dir() else {
-        return Vec::new();
+        return (Vec::new(), 1);
     };
     let hubs = discover_live_hubs_for_ancestor_in_dir(&dir, host_root_pid);
-    collect_running_cascade_ids_from_hubs(&hubs).await
+    collect_running_cascades_and_hub_count_from_hubs(&hubs).await
+}
+
+pub async fn collect_running_cascade_ids_for_host_root(host_root_pid: u32) -> Vec<String> {
+    collect_running_cascades_and_hub_count_for_host_root(host_root_pid)
+        .await
+        .0
 }
 
 fn discover_live_hubs_for_ancestor_in_dir(dir: &Path, ancestor_pid: u32) -> Vec<DiscoveredHub> {
@@ -351,33 +360,47 @@ fn discover_live_hubs_for_ancestor_in_dir(dir: &Path, ancestor_pid: u32) -> Vec<
     hubs
 }
 
-pub async fn collect_running_cascade_ids_from_hubs(hubs: &[DiscoveredHub]) -> Vec<String> {
+pub async fn collect_running_cascades_and_hub_count_from_hubs(
+    hubs: &[DiscoveredHub],
+) -> (Vec<String>, usize) {
     if hubs.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 1);
     }
     let Ok(client) = Client::builder()
         .timeout(Duration::from_millis(800))
         .danger_accept_invalid_certs(true)
         .build()
     else {
-        return Vec::new();
+        return (Vec::new(), 1);
     };
 
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
+    let mut hubs_with_running = 0usize;
     for hub in hubs {
         if let Ok(list) = get_hub_running_cascades(&client, hub).await {
+            let mut this_hub_had_valid = false;
             for item in list {
-                if crate::switcher::cascade_resume::is_valid_cascade_id(&item.cascade_id)
-                    && seen.insert(item.cascade_id.clone())
-                {
-                    ids.push(item.cascade_id);
+                if crate::switcher::cascade_resume::is_valid_cascade_id(&item.cascade_id) {
+                    this_hub_had_valid = true;
+                    if seen.insert(item.cascade_id.clone()) {
+                        ids.push(item.cascade_id);
+                    }
                 }
+            }
+            if this_hub_had_valid {
+                hubs_with_running += 1;
             }
         }
     }
     ids.sort();
-    ids
+    (ids, hubs_with_running.max(1))
+}
+
+pub async fn collect_running_cascade_ids_from_hubs(hubs: &[DiscoveredHub]) -> Vec<String> {
+    collect_running_cascades_and_hub_count_from_hubs(hubs)
+        .await
+        .0
 }
 
 /// Probe all live hubs and return discovery metadata, active emails, running chat cascades,

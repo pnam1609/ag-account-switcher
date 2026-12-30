@@ -4,6 +4,36 @@
  * Zero hardcoded hex / rgb / rgba literals. Zero inline styles required.
  * ============================================================================ */
 
+@property --ag-bg-sidebar {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-bg-card {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-bg-card-active {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-fg-primary {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-fg-muted {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
 @property --ag-border-subtle {
   syntax: '<color>';
   inherits: true;
@@ -34,9 +64,7 @@
   initial-value: transparent;
 }
 
-:root,
-body,
-.ag-root {
+:root {
   --ag-bg-sidebar: var(--vscode-sideBar-background);
   --ag-bg-recessed: var(
     --vscode-input-background,
@@ -112,8 +140,8 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background: var(--ag-bg-sidebar);
-  color: var(--ag-fg-primary);
+  background: var(--vscode-sideBar-background);
+  color: var(--vscode-foreground);
   font-family: var(--ag-font-ui);
   font-size: var(--vscode-font-size, 13px);
   line-height: 1.4;
@@ -565,6 +593,30 @@ select:disabled {
   font-size: 10.5px;
   line-height: 1.45;
   color: var(--ag-fg-muted);
+}
+
+.info-pop-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--ag-border-subtle);
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--ag-fg-muted);
+}
+
+.info-pop-note-icon {
+  flex: 0 0 auto;
+  color: var(--ag-warn);
+  display: inline-flex;
+  margin-top: 1px;
+}
+
+.info-pop-note-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* ─── Contextual Notice Strips ─── */

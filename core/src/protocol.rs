@@ -235,7 +235,25 @@ pub struct PrepareRelaunchResponse {
     pub host_root_pid: u32,
     pub host_kind: String,
     pub exe_path: String,
+    #[serde(default)]
+    pub peer_host_count: usize,
     pub armed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelaunchInterruptItem {
+    pub kind: String,
+    pub label: String,
+    pub host_kind: String,
+    pub host_label: String,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InspectRelaunchInterruptsResponse {
+    pub host_count: usize,
+    pub peer_host_count: usize,
+    pub items: Vec<RelaunchInterruptItem>,
 }
 
 #[cfg(test)]

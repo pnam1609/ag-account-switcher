@@ -45,8 +45,9 @@ We aim to acknowledge reports within **48 hours** and provide a coordinated reme
 - **Zero Secrets in OS Process `argv`:** Sensitive inputs (`add-token`, manual OAuth callbacks, `copy-token` clipboard piping) flow exclusively over child `stdin` pipes so they never appear in `ps`, `Task Manager`, or OS process audit logs.
 - **Zero Secrets in Output DTOs & Logs:** `core/src/protocol.rs` exposes only redacted `AccountView` DTOs. Raw OAuth tokens, refresh tokens, and Bearer headers are stripped/redacted via `core/src/utils/redact.rs` before reaching `stdout`, `OutputChannel`, tooltips, or notifications.
 
-### 4. Marketplace-Safe Detached Relaunch (`prepare-relaunch` / `finish-relaunch`)
-- Clean IDE restarts close the editor strictly via `vscode.commands.executeCommand('workbench.action.quit')` (never force-killing the host IDE) and coordinate post-exit credential injection via a bounded (`300s` handoff TTL), nonce-verified `~/.antigravity-switcher/.relaunch.json` file stored under `.vault.lock` containing zero raw OAuth secrets.
+### 4. Marketplace-Safe Coordinated Detached Relaunch (`prepare-relaunch` / `finish-relaunch`)
+- Clean IDE restarts close the initiator and any open peer IDEs via `vscode.commands.executeCommand('workbench.action.quit')` (falling back strictly to non-destructive `WM_CLOSE` / `SIGTERM` for Desktop App or peers without the extension — never force-killing user IDE windows and allowlisting only known IDE executables so shells/terminals are never targeted).
+- Post-exit offline credential injection and staggered cascade resumption coordinate via bounded, nonce-verified `~/.antigravity-switcher/.relaunch.json` (`300s` TTL) and `~/.antigravity-switcher/.relaunch-peers.json` (`60s` max age) files stored under `.vault.lock` containing zero raw OAuth secrets.
 
 ### 5. Strict Webview Content Security Policy (CSP)
 - Both the 2-Tab Sidebar `WebviewView` and the `Activity & Cost Explorer` panel enforce a strict CSP:

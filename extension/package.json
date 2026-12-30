@@ -322,7 +322,7 @@
         "antigravitySwitcher.cleanRestartOnSwitch": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically close and reopen VS Code / Antigravity IDE cleanly on manual account switch to suppress Welcome modals, preserve unsaved files, and auto-resume active chats. When disabled, reloads in-place via Hub RPC without closing windows (Antigravity's Welcome prompt may appear)."
+          "description": "Restart open VS Code and Antigravity windows cleanly on manual account switch. Preserves unsaved files, skips Welcome prompts, and continues running AI tasks on the new account. Prompts to confirm (with a Switch Without Restart option) if an active terminal command, task, or debug session is running. When disabled, reloads in-place via Hub RPC."
         },
         "antigravitySwitcher.modelPricing": {
           "type": "object",

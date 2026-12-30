@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Coordinated Multi-IDE Clean Restart & Staggered Active-Chat Auto-Resume:** Extended Clean IDE Restart (`Restart IDE` ON) to discover and coordinate graceful Hot-Exit shutdown (`workbench.action.quit` via `0ms` `.relaunch-peers.json` broadcast with non-destructive OS close fallback) across simultaneously open IDEs (`VS Code`, VS Code forks, `Antigravity IDE`, and `Antigravity Desktop`), perform a single offline `state.vscdb` onboarding & Keyring sync so every open IDE restarts with zero Welcome modals, and run **Per-Host Staggered Checkpoint Handoff** so active chat turns automatically resume inside their owning IDE without cross-IDE thread hijacking.
+- **Smart Pre-Restart Interrupt Guard:** Added fast pre-restart inspection (`inspect-relaunch-interrupts` + live VS Code Debug, Task, Shell Integration, and Hot-Exit checks) that skips idle shells and shows a native confirmation modal (**Restart Anyway**, **Switch Without Restart**, **Cancel**) only when an active terminal command, task, or debug session across open IDEs would be interrupted.
+- **WSL & Headless Linux Unified `2.40+` / `antigravity-cli` File-Fallback Parity:** Synchronized `jetski-standalone-oauth-token-unified`, `antigravity-cli/antigravity-oauth-token-unified`, `antigravity/antigravity-oauth-token-unified`, and `antigravity-unified-session` (with strict cross-slot nulling and stale `oauth_creds.json` cleanup) across both Host `~/.gemini` and running WSL distributions over a single-pass atomic `stdin` bridge, and excluded IDE-embedded `agy --hub` daemons (Remote-WSL) from blocking Auto-Switch `/proc` safety checks.
+
+### Fixed
+
+- **Zero-Handle-Inheritance Desktop Relaunch & Client Target Routing:** Switched Windows GUI client relaunching (`start_executable_detached`) to direct Win32 `CreateProcessW` with `bInheritHandles = FALSE` and Job-Breakaway so restarting `Antigravity.exe` Desktop when `Restart IDE` is OFF never inherits `execFile` stdio pipes or triggers `45s` IPC timeouts, and refined `Switch for Specific Client…` host detection so targeting `Antigravity Desktop` from inside `Antigravity IDE` never closes `Antigravity IDE`.
+
 ## [1.0.0] - 2026-12-30
 
 ### Added
