@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod auth;
 pub mod codec;
 pub mod domain;
