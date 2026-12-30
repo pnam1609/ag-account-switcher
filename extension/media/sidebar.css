@@ -567,6 +567,30 @@ select:disabled {
   color: var(--ag-fg-muted);
 }
 
+.info-pop-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--ag-border-subtle);
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--ag-fg-muted);
+}
+
+.info-pop-note-icon {
+  flex: 0 0 auto;
+  color: var(--ag-warn);
+  display: inline-flex;
+  margin-top: 1px;
+}
+
+.info-pop-note-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 /* ─── Contextual Notice Strips ─── */
 
 .notice-strip {

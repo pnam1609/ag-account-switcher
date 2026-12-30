@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeminiFileScope {
@@ -333,7 +333,17 @@ pub fn parse_stored_grant_wire(
 }
 
 pub fn read_unified_slot() -> Result<Option<DiscoveredExternalGrant>, String> {
-    read_unified_slot_with(&NativeOsSecretStore)
+    if let Some(grant) = read_unified_slot_with(&NativeOsSecretStore)? {
+        return Ok(Some(grant));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return read_gemini_unified_file_grant();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(None)
+    }
 }
 
 pub fn read_unified_slot_with(
@@ -399,18 +409,42 @@ pub fn write_gemini_fallback_files(
 ) -> Result<(), String> {
     let home = dirs::home_dir().ok_or_else(|| "Unable to locate home directory".to_string())?;
     let gemini_root = home.join(".gemini");
-    fs::create_dir_all(&gemini_root)
+    write_gemini_fallback_files_in_dir(&gemini_root, profile, scope)
+}
+
+pub fn write_gemini_fallback_files_in_dir(
+    gemini_root: &Path,
+    profile: &AccountProfile,
+    scope: GeminiFileScope,
+) -> Result<(), String> {
+    fs::create_dir_all(gemini_root)
         .map_err(|e| format!("Failed creating {:?}: {}", gemini_root, e))?;
 
-    let standard_json = build_standard_slot_wire(profile, false)?;
     let cli_dir = gemini_root.join("antigravity-cli");
     let ag_dir = gemini_root.join("antigravity");
+
+    let existing_unified = [
+        gemini_root.join("jetski-standalone-oauth-token-unified"),
+        cli_dir.join("antigravity-oauth-token-unified"),
+        ag_dir.join("antigravity-oauth-token-unified"),
+    ]
+    .into_iter()
+    .find_map(|p| fs::read_to_string(p).ok())
+    .filter(|s| !s.trim().is_empty());
+
+    let unified_json = build_unified_slot_wire(existing_unified.as_deref(), profile, false)?;
+    let standard_json = build_standard_slot_wire(profile, false)?;
+    let has_uni = profile.unified_grant().is_some();
 
     if matches!(scope, GeminiFileScope::AllLocal | GeminiFileScope::CliOnly) {
         let _ = fs::create_dir_all(&cli_dir);
         let _ = write_atomic_private(
             &cli_dir.join("antigravity-oauth-token"),
             standard_json.as_bytes(),
+        );
+        let _ = write_atomic_private(
+            &cli_dir.join("antigravity-oauth-token-unified"),
+            unified_json.as_bytes(),
         );
     }
     if matches!(
@@ -423,11 +457,28 @@ pub fn write_gemini_fallback_files(
             standard_json.as_bytes(),
         );
         let _ = write_atomic_private(
+            &gemini_root.join("jetski-standalone-oauth-token-unified"),
+            unified_json.as_bytes(),
+        );
+        let _ = write_atomic_private(
             &ag_dir.join("antigravity-oauth-token"),
             standard_json.as_bytes(),
         );
+        let _ = write_atomic_private(
+            &ag_dir.join("antigravity-oauth-token-unified"),
+            unified_json.as_bytes(),
+        );
     }
 
+    // Keep `~/.gemini/antigravity-unified-session` strictly aligned with Unified grant presence
+    let unified_marker = gemini_root.join("antigravity-unified-session");
+    if has_uni {
+        let _ = write_atomic_private(&unified_marker, b"1\n");
+    } else if unified_marker.exists() {
+        let _ = fs::remove_file(&unified_marker);
+    }
+
+    let oauth_creds_path = gemini_root.join("oauth_creds.json");
     if let Some((_, std_grant)) = profile.standard_slot_grant() {
         let expiry_ms = if std_grant.expires_at > 10_000_000_000 {
             std_grant.expires_at
@@ -442,8 +493,10 @@ pub fn write_gemini_fallback_files(
             "id_token": std_grant.id_token,
         });
         if let Ok(bytes) = serde_json::to_vec_pretty(&legacy_oauth_creds) {
-            let _ = write_atomic_private(&gemini_root.join("oauth_creds.json"), &bytes);
+            let _ = write_atomic_private(&oauth_creds_path, &bytes);
         }
+    } else if oauth_creds_path.exists() {
+        let _ = fs::remove_file(&oauth_creds_path);
     }
 
     let accounts_meta = serde_json::json!({
@@ -457,11 +510,44 @@ pub fn write_gemini_fallback_files(
     Ok(())
 }
 
+pub fn read_gemini_unified_file_grant() -> Result<Option<DiscoveredExternalGrant>, String> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(None);
+    };
+    read_gemini_unified_file_grant_in_dir(&home.join(".gemini"))
+}
+
+pub fn read_gemini_unified_file_grant_in_dir(
+    root: &Path,
+) -> Result<Option<DiscoveredExternalGrant>, String> {
+    let candidates = [
+        root.join("antigravity-cli")
+            .join("antigravity-oauth-token-unified"),
+        root.join("jetski-standalone-oauth-token-unified"),
+        root.join("antigravity")
+            .join("antigravity-oauth-token-unified"),
+    ];
+
+    for file in candidates {
+        if let Ok(raw) = fs::read_to_string(&file) {
+            if let Ok(Some(grant)) = parse_stored_grant_wire(&raw, GrantTrack::Unified) {
+                return Ok(Some(grant));
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub fn read_gemini_file_grant() -> Result<Option<DiscoveredExternalGrant>, String> {
     let Some(home) = dirs::home_dir() else {
         return Ok(None);
     };
-    let root = home.join(".gemini");
+    read_gemini_file_grant_in_dir(&home.join(".gemini"))
+}
+
+pub fn read_gemini_file_grant_in_dir(
+    root: &Path,
+) -> Result<Option<DiscoveredExternalGrant>, String> {
     let candidates = [
         root.join("antigravity-cli").join("antigravity-oauth-token"),
         root.join("jetski-standalone-oauth-token"),
@@ -771,5 +857,52 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn gemini_fallback_files_sync_unified_and_standard_slots_across_all_three_grant_modes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let gemini_dir = tmp.path().join(".gemini");
+
+        // 1. Unified-only account -> writes Unified files + session marker, nulls Standard files, omits oauth_creds.json
+        let uni_prof = make_profile(GrantTrack::Unified, "1//0g_unified_only");
+        write_gemini_fallback_files_in_dir(&gemini_dir, &uni_prof, GeminiFileScope::AllLocal)
+            .unwrap();
+
+        assert!(gemini_dir.join("antigravity-unified-session").is_file());
+        assert!(!gemini_dir.join("oauth_creds.json").exists());
+        assert!(read_gemini_file_grant_in_dir(&gemini_dir)
+            .unwrap()
+            .is_none());
+        let read_uni = read_gemini_unified_file_grant_in_dir(&gemini_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_uni.refresh_token, "1//0g_unified_only");
+        assert_eq!(read_uni.track, GrantTrack::Unified);
+
+        // 2. Switch to Standard-only account -> removes unified marker, nulls *-oauth-token-unified, populates Standard + antigravity-cli + oauth_creds.json
+        let std_prof = make_profile(GrantTrack::Standard, "1//0g_standard_only");
+        write_gemini_fallback_files_in_dir(&gemini_dir, &std_prof, GeminiFileScope::AllLocal)
+            .unwrap();
+
+        assert!(
+            !gemini_dir.join("antigravity-unified-session").exists(),
+            "Standard-only switch must clear antigravity-unified-session marker"
+        );
+        assert!(
+            read_gemini_unified_file_grant_in_dir(&gemini_dir)
+                .unwrap()
+                .is_none(),
+            "Standard-only switch must null all *-oauth-token-unified fallback files"
+        );
+        assert!(gemini_dir.join("oauth_creds.json").is_file());
+        let read_std = read_gemini_file_grant_in_dir(&gemini_dir).unwrap().unwrap();
+        assert_eq!(read_std.refresh_token, "1//0g_standard_only");
+
+        // 3. Switch back to Unified-only -> stale oauth_creds.json must be removed!
+        write_gemini_fallback_files_in_dir(&gemini_dir, &uni_prof, GeminiFileScope::AllLocal)
+            .unwrap();
+        assert!(!gemini_dir.join("oauth_creds.json").exists());
+        assert!(gemini_dir.join("antigravity-unified-session").is_file());
     }
 }

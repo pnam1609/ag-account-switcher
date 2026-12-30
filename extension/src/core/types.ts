@@ -400,11 +400,26 @@ export interface SwitchResponse {
 
 export interface PrepareRelaunchResponse {
   armed: boolean;
+  peer_host_count?: number;
   exe_path: string;
   host_kind: string;
   host_root_pid: number;
   email: string;
   account_id: string;
+}
+
+export interface RelaunchInterruptItem {
+  kind: string;
+  label: string;
+  host_kind: string;
+  host_label: string;
+  pid: number;
+}
+
+export interface InspectRelaunchInterruptsResponse {
+  host_count: number;
+  peer_host_count: number;
+  items: Array<RelaunchInterruptItem>;
 }
 
 export interface OAuthAuthUrlEvent {

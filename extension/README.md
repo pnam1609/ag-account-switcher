@@ -10,7 +10,7 @@ Lightweight, **Clean IDE Restart** & **Zero-Interrupt** multi-account switcher, 
 
 - **Minimalist 2-Tab Sidebar (`Accounts` & `Activity`)**: Distraction-free UI built exclusively with VS Code semantic & chart tokens (`Dark Modern`, `Light Modern`, `High Contrast Dark`, `High Contrast Light` — Gemini sky blue, Claude warm orange, pastel tier pills, one-click `[🔑]` Copy Refresh Token on Active & Standby cards) and responsive down to `240px`.
 - **Glanceable Status Bar & Hover Tooltip**: Compact email-free Status Bar showing the custom app logo and Gemini `5h · 7d` quota (`5h: 94% · 7d: 88%`), with a streamlined read-only hover card displaying active email, tier badge, 4-theme `5h`/`7d` progress bars for **Gemini** and **Claude / 3P**, reset countdowns, and live runtime summary.
-- **Clean IDE Restart & Zero-Interrupt Switching**: Toggle **Restart IDE** ON for a clean close-and-reopen on manual switches (preserving unsaved files, eliminating Welcome modals, and automatically resuming active chat turns), or toggle it OFF for in-place `GetAuthStatus` hub reload without closing editor windows (Antigravity's account-change prompt may appear because VS Code caches `globalState` in RAM while open). Background Auto-Switch checks active chat threads *before* mutating credentials in `safe` mode and never launches stopped desktop apps.
+- **Clean IDE Restart & Zero-Interrupt Switching**: Toggle **Restart IDE** ON for a coordinated clean close-and-reopen across open IDEs (`VS Code` + `Antigravity IDE` / Desktop) on manual switches (preserving unsaved files, eliminating Welcome modals across all open IDEs, and automatically resuming active chat turns inside each owning IDE), or toggle it OFF for in-place `GetAuthStatus` hub reload without closing editor windows (Antigravity's account-change prompt may appear because VS Code caches `globalState` in RAM while open). Background Auto-Switch checks active chat threads *before* mutating credentials in `safe` mode and never launches stopped desktop apps.
 - **Proactive Auto-Switch on Low Quota**: Rotates automatically to your healthiest standby account when remaining `5h` quota drops to or below your threshold (`0–50%`), with pre-mutation active-thread protection (`safe` mode) and fail-closed `agy` CLI safety checks.
 - **Activity & Cost Explorer**: Track token consumption, cache hit ratio, daily rhythm charts, model-family breakdown, and estimated spend over `24h`, `7d`, `30d`, or `All`.
 
@@ -30,8 +30,8 @@ Lightweight, **Clean IDE Restart** & **Zero-Interrupt** multi-account switcher, 
 - Toggle **Auto-Switch** in the Automation Pod to rotate automatically when quota falls to `≤ 5%` (configurable in Settings). In `safe` mode, active chat threads finish cleanly before any hub restart occurs.
 
 ### 3. Clean IDE Restart on Switch
-- Keep **Restart IDE** toggled ON in the sidebar (click **`ⓘ`** for details) so manual switches cleanly quit and reopen VS Code / Antigravity without Welcome modals while preserving unsaved files and auto-resuming active chat turns.
-- Prefer switching in-place without closing your editor window? Toggle **Restart IDE** OFF to reload via Hub RPC instead (note: Antigravity may show its Welcome / account-change prompt because VS Code caches `globalState` in memory while open).
+- Keep **Restart IDE** toggled ON in the sidebar (click **`ⓘ`** for details) so manual switches cleanly restart open VS Code and Antigravity windows, skipping Welcome prompts, preserving unsaved files, and continuing running AI tasks on the new account. If an active terminal command, task, or debug session would be interrupted, a confirmation dialog lets you choose **Restart Anyway**, **Switch Without Restart**, or **Cancel**.
+- Prefer switching in-place without closing your editor window? Toggle **Restart IDE** OFF to reload via Hub RPC instead (running tasks may stop and Antigravity may show a Welcome prompt because VS Code caches `globalState` in memory while open).
 
 ---
 
@@ -73,7 +73,7 @@ Configure behavior natively in VS Code Settings (`Settings` → search `antigrav
 | `antigravitySwitcher.syncWsl` | `true` | On Windows, automatically synchronize credentials into running WSL distributions during switch |
 | `antigravitySwitcher.autoCaptureOnStartup` | `true` | Automatically capture signed-in local Antigravity credentials into `~/.antigravity-switcher/` on startup |
 | `antigravitySwitcher.liveExternalSync` | `true` | Detect and sync account changes performed externally or from another editor window |
-| `antigravitySwitcher.cleanRestartOnSwitch` | `true` | Automatically close and reopen VS Code / Antigravity IDE cleanly on manual account switch to suppress Welcome modals, preserve unsaved files, and auto-resume active chats (when `false`, reloads in-place via Hub RPC without closing windows) |
+| `antigravitySwitcher.cleanRestartOnSwitch` | `true` | Restart open VS Code and Antigravity windows cleanly on manual account switch. Preserves unsaved files, skips Welcome prompts, continues running AI tasks, and confirms before interrupting active terminal commands, tasks, or debug sessions |
 | `antigravitySwitcher.modelPricing` | *(preset map)* | Per-1M-token `{ input, output, cache }` rates used for Activity & Cost Explorer estimates |
 | `antigravitySwitcher.diagnosticMode` | `false` | Enables redacted diagnostic logs in the **Antigravity Switcher** Output Channel |
 

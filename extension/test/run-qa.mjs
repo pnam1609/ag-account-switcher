@@ -424,6 +424,8 @@ async function loadExtensionModules() {
   }
 
   const executedCommands = [];
+  const warningPrompts = [];
+  let nextWarningResponse = undefined;
   const configMap = new Map();
 
   const mockVscode = {
@@ -436,6 +438,14 @@ async function loadExtensionModules() {
     MarkdownString: MockMarkdownString,
     ThemeColor: MockThemeColor,
     ThemeIcon: MockThemeIcon,
+    debug: {
+      activeDebugSession: undefined,
+      onDidStartDebugSession: () => ({ dispose() {} }),
+      onDidTerminateDebugSession: () => ({ dispose() {} }),
+    },
+    tasks: {
+      taskExecutions: [],
+    },
     commands: {
       executeCommand: async (cmd, ...args) => {
         executedCommands.push([cmd, ...args]);
@@ -451,6 +461,7 @@ async function loadExtensionModules() {
     },
     workspace: {
       workspaceFolders: [{ uri: { fsPath: extDir }, name: 'extension' }],
+      textDocuments: [],
       getConfiguration: () => ({
         get: (k, d) => (configMap.has(k) ? configMap.get(k) : d),
         update: async (k, v) => {
@@ -462,7 +473,12 @@ async function loadExtensionModules() {
       state: { focused: true },
       activeColorTheme: { kind: 2 },
       showInformationMessage: async () => undefined,
-      showWarningMessage: async () => undefined,
+      showWarningMessage: async (message, optionsOrItem, ...items) => {
+        warningPrompts.push({ message, optionsOrItem, items });
+        const resp = nextWarningResponse;
+        nextWarningResponse = undefined;
+        return typeof resp === 'function' ? resp(message, optionsOrItem, items) : resp;
+      },
       showErrorMessage: async () => undefined,
       createOutputChannel: () => ({
         appendLine() {},
@@ -667,6 +683,7 @@ async function loadExtensionModules() {
     export * as activityExplorerPanel from './src/ui/activityExplorerPanel.ts';
     export * as syncWatcher from './src/core/externalSyncWatcher.ts';
     export * as configStore from './src/controllers/configStore.ts';
+    export * as relaunchInterruptGuard from './src/controllers/relaunchInterruptGuard.ts';
     export * as switcherController from './src/controllers/switcherController.ts';
   `;
 
@@ -702,7 +719,11 @@ async function loadExtensionModules() {
     createdQuickPicks,
     quickPickInvocations,
     executedCommands,
+    warningPrompts,
     configMap,
+    setNextWarningResponse: (val) => {
+      nextWarningResponse = val;
+    },
     setNextQuickPickSelection: (val) => {
       nextQuickPickSelection = val;
     },
@@ -754,6 +775,7 @@ async function runSuiteA() {
     activityExplorerPanel,
     syncWatcher,
     configStore,
+    relaunchInterruptGuard,
     switcherController,
   } = ctx.mods;
 
@@ -1778,6 +1800,177 @@ async function runSuiteA() {
     assert.deepEqual(coreCalls, [['switchAccount', targetAcc.id, 'all', true, true, 'safe']]);
     assert.deepEqual(ctx.executedCommands, [], 'Background Auto-Switch must NEVER quit IDE');
 
+    // 5. Accurate host target routing: switching target='classic' from inside Antigravity IDE or VS Code must NOT close the IDE!
+    assert.equal(
+      switcherController.doesTargetIncludeCurrentHost(
+        'classic',
+        'Antigravity IDE',
+        'C:\\Users\\dev\\AppData\\Local\\Programs\\Antigravity IDE\\Antigravity IDE.exe',
+      ),
+      false,
+      'Antigravity IDE must not treat target=classic as current host',
+    );
+    assert.equal(
+      switcherController.doesTargetIncludeCurrentHost(
+        'ide',
+        'Antigravity IDE',
+        'C:\\Users\\dev\\AppData\\Local\\Programs\\Antigravity IDE\\Antigravity IDE.exe',
+      ),
+      true,
+    );
+    assert.equal(
+      switcherController.doesTargetIncludeCurrentHost(
+        'classic',
+        'Antigravity',
+        'C:\\Users\\dev\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe',
+      ),
+      true,
+    );
+    assert.equal(
+      switcherController.doesTargetIncludeCurrentHost(
+        'agy',
+        'Visual Studio Code',
+        'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+      ),
+      false,
+    );
+
+    // 6. Coordinated Multi-IDE Peer Quit Broadcast (.relaunch-peers.json): matching peer_tree_pids invokes workbench.action.quit once
+    const tmpPeerVault = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-peer-quit-'));
+    const prevVaultEnv = process.env.AG_SWITCHER_VAULT_DIR;
+    process.env.AG_SWITCHER_VAULT_DIR = tmpPeerVault;
+    try {
+      const quitNonces = [];
+      const watcher = new syncWatcher.ExternalSyncWatcher(
+        fakeCore,
+        out,
+        () => false,
+        async () => {},
+        (nonce) => {
+          quitNonces.push(nonce);
+        },
+      );
+      const nowSec = Math.floor(Date.now() / 1000);
+      fs.writeFileSync(
+        path.join(tmpPeerVault, '.relaunch-peers.json'),
+        JSON.stringify({
+          nonce: 'peer-nonce-001',
+          created_at_unix: nowSec,
+          peer_root_pids: [77777],
+          peer_tree_pids: [77777, 88888],
+        }),
+      );
+      // Unmatched PID -> ignored
+      assert.equal(watcher.checkPeerRelaunchSignal(99999, 11111), false);
+      assert.deepEqual(quitNonces, []);
+      // Matched descendant PID -> triggers once and pauses watcher against duplicate triggers
+      assert.equal(watcher.checkPeerRelaunchSignal(88888, 77777), true);
+      assert.deepEqual(quitNonces, ['peer-nonce-001']);
+      assert.equal(watcher.checkPeerRelaunchSignal(88888, 77777), false);
+      watcher.dispose();
+    } finally {
+      if (prevVaultEnv === undefined) {
+        delete process.env.AG_SWITCHER_VAULT_DIR;
+      } else {
+        process.env.AG_SWITCHER_VAULT_DIR = prevVaultEnv;
+      }
+      fs.rmSync(tmpPeerVault, { recursive: true, force: true });
+    }
+
+    // 7. Smart Pre-Restart Interrupt Guard: modal formatting, secret redaction, 4-item cap & 3-button flows
+    const sanitized = relaunchInterruptGuard.sanitizeCommandLabel(
+      'node server.js --token=ya29.secret_tok -p mypass123',
+    );
+    assert.ok(!sanitized.includes('ya29.') && !sanitized.includes('mypass123'));
+
+    const multiModal = relaunchInterruptGuard.buildRestartConfirmModal('bob@gmail.com', {
+      hostCount: 2,
+      peerHostCount: 1,
+      items: [
+        { kind: 'debug', label: 'Launch API', hostLabel: 'VS Code', source: 'extension' },
+        { kind: 'task', label: 'tsc: watch', hostLabel: 'VS Code', source: 'extension' },
+        { kind: 'terminal', label: 'vite', hostLabel: 'VS Code', source: 'sidecar' },
+        { kind: 'terminal', label: 'cargo build', hostLabel: 'Antigravity IDE', source: 'sidecar' },
+        { kind: 'terminal', label: 'docker compose up', hostLabel: 'VS Code', source: 'sidecar' },
+      ],
+    });
+    assert.equal(multiModal.title, 'Restart open IDEs to switch to bob@gmail.com?');
+    assert.ok(multiModal.detail.includes('5 active processes:'));
+    assert.ok(multiModal.detail.includes('• and 1 more'));
+    assert.ok(multiModal.detail.includes('Unsaved files and running AI tasks are preserved.'));
+
+    // Live SwitcherController flow with an active terminal command on peer IDE: Cancel, Switch Without Restart, Restart Anyway
+    let mockSidecarInterrupts = {
+      host_count: 2,
+      peer_host_count: 1,
+      items: [
+        {
+          kind: 'terminal',
+          label: 'cargo build',
+          host_kind: 'ide',
+          host_label: 'Antigravity IDE',
+          pid: 5555,
+        },
+      ],
+    };
+    const coreWithGuard = {
+      ...fakeCore,
+      inspectRelaunchInterrupts: async () => mockSidecarInterrupts,
+    };
+    const ctrl3 = new switcherController.SwitcherController(
+      coreWithGuard,
+      cfg,
+      sb,
+      fakeActivityService,
+      sbProvider,
+      expPanel,
+      out,
+    );
+
+    // 7a. Cancel -> neither prepareRelaunch nor switchAccount nor quit runs
+    coreCalls.length = 0;
+    ctx.executedCommands.length = 0;
+    ctx.warningPrompts.length = 0;
+    ctx.setNextWarningResponse(undefined);
+    await ctrl3.runSwitch(targetAcc, 'all', false);
+    assert.equal(ctx.warningPrompts.length, 1);
+    assert.equal(ctx.warningPrompts[0].optionsOrItem?.modal, true);
+    assert.deepEqual(coreCalls, [], 'Cancel must abort without calling prepareRelaunch or switchAccount');
+    assert.deepEqual(ctx.executedCommands, [], 'Cancel must never quit IDE');
+
+    // 7b. Switch Without Restart -> falls back to in-place switchAccount('force') without quitting IDE
+    ctx.setNextWarningResponse('Switch Without Restart');
+    await ctrl3.runSwitch(targetAcc, 'all', false);
+    assert.deepEqual(coreCalls, [['switchAccount', targetAcc.id, 'all', true, false, 'force']]);
+    assert.deepEqual(ctx.executedCommands, [], 'Switch Without Restart must not quit IDE');
+
+    // 7c. Restart Anyway -> proceeds cleanly to prepareRelaunch + workbench.action.quit
+    coreCalls.length = 0;
+    ctx.setNextWarningResponse('Restart Anyway');
+    await ctrl3.runSwitch(targetAcc, 'all', false);
+    assert.deepEqual(coreCalls, [['prepareRelaunch', targetAcc.id, process.pid, 'all', true]]);
+    assert.deepEqual(ctx.executedCommands, [['workbench.action.quit']]);
+
+    // 7d. Idle (0 interrupts) -> zero confirmation popup, proceeds straight to restart
+    mockSidecarInterrupts = { host_count: 1, peer_host_count: 0, items: [] };
+    coreCalls.length = 0;
+    ctx.executedCommands.length = 0;
+    ctx.warningPrompts.length = 0;
+    const ctrl4 = new switcherController.SwitcherController(
+      coreWithGuard,
+      cfg,
+      sb,
+      fakeActivityService,
+      sbProvider,
+      expPanel,
+      out,
+    );
+    await ctrl4.runSwitch(targetAcc, 'all', false);
+    assert.equal(ctx.warningPrompts.length, 0, 'Idle IDE must never show confirmation modal');
+    assert.deepEqual(ctx.executedCommands, [['workbench.action.quit']]);
+
+    ctrl3.dispose();
+    ctrl4.dispose();
     ctrl2.dispose();
     sbProvider.dispose();
     expPanel.dispose();
@@ -3181,6 +3374,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
             hidden: pop.classList.contains('hidden'),
             titleText: pop.querySelector('.info-pop-title')?.textContent?.trim(),
             bodyText: pop.querySelector('.info-pop-body')?.textContent?.trim(),
+            noteText: pop.querySelector('.info-pop-note-text')?.textContent?.trim(),
             left: r.left,
             right: r.right,
             top: r.top,
@@ -3193,8 +3387,12 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         assert.equal(opened.hidden, false, `width=${width}: #restartInfoPopover must become visible`);
         assert.equal(opened.titleText, 'Clean IDE Restart on Switch');
         assert.ok(
-          opened.bodyText?.includes('Closes and reopens VS Code / Antigravity cleanly on manual switch'),
+          opened.bodyText?.includes('Restarts open VS Code and Antigravity windows cleanly on manual switch'),
           'Popover body must concisely explain Clean IDE Restart behavior',
+        );
+        assert.ok(
+          opened.noteText?.includes('active terminal command, task, or debug session'),
+          'Popover must note that confirmation is shown before interrupting active terminal commands, tasks, or debug sessions',
         );
         assert.ok(opened.height > 20, `width=${width}: popover must have visible height`);
         assert.ok(opened.left >= 0 && opened.right <= opened.innerWidth + 0.5, `width=${width}: popover must stay inside viewport bounds (left=${opened.left}, right=${opened.right}, vw=${opened.innerWidth})`);

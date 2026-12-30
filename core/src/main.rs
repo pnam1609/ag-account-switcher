@@ -56,6 +56,7 @@ async fn main() -> ExitCode {
         "add-token" => handle_add_token(cmd_args, json_mode).await,
         "capture" => handle_capture(cmd_args, json_mode).await,
         "switch" => handle_switch(cmd_args, json_mode).await,
+        "inspect-relaunch-interrupts" => handle_inspect_relaunch_interrupts(cmd_args, json_mode),
         "prepare-relaunch" => handle_prepare_relaunch(cmd_args, json_mode).await,
         "finish-relaunch" => handle_finish_relaunch(cmd_args, json_mode),
         "quota" => handle_quota(cmd_args, json_mode).await,
@@ -477,6 +478,36 @@ fn handle_conv_catalog(json_mode: bool) -> ExitCode {
     }
 }
 
+fn handle_inspect_relaunch_interrupts(args: &[&str], json_mode: bool) -> ExitCode {
+    let Some(host_pid_raw) = find_flag_value(args, "--host-pid") else {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "Missing required --host-pid <pid>",
+        );
+    };
+    let Ok(host_pid) = host_pid_raw.parse::<u32>() else {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "Invalid --host-pid (expected positive integer)",
+        );
+    };
+    let targets_arg = find_flag_value(args, "--targets").unwrap_or("all");
+
+    match switcher::relaunch::inspect_relaunch_interrupts(host_pid, targets_arg) {
+        Ok(resp) => emit_ok(json_mode, &resp, |r| {
+            format!(
+                "Participating hosts: {} (peers: {}) | Active terminal commands: {}",
+                r.host_count,
+                r.peer_host_count,
+                r.items.len()
+            )
+        }),
+        Err(e) => emit_error(json_mode, "INSPECT_INTERRUPTS_FAILED", &e),
+    }
+}
+
 async fn handle_prepare_relaunch(args: &[&str], json_mode: bool) -> ExitCode {
     let Some(id) = find_flag_value(args, "--id").or_else(|| args.first().copied()) else {
         return emit_error(
@@ -764,6 +795,7 @@ fn print_help() {
            oauth-login        Authenticate via Google OAuth PKCE (Standard / Unified / GCP)\n\
            add-token          Add or merge an account using a refresh_token or JSON payload (stdin)\n\
            switch             1-Click Sync All (in-place Hub RPC, sibling sync & WSL)\n\
+           inspect-relaunch-interrupts  Inspect active terminal processes across open IDEs before restart\n\
            prepare-relaunch   Arm graceful IDE restart & detached post-exit credential sync\n\
            quota              Fetch fresh Claude & Gemini quota percentages\n\
            conv-catalog       List local conversations and resolved titles from SQLite / brain artifacts\n\
