@@ -1,0 +1,1057 @@
+use crate::codec;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use uuid::Uuid;
+
+const SUMMARIES_PROTO_FILE: &str = "agyhub_summaries_proto.pb";
+const SUMMARIES_SQLITE_FILE: &str = "conversation_summaries.db";
+const CONVERSATIONS_DIR: &str = "conversations";
+const DAEMON_DIR: &str = "daemon";
+const GUARD_POLL_INTERVAL_MS: u64 = 120;
+const GUARD_POST_HUB_SETTLE_MS: u64 = 240;
+
+/// `CascadeRunStatus::CASCADE_RUN_STATUS_RUNNING = 2`
+const CASCADE_RUN_STATUS_RUNNING: u64 = 2;
+/// `ExecutorTerminationReason::EXECUTOR_TERMINATION_REASON_USER_CANCELED = 2`
+const EXECUTOR_TERMINATION_REASON_USER_CANCELED: u64 = 2;
+/// `ExecutorTerminationReason::EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL = 4`
+const EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL: u64 = 4;
+
+fn default_antigravity_data_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity"))
+}
+
+/// Strictly accept canonical UUID-like or safe ASCII cascade identifiers (`[a-zA-Z0-9_-]{1,128}`)
+/// so handoff specs can never traverse paths (`PATHJOIN` invariant).
+pub fn is_valid_cascade_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Read a varint safely without arithmetic overflow or out-of-bounds panics (`<= 10` bytes).
+fn read_varint_checked(data: &[u8], offset: usize) -> Result<(u64, usize), String> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    let mut pos = offset;
+
+    loop {
+        let &byte = data
+            .get(pos)
+            .ok_or_else(|| "Unexpected EOF reading protobuf varint".to_string())?;
+        if shift >= 64 || (shift == 63 && (byte & 0x7F) > 1) {
+            return Err("Protobuf varint overflow".to_string());
+        }
+        result |= u64::from(byte & 0x7F) << shift;
+        pos = pos
+            .checked_add(1)
+            .ok_or_else(|| "Offset overflow reading protobuf varint".to_string())?;
+        if byte & 0x80 == 0 {
+            return Ok((result, pos));
+        }
+        shift += 7;
+    }
+}
+
+/// Skip a single protobuf field using checked arithmetic and slice bounds verification.
+fn skip_field_checked(data: &[u8], offset: usize, wire_type: u8) -> Result<usize, String> {
+    match wire_type {
+        0 => {
+            let (_, next) = read_varint_checked(data, offset)?;
+            Ok(next)
+        }
+        1 => {
+            let next = offset
+                .checked_add(8)
+                .ok_or_else(|| "Offset overflow skipping fixed64".to_string())?;
+            if next > data.len() {
+                return Err("Truncated fixed64 field".to_string());
+            }
+            Ok(next)
+        }
+        2 => {
+            let (len_u64, content_start) = read_varint_checked(data, offset)?;
+            let len = usize::try_from(len_u64)
+                .map_err(|_| "Length-delimited field exceeds usize".to_string())?;
+            let next = content_start
+                .checked_add(len)
+                .ok_or_else(|| "Offset overflow skipping length-delimited field".to_string())?;
+            if next > data.len() {
+                return Err("Truncated length-delimited field".to_string());
+            }
+            Ok(next)
+        }
+        5 => {
+            let next = offset
+                .checked_add(4)
+                .ok_or_else(|| "Offset overflow skipping fixed32".to_string())?;
+            if next > data.len() {
+                return Err("Truncated fixed32 field".to_string());
+            }
+            Ok(next)
+        }
+        other => Err(format!("Unsupported protobuf wire type {}", other)),
+    }
+}
+
+/// Rewrite a `CascadeTrajectorySummary` protobuf blob so `agy --hub` recognizes it as an
+/// interrupted active turn (`status = RUNNING (2)`, `not_fully_idle = true`, `killed = false`,
+/// and clearing any stale `USER_CANCELED` termination reason).
+pub fn patch_summary_proto_as_interrupted_running(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len().saturating_add(16));
+    let mut offset = 0usize;
+
+    while offset < raw.len() {
+        let field_start = offset;
+        let (tag, after_tag) = read_varint_checked(raw, offset)?;
+        let wire_type = (tag & 7) as u8;
+        let field_num = u32::try_from(tag >> 3).unwrap_or(u32::MAX);
+        let field_end = skip_field_checked(raw, after_tag, wire_type)?;
+
+        match (field_num, wire_type) {
+            // Strip existing `status` (5), `not_fully_idle` (21), `killed` (23), `interrupted` (25);
+            // we re-emit canonical active values at the end.
+            (5 | 21 | 23 | 25, 0) => {}
+            // If `latest_executor_termination_reason` (28) was `USER_CANCELED (2)` from an earlier
+            // aborted turn, normalize it to `NO_TOOL_CALL (4)`; preserve any other reason verbatim.
+            (28, 0) => {
+                let (reason, _) = read_varint_checked(raw, after_tag)?;
+                let normalized = if reason == EXECUTOR_TERMINATION_REASON_USER_CANCELED {
+                    EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL
+                } else {
+                    reason
+                };
+                out.extend_from_slice(&codec::encode_varint_tag(28, normalized));
+            }
+            _ => {
+                if let Some(slice) = raw.get(field_start..field_end) {
+                    out.extend_from_slice(slice);
+                }
+            }
+        }
+
+        offset = field_end;
+    }
+
+    // Emit active running markers required by `jetbox_summaries_store.collectInterruptedConversationsLocked`:
+    // - field 5 (`status`) = `CASCADE_RUN_STATUS_RUNNING` (2)
+    // - field 21 (`not_fully_idle`) = `true` (1)
+    // - field 25 (`interrupted`) = `true` (1)
+    out.extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING));
+    out.extend_from_slice(&codec::encode_varint_tag(21, 1));
+    out.extend_from_slice(&codec::encode_varint_tag(25, 1));
+
+    Ok(out)
+}
+
+fn build_minimal_summary_proto(cascade_id: &str, title: &str, step_count: i64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if !title.is_empty() {
+        buf.extend_from_slice(&codec::encode_string_tag(1, title));
+    }
+    if step_count > 0 {
+        if let Ok(sc) = u64::try_from(step_count) {
+            buf.extend_from_slice(&codec::encode_varint_tag(2, sc));
+        }
+    }
+    buf.extend_from_slice(&codec::encode_string_tag(4, cascade_id));
+    buf.extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING));
+    buf.extend_from_slice(&codec::encode_varint_tag(21, 1));
+    buf.extend_from_slice(&codec::encode_varint_tag(22, 4));
+    buf.extend_from_slice(&codec::encode_varint_tag(25, 1));
+    buf
+}
+
+fn read_authoritative_trajectory_meta(ag_dir: &Path, cascade_id: &str) -> Option<(String, i64)> {
+    let db_file = ag_dir
+        .join(CONVERSATIONS_DIR)
+        .join(format!("{}.db", cascade_id));
+    if !db_file.exists() {
+        return None;
+    }
+    let conn = Connection::open(db_file).ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    let traj_id: Option<String> = conn
+        .query_row(
+            "SELECT trajectory_id FROM trajectory_meta LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .filter(|s: &String| !s.trim().is_empty());
+    let step_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))
+        .unwrap_or(0);
+    traj_id.map(|tid| (tid, step_count))
+}
+
+/// Patch a `CascadeTrajectorySummary` blob as `RUNNING` + `not_fully_idle = true`, optionally
+/// synchronizing `step_count` (field 2) and `trajectory_id` (field 4) from `conversations/<id>.db`
+/// in case a sibling open IDE had overwritten the summary with an older revert branch.
+pub fn patch_summary_proto_with_meta(
+    raw: &[u8],
+    authoritative_traj_id: Option<&str>,
+    authoritative_steps: Option<i64>,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len().saturating_add(64));
+    let mut offset = 0usize;
+    let mut wrote_step_count = false;
+    let mut wrote_traj_id = false;
+
+    while offset < raw.len() {
+        let field_start = offset;
+        let (tag, after_tag) = read_varint_checked(raw, offset)?;
+        let wire_type = (tag & 7) as u8;
+        let field_num = u32::try_from(tag >> 3).unwrap_or(u32::MAX);
+        let field_end = skip_field_checked(raw, after_tag, wire_type)?;
+
+        match (field_num, wire_type) {
+            (2, 0) => {
+                if let Some(steps) = authoritative_steps.filter(|&s| s > 0) {
+                    if let Ok(sc) = u64::try_from(steps) {
+                        out.extend_from_slice(&codec::encode_varint_tag(2, sc));
+                        wrote_step_count = true;
+                        offset = field_end;
+                        continue;
+                    }
+                }
+                if let Some(slice) = raw.get(field_start..field_end) {
+                    out.extend_from_slice(slice);
+                }
+                wrote_step_count = true;
+            }
+            (4, 2) => {
+                if let Some(tid) = authoritative_traj_id.filter(|s| !s.is_empty()) {
+                    out.extend_from_slice(&codec::encode_string_tag(4, tid));
+                    wrote_traj_id = true;
+                    offset = field_end;
+                    continue;
+                }
+                if let Some(slice) = raw.get(field_start..field_end) {
+                    out.extend_from_slice(slice);
+                }
+                wrote_traj_id = true;
+            }
+            (5 | 21 | 23 | 25, 0) => {}
+            (28, 0) => {
+                let (reason, _) = read_varint_checked(raw, after_tag)?;
+                let normalized = if reason == EXECUTOR_TERMINATION_REASON_USER_CANCELED {
+                    EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL
+                } else {
+                    reason
+                };
+                out.extend_from_slice(&codec::encode_varint_tag(28, normalized));
+            }
+            _ => {
+                if let Some(slice) = raw.get(field_start..field_end) {
+                    out.extend_from_slice(slice);
+                }
+            }
+        }
+
+        offset = field_end;
+    }
+
+    if !wrote_step_count {
+        if let Some(steps) = authoritative_steps.filter(|&s| s > 0) {
+            if let Ok(sc) = u64::try_from(steps) {
+                out.extend_from_slice(&codec::encode_varint_tag(2, sc));
+            }
+        }
+    }
+    if !wrote_traj_id {
+        if let Some(tid) = authoritative_traj_id.filter(|s| !s.is_empty()) {
+            out.extend_from_slice(&codec::encode_string_tag(4, tid));
+        }
+    }
+
+    out.extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING));
+    out.extend_from_slice(&codec::encode_varint_tag(21, 1));
+    out.extend_from_slice(&codec::encode_varint_tag(25, 1));
+
+    Ok(out)
+}
+
+fn parse_map_entry_string_bytes(entry: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let mut key: Option<String> = None;
+    let mut val: Option<Vec<u8>> = None;
+    let mut offset = 0usize;
+
+    while offset < entry.len() {
+        let (tag, after_tag) = read_varint_checked(entry, offset)?;
+        let wire_type = (tag & 7) as u8;
+        let field_num = u32::try_from(tag >> 3).unwrap_or(u32::MAX);
+        let field_end = skip_field_checked(entry, after_tag, wire_type)?;
+
+        if wire_type == 2 {
+            let (len_u64, content_start) = read_varint_checked(entry, after_tag)?;
+            let len = usize::try_from(len_u64)
+                .map_err(|_| "Map entry value exceeds usize".to_string())?;
+            let end = content_start
+                .checked_add(len)
+                .ok_or_else(|| "Map entry slice overflow".to_string())?;
+            let slice = entry
+                .get(content_start..end)
+                .ok_or_else(|| "Truncated map entry value".to_string())?;
+            if field_num == 1 {
+                key = std::str::from_utf8(slice).ok().map(str::to_string);
+            } else if field_num == 2 {
+                val = Some(slice.to_vec());
+            }
+        }
+        offset = field_end;
+    }
+
+    Ok((key.unwrap_or_default(), val.unwrap_or_default()))
+}
+
+fn parse_map_entry_string_varint(entry: &[u8]) -> Result<(String, u64), String> {
+    let mut key: Option<String> = None;
+    let mut val = 0u64;
+    let mut offset = 0usize;
+
+    while offset < entry.len() {
+        let (tag, after_tag) = read_varint_checked(entry, offset)?;
+        let wire_type = (tag & 7) as u8;
+        let field_num = u32::try_from(tag >> 3).unwrap_or(u32::MAX);
+        let field_end = skip_field_checked(entry, after_tag, wire_type)?;
+
+        if field_num == 1 && wire_type == 2 {
+            let (len_u64, content_start) = read_varint_checked(entry, after_tag)?;
+            let len =
+                usize::try_from(len_u64).map_err(|_| "Map entry key exceeds usize".to_string())?;
+            let end = content_start
+                .checked_add(len)
+                .ok_or_else(|| "Map entry key overflow".to_string())?;
+            if let Some(slice) = entry.get(content_start..end) {
+                key = std::str::from_utf8(slice).ok().map(str::to_string);
+            }
+        } else if field_num == 2 && wire_type == 0 {
+            let (v, _) = read_varint_checked(entry, after_tag)?;
+            val = v;
+        }
+        offset = field_end;
+    }
+
+    Ok((key.unwrap_or_default(), val))
+}
+
+fn encode_summaries_map_entry(cascade_id: &str, summary_proto: &[u8]) -> Vec<u8> {
+    let mut entry = codec::encode_string_tag(1, cascade_id);
+    entry.extend_from_slice(&codec::encode_bytes_tag(2, summary_proto));
+    codec::encode_bytes_tag(1, &entry)
+}
+
+fn encode_file_mtime_map_entry(cascade_id: &str, mtime_secs: u64) -> Vec<u8> {
+    let mut entry = codec::encode_string_tag(1, cascade_id);
+    entry.extend_from_slice(&codec::encode_varint_tag(2, mtime_secs));
+    codec::encode_bytes_tag(2, &entry)
+}
+
+fn conversation_file_mtime_secs(ag_dir: &Path, cascade_id: &str) -> Option<u64> {
+    let db_file = ag_dir
+        .join(CONVERSATIONS_DIR)
+        .join(format!("{}.db", cascade_id));
+    let meta = fs::metadata(db_file).ok()?;
+    let modified = meta.modified().ok()?;
+    modified
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let Some(parent) = target.parent() else {
+        return Err("Checkpoint target has no parent directory".to_string());
+    };
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating checkpoint directory: {}", e))?;
+    let fname = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "checkpoint.pb".to_string());
+    let tmp_path = parent.join(format!(".{}.tmp.{}", fname, Uuid::new_v4().simple()));
+    fs::write(&tmp_path, bytes)
+        .map_err(|e| format!("Failed writing temporary summary checkpoint: {}", e))?;
+    if let Err(rename_err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed atomically replacing summary checkpoint: {}",
+            rename_err
+        ));
+    }
+    Ok(())
+}
+
+/// After the host IDE exits (and BEFORE relaunching it), ensure every `cascade_id` that was
+/// actively `CASCADE_RUN_STATUS_RUNNING` on the host's `agy --hub` at quit time is persisted as
+/// `RUNNING` + `not_fully_idle = true` in both `conversation_summaries.db` and
+/// `agyhub_summaries_proto.pb`.
+///
+/// Why this is necessary on Windows:
+/// `google.google-antigravity` stops `agy.exe` via `child.kill("SIGTERM")`, which Node/libuv
+/// translates on Windows into immediate `TerminateProcess(agy.exe, 1)` — skipping `CascadeManager.Shutdown`
+/// and losing any debounced in-memory `RUNNING` checkpoint flush to `agyhub_summaries_proto.pb`.
+pub fn preserve_interrupted_cascades_for_auto_resume(
+    cascade_ids: &[String],
+) -> Result<usize, String> {
+    let Some(ag_dir) = default_antigravity_data_dir() else {
+        return Ok(0);
+    };
+    preserve_interrupted_cascades_in_dir(&ag_dir, cascade_ids)
+}
+
+pub fn preserve_interrupted_cascades_in_dir(
+    ag_dir: &Path,
+    cascade_ids: &[String],
+) -> Result<usize, String> {
+    let mut valid_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in cascade_ids {
+        let trimmed = raw.trim();
+        if is_valid_cascade_id(trimmed) && seen.insert(trimmed.to_string()) {
+            valid_ids.push(trimmed.to_string());
+        }
+    }
+    if valid_ids.is_empty() || !ag_dir.exists() {
+        return Ok(0);
+    }
+
+    // 1. Update `conversation_summaries.db` (if present) and collect patched `raw_summary` blobs
+    //    keyed by `cascade_id` so `agyhub_summaries_proto.pb` stays 100% consistent with SQLite.
+    let mut patched_from_sqlite: Vec<(String, Vec<u8>)> = Vec::new();
+    let sqlite_path = ag_dir.join(SUMMARIES_SQLITE_FILE);
+    if sqlite_path.exists() {
+        if let Ok(conn) = Connection::open(&sqlite_path) {
+            let _ = conn.busy_timeout(Duration::from_millis(2_000));
+            for cid in &valid_ids {
+                let row: Option<(String, i64, Option<Vec<u8>>)> = conn
+                    .query_row(
+                        "SELECT title, step_count, raw_summary FROM conversation_summaries WHERE conversation_id = ?",
+                        params![cid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+
+                if let Some((title, step_count, raw_opt)) = row {
+                    let auth_meta = read_authoritative_trajectory_meta(ag_dir, cid);
+                    let auth_tid = auth_meta.as_ref().map(|(t, _)| t.as_str());
+                    let auth_steps = auth_meta.as_ref().map(|(_, s)| *s).or(Some(step_count));
+                    let effective_steps = auth_steps.unwrap_or(step_count);
+                    let fallback_tid = auth_tid.unwrap_or(cid);
+                    let patched_blob = match raw_opt {
+                        Some(ref blob) if !blob.is_empty() => {
+                            patch_summary_proto_with_meta(blob, auth_tid, auth_steps)
+                                .unwrap_or_else(|_| {
+                                    build_minimal_summary_proto(
+                                        fallback_tid,
+                                        &title,
+                                        effective_steps,
+                                    )
+                                })
+                        }
+                        _ => build_minimal_summary_proto(fallback_tid, &title, effective_steps),
+                    };
+                    let _ = conn.execute(
+                        "UPDATE conversation_summaries SET step_count = ?, status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1, killed = 0, raw_summary = ? WHERE conversation_id = ?",
+                        params![effective_steps, &patched_blob, cid],
+                    );
+                    patched_from_sqlite.push((cid.clone(), patched_blob));
+                }
+            }
+        }
+    }
+
+    // 2. Patch (or create if SQLite had the summary) `agyhub_summaries_proto.pb`, which
+    //    `jetbox_summaries_store.collectInterruptedConversationsLocked` reads on `--hub` startup.
+    let pb_path = ag_dir.join(SUMMARIES_PROTO_FILE);
+    let existing_pb = if pb_path.exists() {
+        fs::read(&pb_path).map_err(|e| format!("Failed reading {}: {}", SUMMARIES_PROTO_FILE, e))?
+    } else {
+        Vec::new()
+    };
+
+    let target_set: HashSet<&str> = valid_ids.iter().map(String::as_str).collect();
+    let mut out_pb = Vec::with_capacity(existing_pb.len().saturating_add(1024));
+    let mut patched_in_pb: HashSet<String> = HashSet::new();
+    let mut mtime_updated_in_pb: HashSet<String> = HashSet::new();
+
+    // Parse existing `SummariesState` losslessly; if corrupt, bail out safely without clobbering.
+    let mut offset = 0usize;
+    while offset < existing_pb.len() {
+        let field_start = offset;
+        let (tag, after_tag) = read_varint_checked(&existing_pb, offset)?;
+        let wire_type = (tag & 7) as u8;
+        let field_num = u32::try_from(tag >> 3).unwrap_or(u32::MAX);
+        let field_end = skip_field_checked(&existing_pb, after_tag, wire_type)?;
+
+        if field_num == 1 && wire_type == 2 {
+            let (len_u64, content_start) = read_varint_checked(&existing_pb, after_tag)?;
+            let len =
+                usize::try_from(len_u64).map_err(|_| "SummariesEntry exceeds usize".to_string())?;
+            let end = content_start
+                .checked_add(len)
+                .ok_or_else(|| "SummariesEntry slice overflow".to_string())?;
+            let entry_bytes = existing_pb
+                .get(content_start..end)
+                .ok_or_else(|| "Truncated SummariesEntry".to_string())?;
+            let (key, val) = parse_map_entry_string_bytes(entry_bytes)?;
+            if target_set.contains(key.as_str()) {
+                let patched = if let Some((_, sql_blob)) =
+                    patched_from_sqlite.iter().find(|(id, _)| id == &key)
+                {
+                    sql_blob.clone()
+                } else {
+                    let auth_meta = read_authoritative_trajectory_meta(ag_dir, &key);
+                    patch_summary_proto_with_meta(
+                        &val,
+                        auth_meta.as_ref().map(|(t, _)| t.as_str()),
+                        auth_meta.as_ref().map(|(_, s)| *s),
+                    )?
+                };
+                out_pb.extend_from_slice(&encode_summaries_map_entry(&key, &patched));
+                patched_in_pb.insert(key);
+            } else if let Some(raw_slice) = existing_pb.get(field_start..field_end) {
+                out_pb.extend_from_slice(raw_slice);
+            }
+        } else if field_num == 2 && wire_type == 2 {
+            let (len_u64, content_start) = read_varint_checked(&existing_pb, after_tag)?;
+            let len = usize::try_from(len_u64)
+                .map_err(|_| "FileModTimesEntry exceeds usize".to_string())?;
+            let end = content_start
+                .checked_add(len)
+                .ok_or_else(|| "FileModTimesEntry slice overflow".to_string())?;
+            let entry_bytes = existing_pb
+                .get(content_start..end)
+                .ok_or_else(|| "Truncated FileModTimesEntry".to_string())?;
+            let (key, old_mtime) = parse_map_entry_string_varint(entry_bytes)?;
+            if target_set.contains(key.as_str()) {
+                let fresh_mtime = conversation_file_mtime_secs(ag_dir, &key).unwrap_or(old_mtime);
+                out_pb.extend_from_slice(&encode_file_mtime_map_entry(&key, fresh_mtime));
+                mtime_updated_in_pb.insert(key);
+            } else if let Some(raw_slice) = existing_pb.get(field_start..field_end) {
+                out_pb.extend_from_slice(raw_slice);
+            }
+        } else if let Some(raw_slice) = existing_pb.get(field_start..field_end) {
+            out_pb.extend_from_slice(raw_slice);
+        }
+
+        offset = field_end;
+    }
+
+    // Append any active conversation that had flushed to SQLite (or `.db` file on disk)
+    // before `agyhub_summaries_proto.pb`'s debounced checkpoint wrote its first entry.
+    for cid in &valid_ids {
+        if !patched_in_pb.contains(cid) {
+            if let Some((_, sql_blob)) = patched_from_sqlite.iter().find(|(id, _)| id == cid) {
+                out_pb.extend_from_slice(&encode_summaries_map_entry(cid, sql_blob));
+                patched_in_pb.insert(cid.clone());
+            } else if conversation_file_mtime_secs(ag_dir, cid).is_some() {
+                let minimal = build_minimal_summary_proto(cid, "", 0);
+                out_pb.extend_from_slice(&encode_summaries_map_entry(cid, &minimal));
+                patched_in_pb.insert(cid.clone());
+            }
+        }
+        if patched_in_pb.contains(cid) && !mtime_updated_in_pb.contains(cid) {
+            if let Some(mtime) = conversation_file_mtime_secs(ag_dir, cid) {
+                out_pb.extend_from_slice(&encode_file_mtime_map_entry(cid, mtime));
+            }
+        }
+    }
+
+    if !patched_in_pb.is_empty() {
+        write_file_atomic(&pb_path, &out_pb)?;
+    }
+
+    Ok(patched_in_pb.len())
+}
+
+/// Snapshot current `daemon/hub_*.json` discovery filenames so the post-relaunch guard can detect
+/// the exact moment the newly relaunched IDE's `agy --hub` writes its discovery file.
+pub fn snapshot_hub_discovery_files() -> HashSet<String> {
+    let Some(ag_dir) = default_antigravity_data_dir() else {
+        return HashSet::new();
+    };
+    snapshot_hub_discovery_files_in_dir(&ag_dir)
+}
+
+pub fn snapshot_hub_discovery_files_in_dir(ag_dir: &Path) -> HashSet<String> {
+    let Ok(entries) = fs::read_dir(ag_dir.join(DAEMON_DIR)) else {
+        return HashSet::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            (name.starts_with("hub_") && name.ends_with(".json")).then_some(name)
+        })
+        .collect()
+}
+
+fn summary_proto_has_active_running_flags(raw: &[u8]) -> bool {
+    let mut offset = 0usize;
+    let mut is_running = false;
+    let mut not_fully_idle = false;
+
+    while offset < raw.len() {
+        let Ok((tag, after_tag)) = read_varint_checked(raw, offset) else {
+            return false;
+        };
+        let wire_type = (tag & 7) as u8;
+        let field_num = u32::try_from(tag >> 3).unwrap_or(u32::MAX);
+        let Ok(field_end) = skip_field_checked(raw, after_tag, wire_type) else {
+            return false;
+        };
+        if wire_type == 0 {
+            if let Ok((v, _)) = read_varint_checked(raw, after_tag) {
+                if field_num == 5 && v == CASCADE_RUN_STATUS_RUNNING {
+                    is_running = true;
+                } else if field_num == 21 && v != 0 {
+                    not_fully_idle = true;
+                }
+            }
+        }
+        offset = field_end;
+    }
+
+    is_running && not_fully_idle
+}
+
+/// Fast check verifying whether every target `cascade_id` in `agyhub_summaries_proto.pb` still
+/// carries `status = RUNNING (2)` and `not_fully_idle = true` (i.e. was NOT overwritten back to
+/// `IDLE` by a sibling open IDE's `agy --hub` periodic flush while the restarted IDE is booting).
+pub fn all_cascades_marked_running_in_pb(ag_dir: &Path, cascade_ids: &[String]) -> bool {
+    let pb_path = ag_dir.join(SUMMARIES_PROTO_FILE);
+    let Ok(pb) = fs::read(pb_path) else {
+        return false;
+    };
+
+    let targets: HashSet<&str> = cascade_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| is_valid_cascade_id(s))
+        .collect();
+    if targets.is_empty() {
+        return true;
+    }
+
+    let mut verified: HashSet<String> = HashSet::new();
+    let mut offset = 0usize;
+    while offset < pb.len() {
+        let Ok((tag, after_tag)) = read_varint_checked(&pb, offset) else {
+            return false;
+        };
+        let wire_type = (tag & 7) as u8;
+        let field_num = u32::try_from(tag >> 3).unwrap_or(u32::MAX);
+        let Ok(field_end) = skip_field_checked(&pb, after_tag, wire_type) else {
+            return false;
+        };
+
+        if field_num == 1 && wire_type == 2 {
+            if let Ok((len_u64, content_start)) = read_varint_checked(&pb, after_tag) {
+                if let Ok(len) = usize::try_from(len_u64) {
+                    if let Some(end) = content_start.checked_add(len) {
+                        if let Some(entry_bytes) = pb.get(content_start..end) {
+                            if let Ok((key, val)) = parse_map_entry_string_bytes(entry_bytes) {
+                                if targets.contains(key.as_str())
+                                    && summary_proto_has_active_running_flags(&val)
+                                {
+                                    verified.insert(key);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        offset = field_end;
+    }
+
+    verified.len() == targets.len()
+}
+
+/// Guard the preserved `RUNNING` checkpoints in `agyhub_summaries_proto.pb` & `conversation_summaries.db`
+/// during the `~3–7s` window while the relaunched IDE boots its Extension Host and spawns its new
+/// `agy --hub` subprocess.
+///
+/// Why this is needed:
+/// When a second IDE (e.g. VS Code alongside Antigravity IDE) is open simultaneously, the sibling
+/// IDE's live `agy --hub` holds stale in-memory `IDLE` state for conversations that ran on the
+/// restarted IDE and periodically flushes its full 1,450-record snapshot back to `agyhub_summaries_proto.pb`,
+/// clobbering our one-shot pre-relaunch write before the new `agy --hub` boots (`~6.5s` later).
+/// Watching and re-applying whenever clobbered until the new `daemon/hub_<port>.json` appears
+/// guarantees the newly spawned `agy --hub` reads `RUNNING` on startup.
+pub fn guard_interrupted_cascades_until_new_hub_starts(
+    cascade_ids: &[String],
+    baseline_hub_files: &HashSet<String>,
+    max_wait: Duration,
+) -> usize {
+    let Some(ag_dir) = default_antigravity_data_dir() else {
+        return 0;
+    };
+    guard_interrupted_cascades_in_dir(
+        &ag_dir,
+        cascade_ids,
+        baseline_hub_files,
+        max_wait,
+        Duration::from_millis(GUARD_POLL_INTERVAL_MS),
+    )
+}
+
+pub fn guard_interrupted_cascades_in_dir(
+    ag_dir: &Path,
+    cascade_ids: &[String],
+    baseline_hub_files: &HashSet<String>,
+    max_wait: Duration,
+    poll_interval: Duration,
+) -> usize {
+    let valid_ids: Vec<String> = cascade_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_valid_cascade_id(s))
+        .collect();
+    if valid_ids.is_empty() || !ag_dir.exists() {
+        return 0;
+    }
+
+    let deadline = Instant::now() + max_wait;
+    let mut reapplied = 0usize;
+    let mut new_hub_seen_at: Option<Instant> = None;
+
+    while Instant::now() < deadline {
+        if !all_cascades_marked_running_in_pb(ag_dir, &valid_ids)
+            && preserve_interrupted_cascades_in_dir(ag_dir, &valid_ids)
+                .map(|n| n > 0)
+                .unwrap_or(false)
+        {
+            reapplied = reapplied.saturating_add(1);
+        }
+
+        match new_hub_seen_at {
+            Some(seen_at) => {
+                if seen_at.elapsed() >= Duration::from_millis(GUARD_POST_HUB_SETTLE_MS) {
+                    break;
+                }
+            }
+            None => {
+                let current_hubs = snapshot_hub_discovery_files_in_dir(ag_dir);
+                if current_hubs.iter().any(|f| !baseline_hub_files.contains(f)) {
+                    new_hub_seen_at = Some(Instant::now());
+                }
+            }
+        }
+
+        thread::sleep(poll_interval);
+    }
+
+    reapplied
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn validates_cascade_ids_strictly_against_path_traversal() {
+        assert!(is_valid_cascade_id("e19dfda0-68da-4498-8e9e-4b38646440cf"));
+        assert!(is_valid_cascade_id("cascade_123"));
+        assert!(!is_valid_cascade_id(""));
+        assert!(!is_valid_cascade_id("../etc/passwd"));
+        assert!(!is_valid_cascade_id("a/b"));
+        assert!(!is_valid_cascade_id("a\\b"));
+        assert!(!is_valid_cascade_id(&"x".repeat(129)));
+    }
+
+    #[test]
+    fn patches_idle_user_canceled_summary_to_interrupted_running_losslessly() {
+        let mut idle_summary = Vec::new();
+        idle_summary.extend_from_slice(&codec::encode_string_tag(1, "Scan architecture"));
+        idle_summary.extend_from_slice(&codec::encode_varint_tag(2, 41));
+        idle_summary.extend_from_slice(&codec::encode_string_tag(
+            4,
+            "bddf76ac-147f-44cf-8ed7-1d5f4cc12804",
+        ));
+        idle_summary.extend_from_slice(&codec::encode_varint_tag(5, 1)); // IDLE
+        idle_summary.extend_from_slice(&codec::encode_varint_tag(22, 4));
+        idle_summary.extend_from_slice(&codec::encode_varint_tag(23, 1)); // stale killed
+        idle_summary.extend_from_slice(&codec::encode_varint_tag(
+            28,
+            EXECUTOR_TERMINATION_REASON_USER_CANCELED,
+        ));
+
+        let patched = patch_summary_proto_as_interrupted_running(&idle_summary).unwrap();
+
+        // Walk patched wire bytes and assert exact field values
+        let mut offset = 0usize;
+        let mut status = None;
+        let mut not_fully_idle = None;
+        let mut killed = None;
+        let mut interrupted = None;
+        let mut term_reason = None;
+        let mut title = None;
+
+        while offset < patched.len() {
+            let (tag, after_tag) = read_varint_checked(&patched, offset).unwrap();
+            let wt = (tag & 7) as u8;
+            let fn_num = (tag >> 3) as u32;
+            let next = skip_field_checked(&patched, after_tag, wt).unwrap();
+            if wt == 0 {
+                let (v, _) = read_varint_checked(&patched, after_tag).unwrap();
+                match fn_num {
+                    5 => status = Some(v),
+                    21 => not_fully_idle = Some(v),
+                    23 => killed = Some(v),
+                    25 => interrupted = Some(v),
+                    28 => term_reason = Some(v),
+                    _ => {}
+                }
+            } else if wt == 2 && fn_num == 1 {
+                let (len, start) = read_varint_checked(&patched, after_tag).unwrap();
+                title = Some(
+                    std::str::from_utf8(&patched[start..start + (len as usize)])
+                        .unwrap()
+                        .to_string(),
+                );
+            }
+            offset = next;
+        }
+
+        assert_eq!(title.as_deref(), Some("Scan architecture"));
+        assert_eq!(status, Some(CASCADE_RUN_STATUS_RUNNING));
+        assert_eq!(not_fully_idle, Some(1));
+        assert_eq!(killed, None);
+        assert_eq!(interrupted, Some(1));
+        assert_eq!(term_reason, Some(EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL));
+    }
+
+    #[test]
+    fn preserves_running_cascades_across_both_sqlite_and_proto_checkpoint_without_touching_siblings(
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let ag_dir = tmp.path();
+        let conv_dir = ag_dir.join(CONVERSATIONS_DIR);
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let target_cid = "e19dfda0-68da-4498-8e9e-4b38646440cf";
+        let sibling_cid = "8937e2f3-8669-452b-b9d5-28e104b95fc1";
+        fs::write(conv_dir.join(format!("{}.db", target_cid)), b"sqlite-dummy").unwrap();
+
+        // Seed `conversation_summaries.db` with both target (stale IDLE) and sibling (IDLE)
+        let sql_path = ag_dir.join(SUMMARIES_SQLITE_FILE);
+        let conn = Connection::open(&sql_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                killed NUMERIC NOT NULL DEFAULT 0,
+                raw_summary BLOB
+            );",
+        )
+        .unwrap();
+
+        let mut target_idle = codec::encode_string_tag(1, "Target Chat");
+        target_idle.extend_from_slice(&codec::encode_varint_tag(5, 1)); // IDLE
+        let mut sibling_idle = codec::encode_string_tag(1, "Sibling Chat");
+        sibling_idle.extend_from_slice(&codec::encode_varint_tag(5, 1)); // IDLE
+
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Target Chat', 41, 'CASCADE_RUN_STATUS_IDLE', 0, 0, ?2)",
+            params![target_cid, &target_idle],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Sibling Chat', 12, 'CASCADE_RUN_STATUS_IDLE', 0, 0, ?2)",
+            params![sibling_cid, &sibling_idle],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Seed `agyhub_summaries_proto.pb` with ONLY sibling_cid initially (simulating un-flushed target_cid!)
+        let initial_pb = encode_summaries_map_entry(sibling_cid, &sibling_idle);
+        fs::write(ag_dir.join(SUMMARIES_PROTO_FILE), &initial_pb).unwrap();
+
+        let count =
+            preserve_interrupted_cascades_in_dir(ag_dir, &[target_cid.to_string()]).unwrap();
+        assert_eq!(count, 1);
+
+        // Verify SQLite: target upgraded to RUNNING + not_fully_idle=1; sibling untouched!
+        let conn = Connection::open(&sql_path).unwrap();
+        let (t_status, t_nfi): (String, i64) = conn
+            .query_row(
+                "SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?",
+                params![target_cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let (s_status, s_nfi): (String, i64) = conn
+            .query_row(
+                "SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?",
+                params![sibling_cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(t_status, "CASCADE_RUN_STATUS_RUNNING");
+        assert_eq!(t_nfi, 1);
+        assert_eq!(s_status, "CASCADE_RUN_STATUS_IDLE");
+        assert_eq!(s_nfi, 0);
+
+        // Verify `agyhub_summaries_proto.pb` now has BOTH entries, with target marked RUNNING and sibling still IDLE
+        let updated_pb = fs::read(ag_dir.join(SUMMARIES_PROTO_FILE)).unwrap();
+        let summary_entries = codec::collect_tag_bytes(&updated_pb, 1);
+        assert_eq!(summary_entries.len(), 2);
+
+        let mut found_target = false;
+        let mut found_sibling = false;
+        for entry in summary_entries {
+            let (k, v) = parse_map_entry_string_bytes(&entry).unwrap();
+            if k == target_cid {
+                found_target = true;
+                // Contains field 5 = 2 (0x28 0x02) and field 21 = 1 (0xa8 0x01 0x01)
+                assert!(v.windows(2).any(|w| w == [0x28, 0x02]));
+                assert!(v.windows(3).any(|w| w == [0xA8, 0x01, 0x01]));
+            } else if k == sibling_cid {
+                found_sibling = true;
+                assert!(v.windows(2).any(|w| w == [0x28, 0x01]));
+                assert!(!v.windows(3).any(|w| w == [0xA8, 0x01, 0x01]));
+            }
+        }
+        assert!(found_target && found_sibling);
+    }
+
+    #[test]
+    fn guard_reapplies_running_checkpoint_when_sibling_hub_overwrites_pb_and_syncs_authoritative_trajectory_meta(
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let ag_dir = tmp.path();
+        let conv_dir = ag_dir.join(CONVERSATIONS_DIR);
+        let daemon_dir = ag_dir.join(DAEMON_DIR);
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(&daemon_dir).unwrap();
+
+        let target_cid = "e19dfda0-68da-4498-8e9e-4b38646440cf";
+        let real_traj_id = "8028a724-73cb-4e59-a13c-456719a08ef2";
+        let stale_traj_id = "dcb2c3ed-7ced-4d9d-81a4-160dc009848c";
+
+        // 1. Create a real SQLite trajectory file `conversations/<cid>.db` with `trajectory_meta` & 33 steps
+        let traj_db = conv_dir.join(format!("{}.db", target_cid));
+        let tconn = Connection::open(&traj_db).unwrap();
+        tconn
+            .execute_batch(
+                "CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY);",
+            )
+            .unwrap();
+        tconn
+            .execute(
+                "INSERT INTO trajectory_meta VALUES (?1, ?2)",
+                params![real_traj_id, target_cid],
+            )
+            .unwrap();
+        for idx in 0..33 {
+            tconn
+                .execute("INSERT INTO steps VALUES (?1)", params![idx])
+                .unwrap();
+        }
+        drop(tconn);
+
+        // 2. Seed `conversation_summaries.db` and `agyhub_summaries_proto.pb` with stale sibling-hub IDLE state
+        //    (step_count=45, trajectory_id=stale_traj_id, status=IDLE)
+        let sql_path = ag_dir.join(SUMMARIES_SQLITE_FILE);
+        let sconn = Connection::open(&sql_path).unwrap();
+        sconn
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT '',
+                    not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                    killed NUMERIC NOT NULL DEFAULT 0,
+                    raw_summary BLOB
+                );",
+            )
+            .unwrap();
+
+        let mut stale_idle = codec::encode_string_tag(1, "Scan code");
+        stale_idle.extend_from_slice(&codec::encode_varint_tag(2, 45));
+        stale_idle.extend_from_slice(&codec::encode_string_tag(4, stale_traj_id));
+        stale_idle.extend_from_slice(&codec::encode_varint_tag(5, 1)); // IDLE
+
+        sconn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Scan code', 45, 'CASCADE_RUN_STATUS_IDLE', 0, 0, ?2)",
+                params![target_cid, &stale_idle],
+            )
+            .unwrap();
+        drop(sconn);
+
+        fs::write(daemon_dir.join("hub_53381.json"), b"{}").unwrap();
+        let baseline = snapshot_hub_discovery_files_in_dir(ag_dir);
+        assert!(baseline.contains("hub_53381.json"));
+
+        // Initial pre-relaunch preservation
+        preserve_interrupted_cascades_in_dir(ag_dir, &[target_cid.to_string()]).unwrap();
+        assert!(all_cascades_marked_running_in_pb(
+            ag_dir,
+            &[target_cid.to_string()]
+        ));
+
+        // 3. Simulate sibling VS Code hub clobbering `agyhub_summaries_proto.pb` back to stale IDLE
+        //    120ms into boot, followed by the newly relaunched IDE writing `hub_51702.json` at 260ms!
+        let ag_dir_bg = ag_dir.to_path_buf();
+        let stale_pb = encode_summaries_map_entry(target_cid, &stale_idle);
+        let bg = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(90));
+            fs::write(ag_dir_bg.join(SUMMARIES_PROTO_FILE), &stale_pb).unwrap();
+            thread::sleep(Duration::from_millis(140));
+            fs::write(ag_dir_bg.join(DAEMON_DIR).join("hub_51702.json"), b"{}").unwrap();
+        });
+
+        let reapplied = guard_interrupted_cascades_in_dir(
+            ag_dir,
+            &[target_cid.to_string()],
+            &baseline,
+            Duration::from_secs(3),
+            Duration::from_millis(40),
+        );
+        bg.join().unwrap();
+
+        assert!(reapplied >= 1);
+        assert!(all_cascades_marked_running_in_pb(
+            ag_dir,
+            &[target_cid.to_string()]
+        ));
+
+        // Verify authoritative `trajectory_id` (real_traj_id) and `step_count` (33) were restored!
+        let sconn = Connection::open(&sql_path).unwrap();
+        let (sc, st, raw): (i64, String, Vec<u8>) = sconn
+            .query_row(
+                "SELECT step_count, status, raw_summary FROM conversation_summaries WHERE conversation_id = ?",
+                params![target_cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(sc, 33);
+        assert_eq!(st, "CASCADE_RUN_STATUS_RUNNING");
+        let decoded_tid = codec::collect_tag_bytes(&raw, 4)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(std::str::from_utf8(&decoded_tid).unwrap(), real_traj_id);
+    }
+}
