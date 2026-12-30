@@ -881,12 +881,7 @@ pub fn is_supported_ide_host_executable(name: &str, exe_path: &Path) -> bool {
     }
 
     let norm = exe_str.replace('\\', "/").to_ascii_lowercase();
-    let file_stem = exe_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .or_else(|| Path::new(name).file_stem().and_then(|s| s.to_str()))
-        .unwrap_or(name)
-        .to_ascii_lowercase();
+    let file_stem = binary_stem_lower(name, exe_path);
 
     matches!(
         file_stem.as_str(),
@@ -1162,14 +1157,30 @@ pub fn friendly_host_label(host_kind: &str, exe_path: &Path) -> String {
     }
 }
 
+fn portable_file_name(raw: &str) -> &str {
+    raw.rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(raw)
+}
+
+fn portable_file_stem_lower(raw: &str) -> String {
+    let fname = portable_file_name(raw);
+    match fname.rfind('.') {
+        Some(dot) if dot > 0 => fname.get(..dot).unwrap_or(fname).to_ascii_lowercase(),
+        _ => fname.to_ascii_lowercase(),
+    }
+}
+
 fn binary_stem_lower(name: &str, exe_path: &Path) -> String {
-    exe_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| Path::new(name).file_stem().and_then(|s| s.to_str()))
-        .unwrap_or(name)
-        .to_ascii_lowercase()
+    let exe_str = exe_path.to_string_lossy();
+    let trimmed_exe = exe_str.trim();
+    if !trimmed_exe.is_empty() {
+        let stem = portable_file_stem_lower(trimmed_exe);
+        if !stem.is_empty() {
+            return stem;
+        }
+    }
+    portable_file_stem_lower(name.trim())
 }
 
 fn is_interactive_shell_stem(stem: &str) -> bool {
@@ -1305,10 +1316,7 @@ pub fn format_active_command_label(name: &str, exe_path: &Path, args: &[String])
         }
         // Condense full script paths (`C:\...\node_modules\.bin\vite.js` -> `vite.js`)
         let display_token = if trimmed.contains('\\') || trimmed.contains('/') {
-            Path::new(trimmed)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(trimmed)
+            portable_file_name(trimmed)
         } else {
             trimmed
         };
