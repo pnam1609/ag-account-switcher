@@ -4,6 +4,7 @@ pub mod domain;
 pub mod policy;
 pub mod protocol;
 pub mod spec;
+pub mod switcher;
 pub mod targets;
 pub mod telemetry;
 pub mod utils;
