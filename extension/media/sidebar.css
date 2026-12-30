@@ -4,6 +4,36 @@
  * Zero hardcoded hex / rgb / rgba literals. Zero inline styles required.
  * ============================================================================ */
 
+@property --ag-bg-sidebar {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-bg-card {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-bg-card-active {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-fg-primary {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-fg-muted {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
 @property --ag-border-subtle {
   syntax: '<color>';
   inherits: true;
@@ -34,9 +64,7 @@
   initial-value: transparent;
 }
 
-:root,
-body,
-.ag-root {
+:root {
   --ag-bg-sidebar: var(--vscode-sideBar-background);
   --ag-bg-recessed: var(
     --vscode-input-background,
@@ -112,8 +140,8 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background: var(--ag-bg-sidebar);
-  color: var(--ag-fg-primary);
+  background: var(--vscode-sideBar-background);
+  color: var(--vscode-foreground);
   font-family: var(--ag-font-ui);
   font-size: var(--vscode-font-size, 13px);
   line-height: 1.4;

@@ -2738,7 +2738,7 @@ const ALL_VSCODE_TOKEN_NAMES = [
 const VSCODE_THEME_CSS = Object.entries(VSCODE_THEME_TOKENS)
   .map(
     ([cls, vars]) =>
-      `  html.${cls}, body.${cls} {\n${Object.entries(vars)
+      `  html.${cls} {\n${Object.entries(vars)
         .map(([k, v]) => `    ${k}: ${v};`)
         .join('\n')}\n  }`,
   )
@@ -2924,14 +2924,18 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       const tokens = VSCODE_THEME_TOKENS[themeCls];
       await cdp.evalJson(`(() => {
         const rootStyle = document.documentElement.style;
+        const bodyStyle = document.body.style;
         for (const key of ${JSON.stringify(ALL_VSCODE_TOKEN_NAMES)}) {
           rootStyle.removeProperty(key);
+          bodyStyle.removeProperty(key);
         }
         for (const [key, val] of Object.entries(${JSON.stringify(tokens)})) {
           rootStyle.setProperty(key, val);
         }
         document.documentElement.className = ${JSON.stringify(themeCls)};
         document.body.className = ${JSON.stringify(themeCls)};
+        void getComputedStyle(document.documentElement).backgroundColor;
+        void getComputedStyle(document.body).backgroundColor;
         void document.documentElement.offsetHeight;
         void document.body.offsetHeight;
         const appRoot = document.getElementById('app');
