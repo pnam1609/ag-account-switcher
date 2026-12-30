@@ -338,7 +338,7 @@ pub fn read_unified_slot() -> Result<Option<DiscoveredExternalGrant>, String> {
     }
     #[cfg(target_os = "linux")]
     {
-        return read_gemini_unified_file_grant();
+        read_gemini_unified_file_grant()
     }
     #[cfg(not(target_os = "linux"))]
     {

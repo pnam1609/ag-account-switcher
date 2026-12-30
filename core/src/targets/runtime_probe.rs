@@ -614,17 +614,30 @@ pub fn start_executable_detached(exe: &Path, args: &[String]) -> Result<(), Stri
         use std::process::Stdio;
 
         let raw = exe.to_string_lossy();
-        let app_bundle = match raw.find(".app") {
-            Some(idx) => raw.get(..idx + 4).unwrap_or(&raw),
-            None => &raw,
-        };
-        let mut cmd = Command::new("open");
-        sanitize_ide_relaunch_env(&mut cmd);
-        cmd.arg("-a").arg(app_bundle);
-        if !args.is_empty() {
-            cmd.arg("--args").args(args);
+        if let Some(idx) = raw.find(".app") {
+            let app_bundle = raw.get(..idx + 4).unwrap_or(&raw);
+            let mut cmd = Command::new("open");
+            sanitize_ide_relaunch_env(&mut cmd);
+            cmd.arg("-a").arg(app_bundle);
+            if !args.is_empty() {
+                cmd.arg("--args").args(args);
+            }
+            return cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Failed launching {:?}: {}", exe, e));
         }
-        cmd.stdin(Stdio::null())
+
+        let mut cmd = Command::new(exe);
+        sanitize_ide_relaunch_env(&mut cmd);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.args(args)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
