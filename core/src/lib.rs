@@ -1,3 +1,5 @@
+pub mod domain;
 pub mod protocol;
 pub mod spec;
 pub mod utils;
+pub mod vault;
