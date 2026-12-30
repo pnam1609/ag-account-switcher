@@ -1,0 +1,444 @@
+//! Clean-room Cloud Code Quota & Subscription Tier Telemetry Client.
+
+use crate::auth::ensure_fresh_grants;
+use crate::domain::{
+    fraction_to_pct, AccountProfile, ModelQuotaEntry, QuotaBucket, QuotaGroup, QuotaSnapshot,
+};
+use crate::spec::{
+    build_hub_user_agent, CLOUDCODE_LOAD_ENDPOINTS, CLOUDCODE_MODELS_ENDPOINTS,
+    CLOUDCODE_QUOTA_SUMMARY_ENDPOINTS, CONSUMER_DEFAULT_PROJECT, CONSUMER_TRACK_HEADER,
+    CONSUMER_TRACK_VALUE,
+};
+use crate::vault::Vault;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountQuotaRefreshResult {
+    pub account_id: String,
+    pub email: String,
+    pub ok: bool,
+    pub claude_pct: Option<i32>,
+    pub gemini_pct: Option<i32>,
+    pub subscription_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaRefreshReport {
+    pub results: Vec<AccountQuotaRefreshResult>,
+}
+
+#[derive(Debug, Error)]
+enum QuotaQueryError {
+    #[error("Account requires identity verification: {0}")]
+    ValidationBlocked(String),
+    #[error("Account access suspended or forbidden: {0}")]
+    Suspended(String),
+    #[error("Quota endpoint unavailable")]
+    Unavailable,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireQuotaSummary {
+    #[serde(default)]
+    groups: Vec<WireQuotaGroup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireQuotaGroup {
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+    #[serde(default)]
+    buckets: Vec<WireQuotaBucket>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireQuotaBucket {
+    #[serde(rename = "bucketId")]
+    bucket_id: Option<String>,
+    window: Option<String>,
+    #[serde(rename = "remainingFraction")]
+    remaining_fraction: Option<f64>,
+    #[serde(rename = "resetTime")]
+    reset_time: Option<String>,
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+}
+
+pub async fn refresh_vault_quotas(
+    vault: &Vault,
+    only_account_id: Option<&str>,
+) -> Result<QuotaRefreshReport, String> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(18))
+        .build()
+        .map_err(|e| format!("Failed creating HTTP client: {}", e))?;
+
+    let profiles = match only_account_id {
+        Some(id) => vec![vault.load_account(id)?],
+        None => vault.list_accounts()?,
+    };
+
+    let mut results = Vec::with_capacity(profiles.len());
+    for mut profile in profiles {
+        let item = refresh_single_profile(&http, vault, &mut profile).await;
+        results.push(item);
+    }
+
+    Ok(QuotaRefreshReport { results })
+}
+
+async fn refresh_single_profile(
+    http: &reqwest::Client,
+    vault: &Vault,
+    profile: &mut AccountProfile,
+) -> AccountQuotaRefreshResult {
+    if let Err(refresh_err) = ensure_fresh_grants(profile, false).await {
+        return AccountQuotaRefreshResult {
+            account_id: profile.id.clone(),
+            email: profile.email.clone(),
+            ok: false,
+            claude_pct: None,
+            gemini_pct: None,
+            subscription_tier: profile
+                .quota
+                .as_ref()
+                .and_then(|q| q.subscription_tier.clone()),
+            error: Some(refresh_err),
+        };
+    }
+
+    let Some((_, grant)) = profile.primary_grant().map(|(t, g)| (t, g.clone())) else {
+        return AccountQuotaRefreshResult {
+            account_id: profile.id.clone(),
+            email: profile.email.clone(),
+            ok: false,
+            claude_pct: None,
+            gemini_pct: None,
+            subscription_tier: None,
+            error: Some("No active OAuth grant available".to_string()),
+        };
+    };
+
+    let ua = build_hub_user_agent();
+    let (discovered_proj, tier) = probe_code_assist_tier(http, &grant.access_token, &ua).await;
+    if let Some(ref pid) = discovered_proj {
+        profile.project_id = Some(pid.clone());
+    }
+    let effective_project = profile
+        .project_id
+        .as_deref()
+        .unwrap_or(CONSUMER_DEFAULT_PROJECT)
+        .to_string();
+
+    let now = chrono::Utc::now().timestamp();
+    match query_grouped_summary(http, &grant.access_token, &ua, &effective_project).await {
+        Ok(groups) => {
+            let models = if groups.is_empty() {
+                query_available_models(http, &grant.access_token, &ua, &effective_project).await
+            } else {
+                Vec::new()
+            };
+            let snapshot = QuotaSnapshot {
+                groups,
+                models,
+                subscription_tier: tier.clone().or_else(|| {
+                    profile
+                        .quota
+                        .as_ref()
+                        .and_then(|q| q.subscription_tier.clone())
+                }),
+                last_updated: now,
+                is_forbidden: false,
+                forbidden_reason: None,
+            };
+            let (claude_pct, gemini_pct) = snapshot.summary_percentages();
+            let sub_tier = snapshot.subscription_tier.clone();
+            profile.validation_blocked = false;
+            profile.banned = false;
+            profile.quota = Some(snapshot);
+            let _ = vault.save_account_if_exists(profile);
+
+            AccountQuotaRefreshResult {
+                account_id: profile.id.clone(),
+                email: profile.email.clone(),
+                ok: true,
+                claude_pct,
+                gemini_pct,
+                subscription_tier: sub_tier,
+                error: None,
+            }
+        }
+        Err(QuotaQueryError::ValidationBlocked(reason)) => {
+            profile.validation_blocked = true;
+            if let Some(ref mut q) = profile.quota {
+                q.is_forbidden = true;
+                q.forbidden_reason = Some(reason.clone());
+                q.last_updated = now;
+            }
+            let _ = vault.save_account_if_exists(profile);
+            AccountQuotaRefreshResult {
+                account_id: profile.id.clone(),
+                email: profile.email.clone(),
+                ok: false,
+                claude_pct: None,
+                gemini_pct: None,
+                subscription_tier: tier,
+                error: Some(reason),
+            }
+        }
+        Err(QuotaQueryError::Suspended(reason)) => {
+            profile.banned = true;
+            profile.quota = Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: tier.clone(),
+                last_updated: now,
+                is_forbidden: true,
+                forbidden_reason: Some(reason.clone()),
+            });
+            let _ = vault.save_account_if_exists(profile);
+            AccountQuotaRefreshResult {
+                account_id: profile.id.clone(),
+                email: profile.email.clone(),
+                ok: false,
+                claude_pct: None,
+                gemini_pct: None,
+                subscription_tier: tier,
+                error: Some(reason),
+            }
+        }
+        Err(QuotaQueryError::Unavailable) => {
+            let models =
+                query_available_models(http, &grant.access_token, &ua, &effective_project).await;
+            if models.is_empty() {
+                return AccountQuotaRefreshResult {
+                    account_id: profile.id.clone(),
+                    email: profile.email.clone(),
+                    ok: false,
+                    claude_pct: None,
+                    gemini_pct: None,
+                    subscription_tier: tier,
+                    error: Some("Cloud Code quota service returned no quota buckets".to_string()),
+                };
+            }
+            let snapshot = QuotaSnapshot {
+                groups: Vec::new(),
+                models,
+                subscription_tier: tier,
+                last_updated: now,
+                is_forbidden: false,
+                forbidden_reason: None,
+            };
+            let (claude_pct, gemini_pct) = snapshot.summary_percentages();
+            let sub_tier = snapshot.subscription_tier.clone();
+            profile.quota = Some(snapshot);
+            let _ = vault.save_account_if_exists(profile);
+            AccountQuotaRefreshResult {
+                account_id: profile.id.clone(),
+                email: profile.email.clone(),
+                ok: true,
+                claude_pct,
+                gemini_pct,
+                subscription_tier: sub_tier,
+                error: None,
+            }
+        }
+    }
+}
+
+async fn probe_code_assist_tier(
+    http: &reqwest::Client,
+    token: &str,
+    ua: &str,
+) -> (Option<String>, Option<String>) {
+    let req_body = json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
+    for url in CLOUDCODE_LOAD_ENDPOINTS {
+        let Ok(resp) = http
+            .post(url)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, ua)
+            .json(&req_body)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(doc) = resp.json::<Value>().await else {
+            continue;
+        };
+        let proj = doc
+            .get("cloudaicompanionProject")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let tier = doc
+            .get("paidTier")
+            .or_else(|| doc.get("currentTier"))
+            .and_then(|node| node.get("name").or_else(|| node.get("id")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return (proj, tier);
+    }
+    (None, None)
+}
+
+async fn query_grouped_summary(
+    http: &reqwest::Client,
+    token: &str,
+    ua: &str,
+    project_id: &str,
+) -> Result<Vec<QuotaGroup>, QuotaQueryError> {
+    let body = json!({ "project": project_id });
+    let mut attach_consumer_header = project_id == CONSUMER_DEFAULT_PROJECT;
+
+    for endpoint in CLOUDCODE_QUOTA_SUMMARY_ENDPOINTS {
+        for pass in 0..2 {
+            let mut builder = http
+                .post(endpoint)
+                .bearer_auth(token)
+                .header(reqwest::header::USER_AGENT, ua);
+            if attach_consumer_header {
+                builder = builder.header(CONSUMER_TRACK_HEADER, CONSUMER_TRACK_VALUE);
+            }
+
+            let Ok(resp) = builder.json(&body).send().await else {
+                break;
+            };
+            let code = resp.status();
+            if code == reqwest::StatusCode::FORBIDDEN {
+                let err_text = resp.text().await.unwrap_or_default();
+                let lower = err_text.to_ascii_lowercase();
+                if lower.contains("validation_required")
+                    || lower.contains("verify your account")
+                    || lower.contains("validation_url")
+                {
+                    return Err(QuotaQueryError::ValidationBlocked(err_text));
+                }
+                if lower.contains("tos_violation")
+                    || lower.contains("account has been disabled")
+                    || lower.contains("appeal_url")
+                {
+                    return Err(QuotaQueryError::Suspended(err_text));
+                }
+                if !attach_consumer_header
+                    && pass == 0
+                    && lower.contains("consumer")
+                    && (lower.contains("track") || lower.contains("subscription"))
+                {
+                    attach_consumer_header = true;
+                    continue;
+                }
+                break;
+            }
+            if !code.is_success() {
+                break;
+            }
+            let Ok(parsed) = resp.json::<WireQuotaSummary>().await else {
+                break;
+            };
+            let groups: Vec<QuotaGroup> = parsed
+                .groups
+                .into_iter()
+                .filter_map(|g| {
+                    let buckets: Vec<QuotaBucket> = g
+                        .buckets
+                        .into_iter()
+                        .filter_map(|b| {
+                            let fraction = b.remaining_fraction?;
+                            let id = b.bucket_id.unwrap_or_default();
+                            let win = b.window.unwrap_or_else(|| {
+                                let l = id.to_ascii_lowercase();
+                                if l.contains("week") || l.contains("7d") {
+                                    "weekly".to_string()
+                                } else {
+                                    "5h".to_string()
+                                }
+                            });
+                            Some(QuotaBucket {
+                                bucket_id: id,
+                                window: win,
+                                remaining_fraction: fraction.clamp(0.0, 1.0),
+                                reset_time: b.reset_time,
+                                display_name: b.display_name,
+                            })
+                        })
+                        .collect();
+                    (!buckets.is_empty()).then(|| QuotaGroup {
+                        display_name: g.display_name.unwrap_or_else(|| "Models".to_string()),
+                        buckets,
+                    })
+                })
+                .collect();
+            return Ok(groups);
+        }
+    }
+
+    Err(QuotaQueryError::Unavailable)
+}
+
+async fn query_available_models(
+    http: &reqwest::Client,
+    token: &str,
+    ua: &str,
+    project_id: &str,
+) -> Vec<ModelQuotaEntry> {
+    let body = json!({ "project": project_id });
+    for endpoint in CLOUDCODE_MODELS_ENDPOINTS {
+        let Ok(resp) = http
+            .post(endpoint)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, ua)
+            .json(&body)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(doc) = resp.json::<Value>().await else {
+            continue;
+        };
+        let Some(models_map) = doc.get("models").and_then(Value::as_object) else {
+            continue;
+        };
+
+        let mut entries = Vec::new();
+        for (model_id, info) in models_map {
+            let Some(q_node) = info.get("quotaInfo") else {
+                continue;
+            };
+            let Some(frac) = q_node.get("remainingFraction").and_then(Value::as_f64) else {
+                continue;
+            };
+            entries.push(ModelQuotaEntry {
+                model_id: model_id.clone(),
+                display_name: info
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                remaining_pct: fraction_to_pct(frac),
+                reset_time: q_node
+                    .get("resetTime")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+        if !entries.is_empty() {
+            return entries;
+        }
+    }
+    Vec::new()
+}
