@@ -16,6 +16,8 @@ export interface ExternalSyncEvent {
 
 const FOCUSED_HEARTBEAT_MS = 3_000;
 const UNFOCUSED_HEARTBEAT_MS = 15_000;
+const PEER_SIGNAL_HEARTBEAT_MS = 1_000;
+const PEER_SIGNAL_RETRY_DELAYS_MS = [45, 180] as const;
 const FS_DEBOUNCE_MS = 350;
 const PEER_RECONNECT_FILE = '.reconnect-peers.json';
 const PEER_SIGNAL_MAX_AGE_SEC = 60;
@@ -46,7 +48,9 @@ export function hasActiveTokenButNotInVault(c: ClientRuntimeStatus): boolean {
 export class ExternalSyncWatcher implements vscode.Disposable {
   private readonly watchers: fs.FSWatcher[] = [];
   private readonly disposables: vscode.Disposable[] = [];
+  private readonly peerRetryTimers = new Set<NodeJS.Timeout>();
   private heartbeatTimer: NodeJS.Timeout | undefined;
+  private peerSignalTimer: NodeJS.Timeout | undefined;
   private debounceTimer: NodeJS.Timeout | undefined;
 
   private lastStatus: ActiveClientsStatus | null = null;
@@ -71,10 +75,19 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     }
 
     this.attachFileWatchers();
+    this.checkPeerReconnectSignal();
+
+    if (this.peerSignalTimer) {
+      clearInterval(this.peerSignalTimer);
+    }
+    this.peerSignalTimer = setInterval(() => {
+      this.checkPeerReconnectSignal();
+    }, PEER_SIGNAL_HEARTBEAT_MS);
 
     this.disposables.push(
       vscode.window.onDidChangeWindowState((state) => {
         this.isFocused = state.focused;
+        this.checkPeerReconnectSignal();
         this.rescheduleHeartbeat();
         if (state.focused && this.isEnabled()) {
           this.scheduleCheck(100, false);
@@ -215,7 +228,8 @@ export class ExternalSyncWatcher implements vscode.Disposable {
             if (this.checkPeerReconnectSignal()) {
               return;
             }
-            if (nameStr === PEER_RECONNECT_FILE) {
+            this.schedulePeerSignalRetries();
+            if (nameStr === PEER_RECONNECT_FILE || nameStr.includes('reconnect-peers')) {
               return;
             }
           }
@@ -269,7 +283,18 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     }, delayMs);
   }
 
+  private schedulePeerSignalRetries(): void {
+    for (const delayMs of PEER_SIGNAL_RETRY_DELAYS_MS) {
+      const timer = setTimeout(() => {
+        this.peerRetryTimers.delete(timer);
+        this.checkPeerReconnectSignal();
+      }, delayMs);
+      this.peerRetryTimers.add(timer);
+    }
+  }
+
   private async runCheck(): Promise<void> {
+    this.checkPeerReconnectSignal();
     if (this.checkInFlight || this.paused || !this.isEnabled()) {
       return;
     }
@@ -335,9 +360,16 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
     }
+    if (this.peerSignalTimer) {
+      clearInterval(this.peerSignalTimer);
+    }
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
     }
+    for (const timer of this.peerRetryTimers) {
+      clearTimeout(timer);
+    }
+    this.peerRetryTimers.clear();
     for (const w of this.watchers) {
       try {
         w.close();

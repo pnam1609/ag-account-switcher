@@ -446,6 +446,9 @@ async function loadExtensionModules() {
     tasks: {
       taskExecutions: [],
     },
+    extensions: {
+      getExtension: () => undefined,
+    },
     commands: {
       executeCommand: async (cmd, ...args) => {
         executedCommands.push([cmd, ...args]);
@@ -1922,6 +1925,47 @@ async function runSuiteA() {
         process.env.AG_SWITCHER_VAULT_DIR = prevVaultEnv;
       }
       fs.rmSync(tmpPeerVault, { recursive: true, force: true });
+    }
+
+    // 6. VS Code google.google-antigravity exports.port exit-drain guard: waits for dying port to clear before antigravity.reconnect
+    let simulatedHubPort = 50703;
+    let portAtReconnectCall = 'not-called';
+    const origGetExtension = ctx.mockVscode.extensions.getExtension;
+    const origExecCmd = ctx.mockVscode.commands.executeCommand;
+    ctx.mockVscode.extensions.getExtension = (id) =>
+      id === 'google.google-antigravity'
+        ? {
+            isActive: true,
+            exports: {
+              get port() {
+                return simulatedHubPort;
+              },
+            },
+          }
+        : undefined;
+    ctx.mockVscode.commands.executeCommand = async (cmd, ...args) => {
+      if (cmd === 'antigravity.reconnect') {
+        portAtReconnectCall = simulatedHubPort;
+        simulatedHubPort = 56914;
+      }
+      ctx.executedCommands.push([cmd, ...args]);
+      return undefined;
+    };
+    try {
+      ctx.executedCommands.length = 0;
+      setTimeout(() => {
+        simulatedHubPort = undefined;
+      }, 45);
+      await ctrl.handlePeerHubReconnect('peer-nonce-port-drain');
+      assert.equal(
+        portAtReconnectCall,
+        undefined,
+        'antigravity.reconnect must wait for dying hub exports.port to drain to undefined so m.refresh() clears recovery_failed and spawns a new port',
+      );
+      assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
+    } finally {
+      ctx.mockVscode.extensions.getExtension = origGetExtension;
+      ctx.mockVscode.commands.executeCommand = origExecCmd;
     }
 
     ctrl.dispose();

@@ -39,6 +39,7 @@ export class SwitcherController implements vscode.Disposable {
   private readonly externalWatcher: ExternalSyncWatcher;
 
   private pollTimer: NodeJS.Timeout | undefined;
+  private reconnectVerifyTimer: NodeJS.Timeout | undefined;
   private refreshInFlight: Promise<ListResponse | null> | null = null;
   private activityInFlight: Promise<void> | null = null;
   private isBusy = false;
@@ -343,11 +344,7 @@ export class SwitcherController implements vscode.Disposable {
             (o) => o.mode === 'hub_reconnected' || o.mode === 'hub_restarted',
           );
         if (shouldReconnectHub) {
-          try {
-            await vscode.commands.executeCommand('antigravity.reconnect');
-          } catch {
-            // Host IDE may not have google.google-antigravity active; safe no-op
-          }
+          await this.triggerAntigravityReconnect();
         }
         void vscode.window
           .showInformationMessage(
@@ -393,12 +390,51 @@ export class SwitcherController implements vscode.Disposable {
       this.output,
       `[LiveSync] Peer hub hot-reconnect signal (${nonce}); triggering antigravity.reconnect.`,
     );
+    await this.triggerAntigravityReconnect();
+    void this.refreshState(false);
+  }
+
+  private async triggerAntigravityReconnect(): Promise<void> {
+    const agExt = vscode.extensions?.getExtension?.('google.google-antigravity') as
+      | { isActive?: boolean; exports?: { port?: number } }
+      | undefined;
+    const hasLivePortGetter = Boolean(
+      agExt?.isActive &&
+        agExt.exports &&
+        typeof agExt.exports === 'object' &&
+        'port' in agExt.exports,
+    );
+
+    // Wait for google.google-antigravity's child.on('exit') to clear `exports.port` (and fire
+    // any 3-restart `recovery_failed` banner) BEFORE calling `antigravity.reconnect`, ensuring
+    // `m.refresh()` never reuses a dying port and immediately clears "Couldn't load this view".
+    if (hasLivePortGetter && agExt?.exports?.port !== undefined) {
+      const deadline = Date.now() + 300;
+      while (agExt.exports?.port !== undefined && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
+
     try {
       await vscode.commands.executeCommand('antigravity.reconnect');
     } catch {
       // Host IDE may not have google.google-antigravity active; safe no-op
+      return;
     }
-    void this.refreshState(false);
+
+    if (hasLivePortGetter) {
+      if (this.reconnectVerifyTimer) {
+        clearTimeout(this.reconnectVerifyTimer);
+      }
+      this.reconnectVerifyTimer = setTimeout(() => {
+        this.reconnectVerifyTimer = undefined;
+        if (agExt?.isActive && agExt.exports?.port === undefined) {
+          void Promise.resolve(vscode.commands.executeCommand('antigravity.reconnect')).catch(
+            () => undefined,
+          );
+        }
+      }, 1_200);
+    }
   }
 
   public async removeAccount(account: AccountView): Promise<void> {
@@ -741,6 +777,10 @@ export class SwitcherController implements vscode.Disposable {
 
   public dispose(): void {
     if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.reconnectVerifyTimer) {
+      clearTimeout(this.reconnectVerifyTimer);
+      this.reconnectVerifyTimer = undefined;
+    }
     this.deferred.dispose();
     this.externalWatcher.dispose();
   }

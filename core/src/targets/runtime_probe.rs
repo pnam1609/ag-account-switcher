@@ -547,18 +547,54 @@ pub fn force_terminate_pid(pid: u32) -> bool {
 
     #[cfg(target_os = "windows")]
     {
-        Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .creation_flags(WIN_CREATE_NO_WINDOW)
-            .output()
-            .is_ok()
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
+        };
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return Command::new("taskkill")
+                    .args(["/F", "/PID", &pid.to_string()])
+                    .creation_flags(WIN_CREATE_NO_WINDOW)
+                    .output()
+                    .is_ok();
+            }
+            let terminated = TerminateProcess(handle, 0) != 0;
+            if terminated {
+                let _ = WaitForSingleObject(handle, 1_500);
+            } else {
+                let already_exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+                CloseHandle(handle);
+                return already_exited;
+            }
+            CloseHandle(handle);
+            true
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Command::new("kill")
+        let ok = Command::new("kill")
             .args(["-9", &pid.to_string()])
             .output()
-            .is_ok()
+            .is_ok();
+        if ok {
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            let mut check_sys = System::new();
+            while Instant::now() < deadline {
+                check_sys.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+                    ProcessRefreshKind::new(),
+                );
+                if check_sys.process(Pid::from_u32(pid)).is_none() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        ok
     }
 }
 
