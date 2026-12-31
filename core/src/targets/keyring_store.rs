@@ -82,8 +82,125 @@ struct GoKeyringRecord {
     passthrough: Map<String, Value>,
 }
 
+const MAX_MACOS_B64_WIRE_BYTES: usize = 3_750;
+const MAX_MACOS_SECURITY_INTERACTIVE_CMD_BYTES: usize = 3_900;
+
 fn uses_go_keyring_base64_wrapper() -> bool {
     cfg!(target_os = "macos")
+}
+
+fn serialize_go_keyring_record_bounded(
+    mut record: GoKeyringRecord,
+    encode_b64: bool,
+    context_label: &str,
+) -> Result<String, String> {
+    let json = serde_json::to_string(&record)
+        .map_err(|e| format!("Failed serializing {} record: {}", context_label, e))?;
+    let wrapped = wrap_go_keyring_wire(&json, encode_b64);
+    if !encode_b64 || wrapped.len() <= MAX_MACOS_B64_WIRE_BYTES {
+        return Ok(wrapped);
+    }
+
+    // Apple `/usr/bin/security -i` reads lines via a fixed 4096-byte `fgets` buffer.
+    // If an oversized enterprise `id_token` JWT or passthrough metadata pushes the Base64
+    // envelope past `MAX_MACOS_B64_WIRE_BYTES`, drop non-essential `passthrough` and raw
+    // `id_token` (preserving `token`, `id_token_email`, `unified`, `auth_method`, and
+    // `aicode_scope_sign_out_attempted_at`; the encrypted Vault retains the full JWT).
+    record.passthrough.clear();
+    let trimmed_json = serde_json::to_string(&record)
+        .map_err(|e| format!("Failed serializing trimmed {} record: {}", context_label, e))?;
+    let trimmed_wrapped = wrap_go_keyring_wire(&trimmed_json, true);
+    if trimmed_wrapped.len() <= MAX_MACOS_B64_WIRE_BYTES {
+        return Ok(trimmed_wrapped);
+    }
+
+    record.id_token = None;
+    let compact_json = serde_json::to_string(&record)
+        .map_err(|e| format!("Failed serializing compact {} record: {}", context_label, e))?;
+    Ok(wrap_go_keyring_wire(&compact_json, true))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn escape_security_interactive_arg(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\0')) {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '"') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    Some(out)
+}
+
+/// Format a zero-`argv` interactive command line for `/usr/bin/security -i` (`stdin`),
+/// enforcing `-A` (unrestricted local app read ACL under `apple-tool:` partition) and
+/// staying strictly below Apple's 4096-byte `fgets` line buffer.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn format_macos_security_add_cmd(
+    service: &str,
+    account: &str,
+    value: &str,
+) -> Option<String> {
+    if service.is_empty() || account.is_empty() {
+        return None;
+    }
+    let esc_service = escape_security_interactive_arg(service)?;
+    let esc_account = escape_security_interactive_arg(account)?;
+    let esc_value = escape_security_interactive_arg(value)?;
+    let cmd = format!(
+        "add-generic-password -s \"{}\" -a \"{}\" -w \"{}\" -A\n",
+        esc_service, esc_account, esc_value
+    );
+    (cmd.len() <= MAX_MACOS_SECURITY_INTERACTIVE_CMD_BYTES).then_some(cmd)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn decode_ascii_hex_bytes(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let hi = hex_val(bytes[idx])?;
+        let lo = hex_val(bytes[idx + 1])?;
+        out.push((hi << 4) | lo);
+        idx += 2;
+    }
+    Some(out)
+}
+
+/// Inspect a macOS `ACLAuthorizationPartitionID` description (which macOS stores either as
+/// hex-encoded XML plist bytes or plain XML/text) and check whether `apple-tool:` is trusted.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn partition_description_allows_apple_tool(raw_desc: &str) -> bool {
+    let trimmed = raw_desc.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.to_ascii_lowercase().contains("apple-tool:") {
+        return true;
+    }
+    if let Some(decoded_bytes) = decode_ascii_hex_bytes(trimmed) {
+        let decoded = String::from_utf8_lossy(&decoded_bytes);
+        if decoded.to_ascii_lowercase().contains("apple-tool:") {
+            return true;
+        }
+    }
+    false
 }
 
 fn unwrap_go_keyring_wire(raw: &str) -> Result<String, String> {
@@ -192,9 +309,7 @@ pub fn build_unified_slot_wire(
         passthrough,
     };
 
-    let json = serde_json::to_string(&populated)
-        .map_err(|e| format!("Failed serializing unified record: {}", e))?;
-    Ok(wrap_go_keyring_wire(&json, encode_b64))
+    serialize_go_keyring_record_bounded(populated, encode_b64, "unified")
 }
 
 pub fn build_standard_slot_wire(
@@ -250,9 +365,7 @@ pub fn build_standard_slot_wire(
         id_token: grant.id_token.clone(),
         passthrough,
     };
-    let json = serde_json::to_string(&record)
-        .map_err(|e| format!("Failed serializing standard record: {}", e))?;
-    Ok(wrap_go_keyring_wire(&json, encode_b64))
+    serialize_go_keyring_record_bounded(record, encode_b64, "standard")
 }
 
 pub fn parse_stored_grant_wire(
@@ -346,18 +459,71 @@ pub fn parse_stored_grant_wire(
     }))
 }
 
+fn read_existing_gemini_unified_wire() -> Option<String> {
+    let home = dirs::home_dir()?;
+    let gemini_root = home.join(".gemini");
+    [
+        gemini_root.join("jetski-standalone-oauth-token-unified"),
+        gemini_root
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token-unified"),
+        gemini_root
+            .join("antigravity")
+            .join("antigravity-oauth-token-unified"),
+    ]
+    .into_iter()
+    .find_map(|p| fs::read_to_string(p).ok())
+    .filter(|s| !s.trim().is_empty())
+}
+
+fn read_existing_gemini_standard_wire() -> Option<String> {
+    let home = dirs::home_dir()?;
+    let gemini_root = home.join(".gemini");
+    [
+        gemini_root.join("jetski-standalone-oauth-token"),
+        gemini_root
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token"),
+        gemini_root
+            .join("antigravity")
+            .join("antigravity-oauth-token"),
+    ]
+    .into_iter()
+    .find_map(|p| fs::read_to_string(p).ok())
+    .filter(|s| !s.trim().is_empty())
+}
+
+/// Passive/silent Unified slot lookup (`0` UI prompts, `0` `/usr/bin/security` subprocesses on macOS).
 pub fn read_unified_slot() -> Result<Option<DiscoveredExternalGrant>, String> {
-    if let Some(grant) = read_unified_slot_with(&NativeOsSecretStore)? {
+    if let Ok(Some(grant)) = read_unified_slot_with(&NativeOsSecretStore) {
         return Ok(Some(grant));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         read_gemini_unified_file_grant()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Ok(None)
     }
+}
+
+/// Capture-path Unified slot lookup: tries silent OS Keyring first, then `~/.gemini/*-unified`
+/// fallback files, and finally (on macOS only) a preflight-verified zero-popup `/usr/bin/security`
+/// lookup when an untouched `apple-tool:` item exists without disk fallback files.
+pub fn read_unified_slot_for_capture() -> Result<Option<DiscoveredExternalGrant>, String> {
+    if let Some(grant) = read_unified_slot()? {
+        return Ok(Some(grant));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(Some(wire)) =
+            os_driver::fetch_secret_for_capture(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED)
+        {
+            return parse_stored_grant_wire(&wire, GrantTrack::Unified);
+        }
+    }
+    Ok(None)
 }
 
 pub fn read_unified_slot_with(
@@ -369,6 +535,7 @@ pub fn read_unified_slot_with(
     parse_stored_grant_wire(&wire, GrantTrack::Unified)
 }
 
+/// Passive/silent Standard slot lookup (`0` UI prompts, `0` `/usr/bin/security` subprocesses on macOS).
 pub fn read_standard_slot(
     allow_file_fallback: bool,
 ) -> Result<Option<DiscoveredExternalGrant>, String> {
@@ -385,8 +552,31 @@ pub fn read_standard_slot(
     Ok(None)
 }
 
+/// Capture-path Standard slot lookup: tries silent OS Keyring + `~/.gemini/*` files first, then
+/// (on macOS only) a preflight-verified zero-popup `/usr/bin/security` lookup for untouched `apple-tool:` items.
+pub fn read_standard_slot_for_capture() -> Result<Option<DiscoveredExternalGrant>, String> {
+    if let Some(grant) = read_standard_slot(true)? {
+        return Ok(Some(grant));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(Some(wire)) =
+            os_driver::fetch_secret_for_capture(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD)
+        {
+            return parse_stored_grant_wire(&wire, GrantTrack::Standard);
+        }
+    }
+    Ok(None)
+}
+
 pub fn write_unified_slot(profile: &AccountProfile, force_write: bool) -> Result<bool, String> {
-    let has_uni = write_unified_slot_with(&NativeOsSecretStore, profile, force_write)?;
+    let fallback_meta = read_existing_gemini_unified_wire();
+    let has_uni = write_unified_slot_with_fallback(
+        &NativeOsSecretStore,
+        profile,
+        force_write,
+        fallback_meta.as_deref(),
+    )?;
     let _ = sync_unified_marker_file(has_uni);
     Ok(has_uni)
 }
@@ -396,37 +586,57 @@ pub fn write_unified_slot_with(
     profile: &AccountProfile,
     force_write: bool,
 ) -> Result<bool, String> {
-    let existing = backend.get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED)?;
+    write_unified_slot_with_fallback(backend, profile, force_write, None)
+}
+
+fn write_unified_slot_with_fallback(
+    backend: &dyn SecretStoreBackend,
+    profile: &AccountProfile,
+    force_write: bool,
+    fallback_existing_wire: Option<&str>,
+) -> Result<bool, String> {
+    let existing = backend
+        .get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED)
+        .ok()
+        .flatten();
+    let metadata_wire = existing.as_deref().or(fallback_existing_wire);
     let has_uni = profile.unified_grant().is_some();
 
-    if !force_write && !has_uni && existing.is_none() && !has_unified_environment_markers() {
+    if !force_write && !has_uni && metadata_wire.is_none() && !has_unified_environment_markers() {
         return Ok(false);
     }
 
-    let payload = build_unified_slot_wire(
-        existing.as_deref(),
-        profile,
-        uses_go_keyring_base64_wrapper(),
-    )?;
+    let payload =
+        build_unified_slot_wire(metadata_wire, profile, uses_go_keyring_base64_wrapper())?;
     backend.put_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED, &payload)?;
     Ok(has_uni)
 }
 
 pub fn write_standard_slot(profile: &AccountProfile) -> Result<bool, String> {
-    write_standard_slot_with(&NativeOsSecretStore, profile)
+    let fallback_meta = read_existing_gemini_standard_wire();
+    write_standard_slot_with_fallback(&NativeOsSecretStore, profile, fallback_meta.as_deref())
 }
 
 pub fn write_standard_slot_with(
     backend: &dyn SecretStoreBackend,
     profile: &AccountProfile,
 ) -> Result<bool, String> {
-    let existing = backend.get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD)?;
+    write_standard_slot_with_fallback(backend, profile, None)
+}
+
+fn write_standard_slot_with_fallback(
+    backend: &dyn SecretStoreBackend,
+    profile: &AccountProfile,
+    fallback_existing_wire: Option<&str>,
+) -> Result<bool, String> {
+    let existing = backend
+        .get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD)
+        .ok()
+        .flatten();
+    let metadata_wire = existing.as_deref().or(fallback_existing_wire);
     let has_std = profile.standard_slot_grant().is_some();
-    let payload = build_standard_slot_wire(
-        existing.as_deref(),
-        profile,
-        uses_go_keyring_base64_wrapper(),
-    )?;
+    let payload =
+        build_standard_slot_wire(metadata_wire, profile, uses_go_keyring_base64_wrapper())?;
     backend.put_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD, &payload)?;
     Ok(has_std)
 }
@@ -712,31 +922,541 @@ mod os_driver {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn fetch_secret(service: &str, account: &str) -> Result<Option<String>, String> {
-        use security_framework::passwords::get_generic_password;
+    mod macos_keychain {
+        use crate::utils::redact::redact_secrets;
+        use core_foundation::array::{CFArray, CFArrayRef};
+        use core_foundation::base::{CFType, TCFType};
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::string::{CFString, CFStringRef};
+        use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFTypeRef, OSStatus};
+        use security_framework::os::macos::access::SecAccess;
+        use security_framework::os::macos::keychain::{KeychainUserInteractionLock, SecKeychain};
+        use security_framework::os::macos::keychain_item::SecKeychainItem;
+        use security_framework::passwords::{
+            delete_generic_password, generic_password, set_generic_password, PasswordOptions,
+        };
+        use security_framework_sys::base::{
+            errSecSuccess, SecAccessRef, SecKeychainItemRef, SecKeychainRef,
+        };
+        use security_framework_sys::item::{
+            kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecReturnRef,
+        };
+        use security_framework_sys::keychain_item::SecItemCopyMatching;
+        use std::io::{Read, Write};
+        use std::process::{Child, Command, ExitStatus, Stdio};
+        use std::sync::{Mutex, MutexGuard};
+        use std::thread;
+        use std::time::{Duration, Instant};
 
-        match get_generic_password(service, account) {
-            Ok(bytes) => String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|e| format!("Keychain item {}:{} is not UTF-8: {}", service, account, e)),
-            Err(err) if err.code() == -25300 => Ok(None), // errSecItemNotFound
-            Err(err) => Err(format!(
-                "macOS Keychain lookup failed ({}:{}): {}",
-                service, account, err
-            )),
+        const ERR_SEC_USER_CANCELED: i32 = -128;
+        const ERR_SEC_AUTH_FAILED: i32 = -25293;
+        const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+        const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+        const SEC_UNLOCK_STATE_STATUS: u32 = 1;
+        const ACL_PROMPT_REQUIRE_PASSPHRASE: u16 = 0x0001;
+        const SECURITY_CLI_PATH: &str = "/usr/bin/security";
+        const SECURITY_CLI_TIMEOUT: Duration = Duration::from_secs(5);
+
+        static KEYCHAIN_UI_MUTEX: Mutex<()> = Mutex::new(());
+
+        #[repr(C)]
+        #[derive(Default, Copy, Clone)]
+        struct SecKeychainPromptSelector {
+            version: u16,
+            flags: u16,
+        }
+
+        type SecACLRef = CFTypeRef;
+
+        extern "C" {
+            fn SecKeychainGetStatus(
+                keychain: SecKeychainRef,
+                keychain_status: *mut u32,
+            ) -> OSStatus;
+            fn SecKeychainItemCopyAccess(
+                item_ref: SecKeychainItemRef,
+                access: *mut SecAccessRef,
+            ) -> OSStatus;
+            fn SecAccessCopyACLList(
+                access_ref: SecAccessRef,
+                acl_list: *mut CFArrayRef,
+            ) -> OSStatus;
+            fn SecACLCopyAuthorizations(acl: SecACLRef) -> CFArrayRef;
+            fn SecACLCopyContents(
+                acl: SecACLRef,
+                application_list: *mut CFArrayRef,
+                description: *mut CFStringRef,
+                prompt_selector: *mut SecKeychainPromptSelector,
+            ) -> OSStatus;
+        }
+
+        /// Process-wide RAII guard disabling macOS Keychain password/UI dialogs for the scope
+        /// of a C API call (`SecKeychainSetUserInteractionAllowed(0)`). Field declaration order
+        /// ensures `_interaction_lock` drops *before* `_guard` releases `KEYCHAIN_UI_MUTEX`.
+        struct ScopedNoKeychainUi {
+            _interaction_lock: Option<KeychainUserInteractionLock>,
+            _guard: MutexGuard<'static, ()>,
+        }
+
+        impl ScopedNoKeychainUi {
+            fn acquire() -> Self {
+                let guard = KEYCHAIN_UI_MUTEX
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let was_allowed = SecKeychain::user_interaction_allowed().unwrap_or(true);
+                let interaction_lock = if was_allowed {
+                    SecKeychain::disable_user_interaction().ok()
+                } else {
+                    None
+                };
+                Self {
+                    _interaction_lock: interaction_lock,
+                    _guard: guard,
+                }
+            }
+        }
+
+        pub(super) enum SilentReadOutcome {
+            Found(String),
+            NotFound,
+            BlockedByAcl,
+        }
+
+        pub(super) fn fetch_secret_silent_outcome(
+            service: &str,
+            account: &str,
+        ) -> Result<SilentReadOutcome, String> {
+            let _no_ui = ScopedNoKeychainUi::acquire();
+            match generic_password(PasswordOptions::new_generic_password(service, account)) {
+                Ok(bytes) => String::from_utf8(bytes)
+                    .map(SilentReadOutcome::Found)
+                    .map_err(|e| {
+                        format!("Keychain item {}:{} is not UTF-8: {}", service, account, e)
+                    }),
+                Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(SilentReadOutcome::NotFound),
+                Err(err)
+                    if matches!(
+                        err.code(),
+                        ERR_SEC_INTERACTION_NOT_ALLOWED
+                            | ERR_SEC_AUTH_FAILED
+                            | ERR_SEC_USER_CANCELED
+                    ) =>
+                {
+                    Ok(SilentReadOutcome::BlockedByAcl)
+                }
+                Err(err) => Err(format!(
+                    "macOS Keychain silent lookup failed ({}:{}): {}",
+                    service, account, err
+                )),
+            }
+        }
+
+        fn copy_generic_password_item_ref(service: &str, account: &str) -> Option<SecKeychainItem> {
+            let pairs: [(CFString, CFType); 4] = [
+                (
+                    unsafe { CFString::wrap_under_get_rule(kSecClass) },
+                    unsafe { CFString::wrap_under_get_rule(kSecClassGenericPassword) }
+                        .into_CFType(),
+                ),
+                (
+                    unsafe { CFString::wrap_under_get_rule(kSecAttrService) },
+                    CFString::from(service).into_CFType(),
+                ),
+                (
+                    unsafe { CFString::wrap_under_get_rule(kSecAttrAccount) },
+                    CFString::from(account).into_CFType(),
+                ),
+                (
+                    unsafe { CFString::wrap_under_get_rule(kSecReturnRef) },
+                    CFBoolean::true_value().into_CFType(),
+                ),
+            ];
+            let query = CFDictionary::from_CFType_pairs(&pairs);
+            let mut ret: CFTypeRef = std::ptr::null();
+            let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut ret) };
+            if status != errSecSuccess || ret.is_null() {
+                return None;
+            }
+            if unsafe { CFGetTypeID(ret) } != SecKeychainItem::type_id() {
+                unsafe {
+                    CFRelease(ret);
+                }
+                return None;
+            }
+            Some(unsafe { SecKeychainItem::wrap_under_create_rule(ret as SecKeychainItemRef) })
+        }
+
+        pub(super) fn is_default_keychain_unlocked() -> bool {
+            let _no_ui = ScopedNoKeychainUi::acquire();
+            let Ok(default_kc) = SecKeychain::default() else {
+                return false;
+            };
+            let mut kc_status: u32 = 0;
+            let status =
+                unsafe { SecKeychainGetStatus(default_kc.as_concrete_TypeRef(), &mut kc_status) };
+            status == errSecSuccess && (kc_status & SEC_UNLOCK_STATE_STATUS) != 0
+        }
+
+        /// Metadata-only ACL preflight (`0` secret decryption, `0` UI prompts): returns `true` iff
+        /// the default Keychain is currently unlocked AND the item's ACL permits `/usr/bin/security`
+        /// (`apple-tool:` partition or unrestricted `-A` decrypt ACL without passphrase prompt).
+        pub(super) fn can_read_via_apple_security_cli_without_prompt(
+            service: &str,
+            account: &str,
+        ) -> bool {
+            if !is_default_keychain_unlocked() {
+                return false;
+            }
+            let _no_ui = ScopedNoKeychainUi::acquire();
+
+            let Some(item) = copy_generic_password_item_ref(service, account) else {
+                return false;
+            };
+
+            let mut access_raw: SecAccessRef = std::ptr::null_mut();
+            if unsafe { SecKeychainItemCopyAccess(item.as_concrete_TypeRef(), &mut access_raw) }
+                != errSecSuccess
+                || access_raw.is_null()
+            {
+                return false;
+            }
+            let access = unsafe { SecAccess::wrap_under_create_rule(access_raw) };
+
+            let mut acl_list_raw: CFArrayRef = std::ptr::null();
+            if unsafe { SecAccessCopyACLList(access.as_concrete_TypeRef(), &mut acl_list_raw) }
+                != errSecSuccess
+                || acl_list_raw.is_null()
+            {
+                return false;
+            }
+            let acl_list: CFArray = unsafe { CFArray::wrap_under_create_rule(acl_list_raw) };
+
+            let mut has_decrypt_acl = false;
+            let mut decrypt_unrestricted = false;
+            let mut decrypt_has_trusted_apps = false;
+            let mut saw_partition_acl = false;
+            let mut partition_allows_apple_tool = false;
+
+            for acl_ref in acl_list.get_all_values() {
+                if acl_ref.is_null() {
+                    continue;
+                }
+                let auths_raw = unsafe { SecACLCopyAuthorizations(acl_ref) };
+                if auths_raw.is_null() {
+                    continue;
+                }
+                let auths: CFArray = unsafe { CFArray::wrap_under_create_rule(auths_raw) };
+
+                let mut is_partition = false;
+                let mut is_decrypt = false;
+                for auth_ptr in auths.get_all_values() {
+                    if auth_ptr.is_null() {
+                        continue;
+                    }
+                    let cf_val = unsafe { CFType::wrap_under_get_rule(auth_ptr) };
+                    if let Some(tag) = cf_val.downcast::<CFString>() {
+                        let tag_str = tag.to_string();
+                        if tag_str == "ACLAuthorizationPartitionID" {
+                            is_partition = true;
+                        } else if tag_str == "ACLAuthorizationDecrypt"
+                            || tag_str == "ACLAuthorizationAny"
+                        {
+                            is_decrypt = true;
+                        }
+                    }
+                }
+                if !is_partition && !is_decrypt {
+                    continue;
+                }
+
+                let mut app_list_raw: CFArrayRef = std::ptr::null();
+                let mut desc_raw: CFStringRef = std::ptr::null();
+                let mut prompt = SecKeychainPromptSelector::default();
+                if unsafe {
+                    SecACLCopyContents(acl_ref, &mut app_list_raw, &mut desc_raw, &mut prompt)
+                } != errSecSuccess
+                {
+                    return false;
+                }
+                let app_list: Option<CFArray> = (!app_list_raw.is_null())
+                    .then(|| unsafe { CFArray::wrap_under_create_rule(app_list_raw) });
+                let desc_str: Option<String> = (!desc_raw.is_null())
+                    .then(|| unsafe { CFString::wrap_under_create_rule(desc_raw) }.to_string());
+
+                if is_partition {
+                    saw_partition_acl = true;
+                    if desc_str
+                        .as_deref()
+                        .is_some_and(super::super::partition_description_allows_apple_tool)
+                    {
+                        partition_allows_apple_tool = true;
+                    }
+                }
+
+                if is_decrypt {
+                    has_decrypt_acl = true;
+                    if (prompt.flags & ACL_PROMPT_REQUIRE_PASSPHRASE) != 0 {
+                        return false;
+                    }
+                    match app_list {
+                        None => decrypt_unrestricted = true,
+                        Some(list) if !list.is_empty() => decrypt_has_trusted_apps = true,
+                        Some(_) => {}
+                    }
+                }
+            }
+
+            has_decrypt_acl
+                && (decrypt_unrestricted
+                    || (decrypt_has_trusted_apps
+                        && (!saw_partition_acl || partition_allows_apple_tool)))
+        }
+
+        fn wait_child_with_timeout(
+            mut child: Child,
+            timeout: Duration,
+        ) -> Result<(ExitStatus, String, String), String> {
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(format!(
+                                "macOS {} command timed out after {}s",
+                                SECURITY_CLI_PATH,
+                                timeout.as_secs()
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(e) => {
+                        return Err(format!("macOS {} wait failed: {}", SECURITY_CLI_PATH, e))
+                    }
+                }
+            };
+
+            let mut stdout_buf = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                let _ = out.read_to_end(&mut stdout_buf);
+            }
+            let mut stderr_buf = Vec::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_end(&mut stderr_buf);
+            }
+            Ok((
+                status,
+                String::from_utf8_lossy(&stdout_buf).into_owned(),
+                String::from_utf8_lossy(&stderr_buf).into_owned(),
+            ))
+        }
+
+        fn run_security_interactive_stdin(cmd_line: &str) -> Result<(), String> {
+            let mut child = Command::new(SECURITY_CLI_PATH)
+                .arg("-i")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed spawning {} -i: {}", SECURITY_CLI_PATH, e))?;
+
+            if let Some(mut stdin_pipe) = child.stdin.take() {
+                stdin_pipe
+                    .write_all(cmd_line.as_bytes())
+                    .and_then(|_| stdin_pipe.flush())
+                    .map_err(|e| {
+                        format!("Failed piping to {} -i stdin: {}", SECURITY_CLI_PATH, e)
+                    })?;
+            }
+
+            let (status, _stdout, stderr) = wait_child_with_timeout(child, SECURITY_CLI_TIMEOUT)?;
+            let trimmed_err = stderr.trim();
+            if !status.success() {
+                return Err(format!(
+                    "macOS {} -i failed ({}): {}",
+                    SECURITY_CLI_PATH,
+                    status,
+                    redact_secrets(trimmed_err)
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn fetch_secret(service: &str, account: &str) -> Result<Option<String>, String> {
+            match fetch_secret_silent_outcome(service, account)? {
+                SilentReadOutcome::Found(val) => Ok(Some(val)),
+                SilentReadOutcome::NotFound | SilentReadOutcome::BlockedByAcl => Ok(None),
+            }
+        }
+
+        pub(super) fn fetch_secret_for_capture(
+            service: &str,
+            account: &str,
+        ) -> Result<Option<String>, String> {
+            match fetch_secret_silent_outcome(service, account)? {
+                SilentReadOutcome::Found(val) => return Ok(Some(val)),
+                SilentReadOutcome::NotFound => return Ok(None),
+                SilentReadOutcome::BlockedByAcl => {}
+            }
+
+            if !can_read_via_apple_security_cli_without_prompt(service, account) {
+                return Ok(None);
+            }
+
+            let child = match Command::new(SECURITY_CLI_PATH)
+                .args(["find-generic-password", "-w", "-s", service, "-a", account])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => return Ok(None),
+            };
+
+            let Ok((status, stdout, _stderr)) =
+                wait_child_with_timeout(child, SECURITY_CLI_TIMEOUT)
+            else {
+                return Ok(None);
+            };
+            if !status.success() {
+                return Ok(None);
+            }
+            let trimmed = stdout.trim().to_string();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+
+        pub(super) fn purge_existing_generic_passwords_silently(
+            service: &str,
+            account: &str,
+            allow_security_cli: bool,
+        ) {
+            {
+                let _no_ui = ScopedNoKeychainUi::acquire();
+                for _ in 0..4 {
+                    if delete_generic_password(service, account).is_err() {
+                        if let Some(item) = copy_generic_password_item_ref(service, account) {
+                            item.delete();
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if !allow_security_cli {
+                return;
+            }
+
+            for _ in 0..4 {
+                let still_exists = {
+                    let _no_ui = ScopedNoKeychainUi::acquire();
+                    copy_generic_password_item_ref(service, account).is_some()
+                };
+                if !still_exists {
+                    break;
+                }
+                let Ok(child) = Command::new(SECURITY_CLI_PATH)
+                    .args(["delete-generic-password", "-s", service, "-a", account])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                else {
+                    break;
+                };
+                let Ok((status, _out, _err)) = wait_child_with_timeout(child, SECURITY_CLI_TIMEOUT)
+                else {
+                    break;
+                };
+                if !status.success() {
+                    break;
+                }
+            }
+        }
+
+        pub(super) fn store_secret(
+            service: &str,
+            account: &str,
+            value: &str,
+        ) -> Result<(), String> {
+            // Never spawn `/usr/bin/security` against a locked login keychain (e.g. headless SSH),
+            // as `SecKeychainSetUserInteractionAllowed(0)` does not cross process boundaries.
+            if !is_default_keychain_unlocked() {
+                tracing::warn!(
+                    "macOS default Keychain is locked; skipping Keychain write for {}:{} and relying on ~/.gemini files",
+                    service,
+                    account
+                );
+                return Ok(());
+            }
+
+            // 1. Silent delete of any prior item (`cdhash:` via C API under `ScopedNoKeychainUi`,
+            // plus `apple-tool:` entries via `/usr/bin/security delete-generic-password` when
+            // macOS 15 XARA blocks unsigned C API `SecItemDelete`). Deleting never decrypts
+            // secrets (0 prompts) and avoids `-U` `SSKey::changeAcl` prompts or `-25299` collisions.
+            purge_existing_generic_passwords_silently(service, account, true);
+
+            // 2. Recreate via `/usr/bin/security -i` over `stdin` (zero secrets in `argv`) with
+            // `-A` so the entry carries `PartitionID = apple-tool:` AND unrestricted local app
+            // read access (`0` prompts for `agy --hub` / `/usr/bin/security`, while passive sidecar
+            // polls stay strictly silent via `ScopedNoKeychainUi` + `~/.gemini/*` fallback).
+            if let Some(cmd_line) =
+                super::super::format_macos_security_add_cmd(service, account, value)
+            {
+                run_security_interactive_stdin(&cmd_line)?;
+                let item_present = {
+                    let _no_ui = ScopedNoKeychainUi::acquire();
+                    copy_generic_password_item_ref(service, account).is_some()
+                };
+                if item_present {
+                    return Ok(());
+                }
+            }
+
+            // 3. Fallback when payload exceeds interactive line limit or `/usr/bin/security` fails:
+            // write silently with UI strictly disabled so zero password modal can appear.
+            let _no_ui = ScopedNoKeychainUi::acquire();
+            set_generic_password(service, account, value.as_bytes()).map_err(|e| {
+                format!(
+                    "macOS Keychain silent store failed ({}:{}): {}",
+                    service,
+                    account,
+                    redact_secrets(&e.to_string())
+                )
+            })
         }
     }
 
     #[cfg(target_os = "macos")]
-    pub fn store_secret(service: &str, account: &str, value: &str) -> Result<(), String> {
-        use security_framework::passwords::set_generic_password;
+    pub fn fetch_secret(service: &str, account: &str) -> Result<Option<String>, String> {
+        macos_keychain::fetch_secret(service, account)
+    }
 
-        set_generic_password(service, account, value.as_bytes()).map_err(|e| {
-            format!(
-                "macOS Keychain store failed ({}:{}): {}",
-                service, account, e
-            )
-        })
+    #[cfg(target_os = "macos")]
+    pub fn fetch_secret_for_capture(
+        service: &str,
+        account: &str,
+    ) -> Result<Option<String>, String> {
+        macos_keychain::fetch_secret_for_capture(service, account)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn store_secret(service: &str, account: &str, value: &str) -> Result<(), String> {
+        macos_keychain::store_secret(service, account, value)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn is_default_keychain_unlocked() -> bool {
+        macos_keychain::is_default_keychain_unlocked()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn purge_test_entry_silently(service: &str, account: &str) {
+        let allow_cli = macos_keychain::is_default_keychain_unlocked();
+        macos_keychain::purge_existing_generic_passwords_silently(service, account, allow_cli);
     }
 
     #[cfg(target_os = "linux")]
@@ -1007,5 +1727,234 @@ mod tests {
             .unwrap();
         assert!(!gemini_dir.join("oauth_creds.json").exists());
         assert!(gemini_dir.join("antigravity-unified-session").is_file());
+    }
+
+    #[test]
+    fn macos_security_interactive_cmd_enforces_4kb_buffer_and_compacts_oversized_jwts() {
+        let cmd = format_macos_security_add_cmd(
+            "gemini",
+            "antigravity-unified",
+            "go-keyring-base64:eyJ0b2tlbiI6bnVsbH0=",
+        )
+        .unwrap();
+        assert_eq!(
+            cmd,
+            "add-generic-password -s \"gemini\" -a \"antigravity-unified\" -w \"go-keyring-base64:eyJ0b2tlbiI6bnVsbH0=\" -A\n"
+        );
+
+        // Escapes quotes and backslashes safely while rejecting newline / NUL injection
+        let escaped = format_macos_security_add_cmd("svc\"1", "acc\\2", "val\"\\3").unwrap();
+        assert!(escaped.contains("-s \"svc\\\"1\" -a \"acc\\\\2\" -w \"val\\\"\\\\3\" -A\n"));
+        assert!(format_macos_security_add_cmd("gemini", "antigravity", "bad\nline").is_none());
+        assert!(format_macos_security_add_cmd("gemini", "antigravity", "bad\rline").is_none());
+        assert!(format_macos_security_add_cmd("gemini", "antigravity", "bad\0line").is_none());
+        assert!(format_macos_security_add_cmd("", "antigravity", "ok").is_none());
+        assert!(
+            format_macos_security_add_cmd("gemini", "antigravity", &"x".repeat(4000)).is_none()
+        );
+
+        // Oversized enterprise `id_token` JWT (>4KB) auto-compacts under `MAX_MACOS_B64_WIRE_BYTES`
+        let mut prof = make_profile(GrantTrack::Unified, "1//0g_huge_enterprise_rt");
+        prof.grants.get_mut(&GrantTrack::Unified).unwrap().id_token =
+            Some(format!("eyJhbGciOiJSUzI1NiJ9.{}.sig", "a".repeat(4500)));
+
+        let compacted_wire = build_unified_slot_wire(
+            Some(r#"{"token":null,"aicode_scope_sign_out_attempted_at":1798123456}"#),
+            &prof,
+            true,
+        )
+        .unwrap();
+        assert!(compacted_wire.len() <= MAX_MACOS_B64_WIRE_BYTES);
+        assert!(
+            format_macos_security_add_cmd("gemini", "antigravity-unified", &compacted_wire)
+                .is_some()
+        );
+
+        let parsed = parse_stored_grant_wire(&compacted_wire, GrantTrack::Unified)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.refresh_token, "1//0g_huge_enterprise_rt");
+        assert_eq!(parsed.email.as_deref(), Some("user@gmail.com"));
+        let decoded_json: Value =
+            serde_json::from_str(&unwrap_go_keyring_wire(&compacted_wire).unwrap()).unwrap();
+        assert_eq!(
+            decoded_json["aicode_scope_sign_out_attempted_at"].as_i64(),
+            Some(1_798_123_456)
+        );
+    }
+
+    #[test]
+    fn partition_description_decoder_handles_hex_and_xml_apple_tool_vs_cdhash() {
+        let xml_apple = "<?xml version=\"1.0\"?><plist><dict><key>Partitions</key><array><string>apple-tool:</string></array></dict></plist>";
+        let hex_apple: String = xml_apple.bytes().map(|b| format!("{:02x}", b)).collect();
+        assert!(partition_description_allows_apple_tool(xml_apple));
+        assert!(partition_description_allows_apple_tool(&hex_apple));
+        assert!(partition_description_allows_apple_tool(
+            &hex_apple.to_ascii_uppercase()
+        ));
+
+        let xml_cdhash = "<?xml version=\"1.0\"?><plist><dict><key>Partitions</key><array><string>cdhash:0123456789abcdef</string></array></dict></plist>";
+        let hex_cdhash: String = xml_cdhash.bytes().map(|b| format!("{:02x}", b)).collect();
+        assert!(!partition_description_allows_apple_tool(xml_cdhash));
+        assert!(!partition_description_allows_apple_tool(&hex_cdhash));
+        assert!(!partition_description_allows_apple_tool("unsigned:"));
+        assert!(!partition_description_allows_apple_tool(""));
+    }
+
+    #[test]
+    fn fallback_existing_wire_preserves_aicode_guard_when_silent_keyring_read_blocked() {
+        struct BlockedReadStore {
+            written: RefCell<HashMap<(String, String), String>>,
+        }
+        impl SecretStoreBackend for BlockedReadStore {
+            fn get_secret(&self, _service: &str, _account: &str) -> Result<Option<String>, String> {
+                Err("errSecInteractionNotAllowed (-25308)".to_string())
+            }
+            fn put_secret(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+                self.written.borrow_mut().insert(
+                    (service.to_string(), account.to_string()),
+                    value.to_string(),
+                );
+                Ok(())
+            }
+        }
+
+        let store = BlockedReadStore {
+            written: RefCell::new(HashMap::new()),
+        };
+        let uni_prof = make_profile(GrantTrack::Unified, "1//0g_fallback_meta_rt");
+        let disk_fallback = r#"{"token":null,"aicode_scope_sign_out_attempted_at":1798777888}"#;
+
+        assert!(
+            write_unified_slot_with_fallback(&store, &uni_prof, true, Some(disk_fallback)).unwrap()
+        );
+        let stored_uni = store
+            .written
+            .borrow()
+            .get(&(
+                KEYRING_SERVICE_GEMINI.to_string(),
+                KEYRING_USER_UNIFIED.to_string(),
+            ))
+            .cloned()
+            .unwrap();
+        let uni_val: Value =
+            serde_json::from_str(&unwrap_go_keyring_wire(&stored_uni).unwrap()).unwrap();
+        assert_eq!(
+            uni_val["aicode_scope_sign_out_attempted_at"].as_i64(),
+            Some(1_798_777_888)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keychain_driver_reads_and_overwrites_apple_tool_entries_with_zero_ui_prompts() {
+        use security_framework::os::macos::keychain::SecKeychain;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let svc = format!("ag-switcher-ci-test-{}", uuid::Uuid::new_v4());
+        let acct = "antigravity-unified";
+
+        struct CleanupGuard {
+            service: String,
+            account: &'static str,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                os_driver::purge_test_entry_silently(&self.service, self.account);
+            }
+        }
+        let _cleanup = CleanupGuard {
+            service: svc.clone(),
+            account: acct,
+        };
+
+        // Keep `SecKeychainSetUserInteractionAllowed(0)` active across the entire test so any
+        // operation that would ever trigger a password prompt fails immediately.
+        let _outer_no_ui = SecKeychain::disable_user_interaction()
+            .expect("SecKeychainSetUserInteractionAllowed(0) must succeed");
+        assert_eq!(SecKeychain::user_interaction_allowed().ok(), Some(false));
+
+        assert_eq!(os_driver::fetch_secret(&svc, acct).unwrap(), None);
+        if !os_driver::is_default_keychain_unlocked() {
+            // Locked login keychain (e.g. headless SSH): `store_secret` degrades gracefully with 0 prompts.
+            os_driver::store_secret(&svc, acct, "go-keyring-base64:eyJ0b2tlbiI6bnVsbH0=").unwrap();
+            return;
+        }
+
+        // 1. Seed an `apple-tool:` item WITHOUT `-A` via `/usr/bin/security -i` (simulating `agy`)
+        let wire_v1 = wrap_go_keyring_wire(
+            r#"{"token":{"access_token":"ya29.v1","refresh_token":"1//0g_macos_v1","token_type":"Bearer"},"unified":true}"#,
+            true,
+        );
+        let mut seed_child = Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn /usr/bin/security -i");
+        if let Some(mut pipe) = seed_child.stdin.take() {
+            let line = format!(
+                "add-generic-password -s \"{}\" -a \"{}\" -w \"{}\"\n",
+                svc, acct, wire_v1
+            );
+            pipe.write_all(line.as_bytes()).unwrap();
+        }
+        let seed_out = seed_child.wait_with_output().unwrap();
+        if !seed_out.status.success() {
+            return;
+        }
+
+        // Inner `ScopedNoKeychainUi` must preserve outer `user_interaction_allowed == false`
+        let _ = os_driver::fetch_secret(&svc, acct).unwrap();
+        assert_eq!(
+            SecKeychain::user_interaction_allowed().ok(),
+            Some(false),
+            "ScopedNoKeychainUi must preserve outer disabled UI state"
+        );
+
+        // 2. Capture path reads `agy`'s `apple-tool:` item cleanly with 0 UI prompts
+        let captured = os_driver::fetch_secret_for_capture(&svc, acct).unwrap();
+        assert_eq!(captured.as_deref(), Some(wire_v1.as_str()));
+
+        // 3. Overwrite via `store_secret` (silent purge + `/usr/bin/security -i ... -A`)
+        let wire_v2 = wrap_go_keyring_wire(
+            r#"{"token":{"access_token":"ya29.v2","refresh_token":"1//0g_macos_v2","token_type":"Bearer"},"unified":true}"#,
+            true,
+        );
+        os_driver::store_secret(&svc, acct, &wire_v2).unwrap();
+
+        // Passive `fetch_secret` stays 100% error-free and UI-free (`None` if XARA isolates
+        // unsigned binary from `apple-tool:`, or `Some(wire_v2)` when direct decrypt is permitted)
+        if let Some(direct_v2) = os_driver::fetch_secret(&svc, acct).unwrap() {
+            assert_eq!(direct_v2, wire_v2);
+        }
+
+        // Preflight + bounded `/usr/bin/security find-generic-password` (same `apple-tool:` path
+        // used by `agy --hub` / `go-keyring`) reads `wire_v2` cleanly with 0 prompts!
+        assert_eq!(
+            os_driver::fetch_secret_for_capture(&svc, acct)
+                .unwrap()
+                .as_deref(),
+            Some(wire_v2.as_str())
+        );
+
+        // 4. Second switch (`wire_v2 -> wire_v3`) overwrites cleanly with 0 prompts or `-25299` collisions
+        let wire_v3 = wrap_go_keyring_wire(
+            r#"{"token":{"access_token":"ya29.v3","refresh_token":"1//0g_macos_v3","token_type":"Bearer"},"unified":true}"#,
+            true,
+        );
+        os_driver::store_secret(&svc, acct, &wire_v3).unwrap();
+        if let Some(direct_v3) = os_driver::fetch_secret(&svc, acct).unwrap() {
+            assert_eq!(direct_v3, wire_v3);
+        }
+        assert_eq!(
+            os_driver::fetch_secret_for_capture(&svc, acct)
+                .unwrap()
+                .as_deref(),
+            Some(wire_v3.as_str())
+        );
+        assert_eq!(SecKeychain::user_interaction_allowed().ok(), Some(false));
     }
 }
