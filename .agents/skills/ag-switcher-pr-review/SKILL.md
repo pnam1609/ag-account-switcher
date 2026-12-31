@@ -5,9 +5,9 @@ description: >-
   a community Pull Request (PR #ID, GitHub PR URL, or contributor branch) for
   AG Account Switcher. Distilled from trailofbits/skills, getsentry/skills,
   github/awesome-copilot, microsoft/rust-guidelines, and microsoft/vscode:
-  enforces read-only malware & governance pre-flight, 55 source-cited Knowledge
-  Rules (including UT failure, assertion-sabotage & fake-green detection
-  TST-001..005, develop-branch & dual-changelog parity), fp-check, dynamic
+  enforces read-only malware & governance pre-flight, 56 source-cited Knowledge
+  Rules (including UT failure, assertion-sabotage, fake-green & hybrid-seam
+  detection TST-001..006, develop-branch & dual-changelog parity), fp-check, dynamic
   base-branch post-patch-validation (PPV_REACHED + cross-branch UT proof +
   variant E2E sandbox tests), deterministic 100-point scoring, and [AI Review]
   GitHub commenting.
@@ -39,9 +39,9 @@ Audit the read-only diff against **`SUP-001` to `SUP-007`** (`getsentry/skill-sc
   - GitHub Actions `pull_request_target` fork checkouts, `${{ github.event.* }}` shell injection inside `run:`, unpinned actions, unvetted/native-addon dependencies, or unauthorized outbound network hosts (`SUP-003..004`, `SEC-001..002`).
 - If triggered: **DO NOT checkout, install, or compile**. Emit the security block report immediately.
 
-## Step 3: Code-Area Ownership & 55-Rule Knowledge Audit + `fp-check` Gate
+## Step 3: Code-Area Ownership & 56-Rule Knowledge Audit + `fp-check` Gate
 
-Load [references/knowledge-rules-catalog.md](./references/knowledge-rules-catalog.md). Map every touched file to its domain and check all **55 source-cited rules**:
+Load [references/knowledge-rules-catalog.md](./references/knowledge-rules-catalog.md). Map every touched file to its domain and check all **56 source-cited rules**:
 
 | Touched Path Pattern | Primary Rule Group | Companion Skill (Max 1) |
 | :--- | :--- | :--- |
@@ -53,7 +53,7 @@ Load [references/knowledge-rules-catalog.md](./references/knowledge-rules-catalo
 | `extension/src/{extension.ts,services/**,utils/**}` | Activation, Disposables & Memory Leaks (`EXT-001..005`) | `ag-switcher-architecture` |
 | `extension/src/{ui,webview}/**`, `extension/media/**` | 2-Tab UI, `240px`, 4-Theme, HC & A11y (`UIX-001..006`) | `ag-switcher-ux-webview` |
 | `CHANGELOG.md`, `extension/CHANGELOG.md`, `README.md`, `docs/**`, all touched files | `spec-to-code`, Dual-Changelog `[Unreleased]` & `M-*` (`CQL-001..006`) | — |
-| `core/tests/**`, `core/src/**` (`#[cfg(test)]`), `extension/test/**`, all logic diffs | UT Adequacy, Anti-Sabotage, Cross-Branch Fake-Green Detection & Sandbox Isolation (`TST-001..005`) | `ag-switcher-unit-testing` |
+| `core/tests/**`, `core/src/**` (`#[cfg(test)]`), `extension/test/**`, all logic diffs | UT Adequacy, Anti-Sabotage, Cross-Branch Fake-Green, Hybrid Seam Parity & Sandbox Isolation (`TST-001..006`) | `ag-switcher-unit-testing` |
 
 **Mandatory False-Positive Elimination Gate (`trailofbits/fp-check` & `getsentry/security-review`):**
 Before reporting ANY violation: (1) restate exact `Trigger -> Root Cause -> Impact`; (2) trace source-to-sink data flow confirming **untrusted/attacker control**; (3) verify upstream bounds math and whole-repo `Holder <-> Sink` reachability; (4) ensure `Suggested Code` is 100% compilable Rust `1.80+` (`clippy -D warnings`) or strict TypeScript `5.7` (or exact Keep-a-Changelog Markdown) and never identical to `Current Code`.
@@ -63,7 +63,7 @@ Before reporting ANY violation: (1) restate exact `Trigger -> Root Cause -> Impa
 Load [references/local-flow-verification-playbooks.md](./references/local-flow-verification-playbooks.md). Extract every PR/issue claim (`CLM-001..CLM-N`), check the **reverse direction** (undocumented code behavior + Two-Signal diff vs. changelog accuracy), and test inside `<os-temp>/ag-pr-<ID>` with `AG_SWITCHER_VAULT_DIR="<os-temp>/ag-pr-<ID>-vault"`:
 1. **Assign 1 of 6 `spec-to-code-compliance` Verdicts per Claim:** `implemented`, `partial`, `contradicted`, `stronger-than-spec`, `absent` *(with `searched` log)*, or `undecidable`.
 2. **Execute `trailofbits/post-patch-validation` & Cross-Branch UT Proof Against Dynamic Base (`origin/<baseRefName>`, e.g. `origin/develop`):**
-   - **PR Unit-Test Audit (`TST-001..005`):** Check multi-OS CI checks (`gh pr checks`), scan removed (`-`) test lines for assertion sabotage (`TST-002`), and run any new PR unit test against `$wtBase` (`origin/<baseRefName>`) — if a bugfix/guard UT passes *without* the PR's production fix, flag it as a failed/tautological Fake-Green UT (`TST-003`).
+   - **PR Unit-Test Audit (`TST-001..006`):** Check multi-OS CI checks (`gh pr checks`), scan removed (`-`) test lines for assertion sabotage (`TST-002`), verify full-loop seam & multi-entry-point coverage (`TST-006`), and run any new PR unit test against `$wtBase` (`origin/<baseRefName>`) — if a bugfix/guard UT passes *without* the PR's production fix, flag it as a failed/tautological Fake-Green UT (`TST-003`).
    - **Bugfix PRs:** Run `control`, `exploit` (`RED` on `origin/<baseRefName>` -> `GREEN` on PR, printing `PPV_REACHED` on `stdout` before the assertion), and `variant` (root-cause sibling/boundary input).
    - **Feature PRs:** Run Headless Chromium CDP + PNG snapshots (UI), real `ag-switcher-core --json` + temp offline `state.vscdb` + mock Hub trajectory/hot-reconnect harness (Core), or multi-IDE `.reconnect-peers.json` / loopback OAuth PKCE / WSL guard harness (Integration).
 3. **Full Suite & Teardown:** Run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` + `npm ci --ignore-scripts && npm run typecheck && npm run compile -- --production && npm test`, then remove the temporary worktree and temp vault.

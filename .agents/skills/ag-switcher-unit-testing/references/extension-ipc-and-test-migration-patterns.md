@@ -14,6 +14,9 @@ Mocking `CoreClient` tests controller wiring, **not** the actual OS subprocess/p
    - `exportBackup()` / `importBackup()` roundtrip on synthetic archive -> verifies file creation, merge/import counts, and `list()` redacted `AccountView` (`0` `refresh_token` / `access_token` keys anywhere in serialized JSON).
    - Invalid account ID (`removeAccount('non-existent')` / `copyAccountToken('non-existent')`) -> rejects with structured `CoreError` (`ACCOUNT_NOT_FOUND`), never unhandled JSON parse errors.
    - Secret redaction on `addAccountByToken` failure (e.g., unreachable/invalid token over `stdin`) -> error surfaced to Extension Host never contains the raw `1//...` secret passed into `stdin`.
+3. **Full-Loop Controller-to-Sidecar Seam & Entry-Point Parity Checks (`TST-006`):**
+   - Never stop at calling leaf controller methods (e.g., `ctrl.runSwitch(..., true)`) while mocking out the coordinator or `CoreClient` IPC.
+   - Seed an isolated `AG_SWITCHER_VAULT_DIR` with realistic profiles whose persisted disk state intentionally diverges from live Hub telemetry (`hubStatus` `primary_user_status`, e.g., live `4%` vs stale `45%` on disk or `quota: undefined`), then drive **every entry point** (`refreshState`, Webview action `updateAutoSwitch`, and `handleConfigurationChange` native VS Code Settings) end-to-end through `SwitcherController` -> real `ag-switcher-core` (`list`, `recommend-fallback`, etc.), stubbing only host-mutating `switchAccount` / OS Keyring calls. Assert cooldowns (`60s`), re-entrancy guards, mute/unmute rollover, and silent `OutputChannel` logging on fail-closed CLI aborts.
 
 ---
 

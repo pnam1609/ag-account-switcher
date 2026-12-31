@@ -1,4 +1,4 @@
-# AG Account Switcher — Distilled PR Review Knowledge Rule Catalog (55 Rules)
+# AG Account Switcher — Distilled PR Review Knowledge Rule Catalog (56 Rules)
 
 Every rule in this catalog is **distilled directly from verified first-party engineering & security repositories** (`trailofbits/skills`, `getsentry/skills`, `github/awesome-copilot`, `microsoft/rust-guidelines`, `microsoft/vscode`, `vercel-labs/agent-skills`) and adapted to `ag-account-switcher`. Every `[AI Review]` violation MUST cite an exact `[RULE_ID]` and its `Upstream Source` below. Never invent unlisted rule IDs.
 
@@ -308,7 +308,7 @@ Apply all 5 checks before reporting ANY rule violation:
 
 ---
 
-## Category 9: Unit Test Adequacy, Anti-Sabotage & Fake-Green Detection (`TST-001` to `TST-005`)
+## Category 9: Unit Test Adequacy, Anti-Sabotage, Fake-Green & Hybrid Seam Detection (`TST-001` to `TST-006`)
 
 - **`TST-001`** *(🟠 High)* — **Diff-to-UT Blind Spot (Untested Production Logic or Error Branches)**
   - *Source:* `getsentry/skills:code-review`, `obra/superpowers:test-driven-development` & Repo Post-Code UT Policy
@@ -335,3 +335,8 @@ Apply all 5 checks before reporting ANY rule violation:
   - *Check:* Tests for numeric thresholds, caps, parsers, path builders, or string slicers should exercise exact boundaries (`0`, `threshold`, `max`, empty, multi-byte UTF-8 CJK/RTL/emoji, spaces/Windows paths) or `proptest` invariants rather than a single benign ASCII value.
   - *Anti-Pattern:* Testing `quotaAlertThreshold = 5` only with `quota = 80%` and `quota = 0%`, missing exact `5%` and `6%` boundaries.
   - *Correct Pattern:* Assert `4.9%`, `5.0%` (triggers), and `5.1%` (does not trigger) or cover invariants with `proptest`.
+- **`TST-006`** *(🟠 High)* — **Hybrid Seam, Dual-Source State Split, or Multi-Entry-Point Trigger Blind Spot**
+  - *Source:* `trailofbits/skills:{differential-review,post-patch-validation}` & `microsoft/vscode:.github/skills/{code-review,validate-ui-scenario}`
+  - *Check:* Flag cross-layer or settings-driven changes (`Webview <-> SwitcherController <-> ConfigStore <-> CoreClient <-> ag-switcher-core`) where: (1) UI display reads fresher in-memory state (`lastLocalData` / optimistic store) while background policy/sidecar decisions read stale disk state without synchronization; (2) an action or setting works from one surface (e.g., Webview Pod) but skips validation or re-evaluation from another (`workspace.onDidChangeConfiguration` native VS Code Settings, QuickPick, `view/title`, `webview/context`, or background watcher); or (3) tests only invoke leaf functions (`runSwitch`) while leaving the middle coordinator (`refreshState -> checkAutoSwitchAndAlert -> real recommend-fallback`) and JSON/CLI wire keys untested end-to-end.
+  - *Anti-Pattern:* Updating `updateAutoSwitch()` to re-evaluate failover policy while leaving `handleConfigurationChange()` without re-evaluation and only unit-testing `ctrl.runSwitch(acc, 'all', true)` directly.
+  - *Correct Pattern:* Route all entry points through one shared evaluation helper, reconcile live Hub telemetry with persisted vault snapshots, and verify the full Trigger -> Controller -> real `ag-switcher-core` loop in `extension/test/run-qa.mjs`.

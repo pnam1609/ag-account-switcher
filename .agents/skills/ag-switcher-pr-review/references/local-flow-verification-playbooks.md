@@ -119,7 +119,7 @@ Distilled from `trailofbits/post-patch-validation` Evidence Contract (comparing 
 | Scoring Category | Max | Deduction Formula (Floored at `0` per Category) |
 | :--- | :-: | :--- |
 | **1. Security, Secrets & Supply-Chain** (`SUP-*`, `SEC-*`) | **25** | `-25` per 🔴 Critical, `-10` per 🟠 High, `-4` per 🟡 Medium, `-1` per 🔵 Low |
-| **2. Spec Compliance, UT Adequacy & Post-Patch Proof** (`CLM-*` + `TST-*` + `PPV_REACHED` + Suite) | **25** | `-25` per failing UT suite or `🔴 Critical` `TST-002`/`TST-003`, `-15` per `contradicted`/`absent` primary claim, `-8` per `🟠 High` `TST-001`/`TST-004` or `partial` claim / failed `variant`, `-4` per `🟡 Medium` `TST-005` |
+| **2. Spec Compliance, UT Adequacy & Post-Patch Proof** (`CLM-*` + `TST-*` + `PPV_REACHED` + Suite) | **25** | `-25` per failing UT suite or `🔴 Critical` `TST-002`/`TST-003`, `-15` per `contradicted`/`absent` primary claim, `-8` per `🟠 High` `TST-001`/`TST-004`/`TST-006` or `partial` claim / failed `variant`, `-4` per `🟡 Medium` `TST-005` |
 | **3. Core Switcher, Concurrency & Vault Invariants** (`CON-*`, `SWT-*`, `VLT-*`) | **20** | `-15` per 🔴 Critical, `-8` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
 | **4. Extension Lifecycle, Performance & Disposables** (`EXT-*`) | **10** | `-5` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
 | **5. 2-Tab UI/UX, `240px` Layout, 4-Theme & A11y** (`UIX-*`) *(full `10` if N/A)* | **10** | `-5` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |

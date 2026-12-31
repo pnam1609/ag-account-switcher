@@ -28,6 +28,9 @@ Distilled from `trailofbits/skills` (`property-based-testing`, `harness-writing`
 4. **Strict Sandbox Isolation & Determinism (`Zero Host Pollution`):**
    - Never read or write the developer's real `~/.antigravity-switcher/`, live `state.vscdb`, real OS Keyring slots, or external internet hosts in unit/integration tests.
    - Always isolate filesystem state inside `tempfile::tempdir()` / `os.tmpdir()` (setting `AG_SWITCHER_VAULT_DIR`), inject mock `SecretStoreBackend` / clipboard sinks, and bind local mock HTTP servers to `127.0.0.1:0` (`TST-004`).
+5. **Full-Loop Hybrid Seam & Multi-Entry-Point Coverage (`Zero Mocked-Middle`, `TST-006`):**
+   - Whenever adding or modifying orchestration, settings-driven behavior, or cross-layer IPC (`SwitcherController`, `ConfigStore`, `ExternalSyncWatcher`, `CoreClient` <-> `ag-switcher-core`), testing leaf helpers (`select_failover_candidate`, `runSwitch`) in isolation is **insufficient**.
+   - Always include at least one full-loop test driving the **upstream trigger** (`refreshState` poll, Webview message, `onDidChangeConfiguration` native VS Code Settings update, or watcher event) through `SwitcherController` -> `CoreClient` -> **real `ag-switcher-core` binary**, explicitly testing **divergent live-RAM vs. stale-disk state** (`lastLocalData` vs `vault` snapshot) and **all entry points** (Webview + Settings + Commands).
 
 ## 2. Three Mandatory Test Layers by Code Area
 

@@ -1,4 +1,4 @@
-# SFDPOT Heuristics & 6 Ad-Hoc Chaos Tours for AG Account Switcher
+# SFDPOT Heuristics & 7 Ad-Hoc Chaos Tours for AG Account Switcher
 
 Distilled from Rapid Software Testing (`SFDPOT` / `FEW HICCUPPS`) and tailored to `ag-account-switcher`'s Hybrid Extension Host + Rust Sidecar architecture.
 
@@ -11,7 +11,7 @@ Use these questions to uncover non-obvious edge cases for any feature under test
 | Axis | Questions Every Test Matrix Must Answer |
 | :--- | :--- |
 | **S — Structure** | Does the change cross `Webview <-> Extension Host <-> CoreClient (execFile/stdin) <-> ag-switcher-core <-> Vault / Keyring / SQLite / Hub RPC / WSL`? What happens if one boundary returns malformed JSON, exits non-zero, or hangs? |
-| **F — Function** | Does the command work from ALL entry points (`Command Palette`, `QuickPick`, `StatusBar` click, `view/title` toolbar, `webview/context` right-click, `Accounts` tab button, background `Auto-Switch` timer)? Are all 6 Core Switcher Invariants preserved? |
+| **F — Function** | Does the command or setting work identically from ALL entry points (`Webview` control, `Native VS Code Settings onDidChangeConfiguration`, `Command Palette`, `QuickPick`, `StatusBar` click, `view/title` toolbar, `webview/context` right-click, background `Poll` / `ExternalSyncWatcher`)? Does the data shown in the UI match the data used by background decision logic at the same instant? Are all 6 Core Switcher Invariants preserved? |
 | **D — Data** | What happens with `0` items, `1` item, `30+` duplicate-email items, `150+` char emails/paths, multi-byte UTF-8 (`🔥 開発 / فريق`) at truncation offsets, `<img src=x onerror=...>` in emails/conversation titles, missing optional fields (`quota: null`, `reset_time: ""`), and mixed OAuth tracks (`standard` + `unified` + `gcp`)? |
 | **P — Platform** | How does behavior differ on **Windows** (`CredWriteW`, mandatory file locks, `\r\n`, spaces/Unicode in `%USERPROFILE%`, `CREATE_NO_WINDOW`, WSL2), **Linux** (`secret-tool` vs headless SSH `0600` `~/.gemini/*` files, case-sensitive paths, `wl-copy`/`xclip`, AppArmor), and **macOS** (`security-framework` `go-keyring-base64:`, `.app` Helper PIDs, `pbcopy`, `+x` bit)? |
 | **O — Operations** | What if the user clicks Switch 5 times in 400ms? Switches while an AI chat turn is actively streaming vs while 3 windows sit idle? Runs `agy` CLI in a terminal while Auto-Switch triggers? Switches only `--targets classic` while IDE stays on Account A? |
@@ -19,7 +19,7 @@ Use these questions to uncover non-obvious edge cases for any feature under test
 
 ---
 
-## 2. The 6 Project-Specific Ad-Hoc & Chaos Tours
+## 2. The 7 Project-Specific Ad-Hoc & Chaos Tours
 
 Select at least 2–3 scenarios from every applicable tour whenever building a test plan:
 
@@ -54,3 +54,8 @@ Select at least 2–3 scenarios from every applicable tour whenever building a t
 ### Tour 6 — UI Extreme Density, Resize & Accessibility Storm Tour
 - **T6.1 `240px <-> 600px` Resize + 4-Theme Matrix:** Resize `240px -> 600px -> 240px` while toggling `Dark -> Light -> HC Dark -> HC Light` -> Zero horizontal overflow (`scrollWidth <= clientWidth`), `.claude-compact-fold` engages at `<= 260px`, zero `box-shadow` in HC, `:focus-visible` beats `:hover`.
 - **T6.2 State Preservation Under 10x Rapid Refresh:** Expand a standby account's `<details>` disclosure, open an Auto-Switch chip dropdown, focus a button via keyboard `Tab`, and push 10 consecutive `snapshot` messages -> Focus bookmark and expanded card state survive with zero console errors or duplicate event listeners.
+
+### Tour 7 — Hybrid Seam, State-Source & Multi-Entry-Point Parity Tour
+- **T7.1 Dual-Source State Divergence (`UI Display Truth` vs `Background Policy / Sidecar Truth`):** Force live in-memory telemetry (`lastLocalData` from `hub-status`, optimistic Webview store, or `ActivityService` RAM state) to diverge from persisted disk records (`~/.antigravity-switcher/accounts/*.json`, `globalState`, or `activity-cache-v2.json` — e.g., live `agy --hub` reports `4%` or `75%` recovery while disk still holds stale `45%` or `quota: null`) -> Background failover, low-quota alerts, mute rollover, and Status Bar / Sidebar rendering must reconcile freshness deterministically with zero `60s` polling lag.
+- **T7.2 Multi-Entry-Point Trigger Asymmetry (`Webview` vs `Native VS Code Settings` vs `Commands/Watchers`):** Mutate the same setting or invoke the same capability from every supported surface (`Webview` `updateAutoSwitch` / range button vs `workspace.onDidChangeConfiguration` in VS Code Settings vs `Command Palette` / `QuickPick` / `view/title` / `webview/context` vs `ExternalSyncWatcher`) -> Every surface must run the identical validation, bounds clamping, immediate policy re-evaluation, and snapshot push without skipping downstream side effects.
+- **T7.3 IPC Wire-Key & Full-Loop Trigger-to-Sidecar Continuity (`No Mocked-Middle`):** Exercise the unbroken chain from upstream trigger (`refreshState` poll, Settings change, OAuth manual paste, or Webview click) -> `SwitcherController` -> `CoreClient` -> real `ag-switcher-core` binary across all `stdin` JSON keys (`manual_input`, `token_input`), CLI flags (`--active-pct`, `--passive`, `--auto`, `--host-pid`), and NDJSON/ResponseEnvelope payloads -> Verifies zero silent key mismatches, re-entrancy races, or cooldown bypasses between individually passing unit tests.

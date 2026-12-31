@@ -8,7 +8,7 @@ This guide defines the multi-layer verification pyramid, local pre-push enforcem
 
 ```mermaid
 flowchart TD
-    L1["Layer 1 — Rust Deep Unit Tests & Property-Based Fuzzing (proptest)\n66+ deterministic tests + 768 randomized fuzz cases across core/src/** & core/tests/*.rs"]
+    L1["Layer 1 — Rust Deep Unit Tests & Property-Based Fuzzing (proptest)\n72+ deterministic tests + configurable PROPTEST_CASES randomized fuzz cases across core/src/** & core/tests/*.rs"]
     L2["Layer 2 — Sidecar Binary CLI Contract & Loopback Fault Injection\ncore/tests/{cli_contract,telemetry_and_policy,vscdb_and_keyring_targets,domain_spec_codec_and_targets}.rs"]
     L3["Layer 3 — Extension Host, All 14 Commands & Real CoreClient <-> Sidecar IPC E2E\nextension/test/run-qa.mjs (Suite A — isolated Unicode temp vaults)"]
     L4["Layer 4 — Real Headless Chromium CDP Dirty Stress Matrix\nextension/test/run-qa.mjs (Suite B — 240px..960px · 4 VS Code Themes · 30+ Dupes · XSS)"]
@@ -41,9 +41,9 @@ node scripts/verify-pre-push.mjs --full
 ```
 
 ### 2.2 AI QA & Unit-Testing Skills (`.agents/skills/`)
-- **Test-Case & Ad-Hoc Architect:** `.agents/skills/ag-switcher-test-cases/SKILL.md` (SFDPOT + Boundary Value Analysis + 6 Ad-hoc Chaos Tours + 3-Tier Triage).
-- **Post-Code Deep UT & Safe Migration:** `.agents/skills/ag-switcher-unit-testing/SKILL.md` (100% diff-branch coverage + `proptest` + `RED -> GREEN` anti-tautology proof).
-- **PR Unit-Test Adequacy Gate:** `.agents/skills/ag-switcher-pr-review/SKILL.md` (Knowledge Rules `TST-001..TST-005` & `CHK-018`).
+- **Test-Case & Ad-Hoc Architect:** `.agents/skills/ag-switcher-test-cases/SKILL.md` (SFDPOT + Boundary Value Analysis + 7 Ad-hoc Chaos Tours incl. Hybrid Seam & Entry-Point Parity + 3-Tier Triage).
+- **Post-Code Deep UT & Safe Migration:** `.agents/skills/ag-switcher-unit-testing/SKILL.md` (100% diff-branch coverage + Full-Loop Trigger -> Sidecar seam tests + `proptest` + `RED -> GREEN` anti-tautology proof).
+- **PR Unit-Test Adequacy Gate:** `.agents/skills/ag-switcher-pr-review/SKILL.md` (Knowledge Rules `TST-001..006` & `CHK-018`).
 
 ---
 
