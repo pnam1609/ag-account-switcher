@@ -2980,6 +2980,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         }
         for (const [key, val] of Object.entries(${JSON.stringify(tokens)})) {
           rootStyle.setProperty(key, val);
+          bodyStyle.setProperty(key, val);
         }
         document.documentElement.className = ${JSON.stringify(themeCls)};
         document.body.className = ${JSON.stringify(themeCls)};
