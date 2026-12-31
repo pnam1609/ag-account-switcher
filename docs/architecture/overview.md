@@ -96,8 +96,8 @@ While VS Code or Antigravity IDE is running, Electron's Main Process (`BaseStora
 ## 4. HKDF-AEAD Encrypted Vault & Cross-Process Locking (`vault/mod.rs` & `vault/cipher.rs`)
 
 - **At-Rest Encryption (`agsv3:`):** Every `access_token`, `refresh_token`, and `id_token` in `AccountProfile.grants` is encrypted with **AES-256-GCM** using a fresh 96-bit `OsRng` nonce, an **RFC 5869 HKDF-SHA256** hardware-derived key, and **AAD** binding the ciphertext to `profile.id`.
-- **Bounded Cross-Process Advisory Lock (`.vault.lock`):** Atomic `OpenOptions::create_new(true)` with `3s` timeout, `15s` stale-lock recovery, RAII `AdvisoryLock`, and `0600` atomic temp-file renames.
-- **Anti-Resurrection Tombstone Digests:** `remove_account` records 16-hex-char SHA-256 digests (`tombstone_digests`, capped at 200) checked inside `.vault.lock` during `quota` saves and `capture --auto`.
+- **Bounded Cross-Process Advisory Lock (`.vault.lock`):** Atomic `OpenOptions::create_new(true)` with `3s` wait timeout (preserving live locks `< 15s` old and recovering exclusively orphaned locks `>= 15s` `STALE_LOCK_AGE`), RAII `AdvisoryLock`, single-lock transactional `import-backup` with pre-write `agsv3:` decryption validation, and `0600` atomic temp-file renames.
+- **Anti-Resurrection Tombstone Digests:** `remove_account` records 16-hex-char SHA-256 digests (`tombstone_digests`, capped at 200) checked inside `.vault.lock` during `quota` saves and `capture --auto`, and cleared automatically when a user explicitly re-adds or re-imports that account.
 
 ---
 

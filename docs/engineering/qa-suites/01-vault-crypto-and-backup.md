@@ -53,3 +53,13 @@ Covers `core/src/vault/{mod,cipher}.rs`, `core/tests/{proptest_invariants,domain
 - **Preconditions:** Temporary vault path containing spaces and non-ASCII Unicode (`Nguyễn Văn A — E2E Vault`).
 - **Trigger:** Execute `import-backup --json` -> `list --json` -> `export-backup --json` -> `remove --json` through both CLI and `CoreClient`.
 - **Expected Invariants:** Backup writes atomically (`0600` on POSIX), restores exact account count, and `list --json` `AccountView` contains zero raw `access_token` or `refresh_token` substrings.
+
+## `TC-VLT-008` — Active `.vault.lock` Timeout Preservation & Atomic Foreign-Machine `agsv3:` Import Rejection
+- **Tier:** `[AI-AUTO]` · **OS:** Windows, Linux, macOS
+- **Automated In:** `core/src/vault/mod.rs::tests::advisory_lock_never_steals_live_lock_on_timeout_but_recovers_stale_lock` & `import_archive_rejects_foreign_agsv3_atomically_and_clears_tombstones_on_reimport`
+- **Trigger:**
+  1. Hold a live `.vault.lock` (`age < 15s` `STALE_LOCK_AGE`) past the `3s` wait timeout, then test an expired `> 15s` orphan `.vault.lock`.
+  2. Call `import_archive` with an archive containing foreign-machine `agsv3:` ciphertexts alongside valid profiles, and separately re-import a previously deleted account.
+- **Expected Invariants:**
+  1. Timed-out waiters return `Err("Timed out waiting for vault lock...")` without deleting the live `.vault.lock`; `>= 15s` stale locks recover cleanly.
+  2. Foreign-machine `agsv3:` archives fail fast under a single `.vault.lock` before mutating existing profiles on disk; valid re-imports clear matching `tombstone_digests` symmetrically.

@@ -8,7 +8,7 @@ This guide defines the multi-layer verification pyramid, local pre-push enforcem
 
 ```mermaid
 flowchart TD
-    L1["Layer 1 — Rust Deep Unit Tests & Property-Based Fuzzing (proptest)\n63 deterministic tests + 768 randomized fuzz cases across core/src/** & core/tests/*.rs"]
+    L1["Layer 1 — Rust Deep Unit Tests & Property-Based Fuzzing (proptest)\n66+ deterministic tests + 768 randomized fuzz cases across core/src/** & core/tests/*.rs"]
     L2["Layer 2 — Sidecar Binary CLI Contract & Loopback Fault Injection\ncore/tests/{cli_contract,telemetry_and_policy,vscdb_and_keyring_targets,domain_spec_codec_and_targets}.rs"]
     L3["Layer 3 — Extension Host, All 14 Commands & Real CoreClient <-> Sidecar IPC E2E\nextension/test/run-qa.mjs (Suite A — isolated Unicode temp vaults)"]
     L4["Layer 4 — Real Headless Chromium CDP Dirty Stress Matrix\nextension/test/run-qa.mjs (Suite B — 240px..960px · 4 VS Code Themes · 30+ Dupes · XSS)"]

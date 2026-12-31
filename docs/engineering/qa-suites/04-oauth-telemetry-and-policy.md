@@ -47,3 +47,11 @@ Covers `core/src/{auth,telemetry,policy}/mod.rs`, `core/src/utils/redact.rs`, `e
 - **Expected Invariants:**
   1. Line 1 immediately emits `{"event":"auth_url",...}` bound strictly to `http://127.0.0.1:<ephemeral>` (never `0.0.0.0`) with `code_challenge_method=S256`.
   2. Forged `state` receives `HTTP 400 Bad Request`, listener shuts down immediately, and final JSON envelope rejects with `code: "OAUTH_FAILED"`.
+
+## `TC-OAU-002` — Zero-Zombie Windows `stdin` Subprocess Exit & Remote-SSH `manual_input` CSRF Verification
+- **Tier:** `[AI-AUTO]` · **OS:** Windows, Linux, macOS
+- **Automated In:** `core/src/auth/mod.rs::tests::manual_oauth_stdin_parser_accepts_manual_input_key_and_enforces_csrf_state` & `extension/test/run-qa.mjs` (`SwitcherController In-Place Hub Hot-Reconnect...`)
+- **Trigger:** Complete both browser loopback OAuth and Remote-SSH `submitManualInput` (`{"manual_input": "http://127.0.0.1:<port>/oauth-callback?code=...&state=..."}`) while child `stdin` is open, plus test mismatched `state` and malformed JSON keys.
+- **Expected Invariants:**
+  1. `CoreClient.startOAuthLogin` closes `readline` and ends `child.stdin` on resolve/reject/cancel, and `ag-switcher-core` calls `Runtime::shutdown_background()` so `0` background processes linger.
+  2. `parse_manual_oauth_stdin_line` parses `manual_input` / `callback_url` / `input` (including scheme-less `127.0.0.1:...` copies), never treats raw JSON objects as OAuth codes, and rejects missing or mismatched CSRF `state`.
