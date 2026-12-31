@@ -80,11 +80,11 @@ node scripts/build-local.mjs --package
 ### Run Full Verification Suites
 
 ```bash
-# Rust formatting, lints, and unit/integration tests
-cd core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+# Enable local pre-push verification hook once per clone (zero dependencies)
+node scripts/setup-hooks.mjs
 
-# Extension typecheck, production bundle, and adversarial QA stress suite
-cd ../extension && npm run typecheck && npm run compile -- --production && npm test
+# Run unified full verification (Rust fmt/clippy/tests + staged sidecar + TypeScript + Headless Chromium QA)
+node scripts/verify-pre-push.mjs --full
 ```
 
 ---
@@ -93,11 +93,15 @@ cd ../extension && npm run typecheck && npm run compile -- --production && npm t
 
 | Document | Description |
 | :--- | :--- |
-| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | Deep dive into Extension Host ↔ Rust Sidecar IPC, In-Place Hub Hot-Reconnect & Active-Cascade Auto-Resume, Offline-Only SQLite safety, Cross-Process Vault Lock, and Conversation Catalog |
-| [docs/UI_DESIGN.md](./docs/UI_DESIGN.md) | v2 *Quiet Operate Minimalism* 2-Tab Design System, Figma links, `--vscode-*` 4-theme token matrix, `240px` responsive layout, and CSP spec |
-| [docs/RELEASE_AND_PUBLISHING.md](./docs/RELEASE_AND_PUBLISHING.md) | 6-target + Universal `.vsix` build pipeline, `SHA256SUMS.txt` verification, and automated VS Code Marketplace & Open VSX publishing |
+| [docs/README.md](./docs/README.md) | Documentation hub & community Issue / RFC / ADR / PR workflow guide |
+| [docs/guides/troubleshooting-and-faq.md](./docs/guides/troubleshooting-and-faq.md) | macOS Keychain prompts, Linux `libsecret` vs. headless `0600` fallback, Windows + WSL2 sync, and safe redacted diagnostics |
+| [docs/architecture/overview.md](./docs/architecture/overview.md) | Deep dive into Extension Host ↔ Rust Sidecar IPC, Per-Window Adaptive Hub Switch & Active-Cascade Auto-Resume, Offline-Only SQLite, and Vault Lock |
+| [docs/architecture/ui-design-system.md](./docs/architecture/ui-design-system.md) | v2.3 *Quiet Operate Minimalism* 2-Tab Design System, Figma links, `--vscode-*` 4-theme token matrix, `240px` layout, and CSP spec |
+| [docs/architecture/interop-protocol.md](./docs/architecture/interop-protocol.md) | Clean-room external interoperability, OAuth tracks, `go-keyring` slots, `prost` schema, and sidecar CLI JSON specification |
+| [docs/architecture/adr/README.md](./docs/architecture/adr/README.md) | Architecture Decision Records (`ADR-0001`..`ADR-0003`) explaining key system design trade-offs |
+| [docs/engineering/testing-and-qa.md](./docs/engineering/testing-and-qa.md) | 5-layer verification pyramid, 6 modular QA test-case suites (`TC-*`), pre-push gate, and 3-OS release smoke runbook |
+| [docs/engineering/release-and-publishing.md](./docs/engineering/release-and-publishing.md) | 6-target + Universal `.vsix` build pipeline, `SHA256SUMS.txt` verification, and automated VS Code Marketplace & Open VSX publishing |
 | [extension/README.md](./extension/README.md) | Marketplace storefront documentation (Quick Start, Commands, and Settings reference) |
-| [docs/INTEROP_SPEC.md](./docs/INTEROP_SPEC.md) | Clean-room external interoperability & sidecar CLI JSON specification |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Development setup, engineering & MIT licensing standards, and PR checklist |
 | [SECURITY.md](./SECURITY.md) | Vulnerability reporting policy and complete threat model |
 | [CHANGELOG.md](./CHANGELOG.md) | Release history following *Keep a Changelog* |

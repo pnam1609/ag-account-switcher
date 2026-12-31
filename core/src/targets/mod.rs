@@ -12,7 +12,8 @@ use crate::domain::{
 use crate::protocol::{ClientSwitchOutcome, SwitchResponse};
 use crate::switcher::hub_rpc;
 use crate::targets::keyring_store::{
-    read_standard_slot, read_unified_slot, write_gemini_fallback_files, write_standard_slot,
+    read_standard_slot, read_standard_slot_for_capture, read_unified_slot,
+    read_unified_slot_for_capture, write_gemini_fallback_files, write_standard_slot,
     write_unified_slot, DiscoveredExternalGrant, GeminiFileScope,
 };
 use crate::targets::runtime_probe::{
@@ -64,36 +65,47 @@ pub struct IdeClientAdapter;
 pub struct DesktopClientAdapter;
 pub struct AgyCliAdapter;
 
-impl ClientTarget for IdeClientAdapter {
-    fn target_key(&self) -> &'static str {
-        "ide"
-    }
+fn sync_shared_host_credentials(
+    profile: &AccountProfile,
+    scope: GeminiFileScope,
+) -> Result<(), String> {
+    write_unified_slot(profile, true)?;
+    write_standard_slot(profile)?;
+    write_gemini_fallback_files(profile, scope)
+}
 
-    fn stage_credentials(
-        &self,
-        profile: &AccountProfile,
-        _force_unified: bool,
-    ) -> Result<(), String> {
+fn combined_gemini_scope(wants_ide: bool, wants_classic: bool, wants_agy: bool) -> GeminiFileScope {
+    if wants_ide || (wants_classic && wants_agy) {
+        GeminiFileScope::AllLocal
+    } else if wants_classic {
+        GeminiFileScope::DesktopAndHub
+    } else {
+        GeminiFileScope::CliOnly
+    }
+}
+
+impl IdeClientAdapter {
+    fn stage_offline_client_storage(&self, profile: &AccountProfile) {
         if let Some(ref ids) = profile.telemetry {
             let _ = sync_telemetry_storage_json(StorageClientKind::AntigravityIde, ids);
         }
         let _ = stage_profile_in_vscdb(StorageClientKind::AntigravityIde, profile);
         sync_offline_onboarding_stores(&profile.email, profile.uses_gcp_tos());
-        write_unified_slot(profile, true)?;
-        write_standard_slot(profile)?;
-        write_gemini_fallback_files(profile, GeminiFileScope::AllLocal)?;
-        Ok(())
     }
 
-    fn apply_switch(
+    fn apply_switch_with_shared_sync(
         &self,
         profile: &AccountProfile,
         hub_handled: bool,
+        shared_creds_synced: bool,
     ) -> Result<ClientSwitchOutcome, String> {
         let running = is_client_running(DetectedBinaryRole::AntigravityIde);
 
         if !running {
-            self.stage_credentials(profile, true)?;
+            self.stage_offline_client_storage(profile);
+            if !shared_creds_synced {
+                sync_shared_host_credentials(profile, GeminiFileScope::AllLocal)?;
+            }
             return Ok(ClientSwitchOutcome {
                 target: "ide".to_string(),
                 mode: "credentials_only".to_string(),
@@ -114,9 +126,9 @@ impl ClientTarget for IdeClientAdapter {
             });
         }
 
-        write_unified_slot(profile, true)?;
-        write_standard_slot(profile)?;
-        write_gemini_fallback_files(profile, GeminiFileScope::AllLocal)?;
+        if !shared_creds_synced {
+            sync_shared_host_credentials(profile, GeminiFileScope::AllLocal)?;
+        }
 
         let terminated = terminate_client_language_servers(DetectedBinaryRole::AntigravityIde);
         if !terminated.is_empty()
@@ -140,9 +152,9 @@ impl ClientTarget for IdeClientAdapter {
     }
 }
 
-impl ClientTarget for DesktopClientAdapter {
+impl ClientTarget for IdeClientAdapter {
     fn target_key(&self) -> &'static str {
-        "classic"
+        "ide"
     }
 
     fn stage_credentials(
@@ -150,26 +162,40 @@ impl ClientTarget for DesktopClientAdapter {
         profile: &AccountProfile,
         _force_unified: bool,
     ) -> Result<(), String> {
-        if let Some(ref ids) = profile.telemetry {
-            let _ = sync_telemetry_storage_json(StorageClientKind::DesktopApp, ids);
-        }
-        let _ = stage_profile_in_vscdb(StorageClientKind::DesktopApp, profile);
-        sync_offline_onboarding_stores(&profile.email, profile.uses_gcp_tos());
-        write_unified_slot(profile, true)?;
-        write_standard_slot(profile)?;
-        write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub)?;
-        Ok(())
+        self.stage_offline_client_storage(profile);
+        sync_shared_host_credentials(profile, GeminiFileScope::AllLocal)
     }
 
     fn apply_switch(
         &self,
         profile: &AccountProfile,
-        _hub_handled: bool,
+        hub_handled: bool,
+    ) -> Result<ClientSwitchOutcome, String> {
+        self.apply_switch_with_shared_sync(profile, hub_handled, hub_handled)
+    }
+}
+
+impl DesktopClientAdapter {
+    fn stage_offline_client_storage(&self, profile: &AccountProfile) {
+        if let Some(ref ids) = profile.telemetry {
+            let _ = sync_telemetry_storage_json(StorageClientKind::DesktopApp, ids);
+        }
+        let _ = stage_profile_in_vscdb(StorageClientKind::DesktopApp, profile);
+        sync_offline_onboarding_stores(&profile.email, profile.uses_gcp_tos());
+    }
+
+    fn apply_switch_with_shared_sync(
+        &self,
+        profile: &AccountProfile,
+        shared_creds_synced: bool,
     ) -> Result<ClientSwitchOutcome, String> {
         let running = is_client_running(DetectedBinaryRole::DesktopApp);
 
         if !running {
-            self.stage_credentials(profile, true)?;
+            self.stage_offline_client_storage(profile);
+            if !shared_creds_synced {
+                sync_shared_host_credentials(profile, GeminiFileScope::DesktopAndHub)?;
+            }
             return Ok(ClientSwitchOutcome {
                 target: "classic".to_string(),
                 mode: "credentials_only".to_string(),
@@ -180,12 +206,12 @@ impl ClientTarget for DesktopClientAdapter {
 
         // Non-closing AG App switch: NEVER close or relaunch the running `Antigravity.exe` window
         // (and never mutate `state.vscdb` while Electron holds `BaseStorageMain` in RAM). Write
-        // OS Keyring + `~/.gemini/*` and recycle child `language_server` subprocesses in-place so
-        // the open Desktop window respawns its language server on the new account (interrupting
-        // any in-progress Desktop chat turns).
-        write_unified_slot(profile, true)?;
-        write_standard_slot(profile)?;
-        write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub)?;
+        // OS Keyring + `~/.gemini/*` (if not already written once for this switch) and recycle
+        // child `language_server` subprocesses in-place so the open Desktop window respawns its
+        // language server on the new account (interrupting any in-progress Desktop chat turns).
+        if !shared_creds_synced {
+            sync_shared_host_credentials(profile, GeminiFileScope::DesktopAndHub)?;
+        }
         let terminated = terminate_client_language_servers(DetectedBinaryRole::DesktopApp);
         if !terminated.is_empty()
             && await_language_server_respawn(DetectedBinaryRole::DesktopApp, 15, &terminated)
@@ -208,9 +234,9 @@ impl ClientTarget for DesktopClientAdapter {
     }
 }
 
-impl ClientTarget for AgyCliAdapter {
+impl ClientTarget for DesktopClientAdapter {
     fn target_key(&self) -> &'static str {
-        "agy"
+        "classic"
     }
 
     fn stage_credentials(
@@ -218,9 +244,8 @@ impl ClientTarget for AgyCliAdapter {
         profile: &AccountProfile,
         _force_unified: bool,
     ) -> Result<(), String> {
-        write_unified_slot(profile, true)?;
-        write_standard_slot(profile)?;
-        write_gemini_fallback_files(profile, GeminiFileScope::CliOnly)
+        self.stage_offline_client_storage(profile);
+        sync_shared_host_credentials(profile, GeminiFileScope::DesktopAndHub)
     }
 
     fn apply_switch(
@@ -228,7 +253,19 @@ impl ClientTarget for AgyCliAdapter {
         profile: &AccountProfile,
         _hub_handled: bool,
     ) -> Result<ClientSwitchOutcome, String> {
-        self.stage_credentials(profile, false)?;
+        self.apply_switch_with_shared_sync(profile, false)
+    }
+}
+
+impl AgyCliAdapter {
+    fn apply_switch_with_shared_sync(
+        &self,
+        profile: &AccountProfile,
+        shared_creds_synced: bool,
+    ) -> Result<ClientSwitchOutcome, String> {
+        if !shared_creds_synced {
+            self.stage_credentials(profile, false)?;
+        }
         let cli_busy = is_standalone_agy_cli_active();
         Ok(ClientSwitchOutcome {
             target: "agy".to_string(),
@@ -240,6 +277,28 @@ impl ClientTarget for AgyCliAdapter {
                 "Staged agy CLI credentials.".to_string()
             },
         })
+    }
+}
+
+impl ClientTarget for AgyCliAdapter {
+    fn target_key(&self) -> &'static str {
+        "agy"
+    }
+
+    fn stage_credentials(
+        &self,
+        profile: &AccountProfile,
+        _force_unified: bool,
+    ) -> Result<(), String> {
+        sync_shared_host_credentials(profile, GeminiFileScope::CliOnly)
+    }
+
+    fn apply_switch(
+        &self,
+        profile: &AccountProfile,
+        _hub_handled: bool,
+    ) -> Result<ClientSwitchOutcome, String> {
+        self.apply_switch_with_shared_sync(profile, false)
     }
 }
 
@@ -394,6 +453,48 @@ pub async fn prepare_account_for_switch(
     Ok(profile)
 }
 
+/// Enforce fail-closed standalone `agy` CLI safety on host and WSL before an automatic switch.
+/// Manual switches (`is_auto_switch == false`) always proceed uninterrupted.
+pub async fn verify_auto_switch_cli_safety_with<H, W, Fut>(
+    is_auto_switch: bool,
+    sync_wsl: bool,
+    host_cli_probe: H,
+    wsl_cli_probe: W,
+) -> Result<(), String>
+where
+    H: FnOnce() -> bool + Send + 'static,
+    W: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = WslCliSafety>,
+{
+    if !is_auto_switch {
+        return Ok(());
+    }
+    let cli_active = tokio::task::spawn_blocking(host_cli_probe)
+        .await
+        .map_err(|e| format!("CLI probe worker join error: {}", e))?;
+    if cli_active {
+        return Err("Auto-switch aborted: active standalone agy CLI session detected.".to_string());
+    }
+    if sync_wsl {
+        match wsl_cli_probe().await {
+            WslCliSafety::Idle => {}
+            WslCliSafety::ActiveSession(distro) => {
+                return Err(format!(
+                    "Auto-switch aborted: active agy CLI session detected in WSL '{}'.",
+                    distro
+                ));
+            }
+            WslCliSafety::Unverifiable(reason) => {
+                return Err(format!(
+                    "Auto-switch aborted (fail-closed): WSL check failed ({}).",
+                    reason
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Execute multi-target account switch using Per-Window Adaptive Hub Switch (`Case 1` active
 /// hot-reconnect + `cascade_resume` vs `Case 2` idle `GetAuthStatus` in-place), non-closing
 /// Desktop hot-switch, fail-closed Auto-Switch CLI guards, and stopped-app invariants.
@@ -405,33 +506,13 @@ pub async fn execute_account_switch(
     is_auto_switch: bool,
     initiator_host_pid: Option<u32>,
 ) -> Result<SwitchResponse, String> {
-    if is_auto_switch {
-        let cli_active = tokio::task::spawn_blocking(is_standalone_agy_cli_active)
-            .await
-            .map_err(|e| format!("CLI probe worker join error: {}", e))?;
-        if cli_active {
-            return Err(
-                "Auto-switch aborted: active standalone agy CLI session detected.".to_string(),
-            );
-        }
-        if sync_wsl {
-            match check_wsl_agy_safety_async().await {
-                WslCliSafety::Idle => {}
-                WslCliSafety::ActiveSession(distro) => {
-                    return Err(format!(
-                        "Auto-switch aborted: active agy CLI session detected in WSL '{}'.",
-                        distro
-                    ));
-                }
-                WslCliSafety::Unverifiable(reason) => {
-                    return Err(format!(
-                        "Auto-switch aborted (fail-closed): WSL check failed ({}).",
-                        reason
-                    ));
-                }
-            }
-        }
-    }
+    verify_auto_switch_cli_safety_with(
+        is_auto_switch,
+        sync_wsl,
+        is_standalone_agy_cli_active,
+        check_wsl_agy_safety_async,
+    )
+    .await?;
 
     let targets = parse_targets_spec(targets_spec)?;
     let profile = prepare_account_for_switch(vault, account_id).await?;
@@ -451,39 +532,38 @@ pub async fn execute_account_switch(
     let mut outcomes = Vec::new();
     let mut initiator_reconnect_required = false;
 
-    // When `wants_ide` is true:
-    // - Case A (`live_hubs.is_empty()`): write OS Keyring + `~/.gemini/*` and delegate to `IdeClientAdapter`.
-    // - Case B & C (`!live_hubs.is_empty()`): evaluate each open IDE window independently — idle
-    //   windows switch in-place via `GetAuthStatus` (Case 2, 0 restarts), while active-thread
-    //   windows hot-reconnect child `agy --hub` subprocesses with `cascade_resume` (Case 1).
-    let hub_handled = if wants_ide {
-        if live_hubs.is_empty() {
-            let profile_creds = profile.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), String> {
-                write_unified_slot(&profile_creds, true)?;
-                write_standard_slot(&profile_creds)?;
-                write_gemini_fallback_files(&profile_creds, GeminiFileScope::AllLocal)?;
-                Ok(())
-            })
+    // Deduplicate OS Keyring (`Unified` + `Standard`) + `~/.gemini/*` writes to 1 shared sync
+    // across all requested host targets (`ide`, `classic`, `agy`):
+    // - When `wants_ide && !live_hubs.is_empty()`, `hot_reconnect_hubs` writes `AllLocal` + Keyring
+    //   and evaluates each open IDE window independently (`Case 2` idle vs `Case 1` active).
+    // - Otherwise, write OS Keyring + the combined `GeminiFileScope` once upfront before running
+    //   per-client adapters so `DesktopClientAdapter` / `AgyCliAdapter` / `IdeClientAdapter`
+    //   never hammer macOS Keychain with redundant duplicate writes.
+    let (hub_handled, shared_creds_synced) = if wants_ide && !live_hubs.is_empty() {
+        let report =
+            hub_rpc::hot_reconnect_hubs(vault, &profile, &live_hubs, initiator_host_pid).await?;
+        initiator_reconnect_required = report.initiator_reconnect_required;
+        outcomes.push(report.outcome);
+        (true, true)
+    } else if wants_ide || wants_classic || wants_agy {
+        let scope = combined_gemini_scope(wants_ide, wants_classic, wants_agy);
+        let profile_creds = profile.clone();
+        tokio::task::spawn_blocking(move || sync_shared_host_credentials(&profile_creds, scope))
             .await
             .map_err(|e| format!("Credential write worker join error: {}", e))??;
-            false
-        } else {
-            let report =
-                hub_rpc::hot_reconnect_hubs(vault, &profile, &live_hubs, initiator_host_pid)
-                    .await?;
-            initiator_reconnect_required = report.initiator_reconnect_required;
-            outcomes.push(report.outcome);
-            true
-        }
+        (false, true)
     } else {
-        false
+        (false, false)
     };
 
     if wants_ide {
         let profile_clone = profile.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            IdeClientAdapter.apply_switch(&profile_clone, hub_handled)
+            IdeClientAdapter.apply_switch_with_shared_sync(
+                &profile_clone,
+                hub_handled,
+                shared_creds_synced,
+            )
         })
         .await
         .map_err(|e| format!("IDE worker join error: {}", e))??;
@@ -493,7 +573,7 @@ pub async fn execute_account_switch(
     if wants_classic {
         let profile_clone = profile.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            DesktopClientAdapter.apply_switch(&profile_clone, false)
+            DesktopClientAdapter.apply_switch_with_shared_sync(&profile_clone, shared_creds_synced)
         })
         .await
         .map_err(|e| format!("Desktop worker join error: {}", e))??;
@@ -502,10 +582,11 @@ pub async fn execute_account_switch(
 
     if wants_agy {
         let profile_clone = profile.clone();
-        let outcome =
-            tokio::task::spawn_blocking(move || AgyCliAdapter.apply_switch(&profile_clone, false))
-                .await
-                .map_err(|e| format!("agy worker join error: {}", e))??;
+        let outcome = tokio::task::spawn_blocking(move || {
+            AgyCliAdapter.apply_switch_with_shared_sync(&profile_clone, shared_creds_synced)
+        })
+        .await
+        .map_err(|e| format!("agy worker join error: {}", e))??;
         outcomes.push(outcome);
     }
 
@@ -539,10 +620,10 @@ pub async fn capture_local_sessions(
     let mut candidates: Vec<(&'static str, DiscoveredExternalGrant)> = Vec::new();
     let mut warnings = Vec::new();
 
-    if let Ok(Some(g)) = read_unified_slot() {
+    if let Ok(Some(g)) = read_unified_slot_for_capture() {
         candidates.push(("os_keyring_unified", g));
     }
-    if let Ok(Some(g)) = read_standard_slot(true) {
+    if let Ok(Some(g)) = read_standard_slot_for_capture() {
         candidates.push(("os_keyring_standard", g));
     }
     if let Ok(Some(g)) = read_grant_from_client_vscdb(StorageClientKind::AntigravityIde) {

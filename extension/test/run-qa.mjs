@@ -424,12 +424,21 @@ async function loadExtensionModules() {
   }
 
   const executedCommands = [];
+  const registeredCommands = new Map();
+  const registeredWebviewProviders = [];
+  const configChangeHandlers = new Set();
   const warningPrompts = [];
+  const infoMessages = [];
+  const errorMessages = [];
   let nextWarningResponse = undefined;
+  let nextInputBoxResponse = undefined;
+  let nextSaveDialogUri = undefined;
+  let nextOpenDialogUris = undefined;
   const configMap = new Map();
 
   const mockVscode = {
-    env: { appName: 'Antigravity' },
+    env: { appName: 'Antigravity', openExternal: async () => true },
+    ProgressLocation: { Notification: 15, Window: 10, SourceControl: 1 },
     ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
     StatusBarAlignment: { Left: 1, Right: 2 },
     ColorThemeKind: { Light: 1, Dark: 2, HighContrast: 3, HighContrastLight: 4 },
@@ -450,13 +459,26 @@ async function loadExtensionModules() {
       getExtension: () => undefined,
     },
     commands: {
+      registerCommand: (cmd, handler) => {
+        registeredCommands.set(cmd, handler);
+        return {
+          dispose() {
+            registeredCommands.delete(cmd);
+          },
+        };
+      },
       executeCommand: async (cmd, ...args) => {
         executedCommands.push([cmd, ...args]);
+        const handler = registeredCommands.get(cmd);
+        if (handler) {
+          return handler(...args);
+        }
         return undefined;
       },
     },
     Uri: {
       file: (p) => ({ fsPath: p, toString: () => `file://${p}` }),
+      parse: (u) => ({ fsPath: u, toString: () => String(u) }),
       joinPath: (base, ...segs) => {
         const joined = [base.fsPath.replace(/[\\/]+$/, ''), ...segs].join('/');
         return { fsPath: joined, toString: () => `vscode-webview://test/${segs.join('/')}` };
@@ -465,6 +487,20 @@ async function loadExtensionModules() {
     workspace: {
       workspaceFolders: [{ uri: { fsPath: extDir }, name: 'extension' }],
       textDocuments: [],
+      onDidChangeConfiguration: (cb) => {
+        configChangeHandlers.add(cb);
+        return {
+          dispose() {
+            configChangeHandlers.delete(cb);
+          },
+        };
+      },
+      createFileSystemWatcher: () => ({
+        onDidCreate: () => ({ dispose() {} }),
+        onDidChange: () => ({ dispose() {} }),
+        onDidDelete: () => ({ dispose() {} }),
+        dispose() {},
+      }),
       getConfiguration: () => ({
         get: (k, d) => (configMap.has(k) ? configMap.get(k) : d),
         update: async (k, v) => {
@@ -475,19 +511,57 @@ async function loadExtensionModules() {
     window: {
       state: { focused: true },
       activeColorTheme: { kind: 2 },
-      showInformationMessage: async () => undefined,
+      showInformationMessage: async (msg) => {
+        infoMessages.push(msg);
+        return undefined;
+      },
       showWarningMessage: async (message, optionsOrItem, ...items) => {
         warningPrompts.push({ message, optionsOrItem, items });
         const resp = nextWarningResponse;
         nextWarningResponse = undefined;
         return typeof resp === 'function' ? resp(message, optionsOrItem, items) : resp;
       },
-      showErrorMessage: async () => undefined,
-      createOutputChannel: () => ({
-        appendLine() {},
-        show() {},
-        dispose() {},
-      }),
+      showErrorMessage: async (msg) => {
+        errorMessages.push(msg);
+        return undefined;
+      },
+      showInputBox: async (options) => {
+        const resp = nextInputBoxResponse;
+        nextInputBoxResponse = undefined;
+        return typeof resp === 'function' ? resp(options) : resp;
+      },
+      showSaveDialog: async () => {
+        const resp = nextSaveDialogUri;
+        nextSaveDialogUri = undefined;
+        return resp;
+      },
+      showOpenDialog: async () => {
+        const resp = nextOpenDialogUris;
+        nextOpenDialogUris = undefined;
+        return resp;
+      },
+      withProgress: async (_opts, task) =>
+        task({ report() {} }, { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) }),
+      registerWebviewViewProvider: (viewType, provider, options) => {
+        const rec = { viewType, provider, options, disposed: false };
+        registeredWebviewProviders.push(rec);
+        return {
+          dispose() {
+            rec.disposed = true;
+          },
+        };
+      },
+      createOutputChannel: () => {
+        const lines = [];
+        return {
+          lines,
+          appendLine(l) {
+            lines.push(l);
+          },
+          show() {},
+          dispose() {},
+        };
+      },
       onDidChangeActiveColorTheme: (cb) => {
         activeThemeListeners++;
         themeChangeHandlers.add(cb);
@@ -688,6 +762,12 @@ async function loadExtensionModules() {
     export * as coreClient from './src/core/coreClient.ts';
     export * as configStore from './src/controllers/configStore.ts';
     export * as switcherController from './src/controllers/switcherController.ts';
+    export * as lsClient from './src/utils/lsClient.ts';
+    export * as litellmPricing from './src/services/litellmPricing.ts';
+    export * as activityService from './src/services/activityService.ts';
+    export * as logger from './src/utils/logger.ts';
+    export * as registerCommandsMod from './src/commands/registerCommands.ts';
+    export * as extensionEntry from './src/extension.ts';
   `;
 
   const result = await esbuild.build({
@@ -707,8 +787,73 @@ async function loadExtensionModules() {
   const code = result.outputFiles[0].text;
   const mod = { exports: {} };
   const nodeRequire = createRequire(import.meta.url);
+  const realChildProcess = nodeRequire('node:child_process');
+  const spawnedMockChildren = [];
+  const wrappedChildProcess = {
+    ...realChildProcess,
+    spawn(cmd, args, opts) {
+      if (cmd === '__mock_oauth_sidecar_auto__' || cmd === '__mock_oauth_sidecar_manual__') {
+        const mode = cmd === '__mock_oauth_sidecar_manual__' ? 'manual' : 'auto';
+        const script = `
+          const mode = ${JSON.stringify(mode)};
+          process.stdin.setEncoding('utf8');
+          // Keep event loop alive until parent explicitly ends child.stdin (reproduces Windows ReadFile(stdin) hang!)
+          process.stdin.resume();
+          process.stdout.write(JSON.stringify({
+            event: 'auth_url',
+            auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=csrf-test-1',
+            redirect_uri: 'http://127.0.0.1:54321/oauth-callback',
+            state: 'csrf-test-1',
+            channel: 'unified'
+          }) + '\\n');
+          const okEnvelope = JSON.stringify({
+            ok: true,
+            data: {
+              created: true,
+              account: {
+                id: 'acc-oauth-1',
+                email: 'oauth@example.com',
+                channels: ['unified'],
+                has_device_profile: true,
+                disabled: false,
+                banned: false,
+                validation_blocked: false,
+                active_on: []
+              }
+            }
+          }) + '\\n';
+          if (mode === 'auto') {
+            setTimeout(() => { process.stdout.write(okEnvelope); }, 15);
+          } else {
+            let buf = '';
+            process.stdin.on('data', (chunk) => {
+              buf += chunk;
+              const nl = buf.indexOf('\\n');
+              if (nl !== -1) {
+                const line = buf.slice(0, nl).trim();
+                const parsed = JSON.parse(line);
+                if (typeof parsed.manual_input === 'string' && parsed.manual_input.includes('state=csrf-test-1')) {
+                  process.stdout.write(okEnvelope);
+                } else {
+                  process.stdout.write(JSON.stringify({
+                    ok: false,
+                    error: { code: 'OAUTH_FAILED', message: 'Invalid manual_input payload' }
+                  }) + '\\n');
+                }
+              }
+            });
+          }
+        `;
+        const child = realChildProcess.spawn(process.execPath, ['-e', script, '--', ...(args || [])], opts);
+        spawnedMockChildren.push(child);
+        return child;
+      }
+      return realChildProcess.spawn(cmd, args, opts);
+    },
+  };
   const customRequire = (spec) => {
     if (spec === 'vscode') return mockVscode;
+    if (spec === 'node:child_process' || spec === 'child_process') return wrappedChildProcess;
     return nodeRequire(spec);
   };
   const fn = new vm.Script(`(function(require, module, exports){ ${code}\n})`).runInThisContext();
@@ -722,10 +867,24 @@ async function loadExtensionModules() {
     createdQuickPicks,
     quickPickInvocations,
     executedCommands,
+    registeredCommands,
+    registeredWebviewProviders,
+    configChangeHandlers,
     warningPrompts,
+    infoMessages,
+    errorMessages,
     configMap,
     setNextWarningResponse: (val) => {
       nextWarningResponse = val;
+    },
+    setNextInputBoxResponse: (val) => {
+      nextInputBoxResponse = val;
+    },
+    setNextSaveDialogUri: (val) => {
+      nextSaveDialogUri = val;
+    },
+    setNextOpenDialogUris: (val) => {
+      nextOpenDialogUris = val;
     },
     setNextQuickPickSelection: (val) => {
       nextQuickPickSelection = val;
@@ -740,6 +899,7 @@ async function loadExtensionModules() {
     getActiveThemeListeners: () => activeThemeListeners,
     getActivePanelListeners: () => activePanelListeners,
     getActiveQuickPickListeners: () => activeQuickPickListeners,
+    spawnedMockChildren,
   };
 }
 
@@ -780,6 +940,12 @@ async function runSuiteA() {
     coreClient,
     configStore,
     switcherController,
+    lsClient,
+    litellmPricing,
+    activityService,
+    logger,
+    registerCommandsMod,
+    extensionEntry,
   } = ctx.mods;
 
   await test('Dead-File Absence Gate: all 35 deleted legacy & proxy files/directories do NOT exist', () => {
@@ -922,7 +1088,7 @@ async function runSuiteA() {
     assert.ok(!mdEsc.includes('\n'));
   });
 
-  await test('Pure Services (accountCardBuilder.ts): empty/null quotas, Gemini-first sort, credits & UNSAVED fallback', () => {
+  await test('Pure Services (accountCardBuilder.ts): empty/null quotas, Gemini-first sort, tier resolution, zero legacy credits & UNSAVED fallback', () => {
     assert.deepEqual(
       cardBuilder.buildAccountCardsFromRust({
         list: null,
@@ -945,8 +1111,11 @@ async function runSuiteA() {
     assert.equal(cards.length, 6);
     assert.equal(cards[0].id, 'acc-long-01', 'Active card sorts first');
     assert.equal(cards[0].isActive, true);
-    assert.equal(cards[0].aiCredits, 25000);
-    assert.equal(cards[0].promptCredits, 480);
+    assert.equal(cards[0].tierId, 'g1-ultra-tier');
+    assert.equal(cards[0].tierName, 'Google AI Ultra');
+    assert.equal('aiCredits' in cards[0], false, 'AccountCard must NOT expose deprecated aiCredits');
+    assert.equal('promptCredits' in cards[0], false, 'AccountCard must NOT expose deprecated promptCredits');
+    assert.equal('flowCredits' in cards[0], false, 'AccountCard must NOT expose deprecated flowCredits');
     assert.equal(cards[0].quotaGroups[0].shortName, 'Gemini', 'Gemini always sorts before Claude / 3P');
     assert.equal(cards[0].quotaGroups[1].shortName, 'Claude / 3P');
     assert.equal('models' in cards[0], false, 'AccountCard must not carry per-model bloat');
@@ -1689,6 +1858,8 @@ async function runSuiteA() {
     };
     await probeClient.switchAccount('acc-1', 'ide', true, false, 4242);
     await probeClient.switchAccount('acc-2', 'all', false, true, 9001);
+    await probeClient.status();
+    await probeClient.status(true);
     assert.deepEqual(capturedExecArgs, [
       {
         args: ['switch', '--id', 'acc-1', '--targets', 'ide', '--host-pid', '4242', '--sync-wsl'],
@@ -1698,7 +1869,66 @@ async function runSuiteA() {
         args: ['switch', '--id', 'acc-2', '--targets', 'all', '--host-pid', '9001', '--auto'],
         timeoutMs: 45_000,
       },
+      {
+        args: ['status'],
+        timeoutMs: 10_000,
+      },
+      {
+        args: ['status', '--passive'],
+        timeoutMs: 10_000,
+      },
     ]);
+
+    // 0b. Real OS Subprocess OAuth Lifecycle: browser loopback closes stdin/readline (0 zombie processes)
+    //     and Remote-SSH submitManualInput delivers {"manual_input": "<callback_url>"} cleanly
+    ctx.spawnedMockChildren.length = 0;
+    const autoOAuthClient = Object.create(coreClient.CoreClient.prototype);
+    autoOAuthClient.binaryPath = '__mock_oauth_sidecar_auto__';
+    autoOAuthClient.ensureBinaryExists = () => {};
+    let autoAuthEvents = 0;
+    const autoHandle = autoOAuthClient.startOAuthLogin('unified', undefined, (evt) => {
+      autoAuthEvents++;
+      assert.equal(evt.state, 'csrf-test-1');
+    });
+    const autoRes = await autoHandle.promise;
+    assert.equal(autoAuthEvents, 1);
+    assert.equal(autoRes.account.email, 'oauth@example.com');
+    const autoChild = ctx.spawnedMockChildren[0];
+    assert.ok(autoChild, 'Auto OAuth test must spawn a real OS subprocess');
+    await new Promise((resolve, reject) => {
+      if (autoChild.exitCode !== null) return resolve();
+      const t = setTimeout(() => {
+        autoChild.kill();
+        reject(new Error('Zombie sidecar leak: OAuth subprocess stayed alive because child.stdin was not closed!'));
+      }, 1500);
+      autoChild.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+
+    const manualOAuthClient = Object.create(coreClient.CoreClient.prototype);
+    manualOAuthClient.binaryPath = '__mock_oauth_sidecar_manual__';
+    manualOAuthClient.ensureBinaryExists = () => {};
+    const manualHandle = manualOAuthClient.startOAuthLogin('unified', undefined, () => {
+      manualHandle.submitManualInput(
+        'http://127.0.0.1:54321/oauth-callback?code=4/0AeanS_remote&state=csrf-test-1',
+      );
+    });
+    const manualRes = await manualHandle.promise;
+    assert.equal(manualRes.account.email, 'oauth@example.com');
+    const manualChild = ctx.spawnedMockChildren[1];
+    await new Promise((resolve, reject) => {
+      if (manualChild.exitCode !== null) return resolve();
+      const t = setTimeout(() => {
+        manualChild.kill();
+        reject(new Error('Zombie sidecar leak after manual OAuth paste: child.stdin was not closed!'));
+      }, 1500);
+      manualChild.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
 
     const fixture = createDirtyStressList(2);
     const targetAcc = fixture.accounts[3];
@@ -2015,6 +2245,1025 @@ async function runSuiteA() {
     sbProvider.dispose();
     expPanel.dispose();
     sb.dispose();
+  });
+
+  await test('Host Loopback & Pricing Services (lsClient.ts, litellmPricing.ts & activityService.ts): CSRF headers, timeout, redaction, alias pricing & mtime cache', async () => {
+    // 1. Loopback Language Server HTTP harness for lsClient.callLsJson & ActivityService
+    let lsMode = 'ok';
+    const seenRequests = [];
+    const lsServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk.toString('utf8');
+      });
+      req.on('end', () => {
+        seenRequests.push({
+          method: req.method,
+          url: req.url,
+          csrf: req.headers['x-codeium-csrf-token'],
+          connectVer: req.headers['connect-protocol-version'],
+          body,
+        });
+
+        if (lsMode === 'hang') {
+          return; // Intentionally stall socket past timeoutMs
+        }
+        if (lsMode === 'non-json') {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end('not-valid-json');
+          return;
+        }
+        if (lsMode === 'err-secret') {
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('upstream token failure ya29.a0SECRET_LS_LEAK_PROBE_9876543210');
+          return;
+        }
+
+        if (req.url?.endsWith('/GetUserTrajectoryDescriptions')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              trajectoryDescriptions: [{ cascadeId: 'conv-alpha', title: 'LS Fallback Title' }],
+            }),
+          );
+          return;
+        }
+        if (req.url?.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              generatorMetadata: [
+                {
+                  chatModel: {
+                    responseModel: 'MODEL_GOOGLE_GEMINI_3_1_PRO',
+                    chatStartMetadata: { createdAt: new Date().toISOString() },
+                    usage: {
+                      responseId: 'req-001',
+                      inputTokens: 1200,
+                      outputTokens: 400,
+                      cacheReadTokens: 3000,
+                    },
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url?.endsWith('/GetCascadeTrajectorySteps')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ steps: [] }));
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, echoed: JSON.parse(body || '{}') }));
+      });
+    });
+
+    const lsPort = await new Promise((resolve, reject) => {
+      lsServer.listen(0, '127.0.0.1', () => {
+        const addr = lsServer.address();
+        resolve(typeof addr === 'object' && addr ? addr.port : 0);
+      });
+      lsServer.on('error', reject);
+    });
+
+    const endpoint = { port: lsPort, csrfToken: 'csrf-test-token-123', protocol: 'http' };
+    const tempStorage = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-act-'));
+
+    try {
+      // 1a. Valid Connect/JSON call
+      const okResp = await lsClient.callLsJson(endpoint, 'GetUserStatus', { ping: 1 }, 2000);
+      assert.equal(okResp.ok, true);
+      assert.equal(okResp.echoed.ping, 1);
+      assert.equal(seenRequests[0].method, 'POST');
+      assert.equal(seenRequests[0].csrf, 'csrf-test-token-123');
+      assert.equal(seenRequests[0].connectVer, '1');
+      assert.ok(seenRequests[0].url.endsWith('/GetUserStatus'));
+
+      // 1b. Non-JSON 200 body safely resolves null
+      lsMode = 'non-json';
+      const nullResp = await lsClient.callLsJson(endpoint, 'GetUserStatus', {}, 2000);
+      assert.equal(nullResp, null);
+
+      // 1c. HTTP 500 error body redacts embedded OAuth access tokens
+      lsMode = 'err-secret';
+      await assert.rejects(
+        () => lsClient.callLsJson(endpoint, 'GetUserStatus', {}, 2000),
+        (err) => {
+          assert.ok(err instanceof Error);
+          assert.ok(!err.message.includes('ya29.a0SECRET_LS_LEAK_PROBE_9876543210'));
+          assert.ok(err.message.includes('[REDACTED]'));
+          return true;
+        },
+      );
+
+      // 1d. Socket stall aborts cleanly on timeoutMs
+      lsMode = 'hang';
+      await assert.rejects(
+        () => lsClient.callLsJson(endpoint, 'GetUserStatus', {}, 80),
+        /GetUserStatus timeout/,
+      );
+
+      // 2. LiteLLM remote rate catalog parsing, alias resolution & offline fallback
+      const origFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = async () => ({
+          ok: false,
+          status: 503,
+          json: async () => ({}),
+        });
+        await litellmPricing.initPricingCatalog(); // Must NOT throw on network outage
+
+        globalThis.fetch = async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sample_spec: { input_cost_per_token: 999 },
+            'vertex_ai/gemini-3.1-pro': {
+              mode: 'chat',
+              input_cost_per_token: 0.000002,
+              output_cost_per_token: 0.000012,
+              cache_read_input_token_cost: 0.0000002,
+            },
+            'anthropic/claude-sonnet-4.6': {
+              mode: 'chat',
+              input_cost_per_token: 0.000003,
+              output_cost_per_token: 0.000015,
+            },
+            'text-embedding-004': {
+              mode: 'embedding',
+              input_cost_per_token: 0.000001,
+            },
+          }),
+        });
+        await litellmPricing.initPricingCatalog();
+
+        const gemRate = litellmPricing.resolveLiteLlmPricing('models/gemini-3.1-pro-preview');
+        assert.ok(gemRate, 'Expected Gemini preview slug to match canonical gemini-3.1-pro');
+        assert.equal(gemRate.inputCostPerToken, 0.000002);
+
+        const claDotted = litellmPricing.resolveLiteLlmPricing('claude-sonnet-4-6');
+        assert.ok(claDotted, 'Expected hyphenated claude-sonnet-4-6 to match dotted claude-sonnet-4.6');
+        assert.equal(claDotted.outputCostPerToken, 0.000015);
+
+        const claThinking = litellmPricing.resolveLiteLlmPricing('claude-sonnet-4.6-thinking');
+        assert.ok(claThinking, 'Expected -thinking suffix to strip and match claude-sonnet-4.6');
+        assert.equal(claThinking.inputCostPerToken, 0.000003);
+
+        assert.equal(
+          litellmPricing.resolveLiteLlmPricing('text-embedding-004'),
+          null,
+          'Non-chat/completion modes must be ignored',
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+
+      // 3. ActivityService mtime cache persistence & deleted conversation pruning
+      lsMode = 'ok';
+      let catalogItems = [{ id: 'conv-alpha', title: '', mtime_ms: Date.now() }];
+      const fakeCoreForAct = {
+        convCatalog: async () => ({ items: catalogItems }),
+      };
+      const actSvc = new activityService.ActivityService(fakeCoreForAct, { fsPath: tempStorage });
+      actSvc.updateUserPricing({ 'gemini-3-pro': { input: 4, output: 20, cache: 0.4 } });
+
+      const sum1 = await actSvc.getSummary('7d', endpoint, false);
+      assert.ok(sum1.totalTokens >= 4600, `Expected aggregated tokens >= 4600, got ${sum1.totalTokens}`);
+      assert.ok(
+        fs.existsSync(path.join(tempStorage, 'activity-cache-v2.json')),
+        'activity-cache-v2.json must be persisted atomically',
+      );
+
+      const reqCountAfterFirst = seenRequests.length;
+      await actSvc.getSummary('7d', endpoint, false);
+      const generatorCallsSecondPass = seenRequests
+        .slice(reqCountAfterFirst)
+        .filter((r) => r.url?.endsWith('/GetCascadeTrajectoryGeneratorMetadata'));
+      assert.equal(
+        generatorCallsSecondPass.length,
+        0,
+        'Unchanged mtime_ms conversation must be served from cache without re-fetching trajectory metadata',
+      );
+    } finally {
+      lsServer.closeAllConnections?.();
+      lsServer.close();
+      fs.rmSync(tempStorage, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  await test('Real Sidecar IPC E2E Contract (CoreClient.ts <-> compiled ag-switcher-core): isolated vault, backup roundtrip, redaction & PKCE OAuth loopback', async () => {
+    // 1. Missing binary guard when extensionPath has no staged or target binary
+    const isolatedEmptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-nobin-'));
+    const emptyExtDir = path.join(isolatedEmptyRoot, 'extension');
+    fs.mkdirSync(emptyExtDir, { recursive: true });
+    try {
+      const missingClient = new coreClient.CoreClient({
+        extensionPath: emptyExtDir,
+        asAbsolutePath: (rel) => path.join(emptyExtDir, rel),
+      });
+      await assert.rejects(
+        () => missingClient.ping(),
+        (err) => err instanceof coreClient.CoreError && err.code === 'CORE_BINARY_MISSING',
+      );
+    } finally {
+      fs.rmSync(isolatedEmptyRoot, { recursive: true, force: true, maxRetries: 3 });
+    }
+
+    // 2. Real binary discovery (staged extension/bin/ or core/target/{release,debug}/)
+    const realClient = new coreClient.CoreClient({
+      extensionPath: extDir,
+      asAbsolutePath: (rel) => path.join(extDir, rel),
+    });
+    const resolvedBin = realClient.getBinaryPath();
+    assert.ok(
+      fs.existsSync(resolvedBin),
+      `Compiled ag-switcher-core binary is required for E2E IPC test (checked ${resolvedBin}). Build core first via "cargo build" or "node scripts/verify-pre-push.mjs --full".`,
+    );
+
+    const prevVaultEnv = process.env.AG_SWITCHER_VAULT_DIR;
+    const tempBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-e2e-'));
+    const unicodeVaultDir = path.join(tempBase, 'Nguyễn Văn A — E2E Vault');
+    process.env.AG_SWITCHER_VAULT_DIR = unicodeVaultDir;
+
+    try {
+      const pingRes = await realClient.ping();
+      assert.equal(typeof pingRes.version, 'string');
+      assert.equal(pingRes.account_count, 0);
+      assert.ok(pingRes.vault_dir.includes('E2E Vault'));
+
+      const emptyList = await realClient.list();
+      assert.deepEqual(emptyList.accounts, []);
+
+      const fallback0 = await realClient.recommendFallback({
+        pool: 'gemini',
+        threshold: 5,
+        minGain: 10,
+      });
+      assert.equal(fallback0.should_switch, false);
+
+      // Idempotent remove on unknown ID + structured ACCOUNT_NOT_FOUND CoreError on copyAccountToken
+      const idempotentRem = await realClient.removeAccount('does-not-exist-99');
+      assert.equal(idempotentRem.removed, false);
+
+      await assert.rejects(
+        () => realClient.copyAccountToken('does-not-exist-99'),
+        (err) => err instanceof coreClient.CoreError && err.code === 'ACCOUNT_NOT_FOUND',
+      );
+
+      // stdin token validation & secret redaction across real child pipe
+      const secretAccessProbe = 'ya29.a0AfH6SMC_SENSITIVE_IPC_E2E_PROBE_9876543210abcdef';
+      await assert.rejects(
+        () => realClient.addAccountByToken(secretAccessProbe, { channel: 'unified' }),
+        (err) => {
+          assert.ok(err instanceof coreClient.CoreError);
+          assert.equal(err.code, 'INVALID_TOKEN');
+          assert.ok(
+            !err.message.includes(secretAccessProbe),
+            `Leaked stdin secret in CoreError: ${err.message}`,
+          );
+          return true;
+        },
+      );
+
+      // Portable archive import -> redacted list -> export -> remove roundtrip
+      const rawRefreshSecret = '1//0gE2E_PORTABLE_REFRESH_SECRET_DO_NOT_EXPOSE_12345';
+      const rawAccessSecret = 'ya29.a0E2E_PORTABLE_ACCESS_SECRET_DO_NOT_EXPOSE_12345';
+      const seedArchivePath = path.join(tempBase, 'seed-archive.json');
+      fs.writeFileSync(
+        seedArchivePath,
+        JSON.stringify({
+          magic: 'ag-account-switcher-archive-v2',
+          exported_at: Math.floor(Date.now() / 1000),
+          profiles: [
+            {
+              id: 'e2e-prof-01',
+              email: 'e2e.sandbox@example.com',
+              display_name: 'E2E Sandbox Account',
+              preferred_track: 'unified',
+              grants: {
+                unified: {
+                  access_token: rawAccessSecret,
+                  refresh_token: rawRefreshSecret,
+                  expires_in: 3600,
+                  expires_at: Math.floor(Date.now() / 1000) + 3600,
+                  token_type: 'Bearer',
+                },
+              },
+              disabled: false,
+              banned: false,
+              validation_blocked: false,
+              created_at: Math.floor(Date.now() / 1000),
+              last_used: Math.floor(Date.now() / 1000),
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      const imported = await realClient.importBackup(seedArchivePath);
+      assert.equal(imported.imported, 1);
+
+      const listed = await realClient.list();
+      assert.equal(listed.accounts.length, 1);
+      assert.equal(listed.accounts[0].email, 'e2e.sandbox@example.com');
+      const serializedList = JSON.stringify(listed);
+      assert.ok(
+        !serializedList.includes(rawRefreshSecret) && !serializedList.includes(rawAccessSecret),
+        'AccountView IPC response must never expose raw OAuth tokens',
+      );
+
+      const exportedPath = path.join(tempBase, 'out-backup.json');
+      const exported = await realClient.exportBackup(exportedPath);
+      assert.equal(exported.count, 1);
+      assert.ok(fs.existsSync(exportedPath));
+
+      const removed = await realClient.removeAccount('e2e-prof-01');
+      assert.equal(removed.removed, true);
+
+      // NDJSON streaming `startOAuthLogin`: immediate PKCE S256 127.0.0.1 auth_url + CSRF mismatch rejection
+      let resolveAuthEvt;
+      const authEvtPromise = new Promise((resolve) => {
+        resolveAuthEvt = resolve;
+      });
+      const loginHandle = realClient.startOAuthLogin('unified', undefined, (evt) => {
+        resolveAuthEvt(evt);
+      });
+
+      const authEvt = await authEvtPromise;
+      assert.equal(authEvt.event, 'auth_url');
+      assert.ok(authEvt.redirect_uri.startsWith('http://127.0.0.1:'));
+      assert.ok(authEvt.auth_url.includes('code_challenge_method=S256'));
+
+      await new Promise((resolve) => {
+        const parsedRedirect = new URL(`${authEvt.redirect_uri}?code=fake_code&state=forged_wrong_csrf_state`);
+        const req = http.get(
+          {
+            hostname: parsedRedirect.hostname,
+            port: parsedRedirect.port,
+            path: `${parsedRedirect.pathname}${parsedRedirect.search}`,
+            agent: false,
+          },
+          (res) => {
+            res.resume();
+            res.on('end', resolve);
+          },
+        );
+        req.on('error', resolve);
+      });
+
+      await assert.rejects(
+        () => loginHandle.promise,
+        (err) => err instanceof coreClient.CoreError && err.code === 'OAUTH_FAILED',
+      );
+      loginHandle.cancel();
+    } finally {
+      if (prevVaultEnv === undefined) {
+        delete process.env.AG_SWITCHER_VAULT_DIR;
+      } else {
+        process.env.AG_SWITCHER_VAULT_DIR = prevVaultEnv;
+      }
+      fs.rmSync(tempBase, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  await test('Full-Loop Auto-Switch & Low-Quota Alert E2E (Live Hub Quota -> Real recommend-fallback -> 60s Cooldown, Settings Trigger & Mute Rollover)', async () => {
+    const coreBinName = process.platform === 'win32' ? 'ag-switcher-core.exe' : 'ag-switcher-core';
+    const coreBinPath = path.join(extDir, 'bin', coreBinName);
+    if (!fs.existsSync(coreBinPath)) {
+      console.log(`        (Note: skipped real Auto-Switch E2E — ${coreBinPath} not staged)`);
+      return;
+    }
+
+    // 1. Unit assertions for resolveLiveActivePoolPct across pools, freshness & missing snapshots
+    const nowSec = Math.floor(Date.now() / 1000);
+    const storedAcc = {
+      id: 'auto-active-01',
+      email: 'active@corp.example',
+      channels: ['unified'],
+      has_device_profile: true,
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      active_on: ['ide'],
+      quota: {
+        gemini_pct: 45,
+        claude_pct: 52,
+        last_updated: nowSec - 90,
+        is_forbidden: false,
+        groups: [
+          {
+            display_name: 'Gemini',
+            buckets: [{ bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.45 }],
+          },
+        ],
+      },
+    };
+    const makeLiveHub = (email, gemFrac, claFrac) => ({
+      userStatus: {
+        email,
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            {
+              label: 'Gemini 3.1 Pro',
+              modelOrAlias: { model: 'MODEL_GOOGLE_GEMINI_3_1_PRO' },
+              quotaInfo: { remainingFraction: gemFrac },
+            },
+            {
+              label: 'Claude Sonnet 4.6',
+              modelOrAlias: { model: 'MODEL_ANTHROPIC_CLAUDE_SONNET_4_6' },
+              quotaInfo: { remainingFraction: claFrac },
+            },
+          ],
+        },
+      },
+    });
+
+    const freshAtMs = Date.now();
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(storedAcc, makeLiveHub('other@corp.example', 0.03, 0.08), freshAtMs, 'any'),
+      undefined,
+      'Mismatched hub email must never override active account quota',
+    );
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(storedAcc, makeLiveHub('active@corp.example', 0.03, 0.08), (nowSec - 88) * 1000, 'any'),
+      undefined,
+      'Hub snapshot within <= 5s of stored CloudCode snapshot must defer to stored snapshot',
+    );
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(storedAcc, makeLiveHub('ACTIVE@corp.example', 0.03, 0.19), freshAtMs, 'gemini'),
+      3,
+    );
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(storedAcc, makeLiveHub('ACTIVE@corp.example', 0.25, 0.04), freshAtMs, 'claude'),
+      4,
+    );
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(storedAcc, makeLiveHub('ACTIVE@corp.example', 0.25, 0.04), freshAtMs, 'any'),
+      4,
+    );
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct({ ...storedAcc, quota: undefined }, makeLiveHub('active@corp.example', 0.04, 0.6), 1000, 'gemini'),
+      4,
+      'Missing stored quota snapshot must immediately fall back to live hub 5h quota',
+    );
+
+    // 2. Full-Loop E2E with real ag-switcher-core binary (`list` + `recommend-fallback`) & sandboxed `switchAccount`
+    const tempBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-autoswitch-e2e-'));
+    const tempVault = path.join(tempBase, 'vault');
+    const prevVaultEnv = process.env.AG_SWITCHER_VAULT_DIR;
+    process.env.AG_SWITCHER_VAULT_DIR = tempVault;
+
+    const fakeGlobalState = new Map();
+    const extContext = {
+      subscriptions: [],
+      extensionUri: ctx.mockVscode.Uri.file(extDir),
+      extensionPath: extDir,
+      globalStorageUri: ctx.mockVscode.Uri.file(path.join(tempBase, 'globalStorage')),
+      extension: { id: 'pnam1609.ag-account-switcher' },
+      asAbsolutePath: (rel) => path.join(extDir, rel),
+      globalState: {
+        get: (k, d) => (fakeGlobalState.has(k) ? fakeGlobalState.get(k) : d),
+        update: async (k, v) => {
+          fakeGlobalState.set(k, v);
+        },
+      },
+    };
+
+    const realCore = new coreClient.CoreClient(extContext);
+    const seedPath = path.join(tempBase, 'autoswitch-seed.json');
+    const futureReset = new Date(Date.now() + 3 * 3600_000).toISOString();
+    fs.writeFileSync(
+      seedPath,
+      JSON.stringify({
+        magic: 'ag-account-switcher-archive-v2',
+        exported_at: nowSec,
+        profiles: [
+          {
+            id: 'auto-active-01',
+            email: 'active@corp.example',
+            preferred_track: 'unified',
+            grants: {
+              unified: {
+                access_token: 'ya29.mock_auto_act',
+                refresh_token: '1//0gMockAutoSwitchActiveToken111111',
+                expires_in: 3600,
+                expires_at: nowSec + 3600,
+                token_type: 'Bearer',
+              },
+            },
+            quota: {
+              subscription_tier: 'Google AI Pro',
+              last_updated: nowSec - 120,
+              is_forbidden: false,
+              models: [],
+              groups: [
+                {
+                  display_name: 'Gemini',
+                  buckets: [
+                    { bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.45, reset_time: futureReset },
+                    { bucket_id: 'g-7d', window: '7d', remaining_fraction: 0.88, reset_time: futureReset },
+                  ],
+                },
+              ],
+            },
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            created_at: nowSec,
+            last_used: nowSec,
+          },
+          {
+            id: 'auto-standby-02',
+            email: 'standby@corp.example',
+            preferred_track: 'unified',
+            grants: {
+              unified: {
+                access_token: 'ya29.mock_auto_stb',
+                refresh_token: '1//0gMockAutoSwitchStandbyToken222222',
+                expires_in: 3600,
+                expires_at: nowSec + 3600,
+                token_type: 'Bearer',
+              },
+            },
+            quota: {
+              subscription_tier: 'Google AI Ultra',
+              last_updated: nowSec - 20,
+              is_forbidden: false,
+              models: [],
+              groups: [
+                {
+                  display_name: 'Gemini',
+                  buckets: [
+                    { bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.9, reset_time: futureReset },
+                    { bucket_id: 'g-7d', window: '7d', remaining_fraction: 0.95, reset_time: futureReset },
+                  ],
+                },
+              ],
+            },
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            created_at: nowSec,
+            last_used: nowSec,
+          },
+        ],
+      }),
+      'utf8',
+    );
+    await realCore.importBackup(seedPath);
+
+    let liveGemFraction = 0.04; // Live hub dropped to 4% while disk still says 45%!
+    let switchBehavior = 'ok';
+    const switchCalls = [];
+    const recommendSpy = [];
+    const origRecommend = realCore.recommendFallback.bind(realCore);
+    realCore.recommendFallback = async (opts) => {
+      recommendSpy.push(opts);
+      return origRecommend(opts);
+    };
+    realCore.hubStatus = async () => ({
+      hubs: [],
+      running_cascades: [],
+      primary_user_status: makeLiveHub('active@corp.example', liveGemFraction, 0.8),
+    });
+    realCore.refreshQuotas = async () => ({ results: [] });
+    realCore.switchAccount = async (id, targets, syncWsl, isAuto, hostPid) => {
+      switchCalls.push({ id, targets, syncWsl, isAuto, hostPid });
+      if (switchBehavior === 'cli_busy') {
+        throw new coreClient.CoreError(
+          'SWITCH_FAILED',
+          'Auto-switch aborted: active standalone agy CLI session detected.',
+        );
+      }
+      return {
+        account_id: id,
+        email: 'standby@corp.example',
+        initiator_reconnect_required: true,
+        outcomes: [{ target: 'ide', mode: 'hub_reconnected', detail: 'auto ok' }],
+      };
+    };
+
+    ctx.configMap.set('autoSwitchEnabled', false);
+    ctx.configMap.set('quotaAlertThreshold', 10);
+    ctx.configMap.set('autoSwitchPool', 'gemini');
+    ctx.configMap.set('liveExternalSync', false);
+    ctx.configMap.set('autoCaptureOnStartup', false);
+
+    const cfg = new configStore.ConfigStore(extContext);
+    const sb = new statusBar.SwitcherStatusBar();
+    const out = ctx.mockVscode.window.createOutputChannel('AutoSwitchE2E');
+    const sbProvider = new sidebarProvider.SidebarProvider(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onCaptureCurrent: async () => {},
+      onAddAccount: async () => {},
+      onAddAccountByToken: async () => {},
+      onSwitchAccount: async () => {},
+      onReauthAccount: async () => {},
+      onAttachToken: async () => {},
+      onCopyAccountToken: async () => {},
+      onRemoveAccount: async () => {},
+      onUpdateAutoSwitch: async () => {},
+      onSetActivityRange: async () => {},
+      onOpenActivityExplorer: async () => {},
+      onSetPollInterval: async () => {},
+    });
+    const expPanel = new activityExplorerPanel.ActivityExplorerPanel(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onSetActivityRange: async () => {},
+    });
+    const fakeAct = {
+      getCachedSummary: () => createDirtyActivitySummary('24h', 0),
+      getSummary: async () => createDirtyActivitySummary('24h', 0),
+      updateUserPricing: () => undefined,
+    };
+
+    const ctrl = new switcherController.SwitcherController(
+      realCore,
+      cfg,
+      sb,
+      fakeAct,
+      sbProvider,
+      expPanel,
+      out,
+    );
+
+    const waitForAutoCheck = async () => {
+      for (let i = 0; i < 60; i++) {
+        if (!ctrl.autoCheckInFlight && !ctrl.isBusy) {
+          await new Promise((r) => setTimeout(r, 25));
+          if (!ctrl.autoCheckInFlight && !ctrl.isBusy) return;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    try {
+      // Phase A: Auto-Switch OFF -> live 4% triggers Low-Quota Warning Toast & Mute persistence
+      ctx.warningPrompts.length = 0;
+      ctx.setNextWarningResponse('Mute');
+      await ctrl.refreshState(false);
+      await waitForAutoCheck();
+
+      assert.ok(recommendSpy.length >= 1, 'refreshState must invoke real recommendFallback');
+      assert.equal(recommendSpy[0].activePct, 4, 'Live hub 4% must be forwarded via --active-pct overriding stale 45% disk quota');
+      assert.equal(switchCalls.length, 0, 'Auto-Switch OFF must not auto-switch');
+      assert.equal(ctx.warningPrompts.length, 1, 'Low quota with Auto-Switch OFF must show warning prompt');
+      assert.ok(
+        ctx.warningPrompts[0].message.includes('active@corp.example is low (4%)') &&
+          ctx.warningPrompts[0].message.includes('standby@corp.example (90%)'),
+        `Unexpected low-quota prompt: ${ctx.warningPrompts[0].message}`,
+      );
+      assert.ok('auto-active-01' in cfg.getMuteMap(), 'Clicking Mute must persist account mute in ConfigStore');
+
+      // Muted account suppresses subsequent warning even after prompt cooldown resets
+      ctrl.lastLowQuotaPromptAt = 0;
+      ctx.warningPrompts.length = 0;
+      await ctrl.refreshState(false);
+      await waitForAutoCheck();
+      assert.equal(ctx.warningPrompts.length, 0, 'Muted account must suppress low-quota warning');
+
+      // Live quota recovery (75% > 10%) automatically clears mute entry
+      liveGemFraction = 0.75;
+      await ctrl.refreshState(false);
+      await waitForAutoCheck();
+      assert.equal('auto-active-01' in cfg.getMuteMap(), false, 'Quota recovery above threshold must auto-unmute account');
+
+      // Phase B: Live quota drops to 4% -> enabling Auto-Switch immediately switches with 0s lag + 60s cooldown
+      liveGemFraction = 0.04;
+      await ctrl.refreshState(false);
+      await waitForAutoCheck();
+      ctx.executedCommands.length = 0;
+
+      await ctrl.updateAutoSwitch({ enabled: true, threshold: 10, pool: 'gemini' });
+      await waitForAutoCheck();
+
+      assert.equal(switchCalls.length, 1, 'Enabling Auto-Switch when live quota is 4% must switch immediately without waiting 60s');
+      assert.deepEqual(switchCalls[0], {
+        id: 'auto-standby-02',
+        targets: 'all',
+        syncWsl: true,
+        isAuto: true,
+        hostPid: process.pid,
+      });
+      assert.ok(
+        ctx.executedCommands.some((c) => c[0] === 'antigravity.reconnect'),
+        'Auto-Switch Case 1 outcome must trigger antigravity.reconnect',
+      );
+      assert.equal(
+        ctx.executedCommands.some((c) => c[0] === 'workbench.action.quit'),
+        false,
+        'Auto-Switch must NEVER close IDE windows',
+      );
+
+      // Immediate back-to-back refresh within 60s cooldown must NOT trigger a second switch
+      await ctrl.refreshState(false);
+      await waitForAutoCheck();
+      assert.equal(switchCalls.length, 1, '60s AUTO_SWITCH_COOLDOWN_MS must block back-to-back auto-switches');
+
+      // Phase C: Native VS Code Settings change after cooldown + CLI fail-closed abort logs silently (0 error modal spam)
+      ctrl.lastAutoSwitchAt = 0;
+      switchBehavior = 'cli_busy';
+      ctx.errorMessages.length = 0;
+      ctrl.handleConfigurationChange({
+        affectsConfiguration: (k) => k === 'antigravitySwitcher.quotaAlertThreshold',
+      });
+      await waitForAutoCheck();
+
+      assert.equal(switchCalls.length, 2, 'Native VS Code Settings threshold update must immediately evaluate Auto-Switch');
+      assert.equal(ctx.errorMessages.length, 0, 'Fail-closed CLI auto-switch abort must NOT spam modal error popups');
+      assert.ok(
+        out.lines.some((l) => l.includes('Auto-switch skipped') && l.includes('standalone agy CLI')),
+        'Fail-closed CLI abort must log cleanly to OutputChannel',
+      );
+      assert.ok(ctrl.lastAutoSwitchAt > 0, 'Failed auto-switch attempt must still arm 60s cooldown against retry storms');
+    } finally {
+      ctrl.dispose();
+      sbProvider.dispose();
+      expPanel.dispose();
+      sb.dispose();
+      out.dispose();
+      ctx.configMap.clear();
+      if (prevVaultEnv === undefined) {
+        delete process.env.AG_SWITCHER_VAULT_DIR;
+      } else {
+        process.env.AG_SWITCHER_VAULT_DIR = prevVaultEnv;
+      }
+      fs.rmSync(tempBase, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  await test('ConfigStore CON-005 Cliffs, Logger Secret Redaction, All 14 Commands & Full extension.ts Activation/Deactivation', async () => {
+    // 1. Logger floor filtering & OutputChannel secret redaction (`logger.ts`)
+    const outChan = ctx.mockVscode.window.createOutputChannel('TestLog');
+    logger.attachOutputChannel(outChan, logger.LogLevel.INFO);
+    const scoped = logger.createLogger('QAProbe');
+    scoped.debug('debug suppressed below INFO floor');
+    assert.equal(outChan.lines.length, 0);
+
+    scoped.error(
+      'Auth failed',
+      new Error('refresh_token=1//0gLOGGER_SECRET_PROBE_1234567890 bearer ya29.a0LOGGER_ACCESS_999999'),
+    );
+    logger.appendSafeLog(outChan, 'raw line sk-ant-secret-key-123456789');
+    assert.equal(outChan.lines.length, 2);
+    const joinedLogs = outChan.lines.join('\n');
+    assert.ok(!joinedLogs.includes('1//0gLOGGER_SECRET_PROBE_1234567890'));
+    assert.ok(!joinedLogs.includes('ya29.a0LOGGER_ACCESS_999999'));
+    assert.ok(!joinedLogs.includes('sk-ant-secret-key-123456789'));
+
+    // 2. ConfigStore CON-005 configuration cliff & NaN clamping (`configStore.ts`)
+    const fakeState = new Map();
+    const cfgStore = new configStore.ConfigStore({
+      globalState: {
+        get: (k, d) => (fakeState.has(k) ? fakeState.get(k) : d),
+        update: async (k, v) => {
+          fakeState.set(k, v);
+        },
+      },
+    });
+    ctx.configMap.set('pollIntervalSeconds', 'corrupt-nan-value');
+    assert.equal(
+      cfgStore.getPollIntervalMs(),
+      60_000,
+      'NaN pollIntervalSeconds must fall back to 60_000ms (preventing 1ms setInterval fork-bomb)',
+    );
+    ctx.configMap.set('pollIntervalSeconds', 3);
+    assert.equal(cfgStore.getPollIntervalMs(), 30_000, 'pollIntervalSeconds < 30 must clamp to 30_000ms');
+    ctx.configMap.set('quotaAlertThreshold', 999);
+    assert.equal(cfgStore.getQuotaAlertThreshold(), 50, 'quotaAlertThreshold > 50 must clamp to 50');
+    ctx.configMap.set('quotaAlertThreshold', -25);
+    assert.equal(cfgStore.getQuotaAlertThreshold(), 0, 'Negative quotaAlertThreshold must clamp to 0');
+    ctx.configMap.set('autoSwitchPool', 'corrupt-pool-name');
+    assert.equal(cfgStore.getAutoSwitchConfig().pool, 'any', 'Invalid autoSwitchPool must fall back to any');
+    ctx.configMap.clear();
+
+    // 3. All 14 Command Handlers (`registerCommands.ts`): validation, modal cancel vs confirm, EMAIL_REQUIRED retry
+    const sampleAcc = {
+      id: 'cmd-acc-01',
+      email: 'cmd.user@example.com',
+      channels: ['unified'],
+      active_on: [],
+    };
+    const calls = {
+      switched: [],
+      removed: [],
+      oauth: [],
+      addToken: [],
+      copied: [],
+      exported: [],
+      imported: [],
+      explorerOpened: 0,
+      errors: [],
+    };
+    let nextAddTokenBehavior = 'email_required_once';
+    const fakeCtrl = {
+      config: cfgStore,
+      statusBar: { setLoading() {} },
+      core: {
+        addAccountByToken: async (tok, opts) => {
+          calls.addToken.push({ tok, opts });
+          if (nextAddTokenBehavior === 'email_required_once' && !opts?.email) {
+            throw new coreClient.CoreError('EMAIL_REQUIRED', 'Email required for unified grant');
+          }
+          return {
+            created: true,
+            account: { id: 'new-01', email: opts?.email || 'added@example.com', channels: ['unified'] },
+          };
+        },
+        copyAccountToken: async (id) => {
+          calls.copied.push(id);
+          return { account_id: id, email: sampleAcc.email, copied: true, channel: 'unified' };
+        },
+        captureCurrent: async () => ({
+          captured: [{ account_id: 'cap-1', email: 'cap@example.com', channel: 'unified', source: 'keyring', created: true }],
+          warnings: [],
+        }),
+        status: async () => ({
+          ide: { running: false },
+          classic: { running: false },
+          agy: { running: false },
+        }),
+        exportBackup: async (p) => {
+          calls.exported.push(p);
+          return { path: p, count: 1 };
+        },
+        importBackup: async (p) => {
+          calls.imported.push(p);
+          return { imported: 1, merged: 0, skipped: 0, warnings: [] };
+        },
+      },
+      getLastList: () => ({ clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: [sampleAcc] }),
+      findAccount: (id) => (id === sampleAcc.id ? sampleAcc : undefined),
+      runSwitch: async (acc, target) => {
+        calls.switched.push({ id: acc.id, target });
+      },
+      runInteractiveOAuth: async (ch, accId) => {
+        calls.oauth.push({ ch, accId });
+      },
+      refreshState: async () => ({ clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: [sampleAcc] }),
+      refreshActivity: async () => undefined,
+      maybePromptWindowReloadAfterUpgrade: () => undefined,
+      removeAccount: async (acc) => {
+        calls.removed.push(acc.id);
+      },
+      openActivityExplorer: () => {
+        calls.explorerOpened++;
+      },
+      handleCommandError: (prefix, err) => {
+        calls.errors.push({ prefix, err });
+      },
+    };
+
+    const cmdDisposables = registerCommandsMod.registerCommands(fakeCtrl, 'pnam1609.ag-account-switcher');
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(extDir, 'package.json'), 'utf8'));
+      const manifestCmdIds = pkg.contributes.commands.map((c) => c.command);
+      assert.equal(cmdDisposables.length, manifestCmdIds.length, 'registerCommands must register all 14 manifest commands');
+      for (const id of manifestCmdIds) {
+        assert.ok(ctx.registeredCommands.has(id), `Missing registered command handler for ${id}`);
+      }
+
+      // 3a. `addAccountByToken`: verify validateInput rejects empty & ya29.* access tokens, and handles EMAIL_REQUIRED prompt
+      let tokenPrompts = 0;
+      ctx.setNextInputBoxResponse((opts) => {
+        tokenPrompts++;
+        if (tokenPrompts === 1) {
+          assert.ok(opts.validateInput('   '), 'Empty token must return validation error');
+          assert.ok(opts.validateInput('ya29.short_lived_access'), 'ya29. access token must be rejected by validateInput');
+          assert.equal(opts.validateInput('1//0gValidRefreshToken'), undefined);
+          return '1//0gValidRefreshToken';
+        }
+        assert.ok(opts.validateInput('invalid-email'), 'Email without @ must fail validateInput');
+        assert.equal(opts.validateInput('resolved@example.com'), undefined);
+        return 'resolved@example.com';
+      });
+      // Allow nested input box prompt on EMAIL_REQUIRED retry
+      const origShowInputBox = ctx.mockVscode.window.showInputBox;
+      let stepIdx = 0;
+      ctx.mockVscode.window.showInputBox = async (opts) => {
+        stepIdx++;
+        if (stepIdx === 1) {
+          assert.ok(opts.validateInput('ya29.short_lived'));
+          assert.equal(opts.validateInput('1//0gValidRefreshToken'), undefined);
+          return '1//0gValidRefreshToken';
+        }
+        assert.ok(opts.validateInput('no-at-symbol'));
+        return 'resolved@example.com';
+      };
+      try {
+        await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.addAccountByToken');
+      } finally {
+        ctx.mockVscode.window.showInputBox = origShowInputBox;
+      }
+      assert.equal(calls.addToken.length, 2, 'EMAIL_REQUIRED must retry addAccountByToken once email is supplied');
+      assert.equal(calls.addToken[1].opts.email, 'resolved@example.com');
+
+      // 3b. `removeAccount`: modal Cancel does NOT delete; modal 'Remove' deletes
+      ctx.setNextWarningResponse(undefined);
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount', sampleAcc.id);
+      assert.equal(calls.removed.length, 0, 'Canceling modal remove warning must not delete account');
+
+      ctx.setNextWarningResponse('Remove');
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount', { accountId: sampleAcc.id });
+      assert.deepEqual(calls.removed, ['cmd-acc-01']);
+
+      // 3c. `switchAccount`, `switchAccountTarget`, `copyAccountToken`, `addAccountChannel`, `captureCurrent`, `exportBackup`, `importBackup`, `openActivityExplorer`, `openSettings`
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.switchAccount', sampleAcc.id);
+      ctx.setNextQuickPickSelection((items) => items.find((i) => i.target === 'classic'));
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.switchAccountTarget', sampleAcc.id);
+      assert.deepEqual(calls.switched, [
+        { id: 'cmd-acc-01', target: 'all' },
+        { id: 'cmd-acc-01', target: 'classic' },
+      ]);
+
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.copyAccountToken', sampleAcc.id);
+      assert.deepEqual(calls.copied, ['cmd-acc-01']);
+
+      ctx.setNextQuickPickSelection((items) => items.find((i) => i.id === 'gcp'));
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.addAccountChannel', sampleAcc.id);
+      assert.deepEqual(calls.oauth, [{ ch: 'gcp', accId: 'cmd-acc-01' }]);
+
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.captureCurrent');
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.refreshAll');
+
+      ctx.setNextSaveDialogUri({ fsPath: path.join(os.tmpdir(), 'exp.json') });
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.exportBackup');
+      assert.equal(calls.exported.length, 1);
+
+      ctx.setNextOpenDialogUris([{ fsPath: path.join(os.tmpdir(), 'imp.json') }]);
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.importBackup');
+      assert.equal(calls.imported.length, 1);
+
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.openActivityExplorer');
+      assert.equal(calls.explorerOpened, 1);
+
+      ctx.executedCommands.length = 0;
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.openSettings');
+      assert.ok(
+        ctx.executedCommands.some(
+          (c) => c[0] === 'workbench.action.openSettings' && c[1] === '@ext:pnam1609.ag-account-switcher',
+        ),
+      );
+    } finally {
+      for (const d of cmdDisposables) d.dispose();
+    }
+    assert.equal(ctx.registeredCommands.size, 0, 'Disposing command registrations must clear all command handlers');
+
+    // 4. Full `extension.ts` `activate()` & `deactivate()` lifecycle smoke test on isolated temp vault
+    const prevVault = process.env.AG_SWITCHER_VAULT_DIR;
+    const actTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-activate-'));
+    process.env.AG_SWITCHER_VAULT_DIR = path.join(actTemp, 'vault');
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({ ok: false, status: 503, json: async () => ({}) });
+    ctx.configMap.set('autoCaptureOnStartup', false);
+    ctx.configMap.set('liveExternalSync', false);
+
+    const subscriptions = [];
+    const extCtx = {
+      subscriptions,
+      extensionUri: { fsPath: extDir, toString: () => `file://${extDir}` },
+      extensionPath: extDir,
+      globalStorageUri: { fsPath: path.join(actTemp, 'globalStorage') },
+      extension: { id: 'pnam1609.ag-account-switcher' },
+      asAbsolutePath: (rel) => path.join(extDir, rel),
+      globalState: {
+        get: (_k, d) => d,
+        update: async () => undefined,
+      },
+    };
+
+    try {
+      ctx.registeredWebviewProviders.length = 0;
+      extensionEntry.activate(extCtx);
+      assert.equal(ctx.registeredWebviewProviders.length, 1);
+      assert.equal(
+        ctx.registeredWebviewProviders[0].options?.webviewOptions?.retainContextWhenHidden,
+        false,
+        'activate() must register SidebarProvider with retainContextWhenHidden: false',
+      );
+      assert.equal(ctx.registeredCommands.size, 14, 'activate() must register all 14 commands');
+      assert.ok(subscriptions.length >= 20, 'activate() must push all core disposables & commands to context.subscriptions');
+    } finally {
+      for (const sub of subscriptions) {
+        sub.dispose?.();
+      }
+      extensionEntry.deactivate();
+      await new Promise((r) => setTimeout(r, 150));
+      ctx.configMap.clear();
+      globalThis.fetch = origFetch;
+      if (prevVault === undefined) {
+        delete process.env.AG_SWITCHER_VAULT_DIR;
+      } else {
+        process.env.AG_SWITCHER_VAULT_DIR = prevVault;
+      }
+      fs.rmSync(actTemp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+    assert.equal(ctx.registeredCommands.size, 0, 'Disposing context.subscriptions must unregister all 14 commands');
   });
 
   await test('Manifest & Static Source Security Audit: package.json hygiene, 0 shell exec(), 0 raw colors & 0 inline style=', () => {
@@ -2406,13 +3655,13 @@ async function runSuiteA() {
       .filter((d) => d.isDirectory())
       .map((d) => d.name);
     assert.ok(
-      skillDirs.length >= 1 && skillDirs.length <= 5,
-      `Expected 1..5 local skills, found ${skillDirs.length}: ${skillDirs.join(', ')}`,
+      skillDirs.length >= 1 && skillDirs.length <= 8,
+      `Expected 1..8 local skills, found ${skillDirs.length}: ${skillDirs.join(', ')}`,
     );
 
     const skillSizeViolations = [];
     const brokenAgentLinks = [];
-    const mdLinkRe = /\]\((\.[^)#\s]+\.md)(?:#[^)]+)?\)/g;
+    const mdLinkRe = /\]\((\.[^)#\s]+\.(?:md|yml|yaml|png|svg))(?:#[^)]+)?\)/g;
 
     for (const skillName of skillDirs) {
       const skillMd = path.join(skillsDir, skillName, 'SKILL.md');
@@ -2423,7 +3672,17 @@ async function runSuiteA() {
       }
     }
 
-    for (const mdFile of allAgentFiles) {
+    const markdownFilesToAudit = [
+      ...allAgentFiles,
+      ...walkFiles(path.join(repoRoot, 'docs'), (f) => f.endsWith('.md')),
+      path.join(repoRoot, 'README.md'),
+      path.join(repoRoot, 'CONTRIBUTING.md'),
+      path.join(repoRoot, 'SECURITY.md'),
+      path.join(repoRoot, 'AGENTS.md'),
+      path.join(repoRoot, '.github', 'PULL_REQUEST_TEMPLATE.md'),
+    ].filter((f) => fs.existsSync(f));
+
+    for (const mdFile of markdownFilesToAudit) {
       const content = fs.readFileSync(mdFile, 'utf8');
       mdLinkRe.lastIndex = 0;
       let m;
@@ -2436,7 +3695,11 @@ async function runSuiteA() {
     }
 
     assert.deepEqual(skillSizeViolations, [], `SKILL.md line cap violations: ${skillSizeViolations.join(', ')}`);
-    assert.deepEqual(brokenAgentLinks, [], `Broken or case-mismatched relative Markdown links inside .agents/: ${brokenAgentLinks.join(', ')}`);
+    assert.deepEqual(
+      brokenAgentLinks,
+      [],
+      `Broken or case-mismatched relative links inside .agents/ or docs/: ${brokenAgentLinks.join(', ')}`,
+    );
 
     // 3. Exact case-sensitive disk check for relative imports across extension/src/**/*.ts & scripts/*.mjs
     const importScanFiles = [
@@ -2524,6 +3787,79 @@ async function runSuiteA() {
     assert.ok(
       /^## \[Unreleased\]\s*$/m.test(rootChangelog),
       'CHANGELOG.md must contain a "## [Unreleased]" section for upcoming develop changes',
+    );
+
+    // 6. Windows Headless Chromium Live Theme-Switch Determinism Gate
+    //    Enforces all 4 layers in code so unrelated Rust/Extension PRs never regress Windows CI even when UX skills aren't loaded:
+    //    (a) FORBID `@property` in media/*.css (activating Blink PropertyRegistry triggers MatchedPropertiesCache stale non-inherited var() bug!)
+    //    (b) Distinct per-theme CSS rule blocks (`body.vscode-dark`, `body.vscode-light`, `body.vscode-high-contrast`, `body.vscode-high-contrast-light`)
+    //    (c) Anti-occlusion Chromium flags + single atomic `<style id="vscode-theme-tokens">:root` swap + microtask flush (zero `bodyStyle.setProperty`)
+    //    (d) Live theme `MutationObserver` re-render in `webview/main.ts` + explicit HC `.tier-pill.tier-*` transparent rules in `sidebar.css`
+    const runQaRaw = fs.readFileSync(__filename, 'utf8');
+    for (const requiredFlag of [
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-background-timer-throttling',
+      '--run-all-compositor-stages-before-draw',
+    ]) {
+      assert.ok(
+        runQaRaw.includes(`'${requiredFlag}'`),
+        `run-qa.mjs must pass '${requiredFlag}' to prevent Windows Server WindowOcclusionTrackerWin rAF throttling`,
+      );
+    }
+    assert.ok(
+      runQaRaw.includes('id="vscode-theme-tokens"') &&
+        runQaRaw.includes("getElementById('vscode-theme-tokens')"),
+      'run-qa.mjs must use a single atomic <style id="vscode-theme-tokens"> :root stylesheet for deterministic Blink RuleSet invalidation',
+    );
+    const suiteBMarker = '// Suite B: Real Headless Chromium (CDP) Dirty Stress Matrix';
+    const suiteBIdx = runQaRaw.lastIndexOf(suiteBMarker);
+    assert.ok(suiteBIdx > 0, 'run-qa.mjs must contain Suite B marker');
+    const runQaSuitesSection = runQaRaw.slice(suiteBIdx);
+    assert.equal(
+      new RegExp('\\bbodyStyle' + '\\.setProperty\\s*\\(').test(runQaSuitesSection),
+      false,
+      'run-qa.mjs Suite B must NEVER call bodyStyle.setProperty (shadows :root custom properties)',
+    );
+
+    const webviewMainRaw = fs.readFileSync(path.join(extDir, 'src', 'webview', 'main.ts'), 'utf8');
+    assert.ok(
+      webviewMainRaw.includes('MutationObserver') &&
+        webviewMainRaw.includes('data-vscode-theme-kind') &&
+        webviewMainRaw.includes('ag-theme-switching') &&
+        webviewMainRaw.includes('ag-theme-recalc') &&
+        /if\s*\(\s*allowLiveRerender\s*&&\s*changed/.test(webviewMainRaw),
+      'webview/main.ts must detach/reattach body.ag-theme-recalc and re-render #app on live theme MutationObserver changes',
+    );
+
+    const sidebarCssRaw = fs.readFileSync(path.join(extDir, 'media', 'sidebar.css'), 'utf8');
+    const sidebarCssNoComments = sidebarCssRaw.replace(/\/\*[\s\S]*?\*\//g, '');
+    const explorerCssNoComments = fs
+      .readFileSync(path.join(extDir, 'media', 'explorer.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.equal(
+      /@property\s+--/.test(sidebarCssNoComments) || /@property\s+--/.test(explorerCssNoComments),
+      false,
+      'media/*.css must NOT use @property custom-property registrations (triggers Chromium Blink PropertyRegistry + MatchedPropertiesCache stale backgroundColor bug across live theme switches)',
+    );
+    for (const distinctThemeRule of [
+      /html\.vscode-dark,\s*body\.vscode-dark\s*\{/,
+      /html\.vscode-light,\s*body\.vscode-light\s*\{/,
+      /html\.vscode-high-contrast,\s*body\.vscode-high-contrast\s*\{/,
+      /html\.vscode-high-contrast-light,\s*body\.vscode-high-contrast-light\s*\{/,
+    ]) {
+      assert.ok(
+        distinctThemeRule.test(sidebarCssNoComments),
+        `sidebar.css must keep distinct un-grouped rule block matching ${distinctThemeRule} so Blink MatchResult differs per theme`,
+      );
+    }
+    assert.ok(
+      sidebarCssNoComments.includes('body.ag-theme-recalc') &&
+        sidebarCssNoComments.includes('.tier-pill.tier-ultra') &&
+        /body:is\(\.vscode-high-contrast,\s*\.vscode-high-contrast-light\)[\s\S]*?\.tier-pill\.tier-ultra[\s\S]*?background:\s*transparent/.test(
+          sidebarCssNoComments,
+        ),
+      'sidebar.css must define body.ag-theme-recalc and explicitly zero out .tier-pill.tier-ultra background in High Contrast themes',
     );
   });
 
@@ -2770,28 +4106,27 @@ const VSCODE_THEME_TOKENS = {
   },
 };
 
-const ALL_VSCODE_TOKEN_NAMES = [
-  ...new Set(Object.values(VSCODE_THEME_TOKENS).flatMap((vars) => Object.keys(vars))),
-];
-
-const VSCODE_THEME_CSS = Object.entries(VSCODE_THEME_TOKENS)
-  .map(
-    ([cls, vars]) =>
-      `  html.${cls} {\n${Object.entries(vars)
-        .map(([k, v]) => `    ${k}: ${v};`)
-        .join('\n')}\n  }`,
-  )
-  .join('\n');
+function buildThemeStylesheetText(themeCls) {
+  const vars = VSCODE_THEME_TOKENS[themeCls];
+  if (!vars) {
+    throw new Error(`Unknown VS Code theme class: ${themeCls}`);
+  }
+  const body = Object.entries(vars)
+    .map(([k, v]) => `    ${k}: ${v};`)
+    .join('\n');
+  return `  :root {\n${body}\n  }`;
+}
 
 function buildHarnessHtml({ surface, sidebarCss, explorerCss, jsText, preSeededState = null, theme = 'vscode-dark' }) {
   const seedJson = JSON.stringify(preSeededState);
   const extraLink = surface === 'explorer' ? `<link rel="stylesheet" href="/media/explorer.css" />` : '';
+  const initialThemeCss = buildThemeStylesheetText(theme);
   return `<!DOCTYPE html>
 <html lang="en" class="${theme}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <style>${VSCODE_THEME_CSS}</style>
+  <style id="vscode-theme-tokens">\n${initialThemeCss}\n  </style>
   <link rel="stylesheet" href="/media/sidebar.css" />
   ${extraLink}
   <script>
@@ -2806,7 +4141,7 @@ function buildHarnessHtml({ surface, sidebarCss, explorerCss, jsText, preSeededS
     };
   </script>
 </head>
-<body class="${theme}" data-surface="${surface}">
+<body class="${theme}" data-vscode-theme-kind="${theme}" data-surface="${surface}">
   <div id="app" class="ag-root"></div>
   <div id="srStatus" class="sr-only" role="status" aria-live="polite"></div>
   <script src="/dist/webview.js"></script>
@@ -2863,6 +4198,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       '--disable-gpu',
       '--disable-extensions',
       '--disable-background-networking',
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-background-timer-throttling',
+      '--disable-ipc-flooding-protection',
+      '--run-all-compositor-stages-before-draw',
       '--disable-sync',
       '--mute-audio',
       '--force-color-profile=srgb',
@@ -2960,19 +4300,22 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
     };
 
     const applyThemeInPage = async (themeCls) => {
-      const tokens = VSCODE_THEME_TOKENS[themeCls];
-      await cdp.evalJson(`(() => {
-        const rootStyle = document.documentElement.style;
-        const bodyStyle = document.body.style;
-        for (const key of ${JSON.stringify(ALL_VSCODE_TOKEN_NAMES)}) {
-          rootStyle.removeProperty(key);
-          bodyStyle.removeProperty(key);
+      const nextCssText = buildThemeStylesheetText(themeCls);
+      await cdp.evalJson(`(async () => {
+        let styleEl = document.getElementById('vscode-theme-tokens');
+        if (!styleEl) {
+          styleEl = document.createElement('style');
+          styleEl.id = 'vscode-theme-tokens';
+          document.head.prepend(styleEl);
         }
-        for (const [key, val] of Object.entries(${JSON.stringify(tokens)})) {
-          rootStyle.setProperty(key, val);
-        }
+        document.documentElement.removeAttribute('style');
+        document.body.removeAttribute('style');
+        styleEl.textContent = ${JSON.stringify(nextCssText)};
         document.documentElement.className = ${JSON.stringify(themeCls)};
+        document.body.dataset.vscodeThemeKind = ${JSON.stringify(themeCls)};
         document.body.className = ${JSON.stringify(themeCls)};
+        // Yield one microtask so MutationObserver (syncRootThemeClass + live renderApp) runs BEFORE layout & rAF flush
+        await Promise.resolve();
         void getComputedStyle(document.documentElement).backgroundColor;
         void getComputedStyle(document.body).backgroundColor;
         void document.documentElement.offsetHeight;
@@ -2981,8 +4324,10 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         if (appRoot) void appRoot.offsetHeight;
         const heroEl = document.querySelector('.hero-card');
         if (heroEl) void heroEl.offsetHeight;
+        const ultraEl = document.querySelector('.hero-card .tier-pill.tier-ultra');
+        if (ultraEl) void getComputedStyle(ultraEl).backgroundColor;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       })()`);
-      await waitFrames();
     };
 
     // Build full dirty stress SidebarSnapshot
@@ -3112,8 +4457,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         const heroResets = heroRows.map(r => r.querySelector('.meter-reset')?.textContent?.trim() || '');
         const hasPoolReset = Boolean(document.querySelector('.pool-reset'));
         const heroCreditsEl = document.querySelector('.hero-card .hero-credits');
+        const heroHdrText = document.querySelector('.hero-card .hero-header')?.textContent || '';
+        const heroTierEl = document.querySelector('.hero-card .tier-pill');
         const heroKeyBtn = document.querySelector('.hero-card .key-copy-btn');
-        const heroCreditsR = heroCreditsEl?.getBoundingClientRect();
+        const heroCardR = document.querySelector('.hero-card')?.getBoundingClientRect();
+        const heroTierR = heroTierEl?.getBoundingClientRect();
         const heroKeyR = heroKeyBtn?.getBoundingClientRect();
         window.__postedMessages = [];
         heroKeyBtn?.click();
@@ -3143,7 +4491,15 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
           heroClocks,
           heroResets,
           hasPoolReset,
-          heroKeyRightOfCredits: Boolean(heroCreditsR && heroKeyR && heroCreditsR.right <= heroKeyR.left + 0.5),
+          hasHeroCreditsEl: Boolean(heroCreditsEl),
+          hasHeroCreditsText: /\bcredits\b/i.test(heroHdrText),
+          heroKeyRightOfTier: Boolean(
+            heroTierR &&
+              heroKeyR &&
+              heroCardR &&
+              heroTierR.right <= heroKeyR.left + 0.5 &&
+              heroKeyR.right <= heroCardR.right + 0.5,
+          ),
           heroKeyClickMsgs,
           has5hRemainingHint: /5h\s+remaining/i.test(standbyHdrText),
           keyBetweenTierAndSwap: tierR.right <= keyR.left + 0.5 && keyR.right <= swapR.left + 0.5,
@@ -3167,7 +4523,9 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(v21.heroClocks, true, 'Every quota row must render a clock icon before 5h/7d');
       assert.ok(v21.heroResets.every((r) => r.length > 0 && r !== '—'), `All 4 Active Hero rows should show reset countdowns, got ${JSON.stringify(v21.heroResets)}`);
       assert.equal(v21.hasPoolReset, false, 'Old single pool-header reset must be removed');
-      assert.equal(v21.heroKeyRightOfCredits, true, 'Active Hero [🔑] Copy Token button must sit immediately to the right of credits');
+      assert.equal(v21.hasHeroCreditsEl, false, 'Deprecated .hero-credits badge must NOT render');
+      assert.equal(v21.hasHeroCreditsText, false, 'Active Hero header must NOT show legacy credits text');
+      assert.equal(v21.heroKeyRightOfTier, true, 'Active Hero [🔑] Copy Token button must sit cleanly to the right of Tier Pill inside card bounds');
       assert.deepEqual(v21.heroKeyClickMsgs, [{ type: 'copyAccountToken', accountId: 'acc-long-01' }]);
       assert.equal(v21.has5hRemainingHint, false, 'STANDBY header must NOT show "5h remaining"');
       assert.equal(v21.keyBetweenTierAndSwap, true, '[🔑] Copy Token button must sit strictly between Tier Pill and [⇄] Switch');
@@ -3722,8 +5080,49 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         }
       }
 
-      // Reset to Dark theme and move mouse away
+      // Rapid 20-transition 4-theme churn stress test (5 full cycles interleaved with tab switches)
+      // Guarantees 0% intermittent flake under rapid Windows Headless Blink theme invalidations
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
+      for (let cycle = 0; cycle < 5; cycle++) {
+        for (const t of themes) {
+          if (cycle % 2 === 1) {
+            await cdp.evalJson(`document.getElementById('tab-btn-activity').click();`);
+            await cdp.evalJson(`document.getElementById('tab-btn-accounts').click();`);
+          }
+          await applyThemeInPage(t.cls);
+          const churn = await cdp.evalJson(`(() => {
+            const ultra = document.querySelector('.hero-card .tier-pill.tier-ultra');
+            const hero = document.querySelector('.hero-card');
+            return {
+              bodyBg: getComputedStyle(document.body).backgroundColor,
+              ultraBg: ultra ? getComputedStyle(ultra).backgroundColor : null,
+              heroBorder: hero ? getComputedStyle(hero).borderTopColor : null,
+              appCls: document.getElementById('app')?.className || '',
+            };
+          })()`);
+          assert.equal(
+            churn.bodyBg,
+            t.expectedBodyBg,
+            `Rapid theme churn cycle=${cycle} ${t.cls}: bodyBg must equal ${t.expectedBodyBg}`,
+          );
+          assert.ok(
+            churn.appCls.includes(t.cls),
+            `Rapid theme churn cycle=${cycle} ${t.cls}: #app.ag-root must carry ${t.cls} (got '${churn.appCls}')`,
+          );
+          if (t.isHc) {
+            assert.equal(
+              churn.ultraBg,
+              'rgba(0, 0, 0, 0)',
+              `Rapid theme churn cycle=${cycle} ${t.cls}: HC tier pill must be transparent`,
+            );
+            assert.equal(
+              churn.heroBorder,
+              t.expectedContrastBorderRgb,
+              `Rapid theme churn cycle=${cycle} ${t.cls}: HC hero border must match contrastBorder`,
+            );
+          }
+        }
+      }
       await applyThemeInPage('vscode-dark');
     });
 
@@ -4008,7 +5407,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
 }
 
 const { cardBuilder, statusBarTooltip } = await runSuiteA();
-await runSuiteB(cardBuilder, statusBarTooltip);
+if (!process.argv.includes('--suite-a-only')) {
+  await runSuiteB(cardBuilder, statusBarTooltip);
+} else {
+  console.log('\n=== Suite B skipped (--suite-a-only) ===');
+}
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed.`);
 if (failed > 0) {

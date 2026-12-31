@@ -155,9 +155,23 @@ pub fn select_failover_candidate(
     threshold: i32,
     min_gain: i32,
 ) -> FallbackRecommendation {
+    select_failover_candidate_with_live_pct(profiles, active_id, pool, threshold, min_gain, None)
+}
+
+/// Recommend whether to rotate away from `active_id`, optionally overriding the active account's
+/// monitored `5h` percentage with fresher live Hub telemetry (`0..=100`).
+pub fn select_failover_candidate_with_live_pct(
+    profiles: &[AccountProfile],
+    active_id: Option<&str>,
+    pool: &MonitoredQuotaPool,
+    threshold: i32,
+    min_gain: i32,
+    live_active_pct: Option<i32>,
+) -> FallbackRecommendation {
     let active_prof = active_id.and_then(|id| profiles.iter().find(|p| p.id == id));
     let active_rank = active_prof.and_then(|p| score_profile_for_pool(p, pool));
-    let active_pct = active_rank.map(|r| r.primary_5h);
+    let clamped_live = live_active_pct.map(|pct| pct.clamp(0, 100));
+    let active_pct = clamped_live.or_else(|| active_rank.map(|r| r.primary_5h));
 
     let active_unhealthy = active_prof.is_some_and(|p| {
         p.disabled

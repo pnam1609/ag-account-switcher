@@ -303,7 +303,7 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     this.pendingVaultChange = false;
 
     try {
-      const current = await this.core.status();
+      const current = await this.core.status(true);
       const prev = this.lastStatus;
       this.lastStatus = current;
 

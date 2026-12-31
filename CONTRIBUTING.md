@@ -49,9 +49,13 @@ ag-account-switcher/
 │   │   ├── ui/                # 2-Tab Sidebar WebviewView, Activity Explorer, Status Bar, QuickPick
 │   │   └── webview/           # Zero-framework Vanilla TS webview client
 │   └── test/                  # Adversarial QA & Dirty Stress test runner (`run-qa.mjs`)
-├── docs/                      # Architecture, UI Design System, Release Process
+├── docs/                      # Structured documentation (guides/, architecture/ + adr/, engineering/ + qa-suites/)
+├── .githooks/                 # Native zero-dependency pre-push verification hook (`setup-hooks.mjs`)
 ├── scripts/
-│   └── build-local.mjs        # One-command Rust + TypeScript build & optional VSIX packager
+│   ├── build-local.mjs        # One-command Rust + TypeScript build & optional VSIX packager
+│   ├── setup-hooks.mjs        # One-time `git config core.hooksPath .githooks` setup
+│   ├── verify-pre-push.mjs    # Diff-aware & `--full` Rust + Sidecar + Extension + Chromium QA gate
+│   └── qa-manual-doctor.mjs   # Read-only pre/post invariant doctor for pre-release manual smoke checks
 └── .github/                   # CI workflows, 6-target Release matrix, Issue & PR templates
 ```
 
@@ -74,22 +78,19 @@ For fast iterative debug builds:
 node scripts/build-local.mjs --debug
 ```
 
-### 2. Run All Verification Suites
+### 2. Enable Pre-Push Gate & Run All Verification Suites
 
-Every pull request must pass all checks locally with fresh output:
+Enable the zero-dependency Git pre-push hook once per clone so local pushes automatically verify impacted suites (and block accidental direct pushes to `main`/`develop`):
 
 ```bash
-# Rust formatting, lints, and unit/integration tests
-cd core
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+node scripts/setup-hooks.mjs
+```
 
-# TypeScript typecheck, production bundle, and QA stress suite
-cd ../extension
-npm run typecheck
-npm run compile -- --production
-npm test
+Every pull request must pass all checks locally with fresh output (see [docs/engineering/testing-and-qa.md](./docs/engineering/testing-and-qa.md) for the 6 modular feature QA test-case suites):
+
+```bash
+# Unified single-command verification (Rust fmt/clippy/test + staged binary + Extension + Chromium QA)
+node scripts/verify-pre-push.mjs --full
 ```
 
 ### 3. Debug in Extension Development Host

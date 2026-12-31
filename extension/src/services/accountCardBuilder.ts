@@ -6,6 +6,7 @@
 import type {
   AccountCard,
   AccountView,
+  AutoSwitchPoolMode,
   HubUserStatusPayload,
   ListResponse,
   LocalQuotaData,
@@ -13,32 +14,21 @@ import type {
   QuotaSummaryGroup,
   QuotaWindowBucket,
 } from '../core/types';
-import { parsePlanStatus, parseUserTier } from '../utils/lsTypes';
+import { parseUserTier } from '../utils/lsTypes';
 
 const THIRD_PARTY_RE = /3p|gpt|claude/i;
 const GEMINI_FAMILY_RE = /gemini|orchestrator|neon|carbon|helium|hydrogen/i;
 const INTERNAL_MODEL_RE = /tab_|chat_\d+/i;
 const WEEKLY_WINDOW_RE = /7d|week/i;
-const GOOGLE_ONE_CREDIT_KIND = 'GOOGLE_ONE_AI';
 
-interface LiveCreditBalances {
+interface LiveTierIdentity {
   tierName: string | null;
   tierId: string | null;
-  aiCredits: number | null;
-  promptCredits: number | null;
-  promptCreditsMax: number | null;
-  flowCredits: number | null;
-  flowCreditsMax: number | null;
 }
 
-const EMPTY_CREDITS: LiveCreditBalances = {
+const EMPTY_TIER_IDENTITY: LiveTierIdentity = {
   tierName: null,
   tierId: null,
-  aiCredits: null,
-  promptCredits: null,
-  promptCreditsMax: null,
-  flowCredits: null,
-  flowCreditsMax: null,
 };
 
 interface AccountAlertState {
@@ -121,26 +111,11 @@ function earliestResetIso(groups: readonly QuotaSummaryGroup[] | undefined): str
   return earliestDepletedIso || earliestAnyIso;
 }
 
-function extractCreditBalances(hubUser: HubUserStatusPayload | undefined): LiveCreditBalances {
+function extractLiveTierIdentity(hubUser: HubUserStatusPayload | undefined): LiveTierIdentity {
   const tier = parseUserTier(hubUser?.userTier);
-  const plan = parsePlanStatus(hubUser?.planStatus);
-
-  const googleOneCredit = tier.availableCredits.find(
-    (entry) => entry.creditType === GOOGLE_ONE_CREDIT_KIND,
-  );
-  const parsedAmount =
-    googleOneCredit && googleOneCredit.creditAmount
-      ? Number.parseInt(googleOneCredit.creditAmount, 10)
-      : Number.NaN;
-
   return {
     tierName: tier.name,
     tierId: tier.id,
-    aiCredits: Number.isNaN(parsedAmount) ? null : parsedAmount,
-    promptCredits: plan.availablePromptCredits,
-    promptCreditsMax: plan.planInfo.monthlyPromptCredits,
-    flowCredits: plan.availableFlowCredits,
-    flowCreditsMax: plan.planInfo.monthlyFlowCredits,
   };
 }
 
@@ -290,7 +265,7 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
   const resolvedActiveEmail = normalizeEmail(input.activeEmailRaw) || hubEmail;
   const pendingEmail = normalizeEmail(input.pendingEmailRaw);
 
-  const liveCredits = extractCreditBalances(hubUser);
+  const liveTier = extractLiveTierIdentity(hubUser);
   const fallbackPools = extractLiveHubFallbackPools(input.localData);
 
   const builtCards: AccountCard[] = [];
@@ -317,11 +292,11 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
       account.id === input.switchingAccountId ||
       (!isActive && pendingEmail.length > 0 && emailNorm === pendingEmail);
 
-    const credits = isHubMatch ? liveCredits : EMPTY_CREDITS;
+    const tierIdentity = isHubMatch ? liveTier : EMPTY_TIER_IDENTITY;
 
     builtCards.push({
-      ...credits,
-      tierName: credits.tierName || account.quota?.subscription_tier || null,
+      tierId: tierIdentity.tierId,
+      tierName: tierIdentity.tierName || account.quota?.subscription_tier || null,
       id: account.id,
       email: account.email,
       name: account.name,
@@ -348,7 +323,7 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
 
   if (hubUser && hubEmail && !hubAccountMatchedInVault) {
     builtCards.push({
-      ...liveCredits,
+      ...liveTier,
       id: `local:${hubEmail}`,
       email: hubUser.email || hubEmail,
       name: hubUser.name,
@@ -364,4 +339,50 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
 
   builtCards.sort(compareAccountCards);
   return builtCards;
+}
+
+/**
+ * Resolves the active account's live `5h` percentage for the monitored Auto-Switch pool
+ * when local `agy --hub` telemetry (`localData`) matches `account.email` and is fresher than
+ * (or fills in for a missing) persisted vault `QuotaSnapshot`.
+ */
+export function resolveLiveActivePoolPct(
+  account: AccountView,
+  localData: LocalQuotaData | null,
+  localDataAt: number,
+  pool: AutoSwitchPoolMode,
+): number | undefined {
+  const hubEmail = normalizeEmail(localData?.userStatus?.email);
+  if (!hubEmail || hubEmail !== normalizeEmail(account.email)) {
+    return undefined;
+  }
+
+  const hasStoredSnapshot =
+    Boolean(account.quota) &&
+    ((account.quota?.groups?.length ?? 0) > 0 ||
+      account.quota?.gemini_pct != null ||
+      account.quota?.claude_pct != null);
+  const storedAtMs = (account.quota?.last_updated ?? 0) * 1_000;
+  if (hasStoredSnapshot && localDataAt <= storedAtMs + 5_000) {
+    return undefined;
+  }
+
+  const livePools = extractLiveHubFallbackPools(localData);
+  if (livePools.length === 0) {
+    return undefined;
+  }
+
+  const geminiPct = livePools.find((g) => g.shortName === 'Gemini')?.fiveHour?.percentage;
+  const claudePct = livePools.find((g) => g.shortName === 'Claude / 3P')?.fiveHour?.percentage;
+
+  if (pool === 'gemini') {
+    return geminiPct;
+  }
+  if (pool === 'claude') {
+    return claudePct;
+  }
+  if (geminiPct !== undefined && claudePct !== undefined) {
+    return Math.min(geminiPct, claudePct);
+  }
+  return geminiPct ?? claudePct;
 }

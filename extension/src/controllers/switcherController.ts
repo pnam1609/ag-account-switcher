@@ -18,7 +18,10 @@ import type {
   SidebarSnapshot,
   SwitchTarget,
 } from '../core/types';
-import { buildAccountCardsFromRust } from '../services/accountCardBuilder';
+import {
+  buildAccountCardsFromRust,
+  resolveLiveActivePoolPct,
+} from '../services/accountCardBuilder';
 import { ActivityService } from '../services/activityService';
 import { errorMessage } from '../shared/helpers';
 import {
@@ -40,6 +43,7 @@ export class SwitcherController implements vscode.Disposable {
   private reconnectVerifyTimer: NodeJS.Timeout | undefined;
   private refreshInFlight: Promise<ListResponse | null> | null = null;
   private activityInFlight: Promise<void> | null = null;
+  private autoCheckInFlight = false;
   private isBusy = false;
   private vaultMutationEpoch = 0;
   private lastAutoSwitchAt = 0;
@@ -59,6 +63,7 @@ export class SwitcherController implements vscode.Disposable {
   private switchingAccountId: string | null = null;
   private pendingSwitchEmail = '';
   private reconnectHandledDuringSwitch = false;
+  private disposed = false;
 
   constructor(
     public readonly core: CoreClient,
@@ -392,9 +397,7 @@ export class SwitcherController implements vscode.Disposable {
     const updatedCfg = this.config.getAutoSwitchConfig();
     this.statusBar.setAutoSwitchConfig(updatedCfg);
     this.pushSnapshots();
-    if (this.lastList) {
-      void this.checkAutoSwitchAndAlert(this.lastList);
-    }
+    void this.evaluateImmediateAutoSwitchPolicy();
   }
 
   public async setPollInterval(ms: number): Promise<void> {
@@ -435,9 +438,9 @@ export class SwitcherController implements vscode.Disposable {
                 void vscode.window.showInformationMessage('Authorization URL copied to clipboard.');
               } else if (choice === 'Paste Callback URL') {
                 const raw = await vscode.window.showInputBox({
-                  title: 'Paste OAuth Callback URL or Code',
+                  title: 'Paste OAuth Callback URL',
                   prompt:
-                    'Paste the full http://localhost:.../oauth-callback?code=... URL from your browser',
+                    'Paste the full http://127.0.0.1:.../oauth-callback?code=...&state=... URL from your browser',
                   ignoreFocusOut: true,
                 });
                 if (raw?.trim()) {
@@ -508,6 +511,7 @@ export class SwitcherController implements vscode.Disposable {
           this.preferredDisplayTarget,
         );
       }
+      void this.evaluateImmediateAutoSwitchPolicy();
     }
     if (e.affectsConfiguration('antigravitySwitcher.modelPricing')) {
       this.activityService.updateUserPricing(this.config.getModelPricing());
@@ -522,14 +526,17 @@ export class SwitcherController implements vscode.Disposable {
   }
 
   public async initializeRuntime(): Promise<void> {
+    if (this.disposed) return;
     try {
       const ping = await this.core.ping();
+      if (this.disposed) return;
       appendSafeLog(
         this.output,
         `[Core] Ready: v${ping.version} (${ping.os}/${ping.arch}) | vault: ${ping.vault_dir} | accounts: ${ping.account_count}`,
       );
 
       const cachedList = await this.refreshState(false);
+      if (this.disposed) return;
       this.externalWatcher.start(cachedList?.clients);
       this.schedulePolling();
 
@@ -537,6 +544,7 @@ export class SwitcherController implements vscode.Disposable {
         this.externalWatcher.suppressVaultEvents(2_000);
         try {
           const cap = await this.core.captureCurrent(true);
+          if (this.disposed) return;
           this.externalWatcher.suppressVaultEvents(1_500);
           if (cap.captured.length > 0) {
             appendSafeLog(
@@ -550,7 +558,9 @@ export class SwitcherController implements vscode.Disposable {
         }
       }
 
+      if (this.disposed) return;
       await this.refreshState(true);
+      if (this.disposed) return;
       void this.refreshActivity(this.currentActivityRange, false);
     } catch (err) {
       this.logError('Core binary health check failed', err);
@@ -577,71 +587,109 @@ export class SwitcherController implements vscode.Disposable {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
     }
+    if (this.disposed) return;
     this.pollTimer = setInterval(() => {
-      if (!this.isBusy) {
+      if (!this.isBusy && !this.disposed) {
         void this.refreshState(true);
       }
     }, this.config.getPollIntervalMs());
   }
 
+  private async evaluateImmediateAutoSwitchPolicy(): Promise<void> {
+    if (this.disposed || this.isBusy) return;
+    if (this.lastList) {
+      await this.checkAutoSwitchAndAlert(this.lastList);
+    }
+    if (this.disposed || this.isBusy) return;
+    if (!this.config.getAutoSwitchConfig().enabled) return;
+
+    const active = this.lastList
+      ? pickPrimaryActiveAccount(this.lastList, this.preferredDisplayTarget, this.lastLocalData)
+      : undefined;
+    const nowSec = Math.floor(Date.now() / 1_000);
+    const quotaStaleOrMissing =
+      !this.lastList || !active?.quota || nowSec - active.quota.last_updated > 30;
+    if (quotaStaleOrMissing) {
+      await this.refreshState(true);
+    }
+  }
+
   private async checkAutoSwitchAndAlert(state: ListResponse): Promise<void> {
+    if (this.disposed || this.isBusy || this.autoCheckInFlight) return;
     const active = pickPrimaryActiveAccount(state, this.preferredDisplayTarget, this.lastLocalData);
     if (!active) return;
 
-    const cfg = this.config.getAutoSwitchConfig();
-    let rec;
+    this.autoCheckInFlight = true;
     try {
-      rec = await this.core.recommendFallback({
-        excludeId: active.id,
-        pool: cfg.pool,
-        threshold: cfg.threshold,
-        minGain: 10,
-      });
-    } catch {
-      return;
-    }
-
-    if (rec.active_pct != null && rec.active_pct > cfg.threshold) {
-      const existingMutes = this.config.getMuteMap();
-      if (active.id in existingMutes) {
-        await this.config.saveMuteMap(withoutMutedAccount(existingMutes, active.id));
-      }
-      return;
-    }
-
-    if (!rec.should_switch || !rec.candidate_id || !rec.candidate_email) {
-      return;
-    }
-
-    const bestAlternative = state.accounts.find((a) => a.id === rec.candidate_id);
-    if (!bestAlternative) return;
-
-    if (cfg.enabled) {
-      if (Date.now() - this.lastAutoSwitchAt < AUTO_SWITCH_COOLDOWN_MS) return;
-      appendSafeLog(this.output, `[AutoSwitch] ${rec.reason}`);
-      await this.runSwitch(bestAlternative, 'all', true);
-      return;
-    }
-
-    if (isLowQuotaAlertMuted(this.config.getMuteMap(), active)) return;
-    if (Date.now() - this.lastLowQuotaPromptAt < LOW_QUOTA_ALERT_COOLDOWN_MS) return;
-    this.lastLowQuotaPromptAt = Date.now();
-
-    const actionLabel = `Switch to ${bestAlternative.email}`;
-    const muteLabel = 'Mute';
-    const picked = await vscode.window.showWarningMessage(
-      `Antigravity quota for ${active.email} is low (${rec.active_pct ?? 0}%). Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`,
-      actionLabel,
-      muteLabel,
-    );
-    if (picked === actionLabel) {
-      await this.runSwitch(bestAlternative, 'all', false);
-    } else if (picked === muteLabel) {
-      await this.config.saveMuteMap(withMutedAccount(this.config.getMuteMap(), active));
-      appendSafeLog(
-        this.output,
-        `[QuotaAlert] Muted low-quota prompt for ${active.email} until the next reset window.`,
+      const cfg = this.config.getAutoSwitchConfig();
+      const liveActivePct = resolveLiveActivePoolPct(
+        active,
+        this.lastLocalData,
+        this.lastLocalDataAt,
+        cfg.pool,
       );
+
+      let rec;
+      try {
+        rec = await this.core.recommendFallback({
+          excludeId: active.id,
+          pool: cfg.pool,
+          threshold: cfg.threshold,
+          minGain: 10,
+          activePct: liveActivePct,
+        });
+      } catch {
+        return;
+      }
+
+      if (this.disposed || this.isBusy) return;
+
+      if (rec.active_pct != null && rec.active_pct > cfg.threshold) {
+        const existingMutes = this.config.getMuteMap();
+        if (active.id in existingMutes) {
+          await this.config.saveMuteMap(withoutMutedAccount(existingMutes, active.id));
+        }
+        return;
+      }
+
+      if (!rec.should_switch || !rec.candidate_id || !rec.candidate_email) {
+        return;
+      }
+
+      const bestAlternative = state.accounts.find((a) => a.id === rec.candidate_id);
+      if (!bestAlternative) return;
+
+      if (cfg.enabled) {
+        if (Date.now() - this.lastAutoSwitchAt < AUTO_SWITCH_COOLDOWN_MS) return;
+        this.lastAutoSwitchAt = Date.now();
+        appendSafeLog(this.output, `[AutoSwitch] ${rec.reason}`);
+        await this.runSwitch(bestAlternative, 'all', true);
+        return;
+      }
+
+      if (isLowQuotaAlertMuted(this.config.getMuteMap(), active)) return;
+      if (Date.now() - this.lastLowQuotaPromptAt < LOW_QUOTA_ALERT_COOLDOWN_MS) return;
+      this.lastLowQuotaPromptAt = Date.now();
+
+      const actionLabel = `Switch to ${bestAlternative.email}`;
+      const muteLabel = 'Mute';
+      const picked = await vscode.window.showWarningMessage(
+        `Antigravity quota for ${active.email} is low (${rec.active_pct ?? 0}%). Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`,
+        actionLabel,
+        muteLabel,
+      );
+      if (this.disposed || this.isBusy) return;
+      if (picked === actionLabel) {
+        await this.runSwitch(bestAlternative, 'all', false);
+      } else if (picked === muteLabel) {
+        await this.config.saveMuteMap(withMutedAccount(this.config.getMuteMap(), active));
+        appendSafeLog(
+          this.output,
+          `[QuotaAlert] Muted low-quota prompt for ${active.email} until the next reset window.`,
+        );
+      }
+    } finally {
+      this.autoCheckInFlight = false;
     }
   }
 
@@ -704,7 +752,11 @@ export class SwitcherController implements vscode.Disposable {
   }
 
   public dispose(): void {
-    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.disposed = true;
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
     if (this.reconnectVerifyTimer) {
       clearTimeout(this.reconnectVerifyTimer);
       this.reconnectVerifyTimer = undefined;

@@ -1,6 +1,6 @@
 [package]
 name = "ag-switcher-core"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.80"
 description = "Lightweight cross-platform Rust core sidecar for Antigravity Account Switcher VS Code / IDE extension"
@@ -47,9 +47,13 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
 security-framework = "3"
+security-framework-sys = "2.17"
 
 [dev-dependencies]
+proptest = "1.5"
 tempfile = "3.10"
 
 [profile.release]

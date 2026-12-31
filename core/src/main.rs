@@ -1,7 +1,7 @@
 use ag_switcher_core::activity;
 use ag_switcher_core::auth;
 use ag_switcher_core::domain::GrantTrack;
-use ag_switcher_core::policy::{select_failover_candidate, MonitoredQuotaPool};
+use ag_switcher_core::policy::{select_failover_candidate_with_live_pct, MonitoredQuotaPool};
 use ag_switcher_core::protocol::{
     AccountView, CopyTokenResponse, ListResponse, PingResponse, ResponseEnvelope,
 };
@@ -17,12 +17,36 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     init_logging();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let json_mode = raw_args.iter().any(|a| a == "--json");
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return emit_error(
+                json_mode,
+                "RUNTIME_INIT_FAILED",
+                &format!("Failed to initialize Tokio runtime: {}", e),
+            );
+        }
+    };
+
+    let code = rt.block_on(async_main(&raw_args, json_mode));
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // Prevent Windows Tokio runtime drop from blocking indefinitely on `tokio::io::stdin()`'s
+    // un-cancellable Win32 `ReadFile` thread after browser OAuth loopback completes.
+    rt.shutdown_background();
+    code
+}
+
+async fn async_main(raw_args: &[String], json_mode: bool) -> ExitCode {
     let positional: Vec<&str> = raw_args
         .iter()
         .map(String::as_str)
@@ -45,7 +69,7 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "ping" => handle_ping(json_mode),
-        "status" => handle_status(json_mode),
+        "status" => handle_status(cmd_args, json_mode),
         "hub-status" => handle_hub_status(cmd_args, json_mode).await,
         "recommend-fallback" => handle_recommend_fallback(cmd_args, json_mode),
         "conv-catalog" => handle_conv_catalog(json_mode),
@@ -98,7 +122,16 @@ fn handle_ping(json_mode: bool) -> ExitCode {
     }
 }
 
-fn handle_status(json_mode: bool) -> ExitCode {
+fn handle_status(args: &[&str], json_mode: bool) -> ExitCode {
+    for &arg in args {
+        if arg != "--passive" {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                &format!("Unknown status option '{}'. Supported: --passive", arg),
+            );
+        }
+    }
     let status = targets::detect_clients_status();
     emit_ok(json_mode, &status, |s| {
         format!(
@@ -426,6 +459,19 @@ fn handle_recommend_fallback(args: &[&str], json_mode: bool) -> ExitCode {
     let min_gain: i32 = find_flag_value(args, "--min-gain")
         .and_then(|v| v.parse().ok())
         .unwrap_or(10);
+    let live_active_pct: Option<i32> = match find_flag_value(args, "--active-pct") {
+        Some(raw) => match raw.parse::<i32>() {
+            Ok(pct) => Some(pct.clamp(0, 100)),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --active-pct (expected integer 0..100)",
+                );
+            }
+        },
+        None => None,
+    };
 
     let vault = match Vault::open_default() {
         Ok(v) => v,
@@ -436,7 +482,14 @@ fn handle_recommend_fallback(args: &[&str], json_mode: bool) -> ExitCode {
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
     };
 
-    let rec = select_failover_candidate(&profiles, exclude, &pool, threshold, min_gain);
+    let rec = select_failover_candidate_with_live_pct(
+        &profiles,
+        exclude,
+        &pool,
+        threshold,
+        min_gain,
+        live_active_pct,
+    );
     emit_ok(json_mode, &rec, |r| {
         if r.should_switch {
             format!(
@@ -694,7 +747,7 @@ fn print_help() {
          \n\
          COMMANDS:\n\
            ping               Verify core health and vault path\n\
-           status             Detect active accounts & running clients (IDE / Desktop / agy CLI)\n\
+           status             Detect active accounts & running clients (--passive for silent watcher polls)\n\
            list               List accounts in ~/.antigravity-switcher/\n\
            capture            Capture active account(s) from local IDE / Desktop / Keyring\n\
            oauth-login        Authenticate via Google OAuth PKCE (Standard / Unified / GCP)\n\
