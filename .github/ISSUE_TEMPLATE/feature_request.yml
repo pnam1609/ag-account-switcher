@@ -30,7 +30,7 @@ body:
     attributes:
       label: Primary Area
       options:
-        - Switching, Clean IDE Restart & Auto-Switch Engine
+        - Per-Window Adaptive Switch & Auto-Switch Engine
         - 2-Tab Sidebar UI / Activity Explorer
         - OAuth / Vault / Keyring / WSL
         - Documentation / CI / Packaging

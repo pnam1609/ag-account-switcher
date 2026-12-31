@@ -518,6 +518,30 @@ window.setInterval(() => {
   }
 }, 15_000);
 
+// Mirror VS Code's `body.vscode-*` theme class onto `#app.ag-root` (`container-type: inline-size`)
+// so Blink immediately invalidates the `@container` root and all descendant styles on live theme switches.
+function syncRootThemeClass(): void {
+  if (!appEl) return;
+  for (const cls of Array.from(appEl.classList)) {
+    if (cls.startsWith('vscode-')) {
+      appEl.classList.remove(cls);
+    }
+  }
+  for (const cls of Array.from(document.body.classList)) {
+    if (cls.startsWith('vscode-')) {
+      appEl.classList.add(cls);
+    }
+  }
+}
+
+syncRootThemeClass();
+if (typeof MutationObserver !== 'undefined') {
+  new MutationObserver(() => syncRootThemeClass()).observe(document.body, {
+    attributes: true,
+    attributeFilter: ['class'],
+  });
+}
+
 // Frame-1 paint from persisted state + handshake with Extension Host
 renderApp();
 postToHost({ type: 'ready' });

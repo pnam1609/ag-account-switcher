@@ -64,6 +64,90 @@
   initial-value: transparent;
 }
 
+@property --ag-tier-default-bg {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-ultra-bg {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-ultra-border {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-ultra-fg {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-pro-bg {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-pro-border {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-pro-fg {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-plus-bg {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-plus-border {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-plus-fg {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-team-bg {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-team-border {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-tier-team-fg {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --ag-menu-selected-bg {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
 :root {
   --ag-bg-sidebar: var(--vscode-sideBar-background);
   --ag-bg-recessed: var(
@@ -120,6 +204,21 @@
   --ag-tier-pro: var(--vscode-charts-blue, var(--vscode-textLink-foreground));
   --ag-tier-plus: var(--vscode-charts-green, var(--vscode-testing-iconPassed));
   --ag-tier-team: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground));
+  --ag-tier-default-bg: var(--ag-bg-card);
+  --ag-tier-ultra-bg: color-mix(in srgb, var(--ag-tier-ultra) 14%, transparent);
+  --ag-tier-ultra-border: color-mix(in srgb, var(--ag-tier-ultra) 38%, var(--ag-border-subtle));
+  --ag-tier-ultra-fg: color-mix(in srgb, var(--ag-tier-ultra) 84%, var(--ag-fg-primary) 16%);
+  --ag-tier-pro-bg: color-mix(in srgb, var(--ag-tier-pro) 14%, transparent);
+  --ag-tier-pro-border: color-mix(in srgb, var(--ag-tier-pro) 38%, var(--ag-border-subtle));
+  --ag-tier-pro-fg: color-mix(in srgb, var(--ag-tier-pro) 84%, var(--ag-fg-primary) 16%);
+  --ag-tier-plus-bg: color-mix(in srgb, var(--ag-tier-plus) 14%, transparent);
+  --ag-tier-plus-border: color-mix(in srgb, var(--ag-tier-plus) 38%, var(--ag-border-subtle));
+  --ag-tier-plus-fg: color-mix(in srgb, var(--ag-tier-plus) 84%, var(--ag-fg-primary) 16%);
+  --ag-tier-team-bg: color-mix(in srgb, var(--ag-tier-team) 14%, transparent);
+  --ag-tier-team-border: color-mix(in srgb, var(--ag-tier-team) 38%, var(--ag-border-subtle));
+  --ag-tier-team-fg: color-mix(in srgb, var(--ag-tier-team) 84%, var(--ag-fg-primary) 16%);
+  --ag-menu-selected-bg: color-mix(in srgb, var(--ag-pool-gemini-5h) 16%, transparent);
+  --ag-menu-shadow: 0 6px 18px color-mix(in srgb, var(--vscode-widget-shadow, var(--vscode-foreground)) 26%, transparent);
   --ag-meter-track: color-mix(in srgb, var(--vscode-foreground) 11%, transparent);
   --ag-active-dot: var(--vscode-testing-iconPassed);
   --ag-warn: var(--vscode-editorWarning-foreground);
@@ -462,7 +561,7 @@ select:disabled {
   border-radius: 7px;
   background: var(--vscode-dropdown-background, var(--ag-bg-card-active));
   border: 1px solid var(--ag-border-strong);
-  box-shadow: 0 6px 18px color-mix(in srgb, var(--vscode-widget-shadow, var(--vscode-foreground)) 26%, transparent);
+  box-shadow: var(--ag-menu-shadow);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -499,7 +598,7 @@ select:disabled {
 }
 
 .as-menu-opt.is-selected {
-  background: color-mix(in srgb, var(--ag-pool-gemini-5h) 16%, transparent);
+  background: var(--ag-menu-selected-bg);
   color: var(--ag-fg-primary);
   font-weight: 500;
 }
@@ -582,36 +681,36 @@ select:disabled {
   line-height: 1;
   padding: 3px 6px;
   border-radius: 4px;
-  background: var(--ag-bg-card);
+  background: var(--ag-tier-default-bg);
   color: var(--ag-fg-muted);
   border: 1px solid var(--ag-border-strong);
   white-space: nowrap;
 }
 
 .tier-pill.tier-ultra {
-  background: color-mix(in srgb, var(--ag-tier-ultra) 14%, transparent);
-  border-color: color-mix(in srgb, var(--ag-tier-ultra) 38%, var(--ag-border-subtle));
-  color: color-mix(in srgb, var(--ag-tier-ultra) 84%, var(--ag-fg-primary) 16%);
+  background: var(--ag-tier-ultra-bg);
+  border-color: var(--ag-tier-ultra-border);
+  color: var(--ag-tier-ultra-fg);
 }
 
 .tier-pill.tier-pro {
-  background: color-mix(in srgb, var(--ag-tier-pro) 14%, transparent);
-  border-color: color-mix(in srgb, var(--ag-tier-pro) 38%, var(--ag-border-subtle));
-  color: color-mix(in srgb, var(--ag-tier-pro) 84%, var(--ag-fg-primary) 16%);
+  background: var(--ag-tier-pro-bg);
+  border-color: var(--ag-tier-pro-border);
+  color: var(--ag-tier-pro-fg);
 }
 
 .tier-pill.tier-plus {
-  background: color-mix(in srgb, var(--ag-tier-plus) 14%, transparent);
-  border-color: color-mix(in srgb, var(--ag-tier-plus) 38%, var(--ag-border-subtle));
-  color: color-mix(in srgb, var(--ag-tier-plus) 84%, var(--ag-fg-primary) 16%);
+  background: var(--ag-tier-plus-bg);
+  border-color: var(--ag-tier-plus-border);
+  color: var(--ag-tier-plus-fg);
 }
 
 .tier-pill.tier-team,
 .tier-pill.tier-enterprise,
 .tier-pill.tier-payg {
-  background: color-mix(in srgb, var(--ag-tier-team) 14%, transparent);
-  border-color: color-mix(in srgb, var(--ag-tier-team) 38%, var(--ag-border-subtle));
-  color: color-mix(in srgb, var(--ag-tier-team) 84%, var(--ag-fg-primary) 16%);
+  background: var(--ag-tier-team-bg);
+  border-color: var(--ag-tier-team-border);
+  color: var(--ag-tier-team-fg);
 }
 
 .state-pill {
@@ -1618,14 +1717,29 @@ select:disabled {
 
 /* ─── High Contrast Contract (HC Dark & HC Light) ─── */
 
+html.vscode-high-contrast,
+html.vscode-high-contrast-light,
 body.vscode-high-contrast,
 body.vscode-high-contrast-light,
+.ag-root.vscode-high-contrast,
+.ag-root.vscode-high-contrast-light,
 body.vscode-high-contrast .ag-root,
 body.vscode-high-contrast-light .ag-root {
   --ag-border-subtle: var(--vscode-contrastBorder, var(--vscode-widget-border));
   --ag-border-strong: var(--vscode-contrastBorder, var(--vscode-widget-border));
   --ag-hero-bg: var(--vscode-editor-background);
   --ag-hero-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-tier-default-bg: transparent;
+  --ag-tier-ultra-bg: transparent;
+  --ag-tier-pro-bg: transparent;
+  --ag-tier-plus-bg: transparent;
+  --ag-tier-team-bg: transparent;
+  --ag-tier-ultra-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-tier-pro-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-tier-plus-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-tier-team-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-menu-selected-bg: transparent;
+  --ag-menu-shadow: none;
   --ag-focus: var(--vscode-focusBorder);
   forced-color-adjust: none;
 }
