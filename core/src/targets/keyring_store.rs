@@ -1329,6 +1329,54 @@ mod os_driver {
             Ok((!trimmed.is_empty()).then_some(trimmed))
         }
 
+        pub(super) fn purge_existing_generic_passwords_silently(
+            service: &str,
+            account: &str,
+            allow_security_cli: bool,
+        ) {
+            {
+                let _no_ui = ScopedNoKeychainUi::acquire();
+                for _ in 0..4 {
+                    if delete_generic_password(service, account).is_err() {
+                        if let Some(item) = copy_generic_password_item_ref(service, account) {
+                            item.delete();
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if !allow_security_cli {
+                return;
+            }
+
+            for _ in 0..4 {
+                let still_exists = {
+                    let _no_ui = ScopedNoKeychainUi::acquire();
+                    copy_generic_password_item_ref(service, account).is_some()
+                };
+                if !still_exists {
+                    break;
+                }
+                let Ok(child) = Command::new(SECURITY_CLI_PATH)
+                    .args(["delete-generic-password", "-s", service, "-a", account])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                else {
+                    break;
+                };
+                let Ok((status, _out, _err)) = wait_child_with_timeout(child, SECURITY_CLI_TIMEOUT)
+                else {
+                    break;
+                };
+                if !status.success() {
+                    break;
+                }
+            }
+        }
+
         pub(super) fn store_secret(
             service: &str,
             account: &str,
@@ -1345,17 +1393,11 @@ mod os_driver {
                 return Ok(());
             }
 
-            // 1. Silent delete under `SecKeychainSetUserInteractionAllowed(0)` (`SecItemDelete`
-            // never decrypts secret data so macOS never prompts, and removing the prior item
-            // avoids `security -U` `SSKey::changeAcl` prompts on `apple-tool:` / `cdhash:` items).
-            {
-                let _no_ui = ScopedNoKeychainUi::acquire();
-                for _ in 0..4 {
-                    if delete_generic_password(service, account).is_err() {
-                        break;
-                    }
-                }
-            }
+            // 1. Silent delete of any prior item (`cdhash:` via C API under `ScopedNoKeychainUi`,
+            // plus `apple-tool:` entries via `/usr/bin/security delete-generic-password` when
+            // macOS 15 XARA blocks unsigned C API `SecItemDelete`). Deleting never decrypts
+            // secrets (0 prompts) and avoids `-U` `SSKey::changeAcl` prompts or `-25299` collisions.
+            purge_existing_generic_passwords_silently(service, account, true);
 
             // 2. Recreate via `/usr/bin/security -i` over `stdin` (zero secrets in `argv`) with
             // `-A` so the entry carries `PartitionID = apple-tool:` AND unrestricted local app
@@ -1407,6 +1449,12 @@ mod os_driver {
     #[cfg(all(test, target_os = "macos"))]
     pub fn is_default_keychain_unlocked() -> bool {
         macos_keychain::is_default_keychain_unlocked()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn purge_test_entry_silently(service: &str, account: &str) {
+        let allow_cli = macos_keychain::is_default_keychain_unlocked();
+        macos_keychain::purge_existing_generic_passwords_silently(service, account, allow_cli);
     }
 
     #[cfg(target_os = "linux")]
@@ -1799,7 +1847,6 @@ mod tests {
     #[test]
     fn macos_keychain_driver_reads_and_overwrites_apple_tool_entries_with_zero_ui_prompts() {
         use security_framework::os::macos::keychain::SecKeychain;
-        use security_framework::passwords::delete_generic_password;
         use std::io::Write;
         use std::process::{Command, Stdio};
 
@@ -1812,12 +1859,7 @@ mod tests {
         }
         impl Drop for CleanupGuard {
             fn drop(&mut self) {
-                let _lock = SecKeychain::disable_user_interaction().ok();
-                for _ in 0..4 {
-                    if delete_generic_password(&self.service, self.account).is_err() {
-                        break;
-                    }
-                }
+                os_driver::purge_test_entry_silently(&self.service, self.account);
             }
         }
         let _cleanup = CleanupGuard {
