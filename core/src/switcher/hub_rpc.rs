@@ -21,7 +21,7 @@ const LS_SERVICE_PATH: &str = "/exa.language_server_pb.LanguageServerService";
 const RPC_TIMEOUT_MS: u64 = 2_500;
 const CASE2_IN_PLACE_ADOPT_WAIT_MS: u64 = 1_500;
 const CASE2_IN_PLACE_POLL_INTERVAL_MS: u64 = 120;
-const STAGGERED_HOST_HUB_BOOT_WAIT_MS: u64 = 3_500;
+const STAGGERED_HOST_HUB_BOOT_WAIT_MS: u64 = 4_500;
 
 /// Zero-secret broadcast written to `~/.antigravity-switcher/.reconnect-peers.json` when peer IDE
 /// `agy --hub` subprocesses are recycled, triggering `antigravity.reconnect` at `0ms` backoff.
@@ -171,21 +171,42 @@ pub fn group_pending_hubs_by_host_from_entries(
         slot.2.push(hub.clone());
     }
 
-    let mut windows_per_electron_root: HashMap<u32, usize> = HashMap::new();
-    for (elec_root_pid, has_ide_host, _) in by_window.values() {
+    let mut all_windows_by_electron_root: HashMap<u32, HashSet<u32>> = HashMap::new();
+    for (win_host_pid, (elec_root_pid, has_ide_host, _)) in &by_window {
         if *has_ide_host {
-            *windows_per_electron_root.entry(*elec_root_pid).or_insert(0) += 1;
+            all_windows_by_electron_root
+                .entry(*elec_root_pid)
+                .or_default()
+                .insert(*win_host_pid);
         }
     }
-
-    // Also count if the initiator window itself shares `elec_root_pid` (even if its hub wasn't in `pending_hubs`)
     if let Some((init_root, init_win)) = initiator_resolved {
-        if !by_window.contains_key(&init_win)
-            && by_window
-                .values()
-                .any(|(r, has_ide, _)| *has_ide && *r == init_root)
+        if init_win != init_root || all_windows_by_electron_root.contains_key(&init_root) {
+            all_windows_by_electron_root
+                .entry(init_root)
+                .or_default()
+                .insert(init_win);
+        }
+    }
+    // Also detect sibling IDE Extension Host utility processes (`--type=utility` with NodeService)
+    // sharing the same Electron root even if their hub was already on `target_email` or not spawned.
+    for entry in entries {
+        if entry.args.iter().any(|a| a == "--type=utility")
+            && entry
+                .args
+                .iter()
+                .any(|a| a.contains("NodeService") || a.contains("extensionHost"))
         {
-            *windows_per_electron_root.entry(init_root).or_insert(0) += 1;
+            if let Some((root_pid, win_pid)) =
+                runtime_probe::resolve_ide_window_host_from_entries(entries, entry.pid)
+            {
+                if win_pid != root_pid {
+                    all_windows_by_electron_root
+                        .entry(root_pid)
+                        .or_default()
+                        .insert(win_pid);
+                }
+            }
         }
     }
 
@@ -193,11 +214,9 @@ pub fn group_pending_hubs_by_host_from_entries(
         .into_iter()
         .map(|(win_host_pid, (elec_root_pid, has_ide_host, mut hubs))| {
             hubs.sort_by_key(|h| h.pid);
-            let shared_electron_root = windows_per_electron_root
+            let shared_electron_root = all_windows_by_electron_root
                 .get(&elec_root_pid)
-                .copied()
-                .unwrap_or(0)
-                > 1;
+                .is_some_and(|ws| ws.len() > 1);
             let is_initiator = match initiator_resolved {
                 Some((_, init_win)) if init_win == win_host_pid => true,
                 Some((init_root, init_win))
@@ -215,7 +234,7 @@ pub fn group_pending_hubs_by_host_from_entries(
             } else {
                 elec_root_pid
             };
-            let tree_pids = if is_peer {
+            let tree_pids = if has_ide_host {
                 runtime_probe::collect_process_tree_pids_from_entries(entries, &[signal_root_pid])
             } else {
                 Vec::new()
@@ -995,11 +1014,17 @@ pub async fn hot_reconnect_hub_list_with_timeout(
         .collect();
     let recycled_hub_count = recycled_hubs.len();
     let total_cascade_count = total_active_cascades.len();
+    let has_live_sibling_hub =
+        active_groups.len() > 1 || in_place_switched_hubs > 0 || !already_on_target.is_empty();
     let ops_recycle = ops.clone();
 
     tokio::task::spawn_blocking(move || {
-        if active_groups.len() <= 1 || total_active_cascades.is_empty() {
-            // Subcase Fast (0 or 1 active window with running cascades)
+        let single_initiator_no_siblings =
+            active_groups.len() == 1 && !has_live_sibling_hub && active_groups[0].is_initiator;
+
+        if single_initiator_no_siblings || total_active_cascades.is_empty() {
+            // Fast path: either zero running cascades (e.g. promoted unresponsive idle hub) OR
+            // strictly 1 open initiator window with zero sibling live hubs anywhere on the machine.
             for hub in &recycled_hubs {
                 ops_recycle.terminate_hub_pid(hub.pid);
             }
@@ -1017,9 +1042,14 @@ pub async fn hot_reconnect_hub_list_with_timeout(
                 let _ = ops_recycle.notify_peers(peer_root_pids, peer_tree_pids);
             }
         } else {
-            // Subcase Staggered (`active_groups.len() >= 2 && !total_active_cascades.is_empty()`)
-            let group_len = active_groups.len();
-            for (idx, group) in active_groups.iter().enumerate() {
+            // Guarded Per-Window Staggered Handoff: runs whenever `>= 2` windows are active, OR a
+            // peer window is active, OR a sibling `Case 2` idle / `already_on_target` hub is alive!
+            // CRITICAL: Every active group — INCLUDING the final group (`idx == group_len - 1`,
+            // e.g. peer AG IDE after initiator VS Code boots!) — MUST signal `0ms` reconnect and
+            // run `guard_staggered_cascades` until its new `hub_<port>.json` registers + settles,
+            // preventing the already-booted initiator hub from flushing stale in-memory `IDLE`
+            // state into `agyhub_summaries_proto.pb` / `conversation_summaries.db` mid-boot!
+            for group in &active_groups {
                 let baseline_hub_files = ops_recycle.snapshot_hub_files();
                 let demoted: Vec<String> = total_active_cascades
                     .iter()
@@ -1034,12 +1064,12 @@ pub async fn hot_reconnect_hub_list_with_timeout(
                 let _ =
                     ops_recycle.apply_staggered_checkpoint(&group.running_cascade_ids, &demoted);
 
-                if group.is_peer {
+                if !group.tree_pids.is_empty() || group.is_peer {
                     let _ = ops_recycle
                         .notify_peers(vec![group.signal_root_pid], group.tree_pids.clone());
                 }
 
-                if idx + 1 < group_len {
+                if !group.running_cascade_ids.is_empty() {
                     ops_recycle.guard_staggered_cascades(
                         &group.running_cascade_ids,
                         &demoted,
@@ -1491,10 +1521,23 @@ mod tests {
                 (vec![peer_cid.to_string()], vec![init_cid.to_string()]),
             ]
         );
-        // Guard runs ONLY between host 0 and host 1 (never blocks 3.5s after final host!)
+        // Guard MUST run on BOTH host 0 (Initiator) AND host 1 (final Peer) so host 0's newly
+        // booted streaming hub never overwrites host 1's RUNNING checkpoint back to IDLE mid-boot!
         assert_eq!(
             *ops.staggered_guards.lock().unwrap(),
-            vec![(vec![init_cid.to_string()], vec![peer_cid.to_string()])]
+            vec![
+                (vec![init_cid.to_string()], vec![peer_cid.to_string()]),
+                (vec![peer_cid.to_string()], vec![init_cid.to_string()]),
+            ]
+        );
+        // Both Initiator (2000) and Peer (1000) receive immediate 0ms-backoff reconnect signals
+        // in staggered order, leaving the final `.reconnect-peers.json` targeting Peer (1000).
+        assert_eq!(
+            *ops.peer_notifications.lock().unwrap(),
+            vec![
+                (vec![2000], vec![2000, 2050, 2099]),
+                (vec![1000], vec![1000, 1050, 1099]),
+            ]
         );
 
         // Verify `.reconnect-peers.json` roundtrips cleanly and contains ZERO secrets
@@ -1711,11 +1754,20 @@ mod tests {
 
         assert!(rep_a.initiator_reconnect_required);
         assert_eq!(rep_a.outcome.mode, "hub_reconnected");
-        // ONLY AG IDE's hub (2099) is recycled; idle VS Code hub (1099) switches via GetAuthStatus with 0 kills & 0 peer signal!
+        // ONLY AG IDE's hub (2099) is recycled; idle VS Code hub (1099) switches via GetAuthStatus with 0 kills!
+        // Because VS Code's live hub (1099) remains running, AG IDE's cascade is guarded and AG IDE (2000)
+        // receives an immediate 0ms reconnect signal while idle VS Code (1000) is NEVER signalled!
         assert_eq!(*ops_a.terminated_pids.lock().unwrap(), vec![2099]);
         assert_eq!(ag_active_counters.auth_calls.load(Ordering::SeqCst), 0);
         assert_eq!(vsc_idle_counters.auth_calls.load(Ordering::SeqCst), 1);
-        assert!(ops_a.peer_notifications.lock().unwrap().is_empty());
+        assert_eq!(
+            *ops_a.peer_notifications.lock().unwrap(),
+            vec![(vec![2000], vec![2000, 2050, 2099])]
+        );
+        assert_eq!(
+            *ops_a.staggered_guards.lock().unwrap(),
+            vec![(vec![active_cid.to_string()], Vec::<String>::new())]
+        );
 
         // Direction B: Initiator AG IDE (2050/2099) is IDLE (Case 2), Peer VS Code (1050/1099) has active thread (Case 1)
         let (vsc_active_port, vsc_active_counters) =
@@ -1900,8 +1952,22 @@ mod tests {
                 (vec![cid_win2.to_string()], vec![cid_win1.to_string()]),
             ]
         );
+        assert_eq!(
+            *ops.staggered_guards.lock().unwrap(),
+            vec![
+                (vec![cid_win1.to_string()], vec![cid_win2.to_string()]),
+                (vec![cid_win2.to_string()], vec![cid_win1.to_string()]),
+            ]
+        );
+        assert_eq!(
+            *ops.peer_notifications.lock().unwrap(),
+            vec![
+                (vec![1050], vec![1050, 1099]),
+                (vec![1150], vec![1150, 1199]),
+            ]
+        );
 
-        // `.reconnect-peers.json` MUST target ONLY Window 2 (1150/1199) and EXCLUDE Window 1 (1050) & Window 3 (1250)!
+        // Final `.reconnect-peers.json` MUST target ONLY Window 2 (1150/1199) and NEVER touch idle Window 3 (1250)!
         let raw_json = fs::read_to_string(tmp.path().join(RECONNECT_PEERS_FILE)).unwrap();
         let decoded: PeerReconnectSignal = serde_json::from_str(&raw_json).unwrap();
         assert_eq!(decoded.peer_root_pids, vec![1150]);

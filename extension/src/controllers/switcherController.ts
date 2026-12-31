@@ -60,6 +60,7 @@ export class SwitcherController implements vscode.Disposable {
   private lastErrorBanner: string | null = null;
   private switchingAccountId: string | null = null;
   private pendingSwitchEmail = '';
+  private reconnectHandledDuringSwitch = false;
 
   constructor(
     public readonly core: CoreClient,
@@ -292,6 +293,7 @@ export class SwitcherController implements vscode.Disposable {
     this.isBusy = true;
     this.switchingAccountId = account.id;
     this.pendingSwitchEmail = account.email;
+    this.reconnectHandledDuringSwitch = false;
     this.externalWatcher.setPaused(true);
     this.preferredDisplayTarget = target !== 'all' ? target : undefined;
 
@@ -343,7 +345,7 @@ export class SwitcherController implements vscode.Disposable {
             : res.outcomes.some(
                 (o) => o.mode === 'hub_reconnected' || o.mode === 'hub_restarted',
               );
-        if (shouldReconnectHub) {
+        if (shouldReconnectHub && !this.reconnectHandledDuringSwitch) {
           await this.triggerAntigravityReconnect();
         }
         void vscode.window
@@ -365,6 +367,7 @@ export class SwitcherController implements vscode.Disposable {
       this.isBusy = false;
       this.switchingAccountId = null;
       this.pendingSwitchEmail = '';
+      this.reconnectHandledDuringSwitch = false;
       await this.refreshState(false);
       this.externalWatcher.setPaused(false);
     }
@@ -386,12 +389,17 @@ export class SwitcherController implements vscode.Disposable {
   }
 
   public async handlePeerHubReconnect(nonce: string): Promise<void> {
+    if (this.isBusy) {
+      this.reconnectHandledDuringSwitch = true;
+    }
     appendSafeLog(
       this.output,
       `[LiveSync] Peer hub hot-reconnect signal (${nonce}); triggering antigravity.reconnect.`,
     );
     await this.triggerAntigravityReconnect();
-    void this.refreshState(false);
+    if (!this.isBusy) {
+      void this.refreshState(false);
+    }
   }
 
   private async triggerAntigravityReconnect(): Promise<void> {

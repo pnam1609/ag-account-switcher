@@ -1936,6 +1936,42 @@ async function runSuiteA() {
         false,
         'Peer reconnect must NEVER call workbench.action.quit',
       );
+
+      // Paused watcher (during initiator in-flight switchAccount) STILL processes idx=0 reconnect signal at 0ms backoff,
+      // and SwitcherController deduplicates so antigravity.reconnect fires strictly ONCE (no double iframe reload).
+      watcher.setPaused(true);
+      fs.writeFileSync(
+        path.join(tmpPeerVault, '.reconnect-peers.json'),
+        JSON.stringify({
+          nonce: 'initiator-stagger-nonce-003',
+          created_at_unix: nowSec + 8,
+          peer_root_pids: [77777],
+          peer_tree_pids: [77777],
+        }),
+      );
+      const origSwitchAccount = fakeCore.switchAccount;
+      fakeCore.switchAccount = async (...args) => {
+        assert.equal(
+          watcher.checkPeerReconnectSignal(77777, nowSec + 8),
+          'initiator-stagger-nonce-003',
+          'checkPeerReconnectSignal must fire at 0ms backoff even while watcher is paused during runSwitch',
+        );
+        await new Promise((r) => setTimeout(r, 15));
+        return origSwitchAccount(...args);
+      };
+      try {
+        ctx.executedCommands.length = 0;
+        nextInitiatorReconnectRequired = true;
+        await ctrl.runSwitch(targetAcc, 'all', false);
+        assert.deepEqual(
+          ctx.executedCommands,
+          [['antigravity.reconnect']],
+          'In-flight staggered reconnect signal must deduplicate post-switch reconnect to strictly 1 call',
+        );
+      } finally {
+        fakeCore.switchAccount = origSwitchAccount;
+      }
+
       watcher.dispose();
     } finally {
       if (prevVaultEnv === undefined) {

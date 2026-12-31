@@ -128,10 +128,10 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     currentPid = process.pid,
     nowUnixSec = Math.floor(Date.now() / 1000),
   ): string | null {
-    if (this.paused) {
-      return null;
-    }
-
+    // Note: Intentionally NOT gated on `this.paused` so an initiator window waiting inside
+    // `core.switchAccount(...)` during multi-window staggered Case 1 switch ALSO receives its
+    // `idx = 0` `.reconnect-peers.json` signal at 0ms backoff (cancelling `1s / 3s / 9s` recovery
+    // delays while `ag-switcher-core` guards `idx = 0`'s boot checkpoint).
     const signalPath = path.join(this.resolveVaultDir(), PEER_RECONNECT_FILE);
     let raw: string;
     try {
