@@ -146,8 +146,9 @@ export class CoreClient {
     return this.execJson<PingResponse>(['ping'], 5_000);
   }
 
-  public status(): Promise<ActiveClientsStatus> {
-    return this.execJson<ActiveClientsStatus>(['status'], 10_000);
+  public status(passive = false): Promise<ActiveClientsStatus> {
+    const args = passive ? ['status', '--passive'] : ['status'];
+    return this.execJson<ActiveClientsStatus>(args, 10_000);
   }
 
   public hubStatus(workspaceDir?: string): Promise<HubStatusResponse> {

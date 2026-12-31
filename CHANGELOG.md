@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Zero macOS Keychain Password Prompts on Startup, Background Sync & Account Switch:**
+  - Eliminated repeated macOS Keychain password modals caused by `apple-tool:` vs ad-hoc `cdhash:` XARA partition mismatches by wrapping all Security.framework C API calls in `SecKeychainSetUserInteractionAllowed(0)`, silently deleting prior entries via `SecItemDelete`, and writing `gemini:antigravity` / `gemini:antigravity-unified` via `/usr/bin/security -i` (`stdin`, zero secrets in `argv`) with `-A` so both `agy --hub` and `ag-switcher-core` read credentials with zero prompts.
+  - Added `~/.gemini/*-unified` fallback resolution on macOS, ACL metadata preflight before capture-time Keychain CLI fallback, passive background status polling (`status --passive`), and deduplicated OS Keyring writes across multi-target account switches (`ide`, `classic`, `agy`).
 - **Vault Cross-Process Lock Integrity & Atomic Backup Import Validation:**
   - Fixed a cross-process `.vault.lock` timeout race where waiting past the `3s` lock budget deleted active locks younger than the `15s` stale-orphan threshold.
   - Wrapped `import-backup` under a single transactional `.vault.lock`, rejected undecryptable cross-machine `agsv3:` ciphertexts before mutating existing profiles, and ensured re-imported or explicitly re-added accounts clear matching anti-resurrection tombstone digests.
