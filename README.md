@@ -12,7 +12,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.80%2B-orange.svg" alt="Rust 1.80+" /></a>
 </p>
 
-**`ag-account-switcher`** is a lightweight, open-source (**MIT**) VS Code & Antigravity IDE extension powered by a lean cross-platform Rust sidecar (`ag-switcher-core`). It delivers **Clean IDE Restart** & **Zero-Interrupt** multi-account switching, proactive **Auto-Switch on Low Quota**, and a minimalist **2-Tab UI (`Accounts` & `Activity`)**.
+**`ag-account-switcher`** is a lightweight, open-source (**MIT**) VS Code & Antigravity IDE extension powered by a lean cross-platform Rust sidecar (`ag-switcher-core`). It delivers **Zero-Interrupt In-Place Hub Reconnect** multi-account switching, automatic **Active-Chat Turn Resumption**, proactive **Auto-Switch on Low Quota**, and a minimalist **2-Tab UI (`Accounts` & `Activity`)**.
 
 <p align="center">
   <img src="./docs/images/marketplace-hero-2tab.png" width="100%" alt="AG Account Switcher — 2-Tab Minimal Sidebar (Dark & Light Themes)" />
@@ -23,11 +23,10 @@
 ## Highlights
 
 - **Minimalist 2-Tab UI (`Accounts` & `Activity`)**: Designed around *Quiet Operate Minimalism* (`92%` architectural neutrals paired with eye-friendly **v2.3 Soft Semantic Colors** — sky blue for Gemini, warm orange for Claude, pastel tier pills, and color-by-exception signals) with 100% `var(--vscode-*)` token parity across all 4 VS Code themes (**Dark Modern**, **Light Modern**, **High Contrast Dark**, **High Contrast Light**) and a verified `240px` narrow sidebar layout.
-- **Glanceable Status Bar & Streamlined Hover Tooltip**: Single right-aligned Status Bar item using the custom app logo (`$(ag-switcher-logo)`) and compact email-free Gemini quota format (`5h: 94% · 7d: 88%`). Hovering opens a read-only, 4-theme tooltip with active account identity, tier badge, vector `5h`/`7d` progress bars for **Gemini** and **Claude / 3P** with reset timers, and a 1-line status summary (`Auto-Switch · Restart · Clients`).
-- **Clean IDE Restart & 3-Tier Zero-Interrupt Account Switching**:
-  1. **Clean IDE Restart on Manual Switch (`Restart IDE` toggle, Single & Multi-IDE):** Pre-verifies OAuth refresh tokens, checks for active terminal commands, tasks, or debug sessions across open IDEs (prompting with **Restart Anyway** / **Switch Without Restart** / **Cancel** only when a process would be interrupted), snapshots active `agy --hub` chat cascades per open IDE (`VS Code` + `Antigravity IDE` / Desktop), quits all participating editors cleanly via official `workbench.action.quit` (preserving unsaved Hot Exit files and multi-window layouts), synchronizes offline `state.vscdb` onboarding & OS Keyring while RAM cache is clear (**0% Welcome modals** across all open IDEs), and executes **Per-Host Staggered Checkpoint Handoff** via a Job-Breakaway detached Rust worker so running AI tasks continue automatically inside their owning IDE.
-  2. **Pre-Mutation Active-Thread Guard (`Safe` mode):** Inspects `GetAllCascadeTrajectories` *before* mutating OS Keyring or calling `GetAuthStatus`, queueing background switches whenever an AI thread is actively streaming.
-  3. **In-Place & Hub Restart RPC (`Restart IDE` OFF / Auto-Switch):** When `Restart IDE` is toggled off (or during background Auto-Switch), reloads live `agy --hub` instances via `GetAuthStatus` / `Restart` RPC without closing editor windows (note: Antigravity may prompt once to confirm the account change due to VS Code's in-memory `globalState` cache) while keeping stopped apps closed.
+- **Glanceable Status Bar & Streamlined Hover Tooltip**: Single right-aligned Status Bar item using the custom app logo (`$(ag-switcher-logo)`) and compact email-free Gemini quota format (`5h: 94% · 7d: 88%`). Hovering opens a read-only, 4-theme tooltip with active account identity, tier badge, vector `5h`/`7d` progress bars for **Gemini** and **Claude / 3P** with reset timers, and a compact status summary (`Auto-Switch · Clients`).
+- **Zero-Interrupt In-Place Hub Reconnect & Active-Chat Auto-Resume**:
+  1. **Per-Window Adaptive Switch (Zero Window Closes):** Switches accounts across open VS Code, VS Code forks, and Antigravity IDE windows **without closing your editor or interrupting integrated terminals, tasks, or debug sessions**. Idle windows (**Case 2**) switch in-place via `GetAuthStatus` (`0` hub kills, `0` Antigravity extension restarts), while active-thread windows (**Case 1**) update OS Keyring (`Unified 2.40+` & `Standard` slots) + `~/.gemini/*`, recycle only that window's child `agy --hub` daemon, stamp active conversation resume checkpoints (`cascade_resume.rs`, staggered per window across multiple concurrent editors), and trigger `antigravity.reconnect` at `0ms` backoff so open chat threads (`/c/<id>`) and in-progress AI tasks continue automatically on the new account.
+  2. **Non-Closing Desktop Hot-Switch & Stopped Apps Stay Closed:** Running standalone `Antigravity Desktop` (`AG App`) hot-reloads its child `language_server` processes in-place without closing the window, while stopped desktop/IDE targets receive silent `credentials_only` updates without launching unwanted windows.
 - **Auto-Switch on Low Quota**: Automatically rotates to the healthiest standby account when remaining quota drops to or below your threshold (`0–50%`, monitoring `any`, `gemini`, or `claude`), protected by a fail-closed host/WSL `agy` CLI guard and 60-second cooldown.
 - **Activity & Cost Explorer**: Inspect token volume, estimated cost, cache hit ratio, daily rhythm charts, and model-family distribution (`24h` / `7d` / `30d` / `All`) inside the `Activity` tab or full-width Editor Explorer.
 - **Cross-Platform Native Rust Core (6 Targets)**: Prebuilt zero-dependency sidecars (with bundled `rusqlite` and `rustls-tls`) for `win32-x64`, `win32-arm64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, and `linux-arm64`, plus a Universal `.vsix` package.
@@ -45,17 +44,13 @@ flowchart LR
     UI["VS Code / Antigravity IDE\n2-Tab Webview + Native Status Bar & QuickPick"]
     HOST["Thin TypeScript Extension Host\n(extension/src/ — execFile IPC)"]
     CORE["Lean Rust Core Sidecar\n(ag-switcher-core --json)"]
-    RELAUNCH["Detached Relaunch Worker\n(Job-Breakaway Clean IDE Restart)"]
     VAULT["Encrypted Vault\n(~/.antigravity-switcher/ HKDF + AES-256-GCM AAD)"]
-    CLIENTS["Local Antigravity Clients\n(state.vscdb + OS Keyring + Hub RPC + WSL)"]
+    CLIENTS["Local Antigravity Clients\n(OS Keyring + Hub Hot-Reconnect + state.vscdb + WSL)"]
 
     UI <-->|"Typed postMessage (Strict CSP)"| HOST
     HOST <-->|"execFile --json / stdin secrets"| CORE
-    CORE -->|"prepare-relaunch -> finish-relaunch"| RELAUNCH
     CORE <--> VAULT
-    RELAUNCH <--> VAULT
     CORE <--> CLIENTS
-    RELAUNCH --> CLIENTS
 ```
 
 - **Zero native `.node` addons & zero background daemons:** Extension Host stays slim (`esbuild` bundle) and spawns short-lived `ag-switcher-core --json` invocations (`0 MB` idle sidecar RAM).
@@ -98,7 +93,7 @@ cd ../extension && npm run typecheck && npm run compile -- --production && npm t
 
 | Document | Description |
 | :--- | :--- |
-| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | Deep dive into Extension Host ↔ Rust Sidecar IPC, Clean IDE Restart (`prepare-relaunch` / `finish-relaunch`), 3-Tier Hub RPC, SQLite safety, Cross-Process Vault Lock, and Conversation Catalog |
+| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | Deep dive into Extension Host ↔ Rust Sidecar IPC, In-Place Hub Hot-Reconnect & Active-Cascade Auto-Resume, Offline-Only SQLite safety, Cross-Process Vault Lock, and Conversation Catalog |
 | [docs/UI_DESIGN.md](./docs/UI_DESIGN.md) | v2 *Quiet Operate Minimalism* 2-Tab Design System, Figma links, `--vscode-*` 4-theme token matrix, `240px` responsive layout, and CSP spec |
 | [docs/RELEASE_AND_PUBLISHING.md](./docs/RELEASE_AND_PUBLISHING.md) | 6-target + Universal `.vsix` build pipeline, `SHA256SUMS.txt` verification, and automated VS Code Marketplace & Open VSX publishing |
 | [extension/README.md](./extension/README.md) | Marketplace storefront documentation (Quick Start, Commands, and Settings reference) |

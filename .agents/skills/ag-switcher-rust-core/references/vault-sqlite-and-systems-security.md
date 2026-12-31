@@ -25,7 +25,7 @@ Distilled from `trailofbits/skills/{rust-review,insecure-defaults}`, `getsentry/
 
 ### 2.1 Offline-Only `state.vscdb` Mutation Discipline (`targets/vscdb_store.rs`, `codec/mod.rs`)
 - **Static Portability:** Always keep `rusqlite = { features = ["bundled"] }` so `core` ships zero external `libsqlite3` dependencies.
-- **Offline-Only Execution Rule:** Electron Main Process (`BaseStorageMain`) loads `state.vscdb` into RAM at IDE startup and flushes its in-memory state back to disk. Never mutate `state.vscdb` of a running Hub-RPC IDE during `execute_account_switch` (`Restart IDE = OFF` / Auto-Switch); run `sync_offline_onboarding_stores` and `stage_profile_in_vscdb` **exclusively while the target IDE is closed** (`finish-relaunch` post-exit or `!running` -> `credentials_only`).
+- **Offline-Only Execution Rule:** Electron Main Process (`BaseStorageMain`) loads `state.vscdb` into RAM at IDE startup and flushes its in-memory state back to disk. Never mutate `state.vscdb` of a running IDE or standalone `Antigravity Desktop` client during `execute_account_switch`; run `sync_offline_onboarding_stores` and `stage_profile_in_vscdb` **exclusively while the target client is closed** (`!running` -> `credentials_only`).
 - **Pre-Write Backup & `IMMEDIATE` Transactions:**
   1. Verify `db_path.is_file()` (never create an empty `state.vscdb` for an uninstalled client).
   2. Copy `state.vscdb` -> `state.vscdb.backup` **before** opening a write connection.

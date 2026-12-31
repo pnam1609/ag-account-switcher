@@ -1,5 +1,6 @@
 use crate::codec;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,8 +12,8 @@ const SUMMARIES_PROTO_FILE: &str = "agyhub_summaries_proto.pb";
 const SUMMARIES_SQLITE_FILE: &str = "conversation_summaries.db";
 const CONVERSATIONS_DIR: &str = "conversations";
 const DAEMON_DIR: &str = "daemon";
-const GUARD_POLL_INTERVAL_MS: u64 = 120;
-const GUARD_POST_HUB_SETTLE_MS: u64 = 240;
+const GUARD_POLL_INTERVAL_MS: u64 = 35;
+const GUARD_POST_HUB_SETTLE_MS: u64 = 320;
 
 /// `CascadeRunStatus::CASCADE_RUN_STATUS_IDLE = 1`
 const CASCADE_RUN_STATUS_IDLE: u64 = 1;
@@ -717,7 +718,16 @@ pub fn snapshot_hub_discovery_files_in_dir(ag_dir: &Path) -> HashSet<String> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            (name.starts_with("hub_") && name.ends_with(".json")).then_some(name)
+            if !name.starts_with("hub_") || !name.ends_with(".json") {
+                return None;
+            }
+            let raw = fs::read_to_string(e.path()).ok()?;
+            let parsed: Value = serde_json::from_str(raw.trim()).ok()?;
+            if let Some(pid) = parsed.get("pid").and_then(Value::as_u64).filter(|&p| p > 0) {
+                Some(format!("{}:{}", name, pid))
+            } else {
+                Some(name)
+            }
         })
         .collect()
 }
@@ -856,6 +866,137 @@ pub fn no_cascades_marked_running_in_pb(ag_dir: &Path, demoted_ids: &[String]) -
     true
 }
 
+/// Verify that every target `cascade_id` present in `conversation_summaries.db` still carries
+/// `status = 'CASCADE_RUN_STATUS_RUNNING'`, `not_fully_idle = 1`, `killed = 0`, and active flags
+/// in `raw_summary` (protecting `agy 2.43+` `isSQLiteFirstEnabled` startup reads).
+pub fn all_cascades_marked_running_in_sqlite(ag_dir: &Path, cascade_ids: &[String]) -> bool {
+    let targets: Vec<&str> = cascade_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| is_valid_cascade_id(s))
+        .collect();
+    if targets.is_empty() {
+        return true;
+    }
+
+    let sqlite_path = ag_dir.join(SUMMARIES_SQLITE_FILE);
+    if !sqlite_path.exists() {
+        return true;
+    }
+
+    let Ok(conn) = Connection::open_with_flags(&sqlite_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+
+    for cid in targets {
+        struct SqliteActiveRow {
+            status: String,
+            not_fully_idle: i64,
+            killed: i64,
+            raw_summary: Option<Vec<u8>>,
+        }
+        let row = conn
+            .query_row(
+                "SELECT status, not_fully_idle, killed, raw_summary FROM conversation_summaries WHERE conversation_id = ?1",
+                params![cid],
+                |r| {
+                    Ok(SqliteActiveRow {
+                        status: r.get(0)?,
+                        not_fully_idle: r.get(1)?,
+                        killed: r.get(2)?,
+                        raw_summary: r.get(3)?,
+                    })
+                },
+            )
+            .optional();
+        match row {
+            Ok(Some(row)) => {
+                if row.status != "CASCADE_RUN_STATUS_RUNNING"
+                    || row.not_fully_idle == 0
+                    || row.killed != 0
+                {
+                    return false;
+                }
+                if let Some(blob) = row.raw_summary.filter(|b| !b.is_empty()) {
+                    if !summary_proto_has_active_running_flags(&blob) {
+                        return false;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+
+    true
+}
+
+/// Verify that NONE of `demoted_ids` in `conversation_summaries.db` carries active `RUNNING` flags.
+pub fn no_cascades_marked_running_in_sqlite(ag_dir: &Path, demoted_ids: &[String]) -> bool {
+    let demoted: Vec<&str> = demoted_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| is_valid_cascade_id(s))
+        .collect();
+    if demoted.is_empty() {
+        return true;
+    }
+
+    let sqlite_path = ag_dir.join(SUMMARIES_SQLITE_FILE);
+    if !sqlite_path.exists() {
+        return true;
+    }
+
+    let Ok(conn) = Connection::open_with_flags(&sqlite_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+
+    for cid in demoted {
+        struct SqliteDemotedRow {
+            status: String,
+            not_fully_idle: i64,
+            raw_summary: Option<Vec<u8>>,
+        }
+        let row = conn
+            .query_row(
+                "SELECT status, not_fully_idle, raw_summary FROM conversation_summaries WHERE conversation_id = ?1",
+                params![cid],
+                |r| {
+                    Ok(SqliteDemotedRow {
+                        status: r.get(0)?,
+                        not_fully_idle: r.get(1)?,
+                        raw_summary: r.get(2)?,
+                    })
+                },
+            )
+            .optional();
+        match row {
+            Ok(Some(row)) => {
+                if row.status == "CASCADE_RUN_STATUS_RUNNING"
+                    || row.status == "CASCADE_RUN_STATUS_BUSY"
+                    || row.status == "CASCADE_RUN_STATUS_CANCELING"
+                    || row.not_fully_idle != 0
+                {
+                    return false;
+                }
+                if let Some(blob) = row.raw_summary.filter(|b| !b.is_empty()) {
+                    if summary_proto_has_active_running_flags(&blob) {
+                        return false;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+
+    true
+}
+
 /// Guard the preserved `RUNNING` checkpoints in `agyhub_summaries_proto.pb` & `conversation_summaries.db`
 /// during the `~3–7s` window while the relaunched IDE boots its Extension Host and spawns its new
 /// `agy --hub` subprocess.
@@ -936,8 +1077,10 @@ pub fn guard_staggered_cascades_in_dir(
     let mut target_hubs_seen_at: Option<Instant> = None;
 
     while Instant::now() < deadline {
-        let active_ok = all_cascades_marked_running_in_pb(ag_dir, &valid_active);
-        let demoted_ok = no_cascades_marked_running_in_pb(ag_dir, &valid_demoted);
+        let active_ok = all_cascades_marked_running_in_pb(ag_dir, &valid_active)
+            && all_cascades_marked_running_in_sqlite(ag_dir, &valid_active);
+        let demoted_ok = no_cascades_marked_running_in_pb(ag_dir, &valid_demoted)
+            && no_cascades_marked_running_in_sqlite(ag_dir, &valid_demoted);
         if (!active_ok || !demoted_ok)
             && apply_staggered_cascade_checkpoint_in_dir(ag_dir, &valid_active, &valid_demoted)
                 .is_ok()
@@ -1358,6 +1501,99 @@ mod tests {
         assert!(no_cascades_marked_running_in_pb(
             ag_dir,
             &[vscode_cid.to_string()]
+        ));
+    }
+
+    #[test]
+    fn guard_heals_sqlite_only_clobber_and_detects_same_port_new_pid_hub_registration() {
+        let tmp = TempDir::new().unwrap();
+        let ag_dir = tmp.path();
+        let conv_dir = ag_dir.join(CONVERSATIONS_DIR);
+        let daemon_dir = ag_dir.join(DAEMON_DIR);
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(&daemon_dir).unwrap();
+
+        let peer_cid = "e19dfda0-68da-4498-8e9e-4b38646440cf";
+        fs::write(conv_dir.join(format!("{}.db", peer_cid)), b"db-peer").unwrap();
+
+        let sql_path = ag_dir.join(SUMMARIES_SQLITE_FILE);
+        let conn = Connection::open(&sql_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                killed NUMERIC NOT NULL DEFAULT 0,
+                raw_summary BLOB
+            );",
+        )
+        .unwrap();
+
+        let mut blob = codec::encode_string_tag(1, "AG IDE Active Thread");
+        blob.extend_from_slice(&codec::encode_varint_tag(2, 9));
+        blob.extend_from_slice(&codec::encode_string_tag(4, peer_cid));
+        blob.extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING));
+        blob.extend_from_slice(&codec::encode_varint_tag(21, 1));
+
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'AG IDE Active Thread', 9, 'CASCADE_RUN_STATUS_RUNNING', 1, 0, ?2)",
+            params![peer_cid, &blob],
+        )
+        .unwrap();
+        drop(conn);
+
+        fs::write(
+            daemon_dir.join("hub_56650.json"),
+            r#"{"pid":11111,"httpPort":56650,"csrfToken":"old"}"#,
+        )
+        .unwrap();
+        let baseline = snapshot_hub_discovery_files_in_dir(ag_dir);
+        assert!(baseline.contains("hub_56650.json:11111"));
+
+        apply_staggered_cascade_checkpoint_in_dir(ag_dir, &[peer_cid.to_string()], &[]).unwrap();
+
+        // Simulate sibling VS Code hub clobbering ONLY SQLite back to IDLE (leaving .pb untouched),
+        // then new AG IDE hub registering on the same port 56650 with a NEW PID 22222!
+        let ag_dir_bg = ag_dir.to_path_buf();
+        let idle_blob = patch_summary_proto_as_temporarily_idle(&blob).unwrap();
+        let bg = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(70));
+            let c = Connection::open(ag_dir_bg.join(SUMMARIES_SQLITE_FILE)).unwrap();
+            c.execute(
+                "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, raw_summary = ?1 WHERE conversation_id = ?2",
+                params![&idle_blob, peer_cid],
+            )
+            .unwrap();
+            drop(c);
+            thread::sleep(Duration::from_millis(100));
+            fs::write(
+                ag_dir_bg.join(DAEMON_DIR).join("hub_56650.json"),
+                r#"{"pid":22222,"httpPort":56650,"csrfToken":"new"}"#,
+            )
+            .unwrap();
+        });
+
+        let reapplied = guard_staggered_cascades_in_dir(
+            ag_dir,
+            &[peer_cid.to_string()],
+            &[],
+            &baseline,
+            1,
+            Duration::from_secs(3),
+            Duration::from_millis(25),
+        );
+        bg.join().unwrap();
+
+        assert!(reapplied >= 1);
+        assert!(all_cascades_marked_running_in_sqlite(
+            ag_dir,
+            &[peer_cid.to_string()]
+        ));
+        assert!(all_cascades_marked_running_in_pb(
+            ag_dir,
+            &[peer_cid.to_string()]
         ));
     }
 }

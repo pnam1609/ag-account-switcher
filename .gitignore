@@ -9,6 +9,8 @@ extension/node_modules/
 .worktrees/
 *.vsix
 *.log
+*.local.ps1
+scripts/install-local.ps1
 .DS_Store
 Thumbs.db
 .env

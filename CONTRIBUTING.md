@@ -35,7 +35,7 @@ ag-account-switcher/
 │       ├── domain/            # AccountProfile, GrantTrack, QuotaSnapshot domain models
 │       ├── policy/            # Failover candidate selector with hysteresis
 │       ├── spec/              # External interoperability constants
-│       ├── switcher/          # Clean IDE Restart (relaunch), cascade resume, 3-Tier Hub RPC
+│       ├── switcher/          # Per-Window Adaptive Hub Switch (hub_rpc) & Active-Cascade Auto-Resume (cascade_resume)
 │       ├── targets/           # ClientTarget adapters, OS Keyring, VscdbStore, async WSL bridge
 │       ├── telemetry/         # Cloud Code quota & subscription tier telemetry client
 │       ├── vault/             # HKDF-SHA256 + AES-256-GCM AAD vault & cross-process lock
@@ -45,7 +45,7 @@ ag-account-switcher/
 │   ├── media/                 # Activity Bar SVG, Marketplace PNG icon, theme-aware CSS
 │   ├── src/
 │   │   ├── core/              # execFile CoreClient, ExternalSyncWatcher
-│   │   ├── controllers/       # Account, Auto-Switch, Clean Restart, Activity controllers
+│   │   ├── controllers/       # SwitcherController (accounts, adaptive switch, Auto-Switch, Activity) & ConfigStore
 │   │   ├── ui/                # 2-Tab Sidebar WebviewView, Activity Explorer, Status Bar, QuickPick
 │   │   └── webview/           # Zero-framework Vanilla TS webview client
 │   └── test/                  # Adversarial QA & Dirty Stress test runner (`run-qa.mjs`)
@@ -117,8 +117,8 @@ Please ensure every contribution upholds these core standards:
    - Always pass secrets to child processes via `stdin` (never `argv`), and invoke binaries exclusively via `execFile` / `spawn` with `shell: false`.
 4. **Core Switcher Safety Invariants:**
    - Never auto-launch stopped Antigravity apps during Sync All.
-   - Always use `busy_timeout(2000ms)` + `.vscdb.backup` before writing `state.vscdb`.
-   - Use official `workbench.action.quit` + detached `prepare-relaunch` / `finish-relaunch` for Clean IDE Restart (never force-kill the host IDE).
+   - Always use `busy_timeout(2000ms)` + `.vscdb.backup` before writing `state.vscdb` (offline-only when target clients are closed).
+   - Never close or terminate host VS Code, Antigravity IDE, or standalone Antigravity Desktop windows on switch; switch idle IDE windows (`Case 2`) in-place via `GetAuthStatus`, recycle only child `agy --hub` + invoke `antigravity.reconnect` for active-thread IDE windows (`Case 1`), and recycle only child `language_server` processes in-place for running Antigravity Desktop (`AG App`).
    - Dispose every VS Code listener, watcher, timer, and child process via `context.subscriptions`.
 5. **Code Formatting:**
    - Follow `.editorconfig`: UTF-8, LF line endings, 2-space indentation for TS/JS/JSON/YAML/CSS, 4-space indentation for Rust (`cargo fmt`).

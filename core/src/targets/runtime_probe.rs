@@ -1,4 +1,4 @@
-//! Process inspection, client runtime classification, version reading (`windows-sys`), and Electron host relaunch supervisor.
+//! Process inspection, client runtime classification, version reading (`windows-sys`), and child hub lifecycle helpers.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -432,15 +432,6 @@ fn kill_process_tree(pid: u32) {
     }
 }
 
-pub fn terminate_descendant_language_servers_for_pid(root_pid: u32) -> Vec<u32> {
-    let sys = capture_system_exe_only();
-    let pids = collect_descendant_hub_pids(&sys, &[root_pid]);
-    for &pid in &pids {
-        kill_process_tree(pid);
-    }
-    pids
-}
-
 pub fn terminate_client_language_servers(role: DetectedBinaryRole) -> Vec<u32> {
     let sys = capture_system_full();
     let roots = find_top_level_client_pids(&sys, role);
@@ -490,6 +481,123 @@ pub fn is_ancestor_pid(sys: &System, possible_ancestor: u32, mut leaf_pid: u32) 
     false
 }
 
+/// Pure ancestor & host-binary safety check ensuring `force_terminate_pid` never terminates
+/// `ag-switcher-core`, any ancestor process in its chain, or a supported IDE host executable.
+pub fn should_allow_force_terminate_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    target_pid: u32,
+    self_pid: u32,
+) -> bool {
+    if target_pid == 0 || target_pid == self_pid {
+        return false;
+    }
+
+    let lookup = |pid: u32| entries.iter().find(|e| e.pid == pid);
+    let mut curr = self_pid;
+    let mut seen = HashSet::from([self_pid]);
+    while let Some(entry) = lookup(curr) {
+        let Some(ppid) = entry.ppid else {
+            break;
+        };
+        if ppid == target_pid {
+            return false;
+        }
+        if !seen.insert(ppid) {
+            break;
+        }
+        curr = ppid;
+    }
+
+    if let Some(target) = lookup(target_pid) {
+        if is_supported_ide_host_executable(&target.name, &target.exe_path) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Force-terminate a specific child `agy --hub` / `language_server` process PID without touching
+/// IDE windows or any ancestor of the current `ag-switcher-core` process.
+pub fn force_terminate_pid(pid: u32) -> bool {
+    let self_pid = std::process::id();
+    if pid == 0 || pid == self_pid {
+        return false;
+    }
+
+    let sys = capture_system_exe_only();
+    if is_ancestor_pid(&sys, pid, self_pid) {
+        tracing::warn!(
+            pid,
+            self_pid,
+            "Refusing to force-terminate ancestor process of ag-switcher-core"
+        );
+        return false;
+    }
+    if let Some(proc_) = sys.process(Pid::from_u32(pid)) {
+        let exe_path = proc_.exe().unwrap_or_else(|| Path::new(""));
+        if is_supported_ide_host_executable(&proc_.name().to_string_lossy(), exe_path) {
+            tracing::warn!(
+                pid,
+                "Refusing to force-terminate supported IDE host executable"
+            );
+            return false;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
+        };
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return Command::new("taskkill")
+                    .args(["/F", "/PID", &pid.to_string()])
+                    .creation_flags(WIN_CREATE_NO_WINDOW)
+                    .output()
+                    .is_ok();
+            }
+            let terminated = TerminateProcess(handle, 0) != 0;
+            if terminated {
+                let _ = WaitForSingleObject(handle, 1_500);
+            } else {
+                let already_exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+                CloseHandle(handle);
+                return already_exited;
+            }
+            CloseHandle(handle);
+            true
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let ok = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .output()
+            .is_ok();
+        if ok {
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            let mut check_sys = System::new();
+            while Instant::now() < deadline {
+                check_sys.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+                    ProcessRefreshKind::new(),
+                );
+                if check_sys.process(Pid::from_u32(pid)).is_none() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        ok
+    }
+}
+
 /// Shut down a sibling Antigravity client gracefully first, falling back to process-tree termination if stuck.
 /// Never self-terminates an ancestor of the running `ag-switcher-core` process.
 pub fn shutdown_sibling_client(role: DetectedBinaryRole, budget_secs: u64) -> Result<(), String> {
@@ -501,7 +609,7 @@ pub fn shutdown_sibling_client(role: DetectedBinaryRole, budget_secs: u64) -> Re
     }
     if roots.iter().any(|&r| is_ancestor_pid(&sys, r, self_pid)) {
         return Err(
-            "Refusing to terminate own host IDE process directly; use detached prepare-relaunch."
+            "Refusing to terminate ancestor process of running ag-switcher-core sidecar."
                 .to_string(),
         );
     }
@@ -710,8 +818,27 @@ pub fn relaunch_client(
 }
 
 // ---------------------------------------------------------------------------
-// Electron Host-Root Resolution & Job-Breakaway Relaunch Supervisor
+// Electron Host-Root Resolution & Peer Tree Discovery
 // ---------------------------------------------------------------------------
+
+pub fn capture_process_entries_snapshot() -> Vec<ProcessEntrySnapshot> {
+    let sys = capture_system_full();
+    sys.processes()
+        .iter()
+        .map(|(pid, proc_)| ProcessEntrySnapshot {
+            pid: pid.as_u32(),
+            ppid: proc_.parent().map(|p| p.as_u32()),
+            name: proc_.name().to_string_lossy().into_owned(),
+            exe_path: proc_.exe().map(Path::to_path_buf).unwrap_or_default(),
+            args: proc_
+                .cmd()
+                .iter()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+        })
+        .collect()
+}
 
 pub fn app_identity_key(exe_path: &Path) -> Option<String> {
     let raw = exe_path.to_string_lossy();
@@ -865,42 +992,86 @@ pub fn resolve_host_root_process(host_pid: u32) -> Result<ResolvedHostProcess, S
     resolve_host_root_from_entries(&entries, host_pid)
 }
 
-/// Strictly allowlist known VS Code-family & Antigravity IDE/Desktop binaries so coordinated
-/// multi-IDE clean restart can NEVER target shells (`pwsh`, `cmd`, `bash`, `WindowsTerminal`),
+/// Strictly allowlist known VS Code-family & Antigravity IDE/Desktop binaries so peer IDE
+/// reconnect discovery can NEVER target shells (`pwsh`, `cmd`, `bash`, `WindowsTerminal`),
 /// browsers, or standalone CLI tools even if an `agy` hub was launched manually inside one.
 pub fn is_supported_ide_host_executable(name: &str, exe_path: &Path) -> bool {
+    !classify_editor_storage_folders_for_process(name, exe_path).is_empty()
+}
+
+/// Classify which `%APPDATA%/<Folder>` / `~/Library/Application Support/<Folder>` / `~/.config/<Folder>`
+/// storage directories belong to a running editor executable so `sync_offline_onboarding_stores`
+/// never mutates `state.vscdb` while an editor holds it in RAM.
+pub fn classify_editor_storage_folders_for_process(
+    name: &str,
+    exe_path: &Path,
+) -> &'static [&'static str] {
     let exe_str = exe_path.to_string_lossy();
     if exe_str.trim().is_empty() || is_hub_or_language_server_binary(name, &exe_str) {
-        return false;
+        return &[];
     }
 
     match identify_binary_role(name, &exe_str) {
-        DetectedBinaryRole::SwitcherSidecar => return false,
-        DetectedBinaryRole::AntigravityIde | DetectedBinaryRole::DesktopApp => return true,
+        DetectedBinaryRole::SwitcherSidecar => return &[],
+        DetectedBinaryRole::AntigravityIde => {
+            return &[
+                "Antigravity IDE",
+                "antigravity-ide",
+                "AntigravityIDE",
+                "antigravity_ide",
+            ];
+        }
+        DetectedBinaryRole::DesktopApp => return &["Antigravity", "antigravity"],
         DetectedBinaryRole::Other => {}
     }
 
     let norm = exe_str.replace('\\', "/").to_ascii_lowercase();
     let file_stem = binary_stem_lower(name, exe_path);
 
-    matches!(
-        file_stem.as_str(),
-        "code"
-            | "code - insiders"
-            | "code-insiders"
-            | "codium"
-            | "vscodium"
-            | "cursor"
-            | "windsurf"
-    ) || norm.contains("microsoft vs code")
-        || norm.contains("/visual studio code.app/")
+    if matches!(file_stem.as_str(), "code - insiders" | "code-insiders")
+        || norm.contains("code - insiders")
         || norm.contains("/visual studio code - insiders.app/")
-        || norm.contains("/vscodium.app/")
-        || norm.contains("/cursor.app/")
-        || norm.contains("/windsurf.app/")
-        || norm.contains("/usr/share/code/")
         || norm.contains("/usr/share/code-insiders/")
+    {
+        &["Code - Insiders"]
+    } else if file_stem == "code"
+        || norm.contains("microsoft vs code")
+        || norm.contains("/visual studio code.app/")
+        || norm.contains("/usr/share/code/")
+    {
+        &["Code"]
+    } else if matches!(file_stem.as_str(), "codium" | "vscodium")
+        || norm.contains("/vscodium.app/")
         || norm.contains("/usr/share/codium/")
+    {
+        &["VSCodium"]
+    } else if file_stem == "cursor" || norm.contains("/cursor.app/") || norm.contains("/cursor/") {
+        &["Cursor"]
+    } else if file_stem == "windsurf"
+        || norm.contains("/windsurf.app/")
+        || norm.contains("/windsurf/")
+    {
+        &["Windsurf"]
+    } else {
+        &[]
+    }
+}
+
+/// Returns the set of roaming config folder names belonging to currently running IDE/Desktop
+/// processes, plus a boolean indicating whether any supported editor host is open.
+pub fn detect_running_editor_storage_folders() -> (HashSet<&'static str>, bool) {
+    let sys = capture_system_exe_only();
+    let mut folders = HashSet::new();
+    for proc_ in sys.processes().values() {
+        let exe_path = proc_.exe().unwrap_or_else(|| Path::new(""));
+        for &folder in
+            classify_editor_storage_folders_for_process(&proc_.name().to_string_lossy(), exe_path)
+        {
+            folders.insert(folder);
+        }
+    }
+    let any_open = !folders.is_empty();
+    (folders, any_open)
 }
 
 /// Walk up parent links from a descendant `agy --hub` process to locate its owning Electron IDE
@@ -942,134 +1113,45 @@ pub fn resolve_ide_host_for_descendant_from_entries(
     Some(resolved)
 }
 
-/// Discover the Initiator IDE (`index 0`) plus all participating peer IDE / Desktop hosts
-/// currently running on the machine so Clean IDE Restart can close, offline-sync, and
-/// staggered-relaunch them together without leaving stale RAM `state.vscdb` or killing active turns.
-pub fn discover_participating_hosts(
-    initiator_pid: u32,
-    live_hub_pids: &[u32],
-    include_ide_peers: bool,
-    include_classic_peers: bool,
-) -> Result<Vec<ResolvedHostProcess>, String> {
-    let mut sys = capture_system_exe_only();
-    let prelim_entries: Vec<ProcessEntrySnapshot> = sys
-        .processes()
-        .iter()
-        .map(|(pid, proc_)| ProcessEntrySnapshot {
-            pid: pid.as_u32(),
-            ppid: proc_.parent().map(|p| p.as_u32()),
-            name: proc_.name().to_string_lossy().into_owned(),
-            exe_path: proc_.exe().map(Path::to_path_buf).unwrap_or_default(),
-            args: Vec::new(),
-        })
-        .collect();
+/// Resolve both the top-level Electron `root_pid` AND the per-window host process PID
+/// (`window_host_pid`, e.g. that project window's Extension Host utility process) for a descendant
+/// `agy --hub` or Extension Host PID so multiple open VS Code / Antigravity IDE windows are
+/// partitioned independently.
+pub fn resolve_ide_window_host_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    descendant_pid: u32,
+) -> Option<(u32, u32)> {
+    let lookup = |pid: u32| entries.iter().find(|e| e.pid == pid);
+    let mut curr = lookup(descendant_pid)?;
+    let mut visited = HashSet::new();
+    visited.insert(curr.pid);
 
-    let initiator_prelim = resolve_host_root_from_entries(&prelim_entries, initiator_pid)?;
-    if !initiator_prelim.exe_path.exists() {
-        return Err(format!(
-            "Resolved host executable {:?} does not exist on disk",
-            initiator_prelim.exe_path
-        ));
-    }
-
-    let mut candidate_root_pids: Vec<u32> = vec![initiator_prelim.root_pid];
-    let mut seen_roots: HashSet<u32> = HashSet::from([initiator_prelim.root_pid]);
-
-    if include_ide_peers || include_classic_peers {
-        for &hub_pid in live_hub_pids {
-            if let Some(peer) =
-                resolve_ide_host_for_descendant_from_entries(&prelim_entries, hub_pid)
-            {
-                let kind_allowed = match peer.host_kind {
-                    "classic" => include_classic_peers,
-                    _ => include_ide_peers,
-                };
-                if kind_allowed && peer.exe_path.exists() && seen_roots.insert(peer.root_pid) {
-                    candidate_root_pids.push(peer.root_pid);
-                }
+    let mut nearest_ide_pid = None;
+    if is_supported_ide_host_executable(&curr.name, &curr.exe_path) {
+        nearest_ide_pid = Some(curr.pid);
+    } else {
+        while let Some(ppid) = curr.ppid {
+            if !visited.insert(ppid) {
+                break;
             }
+            let Some(parent) = lookup(ppid) else {
+                break;
+            };
+            if is_supported_ide_host_executable(&parent.name, &parent.exe_path) {
+                nearest_ide_pid = Some(parent.pid);
+                break;
+            }
+            curr = parent;
         }
     }
 
-    // Also include running Antigravity IDE / Desktop windows that haven't spawned an `agy --hub` yet
-    if include_ide_peers || include_classic_peers {
-        let full_sys = capture_system_full();
-        if include_ide_peers {
-            for pid in find_top_level_client_pids(&full_sys, DetectedBinaryRole::AntigravityIde) {
-                if seen_roots.insert(pid) {
-                    candidate_root_pids.push(pid);
-                }
-            }
-        }
-        if include_classic_peers {
-            for pid in find_top_level_client_pids(&full_sys, DetectedBinaryRole::DesktopApp) {
-                if seen_roots.insert(pid) {
-                    candidate_root_pids.push(pid);
-                }
-            }
-        }
+    let window_host_pid = nearest_ide_pid?;
+    let resolved = resolve_host_root_from_entries(entries, window_host_pid).ok()?;
+    let root_entry = lookup(resolved.root_pid)?;
+    if root_entry.args.iter().any(|a| a.starts_with("--type=")) {
+        return None;
     }
-
-    let sys_pids: Vec<Pid> = candidate_root_pids
-        .iter()
-        .copied()
-        .map(Pid::from_u32)
-        .collect();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&sys_pids),
-        ProcessRefreshKind::new()
-            .with_exe(UpdateKind::OnlyIfNotSet)
-            .with_cmd(UpdateKind::Always),
-    );
-
-    let entries: Vec<ProcessEntrySnapshot> = prelim_entries
-        .into_iter()
-        .map(|mut e| {
-            if seen_roots.contains(&e.pid) {
-                if let Some(p) = sys.process(Pid::from_u32(e.pid)) {
-                    e.args = p
-                        .cmd()
-                        .iter()
-                        .skip(1)
-                        .map(|a| a.to_string_lossy().into_owned())
-                        .collect();
-                }
-            }
-            e
-        })
-        .collect();
-
-    let mut resolved_hosts = Vec::with_capacity(candidate_root_pids.len());
-    for (idx, root_pid) in candidate_root_pids.into_iter().enumerate() {
-        let start_for_resolve = if idx == 0 { initiator_pid } else { root_pid };
-        match resolve_host_root_from_entries(&entries, start_for_resolve) {
-            Ok(host) if host.exe_path.exists() => {
-                // Skip non-initiator roots that turned out to be `--type=` helper children
-                if idx > 0 {
-                    let is_subproc = entries
-                        .iter()
-                        .find(|e| e.pid == host.root_pid)
-                        .is_some_and(|e| e.args.iter().any(|a| a.starts_with("--type=")));
-                    if is_subproc {
-                        continue;
-                    }
-                }
-                if !resolved_hosts
-                    .iter()
-                    .any(|h: &ResolvedHostProcess| h.root_pid == host.root_pid)
-                {
-                    resolved_hosts.push(host);
-                }
-            }
-            Ok(_) if idx == 0 => {
-                return Err("Initiator IDE executable no longer exists on disk".to_string());
-            }
-            Err(err) if idx == 0 => return Err(err),
-            _ => {}
-        }
-    }
-
-    Ok(resolved_hosts)
+    Some((resolved.root_pid, window_host_pid))
 }
 
 /// Collect `root_pids` plus all transitive child/descendant PIDs from a snapshot table.
@@ -1094,7 +1176,7 @@ pub fn collect_process_tree_pids_from_entries(
 }
 
 /// Collect `root_pids` plus all current descendant PIDs so peer Extension Host processes can
-/// match their own `process.pid` against `.relaunch-peers.json` in O(1) without spawning helpers.
+/// match their own `process.pid` against `.reconnect-peers.json` in O(1) without spawning helpers.
 pub fn collect_process_tree_pids(root_pids: &[u32]) -> Vec<u32> {
     if root_pids.is_empty() {
         return Vec::new();
@@ -1112,49 +1194,6 @@ pub fn collect_process_tree_pids(root_pids: &[u32]) -> Vec<u32> {
         })
         .collect();
     collect_process_tree_pids_from_entries(&entries, root_pids)
-}
-
-/// Non-destructive graceful OS quit request (WM_CLOSE on Windows, SIGTERM on macOS/Linux)
-/// used strictly as a Tier B fallback when a peer IDE / Desktop App does not run the switcher
-/// extension's `workbench.action.quit` broadcast. NEVER force-kills (`/F` or `-9`).
-pub fn request_graceful_window_close(root_pid: u32) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &root_pid.to_string()])
-            .creation_flags(WIN_CREATE_NO_WINDOW)
-            .output();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = Command::new("kill")
-            .args(["-15", &root_pid.to_string()])
-            .output();
-    }
-}
-
-/// Human-friendly display label for a participating IDE host executable (for confirmation dialogs).
-pub fn friendly_host_label(host_kind: &str, exe_path: &Path) -> String {
-    match host_kind {
-        "ide" => return "Antigravity IDE".to_string(),
-        "classic" => return "Antigravity Desktop".to_string(),
-        _ => {}
-    }
-    let norm = exe_path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    if norm.contains("code - insiders") || norm.contains("code-insiders") {
-        "VS Code Insiders".to_string()
-    } else if norm.contains("/cursor") || norm.ends_with("/cursor.exe") {
-        "Cursor".to_string()
-    } else if norm.contains("/windsurf") || norm.ends_with("/windsurf.exe") {
-        "Windsurf".to_string()
-    } else if norm.contains("vscodium") || norm.contains("/codium") {
-        "VSCodium".to_string()
-    } else {
-        "VS Code".to_string()
-    }
 }
 
 fn portable_file_name(raw: &str) -> &str {
@@ -1181,368 +1220,6 @@ fn binary_stem_lower(name: &str, exe_path: &Path) -> String {
         }
     }
     portable_file_stem_lower(name.trim())
-}
-
-fn is_interactive_shell_stem(stem: &str) -> bool {
-    matches!(
-        stem,
-        "pwsh"
-            | "powershell"
-            | "cmd"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "sh"
-            | "dash"
-            | "ash"
-            | "ksh"
-            | "tcsh"
-            | "csh"
-            | "nu"
-            | "elvish"
-            | "xonsh"
-            | "git-bash"
-    )
-}
-
-fn is_benign_terminal_helper_stem(stem: &str) -> bool {
-    matches!(
-        stem,
-        "conhost"
-            | "openconsole"
-            | "winpty-agent"
-            | "wslhost"
-            | "wslrelay"
-            | "wsl"
-            | "ssh-agent"
-            | "gpg-agent"
-            | "pinentry"
-            | "oh-my-posh"
-            | "starship"
-            | "powerline-go"
-            | "gitstatusd"
-            | "ag-switcher-core"
-            | "agy"
-            | "crashpad_handler"
-            | "rg"
-            | "ripgrep"
-            | "code"
-            | "code - insiders"
-            | "code-insiders"
-            | "code helper"
-            | "antigravity"
-            | "antigravity ide"
-            | "cursor"
-            | "windsurf"
-            | "codium"
-            | "vscodium"
-            | "env"
-            | "id"
-            | "uname"
-            | "tput"
-            | "stty"
-            | "tty"
-            | "locale"
-            | "cygpath"
-            | "dircolors"
-    ) || stem.starts_with("language_server")
-        || stem.starts_with("git-credential-")
-        || stem.contains("ag-switcher-core")
-}
-
-fn looks_like_sensitive_cli_arg(arg: &str) -> bool {
-    let lower = arg.to_ascii_lowercase();
-    if let Some((k, _)) = lower.split_once('=') {
-        return k.contains("token")
-            || k.contains("secret")
-            || k.contains("password")
-            || k.contains("passwd")
-            || k.contains("apikey")
-            || k.contains("api_key")
-            || k.contains("api-key")
-            || k.contains("auth");
-    }
-    false
-}
-
-fn looks_like_sensitive_flag(flag: &str) -> bool {
-    let lower = flag.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "-p" | "--password"
-            | "--passwd"
-            | "--token"
-            | "--api-key"
-            | "--apikey"
-            | "--secret"
-            | "--auth"
-    )
-}
-
-/// Format a concise, redacted, UTF-8-safe display label for an active terminal child process.
-pub fn format_active_command_label(name: &str, exe_path: &Path, args: &[String]) -> String {
-    let stem = binary_stem_lower(name, exe_path);
-    let mut parts: Vec<String> = Vec::with_capacity(4);
-    parts.push(if stem.is_empty() {
-        name.to_string()
-    } else {
-        stem.clone()
-    });
-
-    let mut mask_next = false;
-    let mut added = 0usize;
-    for raw_arg in args {
-        let trimmed = raw_arg.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if mask_next {
-            mask_next = false;
-            continue;
-        }
-        if looks_like_sensitive_flag(trimmed) {
-            mask_next = true;
-            continue;
-        }
-        if looks_like_sensitive_cli_arg(trimmed) {
-            continue;
-        }
-        // Skip noisy Node/Python/Electron internal flags like `--max-old-space-size=...` or `-u`
-        if matches!(
-            trimmed,
-            "-c" | "/c" | "/C" | "/k" | "/K" | "-e" | "-u" | "-m" | "--"
-        ) {
-            continue;
-        }
-        // Condense full script paths (`C:\...\node_modules\.bin\vite.js` -> `vite.js`)
-        let display_token = if trimmed.contains('\\') || trimmed.contains('/') {
-            portable_file_name(trimmed)
-        } else {
-            trimmed
-        };
-        if !display_token.is_empty() && !display_token.eq_ignore_ascii_case(&stem) {
-            parts.push(display_token.to_string());
-            added += 1;
-            if added >= 2 {
-                break;
-            }
-        }
-    }
-
-    let joined = crate::utils::redact::redact_secrets(&parts.join(" "));
-    let max_chars = 52usize;
-    if joined.chars().count() > max_chars {
-        let truncated: String = joined.chars().take(max_chars - 1).collect();
-        format!("{}…", truncated.trim_end())
-    } else {
-        joined
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetectedTerminalCommand {
-    pub pid: u32,
-    pub host_root_pid: u32,
-    pub host_kind: String,
-    pub host_label: String,
-    pub label: String,
-}
-
-/// Pure, unit-testable detector of active commands running inside integrated terminals of the
-/// given participating IDE hosts. Idle shells (`pwsh`/`cmd`/`bash` with no real child processes)
-/// and system helpers (`conhost`, `OpenConsole`, `starship`, `agy`, `ag-switcher-core`) return 0 items.
-pub fn find_active_terminal_commands_from_entries(
-    entries: &[ProcessEntrySnapshot],
-    hosts: &[ResolvedHostProcess],
-    self_pid: u32,
-) -> Vec<DetectedTerminalCommand> {
-    let mut children_by_ppid: std::collections::HashMap<u32, Vec<usize>> =
-        std::collections::HashMap::new();
-    for (idx, e) in entries.iter().enumerate() {
-        if let Some(ppid) = e.ppid {
-            children_by_ppid.entry(ppid).or_default().push(idx);
-        }
-    }
-
-    let mut found = Vec::new();
-    let mut seen_pids: HashSet<u32> = HashSet::new();
-
-    for host in hosts {
-        let host_label = friendly_host_label(host.host_kind, &host.exe_path);
-
-        // 1. Walk the host's process tree to discover integrated terminal shell roots
-        let mut shell_roots: Vec<usize> = Vec::new();
-        let mut visited: HashSet<u32> = HashSet::from([host.root_pid]);
-        let mut stack: Vec<u32> = vec![host.root_pid];
-
-        while let Some(curr) = stack.pop() {
-            if let Some(child_indices) = children_by_ppid.get(&curr) {
-                for &cidx in child_indices {
-                    let child = &entries[cidx];
-                    if child.pid == self_pid || !visited.insert(child.pid) {
-                        continue;
-                    }
-                    let stem = binary_stem_lower(&child.name, &child.exe_path);
-                    if is_interactive_shell_stem(&stem) {
-                        shell_roots.push(cidx);
-                    } else {
-                        stack.push(child.pid);
-                    }
-                }
-            }
-        }
-
-        // 2. For each shell root, find active non-shell, non-helper child commands (DFS downward;
-        //    stop at the first real command node so `npm -> node -> worker` reports 1 clean item).
-        for sidx in shell_roots {
-            let shell = &entries[sidx];
-            let mut sub_stack: Vec<u32> = vec![shell.pid];
-            let mut sub_visited: HashSet<u32> = HashSet::from([shell.pid]);
-
-            while let Some(curr) = sub_stack.pop() {
-                let Some(child_indices) = children_by_ppid.get(&curr) else {
-                    continue;
-                };
-                for &cidx in child_indices {
-                    let child = &entries[cidx];
-                    if child.pid == self_pid || !sub_visited.insert(child.pid) {
-                        continue;
-                    }
-                    let stem = binary_stem_lower(&child.name, &child.exe_path);
-                    if is_benign_terminal_helper_stem(&stem) {
-                        // Still traverse through `conhost.exe` / `OpenConsole.exe` / `winpty-agent`
-                        // in case a wrapper attaches children beneath it.
-                        if matches!(stem.as_str(), "conhost" | "openconsole" | "winpty-agent") {
-                            sub_stack.push(child.pid);
-                        }
-                        continue;
-                    }
-                    if is_interactive_shell_stem(&stem) {
-                        // Nested shell or `cmd /c ...` wrapper -> keep descending to actual command
-                        sub_stack.push(child.pid);
-                        continue;
-                    }
-                    if seen_pids.insert(child.pid) {
-                        found.push(DetectedTerminalCommand {
-                            pid: child.pid,
-                            host_root_pid: host.root_pid,
-                            host_kind: host.host_kind.to_string(),
-                            host_label: host_label.clone(),
-                            label: format_active_command_label(
-                                &child.name,
-                                &child.exe_path,
-                                &child.args,
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    found
-}
-
-/// Fast (`~20-40ms`) local process-tree scan for active commands running inside integrated
-/// terminals of all participating IDE hosts. Only queries `cmdline` for the few matched child PIDs.
-pub fn scan_active_terminal_commands_for_hosts(
-    hosts: &[ResolvedHostProcess],
-) -> Vec<DetectedTerminalCommand> {
-    if hosts.is_empty() {
-        return Vec::new();
-    }
-    let mut sys = capture_system_exe_only();
-    let self_pid = std::process::id();
-
-    let mut entries: Vec<ProcessEntrySnapshot> = sys
-        .processes()
-        .iter()
-        .map(|(pid, proc_)| ProcessEntrySnapshot {
-            pid: pid.as_u32(),
-            ppid: proc_.parent().map(|p| p.as_u32()),
-            name: proc_.name().to_string_lossy().into_owned(),
-            exe_path: proc_.exe().map(Path::to_path_buf).unwrap_or_default(),
-            args: Vec::new(),
-        })
-        .collect();
-
-    let prelim = find_active_terminal_commands_from_entries(&entries, hosts, self_pid);
-    if prelim.is_empty() {
-        return Vec::new();
-    }
-
-    // Fetch cmdline arguments ONLY for the 1..N detected command PIDs (keeps scan under ~40ms)
-    let matched_sys_pids: Vec<Pid> = prelim.iter().map(|c| Pid::from_u32(c.pid)).collect();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&matched_sys_pids),
-        ProcessRefreshKind::new()
-            .with_exe(UpdateKind::OnlyIfNotSet)
-            .with_cmd(UpdateKind::Always),
-    );
-
-    let matched_set: HashSet<u32> = prelim.iter().map(|c| c.pid).collect();
-    for entry in &mut entries {
-        if matched_set.contains(&entry.pid) {
-            if let Some(proc_) = sys.process(Pid::from_u32(entry.pid)) {
-                entry.args = proc_
-                    .cmd()
-                    .iter()
-                    .skip(1)
-                    .map(|a| a.to_string_lossy().into_owned())
-                    .collect();
-            }
-        }
-    }
-
-    find_active_terminal_commands_from_entries(&entries, hosts, self_pid)
-}
-
-pub fn is_host_root_pid_alive(root_pid: u32) -> bool {
-    let target = Pid::from_u32(root_pid);
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[target]),
-        ProcessRefreshKind::new(),
-    );
-    sys.process(target).is_some()
-}
-
-pub fn has_live_renderer_children(root_pid: u32) -> bool {
-    let mut sys = capture_system_exe_only();
-    let direct_children: Vec<Pid> = sys
-        .processes()
-        .iter()
-        .filter_map(|(&pid, proc_)| {
-            (proc_.parent().map(|p| p.as_u32()) == Some(root_pid)).then_some(pid)
-        })
-        .collect();
-    if direct_children.is_empty() {
-        return false;
-    }
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&direct_children),
-        ProcessRefreshKind::new().with_cmd(UpdateKind::Always),
-    );
-    direct_children.into_iter().any(|pid| {
-        sys.process(pid).is_some_and(|p| {
-            p.cmd()
-                .iter()
-                .any(|arg| arg.to_string_lossy().contains("--type=renderer"))
-        })
-    })
-}
-
-pub fn has_direct_same_app_children(root_pid: u32, host_exe_path: &Path) -> bool {
-    let Some(host_key) = app_identity_key(host_exe_path) else {
-        return false;
-    };
-    let self_pid = std::process::id();
-    let sys = capture_system_exe_only();
-    sys.processes().iter().any(|(&pid, proc_)| {
-        pid.as_u32() != self_pid
-            && proc_.parent().map(|p| p.as_u32()) == Some(root_pid)
-            && proc_.exe().and_then(app_identity_key).as_deref() == Some(host_key.as_str())
-    })
 }
 
 #[cfg(target_os = "windows")]
@@ -1638,55 +1315,6 @@ fn spawn_win32_no_inherit_with_env(
         CloseHandle(pi.hProcess);
     }
     Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn spawn_win32_no_inherit(exe: &Path, args: &[&str], creation_flags: u32) -> Result<(), u32> {
-    spawn_win32_no_inherit_with_env(exe, args, creation_flags, None, None)
-}
-
-pub fn spawn_detached_self_worker(worker_args: &[&str]) -> Result<(), String> {
-    let self_exe = std::env::current_exe()
-        .map_err(|e| format!("Failed resolving ag-switcher-core executable path: {}", e))?;
-
-    #[cfg(target_os = "windows")]
-    {
-        let primary_flags =
-            WIN_CREATE_BREAKAWAY_FROM_JOB | WIN_CREATE_NEW_PROCESS_GROUP | WIN_CREATE_NO_WINDOW;
-        match spawn_win32_no_inherit(&self_exe, worker_args, primary_flags) {
-            Ok(()) => Ok(()),
-            Err(5) => {
-                let fallback_flags = WIN_CREATE_NEW_PROCESS_GROUP | WIN_CREATE_NO_WINDOW;
-                spawn_win32_no_inherit(&self_exe, worker_args, fallback_flags).map_err(|code| {
-                    format!(
-                        "Failed spawning detached relaunch worker (Win32 error {})",
-                        code
-                    )
-                })
-            }
-            Err(code) => Err(format!(
-                "Failed spawning detached relaunch worker (Win32 error {})",
-                code
-            )),
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::process::Stdio;
-        let mut cmd = Command::new(&self_exe);
-        cmd.args(worker_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(not(target_os = "macos"))]
-        {
-            cmd.process_group(0);
-        }
-        cmd.spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Failed spawning detached relaunch worker: {}", e))
-    }
 }
 
 #[cfg(test)]
@@ -1883,111 +1511,54 @@ mod tests {
     }
 
     #[test]
-    fn terminal_interrupt_scanner_ignores_idle_shells_and_helpers_but_detects_active_commands_with_redaction(
-    ) {
-        let hosts = vec![
-            ResolvedHostProcess {
-                root_pid: 1000,
-                host_kind: "vscode",
-                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
-                relaunch_args: vec![],
-            },
-            ResolvedHostProcess {
-                root_pid: 2000,
-                host_kind: "ide",
-                exe_path: PathBuf::from(
-                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
-                ),
-                relaunch_args: vec![],
-            },
-        ];
-
+    fn force_terminate_guard_protects_self_ancestors_and_ide_hosts_while_allowing_child_hubs() {
         let entries = vec![
-            // VS Code ptyHost + idle pwsh (ONLY conhost helper -> MUST NOT alert!)
             ProcessEntrySnapshot {
-                pid: 1040,
+                pid: 1000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 1050,
                 ppid: Some(1000),
                 name: "Code.exe".into(),
                 exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
                 args: vec!["--type=utility".into()],
             },
             ProcessEntrySnapshot {
-                pid: 1100,
-                ppid: Some(1040),
-                name: "pwsh.exe".into(),
-                exe_path: PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"),
-                args: vec![],
+                pid: 1099,
+                ppid: Some(1050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.vscode\extensions\google\bin\agy.exe"),
+                args: vec!["--hub".into()],
             },
-            ProcessEntrySnapshot {
-                pid: 1101,
-                ppid: Some(1100),
-                name: "conhost.exe".into(),
-                exe_path: PathBuf::from(r"C:\Windows\System32\conhost.exe"),
-                args: vec![],
-            },
-            // VS Code active terminal: pwsh -> cmd /c npm -> node vite --token=ya29.secret_tok
             ProcessEntrySnapshot {
                 pid: 1200,
-                ppid: Some(1040),
-                name: "pwsh.exe".into(),
-                exe_path: PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"),
-                args: vec![],
-            },
-            ProcessEntrySnapshot {
-                pid: 1210,
-                ppid: Some(1200),
-                name: "cmd.exe".into(),
-                exe_path: PathBuf::from(r"C:\Windows\System32\cmd.exe"),
-                args: vec!["/c".into(), "npm".into(), "run".into(), "dev".into()],
-            },
-            ProcessEntrySnapshot {
-                pid: 1220,
-                ppid: Some(1210),
-                name: "node.exe".into(),
-                exe_path: PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
-                args: vec![
-                    r"C:\proj\node_modules\.bin\vite.js".into(),
-                    "--token=ya29.secret_should_never_leak".into(),
-                    "--port".into(),
-                    "3000".into(),
-                ],
-            },
-            // Antigravity IDE active terminal: bash -> cargo build --release
-            ProcessEntrySnapshot {
-                pid: 2100,
-                ppid: Some(2000),
-                name: "bash.exe".into(),
-                exe_path: PathBuf::from(r"C:\Program Files\Git\usr\bin\bash.exe"),
-                args: vec![],
-            },
-            ProcessEntrySnapshot {
-                pid: 2110,
-                ppid: Some(2100),
-                name: "cargo.exe".into(),
-                exe_path: PathBuf::from(r"C:\Users\dev\.cargo\bin\cargo.exe"),
-                args: vec!["build".into(), "--release".into()],
-            },
-            // Benign LSP & agy hub directly under Antigravity IDE -> MUST NOT alert!
-            ProcessEntrySnapshot {
-                pid: 2200,
-                ppid: Some(2000),
-                name: "agy.exe".into(),
-                exe_path: PathBuf::from(r"C:\Users\dev\agy.exe"),
-                args: vec!["--hub".into()],
+                ppid: Some(1050),
+                name: "ag-switcher-core.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\ag-switcher-core.exe"),
+                args: vec!["--json".into(), "switch".into()],
             },
         ];
 
-        let detected = find_active_terminal_commands_from_entries(&entries, &hosts, 9999);
-        assert_eq!(detected.len(), 2);
-        assert_eq!(detected[0].host_label, "VS Code");
-        assert!(detected[0].label.contains("node"));
-        assert!(detected[0].label.contains("vite.js"));
-        assert!(
-            !detected[0].label.contains("ya29.") && !detected[0].label.contains("secret_should"),
-            "Sensitive CLI token flags must never leak into modal labels: {}",
-            detected[0].label
-        );
-        assert_eq!(detected[1].host_label, "Antigravity IDE");
-        assert_eq!(detected[1].label, "cargo build --release");
+        assert!(!should_allow_force_terminate_from_entries(
+            &entries, 0, 1200
+        ));
+        assert!(!should_allow_force_terminate_from_entries(
+            &entries, 1200, 1200
+        ));
+        assert!(!should_allow_force_terminate_from_entries(
+            &entries, 1050, 1200
+        ));
+        assert!(!should_allow_force_terminate_from_entries(
+            &entries, 1000, 1200
+        ));
+        assert!(should_allow_force_terminate_from_entries(
+            &entries, 1099, 1200
+        ));
+        assert!(!force_terminate_pid(0));
+        assert!(!force_terminate_pid(std::process::id()));
     }
 }

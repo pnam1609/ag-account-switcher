@@ -10,16 +10,14 @@ use crate::domain::{
     token_digest_hex, AccountProfile, ActiveClientsStatus, ClientRuntimeStatus, OAuthGrant,
 };
 use crate::protocol::{ClientSwitchOutcome, SwitchResponse};
-use crate::switcher::hub_rpc::{self, SwitchStrategy};
+use crate::switcher::hub_rpc;
 use crate::targets::keyring_store::{
-    has_unified_environment_markers, read_standard_slot, read_unified_slot,
-    write_gemini_fallback_files, write_standard_slot, write_unified_slot, DiscoveredExternalGrant,
-    GeminiFileScope,
+    read_standard_slot, read_unified_slot, write_gemini_fallback_files, write_standard_slot,
+    write_unified_slot, DiscoveredExternalGrant, GeminiFileScope,
 };
 use crate::targets::runtime_probe::{
-    await_language_server_respawn, compare_version_tuples, is_client_running,
-    is_standalone_agy_cli_active, query_client_semver, relaunch_client, shutdown_sibling_client,
-    snapshot_client_launch_command, terminate_client_language_servers, DetectedBinaryRole,
+    await_language_server_respawn, is_client_running, is_standalone_agy_cli_active,
+    query_client_semver, terminate_client_language_servers, DetectedBinaryRole,
 };
 use crate::targets::vscdb_store::{
     read_grant_from_client_vscdb, stage_profile_in_vscdb, sync_offline_onboarding_stores,
@@ -30,7 +28,6 @@ use crate::targets::wsl_bridge::{
 };
 use crate::vault::Vault;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,7 +57,6 @@ pub trait ClientTarget {
         &self,
         profile: &AccountProfile,
         hub_handled: bool,
-        defer_restart: bool,
     ) -> Result<ClientSwitchOutcome, String>;
 }
 
@@ -76,16 +72,16 @@ impl ClientTarget for IdeClientAdapter {
     fn stage_credentials(
         &self,
         profile: &AccountProfile,
-        force_unified: bool,
+        _force_unified: bool,
     ) -> Result<(), String> {
         if let Some(ref ids) = profile.telemetry {
             let _ = sync_telemetry_storage_json(StorageClientKind::AntigravityIde, ids);
         }
         let _ = stage_profile_in_vscdb(StorageClientKind::AntigravityIde, profile);
         sync_offline_onboarding_stores(&profile.email, profile.uses_gcp_tos());
-        let _ = write_unified_slot(profile, force_unified);
-        let _ = write_standard_slot(profile);
-        let _ = write_gemini_fallback_files(profile, GeminiFileScope::AllLocal);
+        write_unified_slot(profile, true)?;
+        write_standard_slot(profile)?;
+        write_gemini_fallback_files(profile, GeminiFileScope::AllLocal)?;
         Ok(())
     }
 
@@ -93,17 +89,11 @@ impl ClientTarget for IdeClientAdapter {
         &self,
         profile: &AccountProfile,
         hub_handled: bool,
-        _defer_restart: bool,
     ) -> Result<ClientSwitchOutcome, String> {
         let running = is_client_running(DetectedBinaryRole::AntigravityIde);
-        let (snap_exe, snap_args) = if running {
-            snapshot_client_launch_command(DetectedBinaryRole::AntigravityIde)
-        } else {
-            (None, Vec::new())
-        };
 
         if !running {
-            self.stage_credentials(profile, false)?;
+            self.stage_credentials(profile, true)?;
             return Ok(ClientSwitchOutcome {
                 target: "ide".to_string(),
                 mode: "credentials_only".to_string(),
@@ -112,22 +102,21 @@ impl ClientTarget for IdeClientAdapter {
             });
         }
 
-        // Offline-only state.vscdb invariant: when live `agy --hub` handled reload in-place,
-        // NEVER touch `state.vscdb` while Electron Main Process holds it in RAM.
+        // Offline-only state.vscdb invariant: NEVER touch `state.vscdb` while an IDE is running
+        // and holding `BaseStorageMain` in RAM, and NEVER close any IDE window.
         if hub_handled {
-            let _ = write_unified_slot(profile, false);
-            let _ = write_standard_slot(profile);
-            let _ = write_gemini_fallback_files(profile, GeminiFileScope::AllLocal);
             return Ok(ClientSwitchOutcome {
                 target: "ide".to_string(),
                 mode: "credentials_only".to_string(),
                 detail:
-                    "Updated OS Keyring & shared credentials; delegated reload to live agy hub RPC."
+                    "Updated OS Keyring & shared credentials; delegated reload to live agy hub."
                         .to_string(),
             });
         }
 
-        self.stage_credentials(profile, false)?;
+        write_unified_slot(profile, true)?;
+        write_standard_slot(profile)?;
+        write_gemini_fallback_files(profile, GeminiFileScope::AllLocal)?;
 
         let terminated = terminate_client_language_servers(DetectedBinaryRole::AntigravityIde);
         if !terminated.is_empty()
@@ -143,17 +132,10 @@ impl ClientTarget for IdeClientAdapter {
             });
         }
 
-        shutdown_sibling_client(DetectedBinaryRole::AntigravityIde, 20)?;
-        self.stage_credentials(profile, false)?;
-        relaunch_client(
-            DetectedBinaryRole::AntigravityIde,
-            snap_exe.as_deref(),
-            &snap_args,
-        )?;
         Ok(ClientSwitchOutcome {
             target: "ide".to_string(),
-            mode: "restarted".to_string(),
-            detail: "Restarted running Antigravity IDE with updated credentials.".to_string(),
+            mode: "credentials_only".to_string(),
+            detail: "Antigravity IDE is running without a live agy hub; updated OS Keyring & shared credentials in-place without closing IDE window.".to_string(),
         })
     }
 }
@@ -166,16 +148,16 @@ impl ClientTarget for DesktopClientAdapter {
     fn stage_credentials(
         &self,
         profile: &AccountProfile,
-        force_unified: bool,
+        _force_unified: bool,
     ) -> Result<(), String> {
         if let Some(ref ids) = profile.telemetry {
             let _ = sync_telemetry_storage_json(StorageClientKind::DesktopApp, ids);
         }
         let _ = stage_profile_in_vscdb(StorageClientKind::DesktopApp, profile);
         sync_offline_onboarding_stores(&profile.email, profile.uses_gcp_tos());
-        let _ = write_unified_slot(profile, force_unified);
-        let _ = write_standard_slot(profile);
-        let _ = write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub);
+        write_unified_slot(profile, true)?;
+        write_standard_slot(profile)?;
+        write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub)?;
         Ok(())
     }
 
@@ -183,22 +165,11 @@ impl ClientTarget for DesktopClientAdapter {
         &self,
         profile: &AccountProfile,
         _hub_handled: bool,
-        defer_restart: bool,
     ) -> Result<ClientSwitchOutcome, String> {
         let running = is_client_running(DetectedBinaryRole::DesktopApp);
-        let (snap_exe, snap_args) = if running {
-            snapshot_client_launch_command(DetectedBinaryRole::DesktopApp)
-        } else {
-            (None, Vec::new())
-        };
-        let detected_ver = query_client_semver(DetectedBinaryRole::DesktopApp, snap_exe.as_deref());
-        let needs_full_restart = detected_ver
-            .as_deref()
-            .map(|v| compare_version_tuples(v, "2.40.0") != Ordering::Less)
-            .unwrap_or_else(has_unified_environment_markers);
 
         if !running {
-            self.stage_credentials(profile, needs_full_restart)?;
+            self.stage_credentials(profile, true)?;
             return Ok(ClientSwitchOutcome {
                 target: "classic".to_string(),
                 mode: "credentials_only".to_string(),
@@ -207,53 +178,32 @@ impl ClientTarget for DesktopClientAdapter {
             });
         }
 
-        if defer_restart {
-            self.stage_credentials(profile, needs_full_restart)?;
+        // Non-closing AG App switch: NEVER close or relaunch the running `Antigravity.exe` window
+        // (and never mutate `state.vscdb` while Electron holds `BaseStorageMain` in RAM). Write
+        // OS Keyring + `~/.gemini/*` and recycle child `language_server` subprocesses in-place so
+        // the open Desktop window respawns its language server on the new account (interrupting
+        // any in-progress Desktop chat turns).
+        write_unified_slot(profile, true)?;
+        write_standard_slot(profile)?;
+        write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub)?;
+        let terminated = terminate_client_language_servers(DetectedBinaryRole::DesktopApp);
+        if !terminated.is_empty()
+            && await_language_server_respawn(DetectedBinaryRole::DesktopApp, 15, &terminated)
+        {
             return Ok(ClientSwitchOutcome {
                 target: "classic".to_string(),
-                mode: "deferred_active_thread".to_string(),
-                detail:
-                    "Desktop credentials staged; restart deferred while an active thread is streaming."
-                        .to_string(),
+                mode: "hot_switch".to_string(),
+                detail: format!(
+                    "Hot-reloaded {} Desktop language_server process(es) without closing AG App.",
+                    terminated.len()
+                ),
             });
         }
 
-        if !needs_full_restart {
-            self.stage_credentials(profile, false)?;
-            let terminated = terminate_client_language_servers(DetectedBinaryRole::DesktopApp);
-            if !terminated.is_empty()
-                && await_language_server_respawn(DetectedBinaryRole::DesktopApp, 15, &terminated)
-            {
-                return Ok(ClientSwitchOutcome {
-                    target: "classic".to_string(),
-                    mode: "hot_switch".to_string(),
-                    detail: format!(
-                        "Hot-reloaded {} Desktop language_server process(es).",
-                        terminated.len()
-                    ),
-                });
-            }
-        } else {
-            write_unified_slot(profile, true)?;
-        }
-
-        shutdown_sibling_client(DetectedBinaryRole::DesktopApp, 20)?;
-        self.stage_credentials(profile, needs_full_restart)?;
-        relaunch_client(
-            DetectedBinaryRole::DesktopApp,
-            snap_exe.as_deref(),
-            &snap_args,
-        )?;
         Ok(ClientSwitchOutcome {
             target: "classic".to_string(),
-            mode: "restarted".to_string(),
-            detail: format!(
-                "Restarted running Antigravity Desktop{} cleanly.",
-                detected_ver
-                    .as_deref()
-                    .map(|v| format!(" v{}", v))
-                    .unwrap_or_default()
-            ),
+            mode: "credentials_only".to_string(),
+            detail: "Updated OS Keyring & shared credentials for running Antigravity Desktop without closing window.".to_string(),
         })
     }
 }
@@ -268,8 +218,8 @@ impl ClientTarget for AgyCliAdapter {
         profile: &AccountProfile,
         _force_unified: bool,
     ) -> Result<(), String> {
-        let _ = write_unified_slot(profile, false);
-        let _ = write_standard_slot(profile);
+        write_unified_slot(profile, true)?;
+        write_standard_slot(profile)?;
         write_gemini_fallback_files(profile, GeminiFileScope::CliOnly)
     }
 
@@ -277,7 +227,6 @@ impl ClientTarget for AgyCliAdapter {
         &self,
         profile: &AccountProfile,
         _hub_handled: bool,
-        _defer_restart: bool,
     ) -> Result<ClientSwitchOutcome, String> {
         self.stage_credentials(profile, false)?;
         let cli_busy = is_standalone_agy_cli_active();
@@ -445,17 +394,22 @@ pub async fn prepare_account_for_switch(
     Ok(profile)
 }
 
-/// Execute multi-target account switch respecting Safe-mode active cascade guards and stopped-app invariants.
+/// Execute multi-target account switch using Per-Window Adaptive Hub Switch (`Case 1` active
+/// hot-reconnect + `cascade_resume` vs `Case 2` idle `GetAuthStatus` in-place), non-closing
+/// Desktop hot-switch, fail-closed Auto-Switch CLI guards, and stopped-app invariants.
 pub async fn execute_account_switch(
     vault: &Vault,
     account_id: &str,
     targets_spec: &str,
     sync_wsl: bool,
     is_auto_switch: bool,
-    strategy: SwitchStrategy,
+    initiator_host_pid: Option<u32>,
 ) -> Result<SwitchResponse, String> {
     if is_auto_switch {
-        if is_standalone_agy_cli_active() {
+        let cli_active = tokio::task::spawn_blocking(is_standalone_agy_cli_active)
+            .await
+            .map_err(|e| format!("CLI probe worker join error: {}", e))?;
+        if cli_active {
             return Err(
                 "Auto-switch aborted: active standalone agy CLI session detected.".to_string(),
             );
@@ -486,50 +440,41 @@ pub async fn execute_account_switch(
     let wants_classic = targets.contains(&"classic");
     let wants_agy = targets.contains(&"agy");
 
-    // Pre-mutation Safe-mode guard: check active cascades BEFORE mutating shared OS Keyring!
-    if strategy == SwitchStrategy::Safe && (wants_ide || wants_classic) {
-        let live_hubs = hub_rpc::discover_live_hubs();
-        if let Ok(running_list) =
-            hub_rpc::probe_pending_hubs_for_running_cascades(&live_hubs, &profile.email).await
-        {
-            if !running_list.is_empty() {
-                return Ok(SwitchResponse {
-                    account_id: profile.id,
-                    email: profile.email,
-                    deferred: true,
-                    active_cascades: running_list,
-                    outcomes: vec![ClientSwitchOutcome {
-                        target: "hub".to_string(),
-                        mode: "deferred_active_thread".to_string(),
-                        detail: "Active chat thread detected; switch queued until idle."
-                            .to_string(),
-                    }],
-                });
-            }
-        }
-    }
+    let live_hubs = if wants_ide {
+        tokio::task::spawn_blocking(hub_rpc::discover_live_hubs)
+            .await
+            .map_err(|e| format!("Hub discovery worker join error: {}", e))?
+    } else {
+        Vec::new()
+    };
 
     let mut outcomes = Vec::new();
-    let mut deferred = false;
-    let mut active_cascades = Vec::new();
+    let mut initiator_reconnect_required = false;
 
-    // Note: Do NOT mutate VS Code / Antigravity IDE `state.vscdb` onboarding while open in RAM;
-    // pre-write OS Keyring + `~/.gemini/*` only so live `agy --hub` instances adopt immediately.
+    // When `wants_ide` is true:
+    // - Case A (`live_hubs.is_empty()`): write OS Keyring + `~/.gemini/*` and delegate to `IdeClientAdapter`.
+    // - Case B & C (`!live_hubs.is_empty()`): evaluate each open IDE window independently — idle
+    //   windows switch in-place via `GetAuthStatus` (Case 2, 0 restarts), while active-thread
+    //   windows hot-reconnect child `agy --hub` subprocesses with `cascade_resume` (Case 1).
     let hub_handled = if wants_ide {
-        let _ = write_unified_slot(&profile, false);
-        let _ = write_standard_slot(&profile);
-        let _ = write_gemini_fallback_files(&profile, GeminiFileScope::AllLocal);
-
-        match hub_rpc::adopt_credentials_on_hubs(&profile.email, strategy).await {
-            Ok(report) if report.outcome.mode != "credentials_only" => {
-                if report.deferred {
-                    deferred = true;
-                    active_cascades = report.active_cascades;
-                }
-                outcomes.push(report.outcome);
-                true
-            }
-            _ => false,
+        if live_hubs.is_empty() {
+            let profile_creds = profile.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                write_unified_slot(&profile_creds, true)?;
+                write_standard_slot(&profile_creds)?;
+                write_gemini_fallback_files(&profile_creds, GeminiFileScope::AllLocal)?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| format!("Credential write worker join error: {}", e))??;
+            false
+        } else {
+            let report =
+                hub_rpc::hot_reconnect_hubs(vault, &profile, &live_hubs, initiator_host_pid)
+                    .await?;
+            initiator_reconnect_required = report.initiator_reconnect_required;
+            outcomes.push(report.outcome);
+            true
         }
     } else {
         false
@@ -538,7 +483,7 @@ pub async fn execute_account_switch(
     if wants_ide {
         let profile_clone = profile.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            IdeClientAdapter.apply_switch(&profile_clone, hub_handled, deferred)
+            IdeClientAdapter.apply_switch(&profile_clone, hub_handled)
         })
         .await
         .map_err(|e| format!("IDE worker join error: {}", e))??;
@@ -548,7 +493,7 @@ pub async fn execute_account_switch(
     if wants_classic {
         let profile_clone = profile.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            DesktopClientAdapter.apply_switch(&profile_clone, false, deferred)
+            DesktopClientAdapter.apply_switch(&profile_clone, false)
         })
         .await
         .map_err(|e| format!("Desktop worker join error: {}", e))??;
@@ -557,15 +502,14 @@ pub async fn execute_account_switch(
 
     if wants_agy {
         let profile_clone = profile.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            AgyCliAdapter.apply_switch(&profile_clone, false, deferred)
-        })
-        .await
-        .map_err(|e| format!("agy worker join error: {}", e))??;
+        let outcome =
+            tokio::task::spawn_blocking(move || AgyCliAdapter.apply_switch(&profile_clone, false))
+                .await
+                .map_err(|e| format!("agy worker join error: {}", e))??;
         outcomes.push(outcome);
     }
 
-    if sync_wsl && !deferred {
+    if sync_wsl {
         if let Ok(count) = sync_credentials_to_wsl_async(&profile).await {
             if count > 0 {
                 outcomes.push(ClientSwitchOutcome {
@@ -582,8 +526,7 @@ pub async fn execute_account_switch(
     Ok(SwitchResponse {
         account_id: profile.id,
         email: profile.email,
-        deferred,
-        active_cascades,
+        initiator_reconnect_required,
         outcomes,
     })
 }

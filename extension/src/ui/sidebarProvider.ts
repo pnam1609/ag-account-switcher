@@ -21,16 +21,12 @@ export interface SidebarActions {
   onCopyAccountToken(accountId: string): Promise<void>;
   onRemoveAccount(accountId: string): Promise<void>;
   onUpdateAutoSwitch(patch: Partial<AutoSwitchConfigView>): Promise<void>;
-  onForceDeferredSwitch(): Promise<void>;
-  onCancelDeferredSwitch(): Promise<void>;
-  onToggleCleanRestart(): Promise<void>;
   onSetActivityRange(range: ActivityRange): Promise<void>;
   onOpenActivityExplorer(): Promise<void>;
   onSetPollInterval(ms: number): Promise<void>;
 }
 
 const VALID_POOLS = new Set(['any', 'gemini', 'claude']);
-const VALID_THREAD_MODES = new Set(['safe', 'force']);
 const VALID_RANGES = new Set<ActivityRange>(['24h', '7d', '30d', 'all']);
 
 export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMessage {
@@ -43,9 +39,6 @@ export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMe
     case 'captureCurrent':
     case 'addAccount':
     case 'addAccountByToken':
-    case 'forceDeferredSwitch':
-    case 'cancelDeferredSwitch':
-    case 'toggleCleanRestart':
     case 'openActivityExplorer':
       return true;
     case 'switchAccount':
@@ -78,9 +71,7 @@ export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMe
         return false;
       }
       if ('pool' in p && (typeof p.pool !== 'string' || !VALID_POOLS.has(p.pool))) return false;
-      if ('threadMode' in p && (typeof p.threadMode !== 'string' || !VALID_THREAD_MODES.has(p.threadMode))) {
-        return false;
-      }
+      if ('threadMode' in p) return false;
       return true;
     }
     default:
@@ -125,9 +116,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
   private resolvedOnce = false;
   private snapshot: SidebarSnapshot = {
     accountCards: [],
-    autoSwitch: { enabled: false, threshold: 5, pool: 'any', threadMode: 'safe' },
-    cleanRestartOnSwitch: true,
-    deferredSwitch: null,
+    autoSwitch: { enabled: false, threshold: 5, pool: 'any' },
     activity: null,
     pollIntervalMs: 60_000,
     lastUpdatedMs: null,
@@ -256,15 +245,6 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         break;
       case 'updateAutoSwitch':
         await this.actions.onUpdateAutoSwitch(raw.patch);
-        break;
-      case 'forceDeferredSwitch':
-        await this.actions.onForceDeferredSwitch();
-        break;
-      case 'cancelDeferredSwitch':
-        await this.actions.onCancelDeferredSwitch();
-        break;
-      case 'toggleCleanRestart':
-        await this.actions.onToggleCleanRestart();
         break;
       case 'setActivityRange':
         await this.actions.onSetActivityRange(raw.range);

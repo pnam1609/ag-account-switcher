@@ -60,15 +60,6 @@ export function activate(context: vscode.ExtensionContext): void {
       onUpdateAutoSwitch: async (patch) => {
         await controller.updateAutoSwitch(patch);
       },
-      onForceDeferredSwitch: async () => {
-        await controller.forceDeferredSwitch();
-      },
-      onCancelDeferredSwitch: async () => {
-        controller.cancelDeferredSwitch();
-      },
-      onToggleCleanRestart: async () => {
-        await controller.toggleCleanRestart();
-      },
       onSetActivityRange: async (range) => {
         await controller.refreshActivity(range, false);
       },

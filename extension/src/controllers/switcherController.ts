@@ -16,7 +16,7 @@ import type {
   LocalQuotaData,
   ServerInfo,
   SidebarSnapshot,
-  ThreadProtectionMode,
+  SwitchTarget,
 } from '../core/types';
 import { buildAccountCardsFromRust } from '../services/accountCardBuilder';
 import { ActivityService } from '../services/activityService';
@@ -32,56 +32,12 @@ import { pickPrimaryActiveAccount, SwitcherStatusBar } from '../ui/statusBar';
 import { appendSafeLog } from '../utils/logger';
 import { redactSecrets } from '../utils/redact';
 import { ConfigStore } from './configStore';
-import { DeferredSwitchController, type SwitchTarget } from './deferredSwitchController';
-import {
-  promptRestartConfirmation,
-  RelaunchInterruptGuard,
-} from './relaunchInterruptGuard';
-
-export function detectCurrentHostTarget(
-  appName = vscode.env.appName,
-  execPath = process.execPath,
-): 'ide' | 'classic' {
-  const lowerApp = (appName ?? '').toLowerCase();
-  const normExec = (execPath ?? '').replace(/\\/g, '/').toLowerCase();
-  const isAntigravityIde =
-    lowerApp.includes('antigravity ide') ||
-    lowerApp.includes('antigravity-ide') ||
-    normExec.includes('antigravity ide') ||
-    normExec.includes('antigravity-ide') ||
-    normExec.includes('antigravity_ide');
-  if (isAntigravityIde) {
-    return 'ide';
-  }
-  const isClassicDesktop =
-    lowerApp.includes('antigravity') ||
-    normExec.endsWith('/antigravity.exe') ||
-    normExec.includes('/antigravity.app/') ||
-    normExec.endsWith('/programs/antigravity/antigravity');
-  return isClassicDesktop ? 'classic' : 'ide';
-}
-
-export function doesTargetIncludeCurrentHost(
-  target: SwitchTarget,
-  appName = vscode.env.appName,
-  execPath = process.execPath,
-): boolean {
-  if (target === 'all') {
-    return true;
-  }
-  if (target === 'agy') {
-    return false;
-  }
-  return target === detectCurrentHostTarget(appName, execPath);
-}
 
 export class SwitcherController implements vscode.Disposable {
-  private readonly deferred: DeferredSwitchController;
   private readonly externalWatcher: ExternalSyncWatcher;
-  private readonly interruptGuard: RelaunchInterruptGuard;
 
   private pollTimer: NodeJS.Timeout | undefined;
-  private quitFallbackTimer: NodeJS.Timeout | undefined;
+  private reconnectVerifyTimer: NodeJS.Timeout | undefined;
   private refreshInFlight: Promise<ListResponse | null> | null = null;
   private activityInFlight: Promise<void> | null = null;
   private isBusy = false;
@@ -102,6 +58,7 @@ export class SwitcherController implements vscode.Disposable {
   private lastErrorBanner: string | null = null;
   private switchingAccountId: string | null = null;
   private pendingSwitchEmail = '';
+  private reconnectHandledDuringSwitch = false;
 
   constructor(
     public readonly core: CoreClient,
@@ -113,39 +70,14 @@ export class SwitcherController implements vscode.Disposable {
     public readonly output: vscode.OutputChannel,
   ) {
     this.statusBar.setAutoSwitchConfig(this.config.getAutoSwitchConfig());
-    this.statusBar.setCleanRestartOnSwitch(this.config.isCleanRestartOnSwitchEnabled());
-
-    this.deferred = new DeferredSwitchController(core, output, {
-      getWorkspaceDir: () => this.config.getWorkspaceDir(),
-      isBusy: () => this.isBusy,
-      onHubStatus: (hs) => {
-        this.lastHubStatus = hs;
-        this.lastServerInfo = this.pickServerInfo(hs);
-      },
-      onStateChanged: (deferredState) => {
-        this.statusBar.setDeferredSwitch(deferredState);
-        this.pushSnapshots(true);
-      },
-      onReadyToComplete: async (accountId, target, isAuto) => {
-        const acc = this.findAccount(accountId);
-        if (acc) {
-          appendSafeLog(
-            this.output,
-            `[ZeroInterrupt] Active chat thread finished -> completing queued switch to ${acc.email}.`,
-          );
-          await this.runSwitch(acc, target, isAuto, 'safe');
-        }
-      },
-    });
 
     this.externalWatcher = new ExternalSyncWatcher(
       core,
       output,
       () => this.config.isLiveExternalSyncEnabled(),
       (evt) => this.handleExternalSync(evt),
-      (nonce) => this.handlePeerRelaunchQuit(nonce),
+      (nonce) => this.handlePeerHubReconnect(nonce),
     );
-    this.interruptGuard = new RelaunchInterruptGuard(core);
   }
 
   public getLastList(): ListResponse | null {
@@ -172,13 +104,10 @@ export class SwitcherController implements vscode.Disposable {
       activeEmailRaw: activeEmail,
       switchingAccountId: this.switchingAccountId,
       pendingEmailRaw: this.pendingSwitchEmail,
-      deferredAccountId: this.deferred.getState()?.accountId ?? null,
     });
     return {
       accountCards,
       autoSwitch: this.config.getAutoSwitchConfig(),
-      cleanRestartOnSwitch: this.config.isCleanRestartOnSwitchEnabled(),
-      deferredSwitch: this.deferred.getState(),
       activity: this.lastActivity,
       pollIntervalMs: this.config.getPollIntervalMs(),
       lastUpdatedMs: this.lastUpdatedMs,
@@ -318,7 +247,6 @@ export class SwitcherController implements vscode.Disposable {
     account: AccountView,
     target: SwitchTarget = 'all',
     isAuto = false,
-    strategyOverride?: ThreadProtectionMode,
   ): Promise<void> {
     if (this.isBusy) {
       if (!isAuto) {
@@ -327,108 +255,48 @@ export class SwitcherController implements vscode.Disposable {
       return;
     }
 
-    const targetIncludesCurrentHost = doesTargetIncludeCurrentHost(target);
-    let useCleanRestart =
-      !isAuto &&
-      !strategyOverride &&
-      targetIncludesCurrentHost &&
-      this.config.isCleanRestartOnSwitchEnabled();
-
-    const strategy =
-      strategyOverride ?? (isAuto ? this.config.getAutoSwitchConfig().threadMode : 'force');
     this.isBusy = true;
+    this.switchingAccountId = account.id;
+    this.pendingSwitchEmail = account.email;
+    this.reconnectHandledDuringSwitch = false;
+    this.externalWatcher.setPaused(true);
+    this.preferredDisplayTarget = target !== 'all' ? target : undefined;
 
-    let quitArmed = false;
-    let switchCommitted = false;
+    this.statusBar.setLoading('Switching…');
+    this.pushSnapshots();
 
     try {
-      if (useCleanRestart) {
-        const interruptReport = await this.interruptGuard.inspectBeforeRestart(target);
-        if (interruptReport.items.length > 0) {
-          const decision = await promptRestartConfirmation(account.email, interruptReport);
-          if (decision === 'cancel') {
-            return;
-          }
-          if (decision === 'in_place') {
-            useCleanRestart = false;
-          }
-        }
-      }
-
-      switchCommitted = true;
-      this.switchingAccountId = account.id;
-      this.pendingSwitchEmail = account.email;
-      this.externalWatcher.setPaused(true);
-      this.preferredDisplayTarget = target !== 'all' ? target : undefined;
-
-      this.statusBar.setLoading(useCleanRestart ? 'Restarting IDE…' : 'Switching…');
-      this.pushSnapshots();
-
-      if (useCleanRestart) {
-        const prep = await this.core.prepareRelaunch(
-          account.id,
-          process.pid,
-          target,
-          this.config.isSyncWslEnabled(),
-        );
-        if (this.deferred.getState()?.accountId === account.id) {
-          this.deferred.clear();
-        }
-        appendSafeLog(
-          this.output,
-          `[Switch] Armed clean IDE restart -> ${prep.email} (host=${prep.host_kind} pid=${prep.host_root_pid} peers=${prep.peer_host_count ?? 0})`,
-        );
-        quitArmed = true;
-        await vscode.commands.executeCommand('workbench.action.quit');
-        return;
-      }
-
-      const result = await this.core.switchAccount(
+      const res = await this.core.switchAccount(
         account.id,
         target,
-        this.config.isSyncWslEnabled(),
+        this.config.getSyncWsl(),
         isAuto,
-        strategy,
+        process.pid,
       );
       if (isAuto) {
         this.lastAutoSwitchAt = Date.now();
       }
 
-      const summary = result.outcomes.map((o) => `${o.target}: ${o.mode}`).join(', ');
-      appendSafeLog(
-        this.output,
-        `[Switch] ${result.deferred ? 'Deferred' : 'Switched'} -> ${result.email} (${summary})`,
-      );
+      const summary = res.outcomes.map((o) => `${o.target}: ${o.mode}`).join(', ');
+      appendSafeLog(this.output, `[Switch] Switched -> ${res.email} (${summary})`);
 
-      if (result.deferred) {
-        this.deferred.queue(account, target, isAuto, result.active_cascades ?? []);
-        void vscode.window
-          .showInformationMessage(
-            `Active chat thread protected — switch to ${result.email} will complete automatically once idle.`,
-            'Switch Now',
-            'Cancel',
-          )
-          .then((btn) => {
-            if (btn === 'Switch Now') {
-              this.deferred.clear();
-              void this.runSwitch(account, target, false, 'force');
-            } else if (btn === 'Cancel') {
-              this.deferred.clear();
-            }
-          });
-      } else {
-        if (this.deferred.getState()?.accountId === account.id) {
-          this.deferred.clear();
-        }
-        void vscode.window
-          .showInformationMessage(
-            `Switched Antigravity account to ${result.email} (${summary}).`,
-            'Show Output',
-          )
-          .then((btn) => {
-            if (btn === 'Show Output') this.output.show(true);
-          });
+      const shouldReconnectHub =
+        typeof res.initiator_reconnect_required === 'boolean'
+          ? res.initiator_reconnect_required
+          : res.outcomes.some(
+              (o) => o.mode === 'hub_reconnected' || o.mode === 'hub_restarted',
+            );
+      if (shouldReconnectHub && !this.reconnectHandledDuringSwitch) {
+        await this.triggerAntigravityReconnect();
       }
+      void vscode.window
+        .showInformationMessage(
+          `Switched Antigravity account to ${res.email} (${summary}).`,
+          'Show Output',
+        )
+        .then((btn) => {
+          if (btn === 'Show Output') this.output.show(true);
+        });
     } catch (err) {
       if (isAuto) {
         this.logError(`Auto-switch skipped for ${account.email}`, err);
@@ -436,68 +304,69 @@ export class SwitcherController implements vscode.Disposable {
         this.handleCommandError(`Switch failed for ${account.email}`, err);
       }
     } finally {
-      if (quitArmed) {
-        if (this.quitFallbackTimer) {
-          clearTimeout(this.quitFallbackTimer);
-        }
-        this.quitFallbackTimer = setTimeout(() => {
-          this.quitFallbackTimer = undefined;
-          this.isBusy = false;
-          this.switchingAccountId = null;
-          this.pendingSwitchEmail = '';
-          this.externalWatcher.setPaused(false);
-          void this.refreshState(false);
-        }, 3_000);
-      } else {
-        this.isBusy = false;
-        this.switchingAccountId = null;
-        this.pendingSwitchEmail = '';
-        if (switchCommitted) {
-          await this.refreshState(false);
-        }
-        this.externalWatcher.setPaused(false);
-      }
+      this.isBusy = false;
+      this.switchingAccountId = null;
+      this.pendingSwitchEmail = '';
+      this.reconnectHandledDuringSwitch = false;
+      await this.refreshState(false);
+      this.externalWatcher.setPaused(false);
     }
   }
 
-  public async forceDeferredSwitch(): Promise<void> {
-    const queued = this.deferred.getState();
-    if (!queued) return;
-    const acc = this.findAccount(queued.accountId);
-    const tgt = this.deferred.getTarget();
-    this.deferred.clear();
-    if (acc) {
-      await this.runSwitch(acc, tgt, false, 'force');
-    }
-  }
-
-  public cancelDeferredSwitch(): void {
-    this.deferred.clear();
-  }
-
-  private async handlePeerRelaunchQuit(nonce: string): Promise<void> {
+  public async handlePeerHubReconnect(nonce: string): Promise<void> {
     if (this.isBusy) {
-      return;
+      this.reconnectHandledDuringSwitch = true;
     }
-    this.isBusy = true;
-    this.externalWatcher.setPaused(true);
-    this.statusBar.setLoading('Restarting IDE…');
-    this.pushSnapshots();
     appendSafeLog(
       this.output,
-      `[Switch] Coordinated multi-IDE clean restart received (nonce=${nonce.slice(0, 8)}) — quitting cleanly via workbench.action.quit`,
+      `[LiveSync] Peer hub hot-reconnect signal (${nonce}); triggering antigravity.reconnect.`,
     );
-    try {
-      await vscode.commands.executeCommand('workbench.action.quit');
-    } finally {
-      if (this.quitFallbackTimer) {
-        clearTimeout(this.quitFallbackTimer);
+    await this.triggerAntigravityReconnect();
+    if (!this.isBusy) {
+      void this.refreshState(false);
+    }
+  }
+
+  private async triggerAntigravityReconnect(): Promise<void> {
+    const agExt = vscode.extensions?.getExtension?.('google.google-antigravity') as
+      | { isActive?: boolean; exports?: { port?: number } }
+      | undefined;
+    const hasLivePortGetter = Boolean(
+      agExt?.isActive &&
+        agExt.exports &&
+        typeof agExt.exports === 'object' &&
+        'port' in agExt.exports,
+    );
+
+    // Wait for google.google-antigravity's child.on('exit') to clear `exports.port` (and fire
+    // any 3-restart `recovery_failed` banner) BEFORE calling `antigravity.reconnect`, ensuring
+    // `m.refresh()` never reuses a dying port and immediately clears "Couldn't load this view".
+    if (hasLivePortGetter && agExt?.exports?.port !== undefined) {
+      const deadline = Date.now() + 300;
+      while (agExt.exports?.port !== undefined && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      this.quitFallbackTimer = setTimeout(() => {
-        this.quitFallbackTimer = undefined;
-        this.isBusy = false;
-        this.externalWatcher.setPaused(false);
-      }, 3_000);
+    }
+
+    try {
+      await vscode.commands.executeCommand('antigravity.reconnect');
+    } catch {
+      // Host IDE may not have google.google-antigravity active; safe no-op
+      return;
+    }
+
+    if (hasLivePortGetter) {
+      if (this.reconnectVerifyTimer) {
+        clearTimeout(this.reconnectVerifyTimer);
+      }
+      this.reconnectVerifyTimer = setTimeout(() => {
+        this.reconnectVerifyTimer = undefined;
+        if (agExt?.isActive && agExt.exports?.port === undefined) {
+          void Promise.resolve(vscode.commands.executeCommand('antigravity.reconnect')).catch(
+            () => undefined,
+          );
+        }
+      }, 1_200);
     }
   }
 
@@ -507,9 +376,6 @@ export class SwitcherController implements vscode.Disposable {
     try {
       await this.core.removeAccount(account.id);
       await this.config.saveMuteMap(withoutMutedAccount(this.config.getMuteMap(), account.id));
-      if (this.deferred.getState()?.accountId === account.id) {
-        this.deferred.clear();
-      }
       const refreshed = await this.refreshState(false);
       if (refreshed) {
         this.externalWatcher.syncBaseline(refreshed.clients);
@@ -529,13 +395,6 @@ export class SwitcherController implements vscode.Disposable {
     if (this.lastList) {
       void this.checkAutoSwitchAndAlert(this.lastList);
     }
-  }
-
-  public async toggleCleanRestart(): Promise<void> {
-    const next = !this.config.isCleanRestartOnSwitchEnabled();
-    await this.config.setCleanRestartOnSwitch(next);
-    this.statusBar.setCleanRestartOnSwitch(next);
-    this.pushSnapshots();
   }
 
   public async setPollInterval(ms: number): Promise<void> {
@@ -637,23 +496,10 @@ export class SwitcherController implements vscode.Disposable {
     if (
       e.affectsConfiguration('antigravitySwitcher.quotaAlertThreshold') ||
       e.affectsConfiguration('antigravitySwitcher.autoSwitchEnabled') ||
-      e.affectsConfiguration('antigravitySwitcher.autoSwitchPool') ||
-      e.affectsConfiguration('antigravitySwitcher.threadProtectionMode')
+      e.affectsConfiguration('antigravitySwitcher.autoSwitchPool')
     ) {
       const autoCfg = this.config.getAutoSwitchConfig();
       this.statusBar.setAutoSwitchConfig(autoCfg);
-      this.pushSnapshots();
-      if (this.lastList) {
-        this.statusBar.update(
-          this.lastList,
-          this.config.getQuotaAlertThreshold(),
-          this.preferredDisplayTarget,
-        );
-      }
-    }
-    if (e.affectsConfiguration('antigravitySwitcher.cleanRestartOnSwitch')) {
-      const cleanRestart = this.config.isCleanRestartOnSwitchEnabled();
-      this.statusBar.setCleanRestartOnSwitch(cleanRestart);
       this.pushSnapshots();
       if (this.lastList) {
         this.statusBar.update(
@@ -771,10 +617,9 @@ export class SwitcherController implements vscode.Disposable {
     if (!bestAlternative) return;
 
     if (cfg.enabled) {
-      if (this.deferred.getState()?.accountId === bestAlternative.id) return;
       if (Date.now() - this.lastAutoSwitchAt < AUTO_SWITCH_COOLDOWN_MS) return;
       appendSafeLog(this.output, `[AutoSwitch] ${rec.reason}`);
-      await this.runSwitch(bestAlternative, 'all', true, cfg.threadMode);
+      await this.runSwitch(bestAlternative, 'all', true);
       return;
     }
 
@@ -860,10 +705,11 @@ export class SwitcherController implements vscode.Disposable {
 
   public dispose(): void {
     if (this.pollTimer) clearInterval(this.pollTimer);
-    if (this.quitFallbackTimer) clearTimeout(this.quitFallbackTimer);
-    this.deferred.dispose();
+    if (this.reconnectVerifyTimer) {
+      clearTimeout(this.reconnectVerifyTimer);
+      this.reconnectVerifyTimer = undefined;
+    }
     this.externalWatcher.dispose();
-    this.interruptGuard.dispose();
   }
 }
 

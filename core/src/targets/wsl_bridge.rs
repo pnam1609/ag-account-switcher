@@ -81,7 +81,7 @@ pub struct WslSyncBundle {
 impl WslSyncBundle {
     pub fn from_profile(profile: &AccountProfile) -> Result<Self, String> {
         let unified_json = build_unified_slot_wire(None, profile, false)?;
-        let standard_json = build_standard_slot_wire(profile, false)?;
+        let standard_json = build_standard_slot_wire(None, profile, false)?;
         let has_unified = profile.unified_grant().is_some();
         let accounts_json = serde_json::to_string(&serde_json::json!({
             "active": profile.email,
@@ -295,18 +295,6 @@ pub async fn sync_credentials_to_wsl_async(_profile: &AccountProfile) -> Result<
     Ok(0)
 }
 
-/// Synchronous bridge for detached post-exit relaunch worker (`execute_finish_relaunch`).
-pub fn sync_credentials_to_wsl_blocking(profile: &AccountProfile) -> Result<usize, String> {
-    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        rt.block_on(sync_credentials_to_wsl_async(profile))
-    } else {
-        Ok(0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,6 +348,9 @@ mod tests {
         let b_std = WslSyncBundle::from_profile(&std_profile).unwrap();
         assert!(!b_std.has_unified);
         assert!(b_std.oauth_creds_json.is_some());
+        assert!(b_std
+            .standard_json
+            .contains("\"aicode_scope_sign_out_attempted_at\":"));
         assert!(
             parse_stored_grant_wire(&b_std.unified_json, GrantTrack::Unified)
                 .unwrap()

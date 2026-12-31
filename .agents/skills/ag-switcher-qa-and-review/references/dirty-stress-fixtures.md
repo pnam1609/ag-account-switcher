@@ -80,7 +80,7 @@ Feed this exact fixture shape into Status Bar, QuickPick, Tooltip, 2-Tab Sidebar
 
 | Scenario | Required Assertion | Fail = Auto-Reject |
 | :--- | :--- | :--- |
-| **Sidebar `240px`** | `scrollWidth <= clientWidth` across root & tab/filter bars; action buttons remain clickable (hit-test passes); email truncates with `text-overflow: ellipsis` + full-text tooltip. | Horizontal scrollbar on tablist/container, clipped action button, overlapping text. |
+| **Sidebar `240px`** | `scrollWidth <= clientWidth` across root, tablist, & 1-row Auto-Switch control pod; action buttons remain clickable (hit-test passes); email truncates with `text-overflow: ellipsis` + full-text tooltip. | Horizontal scrollbar on tablist/container, clipped action button, overlapping text. |
 | **Sidebar `600px`** | Layout adapts cleanly without awkward stretched single-row clutter; restoring back to `240px` causes zero stale inline width artifacts. | Frozen/stale widths or broken reflow after resize roundtrip. |
 | **Dark / Light / HC Dark / HC Light** | Zero hardcoded hex in computed custom styles; HC removes `box-shadow` and paints `contrastBorder`; `:focus-visible` shows solid `focusBorder` even while hovered/expanded. | Invisible border in HC, grey-on-grey unreadable text, focus lost under hover. |
 | **Markdown & HTML Injection** | `locked+validation[test](https://evil.example)@gmail.com` renders strictly as literal text (`MarkdownString.isTrusted === false`, HTML escaped). | Executable link/script or broken Markdown table cell. |
@@ -93,7 +93,7 @@ Feed this exact fixture shape into Status Bar, QuickPick, Tooltip, 2-Tab Sidebar
 
 Follow `microsoft/vscode`'s `validate-ui-scenario` rules when automating UI/Extension tests:
 1. **Assert DOM/ARIA/State, Never Screenshots Alone:** Screenshots illustrate findings; automated assertions MUST inspect real tree items, ARIA attributes, computed outlines, bounding boxes (`scrollWidth <= clientWidth`), and actual command outcomes.
-2. **Verify Separate Signal:** Calling `executeCommand(...)` without error does not prove the state changed — assert the resulting `StatusBarItem` text/background, `TreeDataProvider` children, or sidecar invocation args.
+2. **Verify Separate Signal:** Calling `executeCommand(...)` without error does not prove the state changed — assert the resulting `StatusBarItem` text/background, Sidebar Webview state, or sidecar invocation args.
 3. **Scroll Virtualized Lists:** VS Code Trees, QuickPicks, and Settings render only viewport rows. Always scroll through the virtualized container before concluding an item is missing.
 4. **Use Real Input for Focus & Hover:** Do not assume synthetic `.focus()` sets `:focus-visible` or `mousemove` activates `:hover` in Electron/Chromium; drive real keyboard `Tab`/`Arrow` and pointer events, and test pointer-to-keyboard transitions.
 5. **Reproduce Before Fixing:** Record the failing stress assertion first (Red), apply the minimal fix, then prove it passes (Green).

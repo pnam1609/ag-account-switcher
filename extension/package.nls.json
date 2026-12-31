@@ -1,6 +1,6 @@
 {
   "displayName": "AG Account Switcher — Auto-Switch for Antigravity",
-  "description": "Minimalist multi-account switcher, active-thread auto-switch, clean IDE restart, and token activity explorer for VS Code & Antigravity IDE — powered by a Rust core sidecar.",
+  "description": "Minimalist multi-account switcher, active-thread auto-switch, in-place hub hot-reconnect, and token activity explorer for VS Code & Antigravity IDE — powered by a Rust core sidecar.",
   "viewsContainers.antigravitySwitcher.title": "AG Account Switcher",
   "views.accountsView.name": "AG Account Switcher",
   "command.openQuickPick.title": "Switch Account…",
@@ -14,7 +14,6 @@
   "command.refreshAll.title": "Refresh Quotas & Status",
   "command.removeAccount.title": "Remove Account",
   "command.openActivityExplorer.title": "Open Activity & Cost Explorer",
-  "command.toggleCleanRestart.title": "Toggle Clean IDE Restart on Switch",
   "command.exportBackup.title": "Export Account Backup…",
   "command.importBackup.title": "Import Account Backup…",
   "command.openSettings.title": "Open Switcher Settings"

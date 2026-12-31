@@ -5,7 +5,7 @@ use ag_switcher_core::policy::{select_failover_candidate, MonitoredQuotaPool};
 use ag_switcher_core::protocol::{
     AccountView, CopyTokenResponse, ListResponse, PingResponse, ResponseEnvelope,
 };
-use ag_switcher_core::switcher::{self, hub_rpc::SwitchStrategy};
+use ag_switcher_core::switcher;
 use ag_switcher_core::targets;
 use ag_switcher_core::telemetry;
 use ag_switcher_core::utils::clipboard::{copy_account_token_with_sink, copy_text_to_clipboard};
@@ -56,9 +56,6 @@ async fn main() -> ExitCode {
         "add-token" => handle_add_token(cmd_args, json_mode).await,
         "capture" => handle_capture(cmd_args, json_mode).await,
         "switch" => handle_switch(cmd_args, json_mode).await,
-        "inspect-relaunch-interrupts" => handle_inspect_relaunch_interrupts(cmd_args, json_mode),
-        "prepare-relaunch" => handle_prepare_relaunch(cmd_args, json_mode).await,
-        "finish-relaunch" => handle_finish_relaunch(cmd_args, json_mode),
         "quota" => handle_quota(cmd_args, json_mode).await,
         "export-backup" => handle_export_backup(cmd_args, json_mode),
         "import-backup" => handle_import_backup(cmd_args, json_mode),
@@ -478,108 +475,6 @@ fn handle_conv_catalog(json_mode: bool) -> ExitCode {
     }
 }
 
-fn handle_inspect_relaunch_interrupts(args: &[&str], json_mode: bool) -> ExitCode {
-    let Some(host_pid_raw) = find_flag_value(args, "--host-pid") else {
-        return emit_error(
-            json_mode,
-            "INVALID_ARGS",
-            "Missing required --host-pid <pid>",
-        );
-    };
-    let Ok(host_pid) = host_pid_raw.parse::<u32>() else {
-        return emit_error(
-            json_mode,
-            "INVALID_ARGS",
-            "Invalid --host-pid (expected positive integer)",
-        );
-    };
-    let targets_arg = find_flag_value(args, "--targets").unwrap_or("all");
-
-    match switcher::relaunch::inspect_relaunch_interrupts(host_pid, targets_arg) {
-        Ok(resp) => emit_ok(json_mode, &resp, |r| {
-            format!(
-                "Participating hosts: {} (peers: {}) | Active terminal commands: {}",
-                r.host_count,
-                r.peer_host_count,
-                r.items.len()
-            )
-        }),
-        Err(e) => emit_error(json_mode, "INSPECT_INTERRUPTS_FAILED", &e),
-    }
-}
-
-async fn handle_prepare_relaunch(args: &[&str], json_mode: bool) -> ExitCode {
-    let Some(id) = find_flag_value(args, "--id").or_else(|| args.first().copied()) else {
-        return emit_error(
-            json_mode,
-            "INVALID_ARGS",
-            "Missing required --id <account_id>",
-        );
-    };
-    let Some(host_pid_raw) = find_flag_value(args, "--host-pid") else {
-        return emit_error(
-            json_mode,
-            "INVALID_ARGS",
-            "Missing required --host-pid <pid>",
-        );
-    };
-    let Ok(host_pid) = host_pid_raw.parse::<u32>() else {
-        return emit_error(
-            json_mode,
-            "INVALID_ARGS",
-            "Invalid --host-pid (expected positive integer)",
-        );
-    };
-    let targets_arg = find_flag_value(args, "--targets").unwrap_or("all");
-    let sync_wsl = args.contains(&"--sync-wsl");
-
-    let vault = match Vault::open_default() {
-        Ok(v) => v,
-        Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
-    };
-
-    match switcher::relaunch::prepare_host_relaunch(&vault, id, host_pid, targets_arg, sync_wsl)
-        .await
-    {
-        Ok(resp) => emit_ok(json_mode, &resp, |r| {
-            format!(
-                "Armed clean IDE relaunch for {} ({} pid={})",
-                r.email, r.host_kind, r.host_root_pid
-            )
-        }),
-        Err(e) => emit_error(json_mode, "PREPARE_RELAUNCH_FAILED", &e),
-    }
-}
-
-fn handle_finish_relaunch(args: &[&str], json_mode: bool) -> ExitCode {
-    let Some(nonce) = find_flag_value(args, "--nonce") else {
-        return if json_mode {
-            emit_error(true, "INVALID_ARGS", "Missing required --nonce <nonce>")
-        } else {
-            ExitCode::FAILURE
-        };
-    };
-    let Ok(vault) = Vault::open_default() else {
-        return ExitCode::FAILURE;
-    };
-    match switcher::relaunch::execute_finish_relaunch(&vault, nonce) {
-        Ok(()) => {
-            if json_mode {
-                emit_ok(true, &serde_json::json!({ "ok": true }), |_| String::new())
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
-        Err(e) => {
-            if json_mode {
-                emit_error(true, "FINISH_RELAUNCH_FAILED", &e)
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-    }
-}
-
 async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
     let Some(id) = find_flag_value(args, "--id").or_else(|| args.first().copied()) else {
         return emit_error(
@@ -591,15 +486,34 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
     let targets_arg = find_flag_value(args, "--targets").unwrap_or("all");
     let sync_wsl = args.contains(&"--sync-wsl");
     let is_auto = args.contains(&"--auto");
-    let strategy = SwitchStrategy::parse(find_flag_value(args, "--strategy"));
+    let initiator_host_pid = match find_flag_value(args, "--host-pid") {
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(pid) if pid > 0 => Some(pid),
+            _ => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --host-pid (expected positive integer)",
+                );
+            }
+        },
+        None => None,
+    };
 
     let vault = match Vault::open_default() {
         Ok(v) => v,
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
     };
 
-    match targets::execute_account_switch(&vault, id, targets_arg, sync_wsl, is_auto, strategy)
-        .await
+    match targets::execute_account_switch(
+        &vault,
+        id,
+        targets_arg,
+        sync_wsl,
+        is_auto,
+        initiator_host_pid,
+    )
+    .await
     {
         Ok(resp) => emit_ok(json_mode, &resp, |r| {
             let summary = r
@@ -608,16 +522,7 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
                 .map(|o| format!("{}: {} ({})", o.target, o.mode, o.detail))
                 .collect::<Vec<_>>()
                 .join("\n  ");
-            format!(
-                "{} {}:\n  {}",
-                if r.deferred {
-                    "Deferred switch to"
-                } else {
-                    "Switched to"
-                },
-                r.email,
-                summary
-            )
+            format!("Switched to {}:\n  {}", r.email, summary)
         }),
         Err(e) => emit_error(json_mode, "SWITCH_FAILED", &e),
     }
@@ -794,9 +699,7 @@ fn print_help() {
            capture            Capture active account(s) from local IDE / Desktop / Keyring\n\
            oauth-login        Authenticate via Google OAuth PKCE (Standard / Unified / GCP)\n\
            add-token          Add or merge an account using a refresh_token or JSON payload (stdin)\n\
-           switch             1-Click Sync All (in-place Hub RPC, sibling sync & WSL)\n\
-           inspect-relaunch-interrupts  Inspect active terminal processes across open IDEs before restart\n\
-           prepare-relaunch   Arm graceful IDE restart & detached post-exit credential sync\n\
+           switch             1-Click Sync All (in-place Hub Hot-Reconnect, sibling sync & WSL)\n\
            quota              Fetch fresh Claude & Gemini quota percentages\n\
            conv-catalog       List local conversations and resolved titles from SQLite / brain artifacts\n\
            copy-token         Copy an account's refresh token directly to the OS clipboard (--id <id>)\n\

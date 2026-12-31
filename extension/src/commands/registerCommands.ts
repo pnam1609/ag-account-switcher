@@ -209,20 +209,6 @@ export function registerCommands(
       ctrl.openActivityExplorer();
     }),
 
-    vscode.commands.registerCommand('antigravitySwitcher.toggleCleanRestart', async () => {
-      try {
-        await ctrl.toggleCleanRestart();
-        const enabled = ctrl.config.isCleanRestartOnSwitchEnabled();
-        void vscode.window.showInformationMessage(
-          enabled
-            ? 'Clean IDE Restart on manual switch enabled.'
-            : 'Clean IDE Restart disabled (manual switches will reload in-place).',
-        );
-      } catch (err) {
-        ctrl.handleCommandError('Failed toggling Clean IDE Restart', err);
-      }
-    }),
-
     vscode.commands.registerCommand('antigravitySwitcher.exportBackup', async () => {
       const target = await vscode.window.showSaveDialog({
         defaultUri: vscode.Uri.file('antigravity-accounts-backup.json'),

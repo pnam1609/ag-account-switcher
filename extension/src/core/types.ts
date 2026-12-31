@@ -10,7 +10,7 @@
 export type TransportProtocol = 'http' | 'https';
 export type ActivityRange = 'all' | '30d' | '7d' | '24h';
 export type AutoSwitchPoolMode = 'claude' | 'gemini' | 'any';
-export type ThreadProtectionMode = 'force' | 'safe';
+export type SwitchTarget = 'all' | 'ide' | 'classic' | 'agy';
 export type ModelFamily = 'other' | 'claude' | 'gemini';
 export type SidebarTabId = 'activity' | 'accounts';
 export type QuotaWindowKind = 'weekly' | '5h' | string;
@@ -22,8 +22,8 @@ export type SwitchOutcomeMode =
   | 'restarted'
   | 'hot_switch'
   | 'suppressed'
+  | 'hub_reconnected'
   | 'hub_restarted'
-  | 'deferred_active_thread'
   | 'hot_switch_in_place'
   | string;
 
@@ -39,17 +39,9 @@ export interface TokenVolumeBreakdown {
 // ---------------------------------------------------------------------------
 
 export interface AutoSwitchConfigView {
-  threadMode: ThreadProtectionMode;
   pool: AutoSwitchPoolMode;
   threshold: number;
   enabled: boolean;
-}
-
-export interface DeferredSwitchView {
-  queuedAtMs: number;
-  activeCascades: Array<RunningCascadeInfo>;
-  email: string;
-  accountId: string;
 }
 
 export interface SidebarSnapshot {
@@ -57,8 +49,6 @@ export interface SidebarSnapshot {
   lastUpdatedMs: number | null;
   pollIntervalMs: number;
   activity: ActivitySummaryView | null;
-  cleanRestartOnSwitch: boolean;
-  deferredSwitch: DeferredSwitchView | null;
   autoSwitch: AutoSwitchConfigView;
   accountCards: Array<AccountCard>;
   activeTab?: SidebarTabId;
@@ -77,11 +67,8 @@ export type WebviewToExtensionMessage =
   | { accountId: string; type: 'attachToken' }
   | { accountId: string; type: 'copyAccountToken' }
   | { patch: Partial<AutoSwitchConfigView>; type: 'updateAutoSwitch' }
-  | { type: 'toggleCleanRestart' }
   | { accountId: string; type: 'reauthAccount' }
-  | { type: 'cancelDeferredSwitch' }
   | { accountId: string; type: 'switchAccount' }
-  | { type: 'forceDeferredSwitch' }
   | { type: 'addAccountByToken' }
   | { type: 'addAccount' }
   | { type: 'captureCurrent' }
@@ -247,7 +234,6 @@ export interface AccountCreditMetrics {
 }
 
 export interface AccountLifecycleFlags {
-  isDeferredTarget?: boolean;
   isPendingTarget?: boolean;
   isTransitioning?: boolean;
   isUntracked?: boolean;
@@ -392,34 +378,9 @@ export interface ClientSwitchOutcome {
 
 export interface SwitchResponse {
   outcomes: Array<ClientSwitchOutcome>;
-  active_cascades?: Array<RunningCascadeInfo>;
-  deferred?: boolean;
+  initiator_reconnect_required?: boolean;
   email: string;
   account_id: string;
-}
-
-export interface PrepareRelaunchResponse {
-  armed: boolean;
-  peer_host_count?: number;
-  exe_path: string;
-  host_kind: string;
-  host_root_pid: number;
-  email: string;
-  account_id: string;
-}
-
-export interface RelaunchInterruptItem {
-  kind: string;
-  label: string;
-  host_kind: string;
-  host_label: string;
-  pid: number;
-}
-
-export interface InspectRelaunchInterruptsResponse {
-  host_count: number;
-  peer_host_count: number;
-  items: Array<RelaunchInterruptItem>;
 }
 
 export interface OAuthAuthUrlEvent {

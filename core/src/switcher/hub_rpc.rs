@@ -1,36 +1,61 @@
+use crate::domain::AccountProfile;
 use crate::protocol::{ClientSwitchOutcome, HubInfo, HubStatusResponse, RunningCascadeInfo};
+use crate::switcher::cascade_resume;
+use crate::targets::keyring_store::{
+    write_gemini_fallback_files, write_standard_slot, write_unified_slot, GeminiFileScope,
+};
+use crate::targets::runtime_probe::{self, ProcessEntrySnapshot};
+use crate::vault::Vault;
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use uuid::Uuid;
 
 const LS_SERVICE_PATH: &str = "/exa.language_server_pb.LanguageServerService";
 const RPC_TIMEOUT_MS: u64 = 2_500;
-const IN_PLACE_RELOAD_MAX_WAIT_MS: u64 = 6_000;
-const IN_PLACE_POLL_INTERVAL_MS: u64 = 350;
-const RESTART_VERIFY_MAX_WAIT_MS: u64 = 8_000;
+const CASE2_IN_PLACE_ADOPT_WAIT_MS: u64 = 1_500;
+const CASE2_IN_PLACE_POLL_INTERVAL_MS: u64 = 120;
+const STAGGERED_HOST_HUB_BOOT_WAIT_MS: u64 = 4_500;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SwitchStrategy {
-    /// Prefer in-place `GetAuthStatus` reload; if a restart is required while any chat cascade is
-    /// `CASCADE_RUN_STATUS_RUNNING`, defer instead of killing the active thread.
-    Safe,
-    /// Prefer in-place `GetAuthStatus` reload; if still unchanged, issue `Restart` RPC even when
-    /// cascades are running (explicit user override).
-    Force,
+/// Zero-secret broadcast written to `~/.antigravity-switcher/.reconnect-peers.json` when peer IDE
+/// `agy --hub` subprocesses are recycled, triggering `antigravity.reconnect` at `0ms` backoff.
+pub const RECONNECT_PEERS_FILE: &str = ".reconnect-peers.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerReconnectSignal {
+    pub nonce: String,
+    pub created_at_unix: i64,
+    pub peer_root_pids: Vec<u32>,
+    #[serde(default)]
+    pub peer_tree_pids: Vec<u32>,
 }
 
-impl SwitchStrategy {
-    pub fn parse(raw: Option<&str>) -> Self {
-        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("force") | Some("instant") => Self::Force,
-            _ => Self::Safe,
-        }
-    }
+pub fn write_peer_reconnect_signal(
+    vault: &Vault,
+    mut peer_root_pids: Vec<u32>,
+    mut peer_tree_pids: Vec<u32>,
+) -> Result<PeerReconnectSignal, String> {
+    peer_root_pids.sort_unstable();
+    peer_root_pids.dedup();
+    peer_tree_pids.sort_unstable();
+    peer_tree_pids.dedup();
+
+    let signal = PeerReconnectSignal {
+        nonce: Uuid::new_v4().simple().to_string(),
+        created_at_unix: chrono::Utc::now().timestamp(),
+        peer_root_pids,
+        peer_tree_pids,
+    };
+    let bytes = serde_json::to_vec(&signal)
+        .map_err(|e| format!("Failed serializing peer reconnect signal: {}", e))?;
+    vault.write_aux_file_locked(RECONNECT_PEERS_FILE, &bytes)?;
+    Ok(signal)
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +101,140 @@ impl DiscoveredHub {
             self.https_port
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingHostGroup {
+    pub host_root_pid: u32,
+    pub window_host_pid: u32,
+    pub signal_root_pid: u32,
+    pub tree_pids: Vec<u32>,
+    pub is_initiator: bool,
+    pub is_peer: bool,
+    pub hubs: Vec<DiscoveredHub>,
+    pub running_cascade_ids: Vec<String>,
+    pub expected_hub_count: usize,
+}
+
+/// Group pending `DiscoveredHub` instances per individual IDE window (`window_host_pid`, e.g. each
+/// open VS Code or Antigravity IDE project window's Extension Host process) from a single `sysinfo`
+/// snapshot, ordering the Initiator window FIRST (`index 0`) and scoping `signal_root_pid` +
+/// `tree_pids` to that exact window whenever multiple windows share one Electron `host_root_pid`.
+pub fn group_pending_hubs_by_host_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    pending_hubs: &[DiscoveredHub],
+    initiator_host_pid: Option<u32>,
+) -> Vec<PendingHostGroup> {
+    let initiator_resolved = initiator_host_pid.map(|hpid| {
+        runtime_probe::resolve_ide_window_host_from_entries(entries, hpid)
+            .or_else(|| {
+                runtime_probe::resolve_host_root_from_entries(entries, hpid)
+                    .ok()
+                    .map(|r| (r.root_pid, hpid))
+            })
+            .unwrap_or((hpid, hpid))
+    });
+
+    // Keyed by `window_host_pid` so 3 open VS Code windows (sharing one `Code.exe` `root_pid`)
+    // become 3 independent window groups!
+    let mut by_window: HashMap<u32, (u32, bool, Vec<DiscoveredHub>)> = HashMap::new();
+    for hub in pending_hubs {
+        let (elec_root_pid, win_host_pid, has_ide_host) =
+            match runtime_probe::resolve_ide_window_host_from_entries(entries, hub.pid) {
+                Some((root_pid, win_pid)) => (root_pid, win_pid, true),
+                None => (hub.pid, hub.pid, false),
+            };
+        let slot = by_window
+            .entry(win_host_pid)
+            .or_insert_with(|| (elec_root_pid, has_ide_host, Vec::new()));
+        slot.1 |= has_ide_host;
+        slot.2.push(hub.clone());
+    }
+
+    let mut all_windows_by_electron_root: HashMap<u32, HashSet<u32>> = HashMap::new();
+    for (win_host_pid, (elec_root_pid, has_ide_host, _)) in &by_window {
+        if *has_ide_host {
+            all_windows_by_electron_root
+                .entry(*elec_root_pid)
+                .or_default()
+                .insert(*win_host_pid);
+        }
+    }
+    if let Some((init_root, init_win)) = initiator_resolved {
+        if init_win != init_root || all_windows_by_electron_root.contains_key(&init_root) {
+            all_windows_by_electron_root
+                .entry(init_root)
+                .or_default()
+                .insert(init_win);
+        }
+    }
+    // Also detect sibling IDE Extension Host utility processes (`--type=utility` with NodeService)
+    // sharing the same Electron root even if their hub was already on `target_email` or not spawned.
+    for entry in entries {
+        if entry.args.iter().any(|a| a == "--type=utility")
+            && entry
+                .args
+                .iter()
+                .any(|a| a.contains("NodeService") || a.contains("extensionHost"))
+        {
+            if let Some((root_pid, win_pid)) =
+                runtime_probe::resolve_ide_window_host_from_entries(entries, entry.pid)
+            {
+                if win_pid != root_pid {
+                    all_windows_by_electron_root
+                        .entry(root_pid)
+                        .or_default()
+                        .insert(win_pid);
+                }
+            }
+        }
+    }
+
+    let mut groups: Vec<PendingHostGroup> = by_window
+        .into_iter()
+        .map(|(win_host_pid, (elec_root_pid, has_ide_host, mut hubs))| {
+            hubs.sort_by_key(|h| h.pid);
+            let shared_electron_root = all_windows_by_electron_root
+                .get(&elec_root_pid)
+                .is_some_and(|ws| ws.len() > 1);
+            let is_initiator = match initiator_resolved {
+                Some((_, init_win)) if init_win == win_host_pid => true,
+                Some((init_root, init_win))
+                    if !shared_electron_root
+                        && init_root == elec_root_pid
+                        && init_win == elec_root_pid =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            let is_peer = has_ide_host && !is_initiator;
+            let signal_root_pid = if shared_electron_root {
+                win_host_pid
+            } else {
+                elec_root_pid
+            };
+            let tree_pids = if has_ide_host {
+                runtime_probe::collect_process_tree_pids_from_entries(entries, &[signal_root_pid])
+            } else {
+                Vec::new()
+            };
+            PendingHostGroup {
+                host_root_pid: elec_root_pid,
+                window_host_pid: win_host_pid,
+                signal_root_pid,
+                tree_pids,
+                is_initiator,
+                is_peer,
+                hubs,
+                running_cascade_ids: Vec::new(),
+                expected_hub_count: 1,
+            }
+        })
+        .collect();
+
+    groups.sort_by_key(|g| (!g.is_initiator, g.host_root_pid, g.window_host_pid));
+    groups
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,81 +444,6 @@ pub async fn get_hub_running_cascades(
     Ok(extract_running_cascades(&doc, hub.pid))
 }
 
-/// Snapshot the `cascade_id`s of any chat turns currently `CASCADE_RUN_STATUS_RUNNING` on
-/// descendant `agy --hub` instances belonging to `host_root_pid`, alongside the count of
-/// descendant hubs on that host that owned those active turns.
-/// Uses a tight `800ms` timeout and fails open to `(Vec::new(), 1)` so IDE restart latency stays instant.
-pub async fn collect_running_cascades_and_hub_count_for_host_root(
-    host_root_pid: u32,
-) -> (Vec<String>, usize) {
-    let Some(dir) = daemon_dir() else {
-        return (Vec::new(), 1);
-    };
-    let hubs = discover_live_hubs_for_ancestor_in_dir(&dir, host_root_pid);
-    collect_running_cascades_and_hub_count_from_hubs(&hubs).await
-}
-
-pub async fn collect_running_cascade_ids_for_host_root(host_root_pid: u32) -> Vec<String> {
-    collect_running_cascades_and_hub_count_for_host_root(host_root_pid)
-        .await
-        .0
-}
-
-fn discover_live_hubs_for_ancestor_in_dir(dir: &Path, ancestor_pid: u32) -> Vec<DiscoveredHub> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        ProcessRefreshKind::new()
-            .with_exe(UpdateKind::OnlyIfNotSet)
-            .with_cmd(UpdateKind::OnlyIfNotSet),
-    );
-
-    let mut hubs = Vec::new();
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let fname_str = fname.to_string_lossy();
-        if !fname_str.starts_with("hub_") || !fname_str.ends_with(".json") {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(doc) = serde_json::from_str::<HubDiscoveryFile>(&raw) else {
-            continue;
-        };
-        if doc.pid == 0
-            || doc.csrf_token.trim().is_empty()
-            || (doc.http_port == 0 && doc.https_port == 0)
-        {
-            continue;
-        }
-        let Some(proc_) = sys.process(Pid::from_u32(doc.pid)) else {
-            continue;
-        };
-        if !is_hub_process_name(&proc_.name().to_string_lossy()) {
-            continue;
-        }
-        if !crate::targets::runtime_probe::is_ancestor_pid(&sys, ancestor_pid, doc.pid) {
-            continue;
-        }
-        hubs.push(DiscoveredHub {
-            pid: doc.pid,
-            ppid: proc_.parent().map(|p| p.as_u32()),
-            http_port: doc.http_port,
-            https_port: doc.https_port,
-            csrf_token: doc.csrf_token,
-            ls_version: doc.ls_version,
-            workspace_dir: extract_workspace_dir(proc_.cmd()),
-        });
-    }
-    hubs.sort_by_key(|h| h.pid);
-    hubs
-}
-
 pub async fn collect_running_cascades_and_hub_count_from_hubs(
     hubs: &[DiscoveredHub],
 ) -> (Vec<String>, usize) {
@@ -381,7 +465,7 @@ pub async fn collect_running_cascades_and_hub_count_from_hubs(
         if let Ok(list) = get_hub_running_cascades(&client, hub).await {
             let mut this_hub_had_valid = false;
             for item in list {
-                if crate::switcher::cascade_resume::is_valid_cascade_id(&item.cascade_id) {
+                if cascade_resume::is_valid_cascade_id(&item.cascade_id) {
                     this_hub_had_valid = true;
                     if seen.insert(item.cascade_id.clone()) {
                         ids.push(item.cascade_id);
@@ -406,7 +490,9 @@ pub async fn collect_running_cascade_ids_from_hubs(hubs: &[DiscoveredHub]) -> Ve
 /// Probe all live hubs and return discovery metadata, active emails, running chat cascades,
 /// and the primary hub's full `GetUserStatus` JSON for instant local AccountCard hydration.
 pub async fn probe_hub_status(workspace_hint: Option<&str>) -> Result<HubStatusResponse, String> {
-    let hubs = discover_live_hubs();
+    let hubs = tokio::task::spawn_blocking(discover_live_hubs)
+        .await
+        .map_err(|e| format!("Hub discovery worker join error: {}", e))?;
     let client = build_rpc_client()?;
 
     let mut hub_infos = Vec::with_capacity(hubs.len());
@@ -473,108 +559,158 @@ pub async fn probe_hub_status(workspace_hint: Option<&str>) -> Result<HubStatusR
 
 pub struct HubAdoptionReport {
     pub outcome: ClientSwitchOutcome,
-    pub deferred: bool,
-    pub active_cascades: Vec<RunningCascadeInfo>,
+    pub initiator_reconnect_required: bool,
 }
 
-/// Fail-closed active-thread check for `SwitchStrategy::Safe`:
-/// Probes every live hub that is not already on `target_email`. If ANY cascade is `RUNNING`,
-/// or if `GetAllCascadeTrajectories` fails on a live hub, returns non-empty `RunningCascadeInfo`
-/// so `switch_account` defers BEFORE mutating OS Keyring, `~/.gemini/*`, or calling `GetAuthStatus`.
-pub async fn probe_pending_hubs_for_running_cascades(
-    hubs: &[DiscoveredHub],
-    target_email: &str,
-) -> Result<Vec<RunningCascadeInfo>, String> {
-    if hubs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let client = build_rpc_client()?;
-    collect_running_cascades_fail_closed(&client, hubs, target_email).await
+/// Side-effect boundary for In-Place Hub Hot-Reconnect so unit tests can inject deterministic
+/// process snapshots, process terminators, cascade checkpoint hooks, and peer reconnect sinks.
+pub trait HubReconnectOps: Send + Sync {
+    fn capture_process_entries(&self) -> Vec<ProcessEntrySnapshot>;
+    fn write_credentials(&self) -> Result<(), String>;
+    fn terminate_hub_pid(&self, pid: u32);
+    fn preserve_fast_cascades(&self, cascade_ids: &[String]) -> Result<usize, String>;
+    fn apply_staggered_checkpoint(
+        &self,
+        active_ids: &[String],
+        demoted_ids: &[String],
+    ) -> Result<usize, String>;
+    fn snapshot_hub_files(&self) -> HashSet<String>;
+    fn guard_staggered_cascades(
+        &self,
+        active_ids: &[String],
+        demoted_ids: &[String],
+        baseline_files: &HashSet<String>,
+        expected_hub_count: usize,
+        max_wait: Duration,
+    );
+    fn notify_peers(
+        &self,
+        peer_root_pids: Vec<u32>,
+        peer_tree_pids: Vec<u32>,
+    ) -> Result<(), String>;
 }
 
-async fn collect_running_cascades_fail_closed(
-    client: &Client,
-    hubs: &[DiscoveredHub],
-    target_email: &str,
-) -> Result<Vec<RunningCascadeInfo>, String> {
-    let target_lower = target_email.trim().to_ascii_lowercase();
-    let mut running_cascades = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
+struct ProductionHubReconnectOps {
+    vault_root: PathBuf,
+    profile: AccountProfile,
+}
 
-    for hub in hubs {
-        let cur = get_hub_user_status(client, hub)
-            .await
-            .ok()
-            .and_then(|d| extract_email_from_user_status(&d))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if cur == target_lower && !cur.is_empty() {
-            continue;
-        }
-
-        match get_hub_running_cascades(client, hub).await {
-            Ok(list) => {
-                for item in list {
-                    if seen_ids.insert(item.cascade_id.clone()) {
-                        running_cascades.push(item);
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    pid = hub.pid,
-                    error = %err,
-                    "[HubSwitch] Safe-mode cascade probe failed; deferring fail-closed"
-                );
-                let synth_id = format!("unverified-hub-{}", hub.pid);
-                if seen_ids.insert(synth_id.clone()) {
-                    running_cascades.push(RunningCascadeInfo {
-                        cascade_id: synth_id,
-                        summary: "Active hub session (unverified state)".to_string(),
-                        status: "CASCADE_RUN_STATUS_RUNNING".to_string(),
-                        hub_pid: hub.pid,
-                    });
-                }
-            }
-        }
+impl HubReconnectOps for ProductionHubReconnectOps {
+    fn capture_process_entries(&self) -> Vec<ProcessEntrySnapshot> {
+        runtime_probe::capture_process_entries_snapshot()
     }
 
-    Ok(running_cascades)
+    fn write_credentials(&self) -> Result<(), String> {
+        write_unified_slot(&self.profile, true)?;
+        write_standard_slot(&self.profile)?;
+        write_gemini_fallback_files(&self.profile, GeminiFileScope::AllLocal)?;
+        Ok(())
+    }
+
+    fn terminate_hub_pid(&self, pid: u32) {
+        let _ = runtime_probe::force_terminate_pid(pid);
+    }
+
+    fn preserve_fast_cascades(&self, cascade_ids: &[String]) -> Result<usize, String> {
+        cascade_resume::preserve_interrupted_cascades_for_auto_resume(cascade_ids)
+    }
+
+    fn apply_staggered_checkpoint(
+        &self,
+        active_ids: &[String],
+        demoted_ids: &[String],
+    ) -> Result<usize, String> {
+        cascade_resume::apply_staggered_cascade_checkpoint(active_ids, demoted_ids)
+    }
+
+    fn snapshot_hub_files(&self) -> HashSet<String> {
+        cascade_resume::snapshot_hub_discovery_files()
+    }
+
+    fn guard_staggered_cascades(
+        &self,
+        active_ids: &[String],
+        demoted_ids: &[String],
+        baseline_files: &HashSet<String>,
+        expected_hub_count: usize,
+        max_wait: Duration,
+    ) {
+        let _ = cascade_resume::guard_staggered_cascades_until_new_hub_starts(
+            active_ids,
+            demoted_ids,
+            baseline_files,
+            expected_hub_count,
+            max_wait,
+        );
+    }
+
+    fn notify_peers(
+        &self,
+        peer_root_pids: Vec<u32>,
+        peer_tree_pids: Vec<u32>,
+    ) -> Result<(), String> {
+        let vault = Vault::open_at(self.vault_root.clone())?;
+        write_peer_reconnect_signal(&vault, peer_root_pids, peer_tree_pids).map(|_| ())
+    }
 }
 
-/// 3-Tier Zero-Interrupt Hub Adoption:
-/// 1. Under `SwitchStrategy::Safe`, check `GetAllCascadeTrajectories` FIRST (fail-closed) BEFORE
-///    calling `GetAuthStatus` or `Restart` so active agent turns are never interrupted mid-stream.
-/// 2. Try in-place `GetAuthStatus` reload on every pending hub (`<= 6s`, same PID).
-/// 3. If still unchanged (all cascades idle, or explicit `SwitchStrategy::Force`), send clean
-///    `Restart` RPC and verify the respawned hub picks up `target_email`.
-pub async fn adopt_credentials_on_hubs(
-    target_email: &str,
-    strategy: SwitchStrategy,
+/// Execute Per-Window Adaptive Account Switch across discovered live hubs:
+/// - **Same-Email Refresh (`pending_hubs.is_empty()`):** Writes OS Keyring + `~/.gemini/*` and calls
+///   `GetAuthStatus` on `already_on_target` hubs with `0` restarts (`mode: "hot_switch_in_place"`).
+/// - **Per-Window Account Change (`!pending_hubs.is_empty()`):** Partitions open IDE windows by
+///   `window_host_pid` (each VS Code / Antigravity IDE project window evaluated independently):
+///   - **Case 2 (Idle Window — `running_cascade_ids.is_empty()`):** Calls `GetAuthStatus` RPC
+///     in-place on the same PID (`0` hub kills, `0` `antigravity.reconnect` for that window; promotes
+///     only an unresponsive window to Case 1 if `GetUserStatus` hasn't adopted `target_email` within
+///     `case2_adopt_timeout`).
+///   - **Case 1 (Active-Thread Window — `!running_cascade_ids.is_empty()`):** Directly recycles only
+///     that window's child `agy --hub` subprocess(es), re-asserts Keyring, stamps `cascade_resume`
+///     checkpoints (staggered per window when `>= 2` windows run active threads simultaneously), sets
+///     `initiator_reconnect_required = true` iff the initiator window ran Case 1, and broadcasts
+///     `.reconnect-peers.json` scoped strictly to peer windows that ran Case 1.
+pub async fn hot_reconnect_hubs(
+    vault: &Vault,
+    profile: &AccountProfile,
+    live_hubs: &[DiscoveredHub],
+    initiator_host_pid: Option<u32>,
 ) -> Result<HubAdoptionReport, String> {
-    let hubs = discover_live_hubs();
-    adopt_credentials_on_hub_list(
-        &hubs,
-        target_email,
-        strategy,
-        Duration::from_millis(IN_PLACE_RELOAD_MAX_WAIT_MS),
-        Duration::from_millis(RESTART_VERIFY_MAX_WAIT_MS),
-        discover_live_hubs,
+    let ops: Arc<dyn HubReconnectOps> = Arc::new(ProductionHubReconnectOps {
+        vault_root: vault.root().to_path_buf(),
+        profile: profile.clone(),
+    });
+    hot_reconnect_hub_list_with_timeout(
+        live_hubs,
+        &profile.email,
+        initiator_host_pid,
+        Duration::from_millis(CASE2_IN_PLACE_ADOPT_WAIT_MS),
+        ops,
     )
     .await
 }
 
-async fn adopt_credentials_on_hub_list<F>(
+pub async fn hot_reconnect_hub_list(
     initial_hubs: &[DiscoveredHub],
     target_email: &str,
-    strategy: SwitchStrategy,
-    in_place_wait: Duration,
-    restart_wait: Duration,
-    rediscover: F,
-) -> Result<HubAdoptionReport, String>
-where
-    F: Fn() -> Vec<DiscoveredHub>,
-{
+    initiator_host_pid: Option<u32>,
+    ops: Arc<dyn HubReconnectOps>,
+) -> Result<HubAdoptionReport, String> {
+    hot_reconnect_hub_list_with_timeout(
+        initial_hubs,
+        target_email,
+        initiator_host_pid,
+        Duration::from_millis(CASE2_IN_PLACE_ADOPT_WAIT_MS),
+        ops,
+    )
+    .await
+}
+
+pub async fn hot_reconnect_hub_list_with_timeout(
+    initial_hubs: &[DiscoveredHub],
+    target_email: &str,
+    initiator_host_pid: Option<u32>,
+    case2_adopt_timeout: Duration,
+    ops: Arc<dyn HubReconnectOps>,
+) -> Result<HubAdoptionReport, String> {
     if initial_hubs.is_empty() {
         return Ok(HubAdoptionReport {
             outcome: ClientSwitchOutcome {
@@ -582,16 +718,16 @@ where
                 mode: "credentials_only".to_string(),
                 detail: "No running agy hub detected; credentials synced silently.".to_string(),
             },
-            deferred: false,
-            active_cascades: Vec::new(),
+            initiator_reconnect_required: false,
         });
     }
 
     let client = build_rpc_client()?;
     let target_lower = target_email.trim().to_ascii_lowercase();
 
-    // Check which hubs are already on target vs need reload
-    let mut pending: Vec<DiscoveredHub> = Vec::new();
+    // Partition live hubs into `already_on_target` vs `pending_hubs`
+    let mut already_on_target: Vec<DiscoveredHub> = Vec::new();
+    let mut pending_hubs: Vec<DiscoveredHub> = Vec::new();
     for hub in initial_hubs {
         let cur = get_hub_user_status(&client, hub)
             .await
@@ -599,15 +735,21 @@ where
             .and_then(|d| extract_email_from_user_status(&d))
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if cur != target_lower {
-            pending.push(hub.clone());
+        if !cur.is_empty() && cur == target_lower {
+            already_on_target.push(hub.clone());
+        } else {
+            pending_hubs.push(hub.clone());
         }
     }
 
-    if pending.is_empty() {
-        // Still notify running hubs via GetAuthStatus so any updated token/channel in OS Keyring
-        // for the currently active email is hydrated immediately into in-memory TokenSource (0 restarts).
-        for hub in initial_hubs {
+    // All live hubs are ALREADY on `target_email` (0 restarts, safe GetAuthStatus hydrate)
+    if pending_hubs.is_empty() {
+        let ops_write = ops.clone();
+        tokio::task::spawn_blocking(move || ops_write.write_credentials())
+            .await
+            .map_err(|e| format!("Credential write worker join error: {}", e))??;
+
+        for hub in &already_on_target {
             let _ = call_hub_rpc(&client, hub, "GetAuthStatus").await;
         }
         return Ok(HubAdoptionReport {
@@ -616,140 +758,230 @@ where
                 mode: "hot_switch_in_place".to_string(),
                 detail: format!(
                     "All {} running agy hub(s) refreshed auth state on {} (0 restarts).",
-                    initial_hubs.len(),
+                    already_on_target.len(),
                     target_email
                 ),
             },
-            deferred: false,
-            active_cascades: Vec::new(),
+            initiator_reconnect_required: false,
         });
     }
 
-    // Pre-Mutation Safe Guard: under `Safe` mode, NEVER call `GetAuthStatus` or `Restart` while
-    // any chat cascade is `CASCADE_RUN_STATUS_RUNNING` (or unverified).
-    if strategy == SwitchStrategy::Safe {
-        let running_cascades =
-            collect_running_cascades_fail_closed(&client, &pending, target_email).await?;
-        if !running_cascades.is_empty() {
-            return Ok(HubAdoptionReport {
-                outcome: ClientSwitchOutcome {
-                    target: "hub".to_string(),
-                    mode: "deferred_active_thread".to_string(),
-                    detail: format!(
-                        "Active chat thread(s) running ({}); switch to {} deferred until idle.",
-                        running_cascades.len(),
-                        target_email
-                    ),
-                },
-                deferred: true,
-                active_cascades: running_cascades,
-            });
-        }
+    // Step 1: Snapshot active cascades per individual IDE window BEFORE mutating Keyring
+    let ops_snap = ops.clone();
+    let entries = tokio::task::spawn_blocking(move || ops_snap.capture_process_entries())
+        .await
+        .map_err(|e| format!("Process snapshot worker join error: {}", e))?;
+
+    let mut pending_window_groups =
+        group_pending_hubs_by_host_from_entries(&entries, &pending_hubs, initiator_host_pid);
+
+    let mut assigned_cascades: HashSet<String> = HashSet::new();
+    let mut total_active_cascades: Vec<String> = Vec::new();
+    for group in &mut pending_window_groups {
+        let (raw_ids, hub_count) =
+            collect_running_cascades_and_hub_count_from_hubs(&group.hubs).await;
+        let unique_ids: Vec<String> = raw_ids
+            .into_iter()
+            .filter(|cid| assigned_cascades.insert(cid.clone()))
+            .collect();
+        total_active_cascades.extend(unique_ids.iter().cloned());
+        group.running_cascade_ids = unique_ids;
+        group.expected_hub_count = hub_count.max(1);
     }
 
-    // Tier 1: In-Place `GetAuthStatus` reload (SAME PID -> zero hub restart when idle or Force)
-    for hub in &pending {
+    // Step 2: Write new credentials to OS Keyring (`Unified` + `Standard`) + `~/.gemini/*`
+    let ops_write = ops.clone();
+    tokio::task::spawn_blocking(move || ops_write.write_credentials())
+        .await
+        .map_err(|e| format!("Credential write worker join error: {}", e))??;
+
+    // Any hubs that were ALREADY on `target_email` can safely refresh tokens via GetAuthStatus
+    for hub in &already_on_target {
         let _ = call_hub_rpc(&client, hub, "GetAuthStatus").await;
     }
 
-    let deadline = Instant::now() + in_place_wait;
-    let mut remaining = pending;
-    while !remaining.is_empty() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(IN_PLACE_POLL_INTERVAL_MS)).await;
-        let mut still_old = Vec::new();
-        for hub in &remaining {
-            let cur = get_hub_user_status(&client, hub)
-                .await
-                .ok()
-                .and_then(|d| extract_email_from_user_status(&d))
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if cur != target_lower {
-                still_old.push(hub.clone());
-            }
+    // Step 3: Split window groups into Case 2 (Idle -> In-Place GetAuthStatus) vs Case 1 (Active -> Hot-Reconnect)
+    let mut idle_groups: Vec<PendingHostGroup> = Vec::new();
+    let mut active_groups: Vec<PendingHostGroup> = Vec::new();
+    for group in pending_window_groups {
+        if group.running_cascade_ids.is_empty() {
+            idle_groups.push(group);
+        } else {
+            active_groups.push(group);
         }
-        remaining = still_old;
     }
 
-    if remaining.is_empty() {
+    let mut in_place_switched_hubs = 0usize;
+    if !idle_groups.is_empty() {
+        let mut unconfirmed_hub_pids: HashSet<u32> = HashSet::new();
+        for group in &idle_groups {
+            for hub in &group.hubs {
+                if call_hub_rpc(&client, hub, "GetAuthStatus").await.is_ok() {
+                    let adopted_now = get_hub_user_status(&client, hub)
+                        .await
+                        .ok()
+                        .and_then(|d| extract_email_from_user_status(&d))
+                        .is_some_and(|em| em.eq_ignore_ascii_case(&target_lower));
+                    if !adopted_now {
+                        unconfirmed_hub_pids.insert(hub.pid);
+                    }
+                } else {
+                    unconfirmed_hub_pids.insert(hub.pid);
+                }
+            }
+        }
+
+        let deadline = Instant::now() + case2_adopt_timeout;
+        let poll_step = Duration::from_millis(CASE2_IN_PLACE_POLL_INTERVAL_MS);
+        while !unconfirmed_hub_pids.is_empty() && Instant::now() < deadline {
+            let remaining_budget = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(poll_step.min(remaining_budget)).await;
+            let mut still_unconfirmed = HashSet::new();
+            for group in &idle_groups {
+                for hub in &group.hubs {
+                    if !unconfirmed_hub_pids.contains(&hub.pid) {
+                        continue;
+                    }
+                    let adopted = get_hub_user_status(&client, hub)
+                        .await
+                        .ok()
+                        .and_then(|d| extract_email_from_user_status(&d))
+                        .is_some_and(|em| em.eq_ignore_ascii_case(&target_lower));
+                    if !adopted {
+                        still_unconfirmed.insert(hub.pid);
+                    }
+                }
+            }
+            unconfirmed_hub_pids = still_unconfirmed;
+        }
+
+        for group in idle_groups {
+            if group
+                .hubs
+                .iter()
+                .any(|h| unconfirmed_hub_pids.contains(&h.pid))
+            {
+                // Unresponsive idle hub -> promote only this window group to Case 1 hot-reconnect
+                active_groups.push(group);
+            } else {
+                in_place_switched_hubs += group.hubs.len();
+            }
+        }
+    }
+
+    // If every pending window was idle and adopted via Case 2 -> 0 hub restarts, 0 reconnects!
+    if active_groups.is_empty() {
         return Ok(HubAdoptionReport {
             outcome: ClientSwitchOutcome {
                 target: "hub".to_string(),
                 mode: "hot_switch_in_place".to_string(),
                 detail: format!(
-                    "Reloaded {} running agy hub(s) in-place via GetAuthStatus (same PID).",
-                    initial_hubs.len()
+                    "Switched {} idle agy hub(s) in-place via GetAuthStatus on {} (0 restarts).",
+                    in_place_switched_hubs, target_email
                 ),
             },
-            deferred: false,
-            active_cascades: Vec::new(),
+            initiator_reconnect_required: false,
         });
     }
 
-    // Tier 3: Idle (or explicit Force override) -> graceful `Restart` RPC (keeps IDE window open)
-    let restarted_pids: HashSet<u32> = remaining.iter().map(|h| h.pid).collect();
-    for hub in &remaining {
-        tracing::info!(pid = hub.pid, email = %target_email, "[HubSwitch] Requesting clean Restart RPC");
-        let _ = call_hub_rpc(&client, hub, "Restart").await;
-    }
+    // Step 4: Case 1 — Direct Subprocess Hot-Reconnect + Cascade Auto-Resume ONLY for `active_groups`!
+    active_groups.sort_by_key(|g| (!g.is_initiator, g.host_root_pid, g.window_host_pid));
+    let initiator_reconnect_required = active_groups.iter().any(|g| g.is_initiator);
+    let recycled_hubs: Vec<DiscoveredHub> = active_groups
+        .iter()
+        .flat_map(|g| g.hubs.iter().cloned())
+        .collect();
+    let recycled_hub_count = recycled_hubs.len();
+    let total_cascade_count = total_active_cascades.len();
+    let has_live_sibling_hub =
+        active_groups.len() > 1 || in_place_switched_hubs > 0 || !already_on_target.is_empty();
+    let ops_recycle = ops.clone();
 
-    let restart_deadline = Instant::now() + restart_wait;
-    let mut confirmed_count = 0usize;
-    while Instant::now() < restart_deadline {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let fresh = rediscover();
-        if fresh.is_empty() {
-            continue;
-        }
-        let mut all_ok = true;
-        let mut fresh_seen = false;
-        confirmed_count = 0;
-        for hub in &fresh {
-            if !restarted_pids.contains(&hub.pid) {
-                fresh_seen = true;
+    tokio::task::spawn_blocking(move || {
+        let single_initiator_no_siblings =
+            active_groups.len() == 1 && !has_live_sibling_hub && active_groups[0].is_initiator;
+
+        if single_initiator_no_siblings || total_active_cascades.is_empty() {
+            // Fast path: either zero running cascades (e.g. promoted unresponsive idle hub) OR
+            // strictly 1 open initiator window with zero sibling live hubs anywhere on the machine.
+            for hub in &recycled_hubs {
+                ops_recycle.terminate_hub_pid(hub.pid);
             }
-            let cur = get_hub_user_status(&client, hub)
-                .await
-                .ok()
-                .and_then(|d| extract_email_from_user_status(&d))
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if cur == target_lower {
-                confirmed_count += 1;
-            } else {
-                all_ok = false;
+            let _ = ops_recycle.write_credentials();
+            if !total_active_cascades.is_empty() {
+                let _ = ops_recycle.preserve_fast_cascades(&total_active_cascades);
+            }
+            let mut peer_root_pids = Vec::new();
+            let mut peer_tree_pids = Vec::new();
+            for group in active_groups.iter().filter(|g| g.is_peer) {
+                peer_root_pids.push(group.signal_root_pid);
+                peer_tree_pids.extend_from_slice(&group.tree_pids);
+            }
+            if !peer_root_pids.is_empty() {
+                let _ = ops_recycle.notify_peers(peer_root_pids, peer_tree_pids);
+            }
+        } else {
+            // Guarded Per-Window Staggered Handoff: runs whenever `>= 2` windows are active, OR a
+            // peer window is active, OR a sibling `Case 2` idle / `already_on_target` hub is alive!
+            // CRITICAL: Every active group — INCLUDING the final group (`idx == group_len - 1`,
+            // e.g. peer AG IDE after initiator VS Code boots!) — MUST signal `0ms` reconnect and
+            // run `guard_staggered_cascades` until its new `hub_<port>.json` registers + settles,
+            // preventing the already-booted initiator hub from flushing stale in-memory `IDLE`
+            // state into `agyhub_summaries_proto.pb` / `conversation_summaries.db` mid-boot!
+            for group in &active_groups {
+                let baseline_hub_files = ops_recycle.snapshot_hub_files();
+                let demoted: Vec<String> = total_active_cascades
+                    .iter()
+                    .filter(|cid| !group.running_cascade_ids.contains(*cid))
+                    .cloned()
+                    .collect();
+
+                for hub in &group.hubs {
+                    ops_recycle.terminate_hub_pid(hub.pid);
+                }
+                let _ = ops_recycle.write_credentials();
+                let _ =
+                    ops_recycle.apply_staggered_checkpoint(&group.running_cascade_ids, &demoted);
+
+                if !group.tree_pids.is_empty() || group.is_peer {
+                    let _ = ops_recycle
+                        .notify_peers(vec![group.signal_root_pid], group.tree_pids.clone());
+                }
+
+                if !group.running_cascade_ids.is_empty() {
+                    ops_recycle.guard_staggered_cascades(
+                        &group.running_cascade_ids,
+                        &demoted,
+                        &baseline_hub_files,
+                        group.expected_hub_count.max(1),
+                        Duration::from_millis(STAGGERED_HOST_HUB_BOOT_WAIT_MS),
+                    );
+                }
             }
         }
-        if all_ok && fresh_seen && confirmed_count > 0 {
-            return Ok(HubAdoptionReport {
-                outcome: ClientSwitchOutcome {
-                    target: "hub".to_string(),
-                    mode: "hub_restarted".to_string(),
-                    detail: format!(
-                        "Cleanly restarted {} idle agy hub(s) via Restart RPC -> active on {}.",
-                        restarted_pids.len(),
-                        target_email
-                    ),
-                },
-                deferred: false,
-                active_cascades: Vec::new(),
-            });
-        }
-    }
+    })
+    .await
+    .map_err(|e| format!("Hub recycle worker join error: {}", e))?;
+
+    let detail = if in_place_switched_hubs > 0 {
+        format!(
+            "Recycled {} active agy hub(s) (preserved {} cascade(s)) and switched {} idle hub(s) in-place on {}.",
+            recycled_hub_count, total_cascade_count, in_place_switched_hubs, target_email
+        )
+    } else {
+        format!(
+            "Recycled {} agy hub(s) for in-place reconnect on {} (preserved {} active cascade(s)).",
+            recycled_hub_count, target_email, total_cascade_count
+        )
+    };
 
     Ok(HubAdoptionReport {
         outcome: ClientSwitchOutcome {
             target: "hub".to_string(),
-            mode: "hub_restarted".to_string(),
-            detail: format!(
-                "Requested Restart RPC for {} agy hub(s); {} hub(s) confirmed on {} so far.",
-                restarted_pids.len(),
-                confirmed_count,
-                target_email
-            ),
+            mode: "hub_reconnected".to_string(),
+            detail,
         },
-        deferred: false,
-        active_cascades: Vec::new(),
+        initiator_reconnect_required,
     })
 }
 
@@ -757,60 +989,68 @@ where
 mod tests {
     use super::*;
     use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
     };
+    use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    struct MockHubCounters {
+        auth_calls: AtomicUsize,
+        restart_calls: AtomicUsize,
+    }
+
     async fn spawn_mock_hub(
         initial_email: &'static str,
-        target_email: &'static str,
-        reload_in_place: bool,
-        has_running_cascade: bool,
-    ) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        running_cascade_id: Option<&'static str>,
+    ) -> (u16, Arc<MockHubCounters>) {
+        spawn_mock_hub_with_adopt(initial_email, None, running_cascade_id).await
+    }
+
+    async fn spawn_mock_hub_with_adopt(
+        initial_email: &'static str,
+        adopt_on_get_auth_email: Option<&'static str>,
+        running_cascade_id: Option<&'static str>,
+    ) -> (u16, Arc<MockHubCounters>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let auth_calls = Arc::new(AtomicUsize::new(0));
-        let restart_calls = Arc::new(AtomicUsize::new(0));
-        let switched = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(MockHubCounters {
+            auth_calls: AtomicUsize::new(0),
+            restart_calls: AtomicUsize::new(0),
+        });
+        let current_email = Arc::new(Mutex::new(initial_email));
 
-        let auth_c = auth_calls.clone();
-        let restart_c = restart_calls.clone();
-        let switched_c = switched.clone();
-
+        let counters_bg = counters.clone();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
-                let auth_c = auth_c.clone();
-                let restart_c = restart_c.clone();
-                let switched_c = switched_c.clone();
+                let counters_conn = counters_bg.clone();
+                let email_state = current_email.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
                     let body = if first_line.contains("/GetAuthStatus") {
-                        auth_c.fetch_add(1, Ordering::SeqCst);
-                        if reload_in_place {
-                            switched_c.store(true, Ordering::SeqCst);
+                        counters_conn.auth_calls.fetch_add(1, Ordering::SeqCst);
+                        if let Some(adopted) = adopt_on_get_auth_email {
+                            *email_state.lock().unwrap() = adopted;
                         }
                         r#"{"authResult":{"hasValidAuth":true}}"#.to_string()
                     } else if first_line.contains("/GetUserStatus") {
-                        let email = if switched_c.load(Ordering::SeqCst) {
-                            target_email
-                        } else {
-                            initial_email
-                        };
-                        format!(r#"{{"userStatus":{{"email":"{}"}}}}"#, email)
+                        let em = *email_state.lock().unwrap();
+                        format!(r#"{{"userStatus":{{"email":"{}"}}}}"#, em)
                     } else if first_line.contains("/GetAllCascadeTrajectories") {
-                        if has_running_cascade {
-                            r#"{"trajectorySummaries":{"cid-1":{"status":"CASCADE_RUN_STATUS_RUNNING","summary":"Long coding agent"}}}"#.to_string()
+                        if let Some(cid) = running_cascade_id {
+                            format!(
+                                r#"{{"trajectorySummaries":{{"{}":{{"status":"CASCADE_RUN_STATUS_RUNNING","summary":"Long coding agent"}}}}}}"#,
+                                cid
+                            )
                         } else {
-                            r#"{"trajectorySummaries":{"cid-1":{"status":"CASCADE_RUN_STATUS_IDLE","summary":"Finished chat"}}}"#.to_string()
+                            r#"{"trajectorySummaries":{"cid-idle":{"status":"CASCADE_RUN_STATUS_IDLE","summary":"Finished chat"}}}"#.to_string()
                         }
                     } else if first_line.contains("/Restart") {
-                        restart_c.fetch_add(1, Ordering::SeqCst);
-                        switched_c.store(true, Ordering::SeqCst);
+                        counters_conn.restart_calls.fetch_add(1, Ordering::SeqCst);
                         "{}".to_string()
                     } else {
                         "{}".to_string()
@@ -826,13 +1066,93 @@ mod tests {
             }
         });
 
-        (port, auth_calls, restart_calls)
+        (port, counters)
+    }
+
+    #[derive(Default)]
+    struct RecordingReconnectOps {
+        entries: Vec<ProcessEntrySnapshot>,
+        vault_root: Option<PathBuf>,
+        credential_writes: AtomicUsize,
+        terminated_pids: Mutex<Vec<u32>>,
+        fast_preserved: Mutex<Vec<Vec<String>>>,
+        staggered_checkpoints: Mutex<Vec<(Vec<String>, Vec<String>)>>,
+        staggered_guards: Mutex<Vec<(Vec<String>, Vec<String>)>>,
+        peer_notifications: Mutex<Vec<(Vec<u32>, Vec<u32>)>>,
+    }
+
+    impl HubReconnectOps for RecordingReconnectOps {
+        fn capture_process_entries(&self) -> Vec<ProcessEntrySnapshot> {
+            self.entries.clone()
+        }
+
+        fn write_credentials(&self) -> Result<(), String> {
+            self.credential_writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn terminate_hub_pid(&self, pid: u32) {
+            self.terminated_pids.lock().unwrap().push(pid);
+        }
+
+        fn preserve_fast_cascades(&self, cascade_ids: &[String]) -> Result<usize, String> {
+            self.fast_preserved
+                .lock()
+                .unwrap()
+                .push(cascade_ids.to_vec());
+            Ok(cascade_ids.len())
+        }
+
+        fn apply_staggered_checkpoint(
+            &self,
+            active_ids: &[String],
+            demoted_ids: &[String],
+        ) -> Result<usize, String> {
+            self.staggered_checkpoints
+                .lock()
+                .unwrap()
+                .push((active_ids.to_vec(), demoted_ids.to_vec()));
+            Ok(active_ids.len())
+        }
+
+        fn snapshot_hub_files(&self) -> HashSet<String> {
+            HashSet::new()
+        }
+
+        fn guard_staggered_cascades(
+            &self,
+            active_ids: &[String],
+            demoted_ids: &[String],
+            _baseline_files: &HashSet<String>,
+            _expected_hub_count: usize,
+            _max_wait: Duration,
+        ) {
+            self.staggered_guards
+                .lock()
+                .unwrap()
+                .push((active_ids.to_vec(), demoted_ids.to_vec()));
+        }
+
+        fn notify_peers(
+            &self,
+            peer_root_pids: Vec<u32>,
+            peer_tree_pids: Vec<u32>,
+        ) -> Result<(), String> {
+            self.peer_notifications
+                .lock()
+                .unwrap()
+                .push((peer_root_pids.clone(), peer_tree_pids.clone()));
+            if let Some(ref root) = self.vault_root {
+                let vault = Vault::open_at(root.clone())?;
+                write_peer_reconnect_signal(&vault, peer_root_pids, peer_tree_pids)?;
+            }
+            Ok(())
+        }
     }
 
     #[tokio::test]
-    async fn tier1_in_place_reload_succeeds_with_zero_restarts() {
-        let (port, auth_calls, restart_calls) =
-            spawn_mock_hub("old@gmail.com", "new@gmail.com", true, false).await;
+    async fn same_email_refresh_calls_get_auth_status_with_zero_process_kills() {
+        let (port, counters) = spawn_mock_hub("same@gmail.com", Some("cid-running")).await;
         let hub = DiscoveredHub {
             pid: 1001,
             ppid: Some(100),
@@ -842,96 +1162,237 @@ mod tests {
             ls_version: Some("2.43.0".into()),
             workspace_dir: None,
         };
-        let report = adopt_credentials_on_hub_list(
-            &[hub],
-            "new@gmail.com",
-            SwitchStrategy::Safe,
-            Duration::from_millis(1200),
-            Duration::from_millis(800),
-            Vec::new,
-        )
-        .await
-        .unwrap();
+        let ops = Arc::new(RecordingReconnectOps::default());
 
-        assert!(!report.deferred);
+        let report = hot_reconnect_hub_list(&[hub], "SAME@gmail.com", Some(100), ops.clone())
+            .await
+            .unwrap();
+
         assert_eq!(report.outcome.mode, "hot_switch_in_place");
-        assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(restart_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ops.credential_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.restart_calls.load(Ordering::SeqCst), 0);
+        assert!(ops.terminated_pids.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn tier2_safe_guard_defers_before_get_auth_status_when_chat_thread_is_running() {
-        // Even if the hub supports GetAuthStatus in-place reload (`reload_in_place = true`),
-        // Safe mode MUST defer BEFORE calling GetAuthStatus so mid-turn auth changes never abort streams.
-        let (port, auth_calls, restart_calls) =
-            spawn_mock_hub("old@gmail.com", "new@gmail.com", true, true).await;
-        let hub = DiscoveredHub {
-            pid: 2002,
-            ppid: Some(100),
-            http_port: port,
-            https_port: 0,
-            csrf_token: "csrf-test".into(),
-            ls_version: Some("2.43.0".into()),
-            workspace_dir: None,
-        };
-        let report = adopt_credentials_on_hub_list(
-            &[hub],
-            "new@gmail.com",
-            SwitchStrategy::Safe,
-            Duration::from_millis(500),
-            Duration::from_millis(500),
-            Vec::new,
-        )
-        .await
-        .unwrap();
-
-        assert!(report.deferred);
-        assert_eq!(report.outcome.mode, "deferred_active_thread");
-        assert_eq!(report.active_cascades.len(), 1);
-        assert_eq!(report.active_cascades[0].summary, "Long coding agent");
-        assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(restart_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn tier3_idle_or_force_issues_clean_restart_rpc() {
-        let (port, _auth_calls, restart_calls) =
-            spawn_mock_hub("old@gmail.com", "new@gmail.com", false, false).await;
+    async fn account_changing_hot_reconnect_never_calls_get_auth_status_or_restart_and_preserves_cascades(
+    ) {
+        let cid = "e19dfda0-68da-4498-8e9e-4b38646440cf";
+        let (port, counters) = spawn_mock_hub("old@gmail.com", Some(cid)).await;
         let hub = DiscoveredHub {
             pid: 3003,
-            ppid: Some(100),
+            ppid: Some(1050),
             http_port: port,
             https_port: 0,
             csrf_token: "csrf-test".into(),
             ls_version: Some("2.43.0".into()),
             workspace_dir: None,
         };
-        let hub_respawned = DiscoveredHub {
-            pid: 3004,
-            ..hub.clone()
+        let entries = vec![
+            ProcessEntrySnapshot {
+                pid: 1000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 1050,
+                ppid: Some(1000),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 3003,
+                ppid: Some(1050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.vscode\extensions\google\bin\agy.exe"),
+                args: vec!["--hub".into()],
+            },
+        ];
+        let ops = Arc::new(RecordingReconnectOps {
+            entries,
+            ..Default::default()
+        });
+
+        let report = hot_reconnect_hub_list(&[hub], "new@gmail.com", Some(1050), ops.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcome.mode, "hub_reconnected");
+        assert_eq!(counters.auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.restart_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ops.credential_writes.load(Ordering::SeqCst), 2);
+        assert_eq!(*ops.terminated_pids.lock().unwrap(), vec![3003]);
+        assert_eq!(
+            *ops.fast_preserved.lock().unwrap(),
+            vec![vec![cid.to_string()]]
+        );
+        assert!(ops.peer_notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn staggered_multi_ide_hot_reconnect_orders_initiator_first_and_peer_reconnect_signal_has_zero_secrets(
+    ) {
+        let peer_cid = "11111111-2222-3333-4444-555555555555";
+        let init_cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let (peer_port, peer_counters) = spawn_mock_hub("old@gmail.com", Some(peer_cid)).await;
+        let (init_port, init_counters) = spawn_mock_hub("old@gmail.com", Some(init_cid)).await;
+
+        let peer_hub = DiscoveredHub {
+            pid: 1099,
+            ppid: Some(1050),
+            http_port: peer_port,
+            https_port: 0,
+            csrf_token: "csrf-peer".into(),
+            ls_version: Some("2.43.0".into()),
+            workspace_dir: None,
         };
-        let report = adopt_credentials_on_hub_list(
-            &[hub],
+        let init_hub = DiscoveredHub {
+            pid: 2099,
+            ppid: Some(2050),
+            http_port: init_port,
+            https_port: 0,
+            csrf_token: "csrf-init".into(),
+            ls_version: Some("2.43.0".into()),
+            workspace_dir: None,
+        };
+
+        // Peer IDE has lower root_pid (1000) than Initiator IDE (2000), proving `--host-pid 2050`
+        // forces Initiator to index 0!
+        let entries = vec![
+            ProcessEntrySnapshot {
+                pid: 1000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 1050,
+                ppid: Some(1000),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1099,
+                ppid: Some(1050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.vscode\extensions\google\bin\agy.exe"),
+                args: vec!["--hub".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 2000,
+                ppid: Some(4),
+                name: "Antigravity IDE.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+                ),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 2050,
+                ppid: Some(2000),
+                name: "Antigravity IDE.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+                ),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 2099,
+                ppid: Some(2050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\agy.exe",
+                ),
+                args: vec!["--hub".into()],
+            },
+        ];
+
+        let tmp = TempDir::new().unwrap();
+        let ops = Arc::new(RecordingReconnectOps {
+            entries,
+            vault_root: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        });
+
+        let report = hot_reconnect_hub_list(
+            &[peer_hub, init_hub],
             "new@gmail.com",
-            SwitchStrategy::Safe,
-            Duration::from_millis(400),
-            Duration::from_millis(1200),
-            move || vec![hub_respawned.clone()],
+            Some(2050),
+            ops.clone(),
         )
         .await
         .unwrap();
 
-        assert!(!report.deferred);
-        assert_eq!(report.outcome.mode, "hub_restarted");
-        assert_eq!(restart_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(report.outcome.mode, "hub_reconnected");
+        assert_eq!(peer_counters.auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(peer_counters.restart_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(init_counters.auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(init_counters.restart_calls.load(Ordering::SeqCst), 0);
+
+        // Initiator hub (2099) MUST be recycled first, followed by Peer hub (1099)!
+        assert_eq!(*ops.terminated_pids.lock().unwrap(), vec![2099, 1099]);
+        assert_eq!(
+            *ops.staggered_checkpoints.lock().unwrap(),
+            vec![
+                (vec![init_cid.to_string()], vec![peer_cid.to_string()]),
+                (vec![peer_cid.to_string()], vec![init_cid.to_string()]),
+            ]
+        );
+        // Guard MUST run on BOTH host 0 (Initiator) AND host 1 (final Peer) so host 0's newly
+        // booted streaming hub never overwrites host 1's RUNNING checkpoint back to IDLE mid-boot!
+        assert_eq!(
+            *ops.staggered_guards.lock().unwrap(),
+            vec![
+                (vec![init_cid.to_string()], vec![peer_cid.to_string()]),
+                (vec![peer_cid.to_string()], vec![init_cid.to_string()]),
+            ]
+        );
+        // Both Initiator (2000) and Peer (1000) receive immediate 0ms-backoff reconnect signals
+        // in staggered order, leaving the final `.reconnect-peers.json` targeting Peer (1000).
+        assert_eq!(
+            *ops.peer_notifications.lock().unwrap(),
+            vec![
+                (vec![2000], vec![2000, 2050, 2099]),
+                (vec![1000], vec![1000, 1050, 1099]),
+            ]
+        );
+
+        // Verify `.reconnect-peers.json` roundtrips cleanly and contains ZERO secrets
+        let peers_path = tmp.path().join(RECONNECT_PEERS_FILE);
+        assert!(peers_path.exists());
+        let raw_json = fs::read_to_string(&peers_path).unwrap();
+        assert!(!raw_json.contains("refresh_token"));
+        assert!(!raw_json.contains("access_token"));
+        assert!(!raw_json.contains("ya29."));
+        assert!(!raw_json.contains("1//"));
+        assert!(!raw_json.contains("agsv3:"));
+        assert!(!raw_json.contains("csrf"));
+        assert!(!raw_json.contains('@'));
+
+        let parsed_val: Value = serde_json::from_str(&raw_json).unwrap();
+        let obj = parsed_val.as_object().unwrap();
+        assert_eq!(obj.len(), 4);
+        assert!(obj.contains_key("nonce"));
+        assert!(obj.contains_key("created_at_unix"));
+        assert!(obj.contains_key("peer_root_pids"));
+        assert!(obj.contains_key("peer_tree_pids"));
+
+        let decoded: PeerReconnectSignal = serde_json::from_str(&raw_json).unwrap();
+        assert!(!decoded.nonce.is_empty());
+        assert_eq!(decoded.peer_root_pids, vec![1000]);
+        assert_eq!(decoded.peer_tree_pids, vec![1000, 1050, 1099]);
     }
 
     #[tokio::test]
     async fn collects_running_cascade_ids_from_host_hubs_deduplicated() {
-        let (port_active, _, _) =
-            spawn_mock_hub("old@gmail.com", "new@gmail.com", false, true).await;
-        let (port_idle, _, _) =
-            spawn_mock_hub("old@gmail.com", "new@gmail.com", false, false).await;
+        let (port_active, _) = spawn_mock_hub("old@gmail.com", Some("cid-1")).await;
+        let (port_idle, _) = spawn_mock_hub("old@gmail.com", None).await;
         let hubs = vec![
             DiscoveredHub {
                 pid: 4001,
@@ -955,5 +1416,369 @@ mod tests {
 
         let ids = collect_running_cascade_ids_from_hubs(&hubs).await;
         assert_eq!(ids, vec!["cid-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn case2_idle_window_switches_in_place_via_get_auth_status_with_zero_kills_and_no_reconnect(
+    ) {
+        let (port, counters) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), None).await;
+        let hub = DiscoveredHub {
+            pid: 5001,
+            ppid: Some(1050),
+            http_port: port,
+            https_port: 0,
+            csrf_token: "csrf-idle".into(),
+            ls_version: Some("2.43.0".into()),
+            workspace_dir: None,
+        };
+        let entries = vec![
+            ProcessEntrySnapshot {
+                pid: 1000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 1050,
+                ppid: Some(1000),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 5001,
+                ppid: Some(1050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.vscode\extensions\google\bin\agy.exe"),
+                args: vec!["--hub".into()],
+            },
+        ];
+        let ops = Arc::new(RecordingReconnectOps {
+            entries,
+            ..Default::default()
+        });
+
+        let report = hot_reconnect_hub_list(&[hub], "new@gmail.com", Some(1050), ops.clone())
+            .await
+            .unwrap();
+
+        assert!(!report.initiator_reconnect_required);
+        assert_eq!(report.outcome.mode, "hot_switch_in_place");
+        assert_eq!(ops.credential_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.auth_calls.load(Ordering::SeqCst), 1);
+        assert!(ops.terminated_pids.lock().unwrap().is_empty());
+        assert!(ops.peer_notifications.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mixed_active_and_idle_ides_restarts_only_active_ide_while_idle_ide_switches_in_place()
+    {
+        let active_cid = "22222222-3333-4444-5555-666666666666";
+
+        // Direction A: Initiator AG IDE (2050/2099) has active thread (Case 1), Peer VS Code (1050/1099) is idle (Case 2)
+        let (vsc_idle_port, vsc_idle_counters) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), None).await;
+        let (ag_active_port, ag_active_counters) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), Some(active_cid))
+                .await;
+
+        let entries = vec![
+            ProcessEntrySnapshot {
+                pid: 1000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 1050,
+                ppid: Some(1000),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1099,
+                ppid: Some(1050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.vscode\extensions\google\bin\agy.exe"),
+                args: vec!["--hub".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 2000,
+                ppid: Some(4),
+                name: "Antigravity IDE.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+                ),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 2050,
+                ppid: Some(2000),
+                name: "Antigravity IDE.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+                ),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 2099,
+                ppid: Some(2050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\agy.exe",
+                ),
+                args: vec!["--hub".into()],
+            },
+        ];
+
+        let vsc_hub = DiscoveredHub {
+            pid: 1099,
+            ppid: Some(1050),
+            http_port: vsc_idle_port,
+            https_port: 0,
+            csrf_token: "csrf-vsc".into(),
+            ls_version: Some("2.43.0".into()),
+            workspace_dir: None,
+        };
+        let ag_hub = DiscoveredHub {
+            pid: 2099,
+            ppid: Some(2050),
+            http_port: ag_active_port,
+            https_port: 0,
+            csrf_token: "csrf-ag".into(),
+            ls_version: Some("2.43.0".into()),
+            workspace_dir: None,
+        };
+
+        let ops_a = Arc::new(RecordingReconnectOps {
+            entries: entries.clone(),
+            ..Default::default()
+        });
+        let rep_a = hot_reconnect_hub_list(
+            &[vsc_hub, ag_hub],
+            "new@gmail.com",
+            Some(2050),
+            ops_a.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert!(rep_a.initiator_reconnect_required);
+        assert_eq!(rep_a.outcome.mode, "hub_reconnected");
+        // ONLY AG IDE's hub (2099) is recycled; idle VS Code hub (1099) switches via GetAuthStatus with 0 kills!
+        // Because VS Code's live hub (1099) remains running, AG IDE's cascade is guarded and AG IDE (2000)
+        // receives an immediate 0ms reconnect signal while idle VS Code (1000) is NEVER signalled!
+        assert_eq!(*ops_a.terminated_pids.lock().unwrap(), vec![2099]);
+        assert_eq!(ag_active_counters.auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(vsc_idle_counters.auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *ops_a.peer_notifications.lock().unwrap(),
+            vec![(vec![2000], vec![2000, 2050, 2099])]
+        );
+        assert_eq!(
+            *ops_a.staggered_guards.lock().unwrap(),
+            vec![(vec![active_cid.to_string()], Vec::<String>::new())]
+        );
+
+        // Direction B: Initiator AG IDE (2050/2099) is IDLE (Case 2), Peer VS Code (1050/1099) has active thread (Case 1)
+        let (vsc_active_port, vsc_active_counters) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), Some(active_cid))
+                .await;
+        let (ag_idle_port, ag_idle_counters) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), None).await;
+
+        let vsc_hub_b = DiscoveredHub {
+            pid: 1099,
+            ppid: Some(1050),
+            http_port: vsc_active_port,
+            https_port: 0,
+            csrf_token: "csrf-vsc".into(),
+            ls_version: Some("2.43.0".into()),
+            workspace_dir: None,
+        };
+        let ag_hub_b = DiscoveredHub {
+            pid: 2099,
+            ppid: Some(2050),
+            http_port: ag_idle_port,
+            https_port: 0,
+            csrf_token: "csrf-ag".into(),
+            ls_version: Some("2.43.0".into()),
+            workspace_dir: None,
+        };
+
+        let ops_b = Arc::new(RecordingReconnectOps {
+            entries,
+            ..Default::default()
+        });
+        let rep_b = hot_reconnect_hub_list(
+            &[vsc_hub_b, ag_hub_b],
+            "new@gmail.com",
+            Some(2050),
+            ops_b.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Initiator AG IDE ran Case 2 -> MUST NOT reconnect AG in AG IDE!
+        assert!(!rep_b.initiator_reconnect_required);
+        assert_eq!(*ops_b.terminated_pids.lock().unwrap(), vec![1099]);
+        assert_eq!(ag_idle_counters.auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(vsc_active_counters.auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *ops_b.peer_notifications.lock().unwrap(),
+            vec![(vec![1000], vec![1000, 1050, 1099])]
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_window_vscode_three_projects_isolates_two_active_windows_case1_and_one_idle_window_case2(
+    ) {
+        let cid_win1 = "aaaa1111-2222-3333-4444-555555555555";
+        let cid_win2 = "bbbb1111-2222-3333-4444-555555555555";
+
+        let (port_w1, counters_w1) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), Some(cid_win1)).await;
+        let (port_w2, counters_w2) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), Some(cid_win2)).await;
+        let (port_w3, counters_w3) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), None).await;
+
+        // 3 VS Code windows sharing ONE Electron root `Code.exe` (pid 1000):
+        // - Window 1 (extHost 1050, hub 1099): Initiator, active thread `cid_win1` -> Case 1
+        // - Window 2 (extHost 1150, hub 1199): Peer window, active thread `cid_win2` -> Case 1
+        // - Window 3 (extHost 1250, hub 1299): Peer window, IDLE -> Case 2
+        let entries = vec![
+            ProcessEntrySnapshot {
+                pid: 1000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 1050,
+                ppid: Some(1000),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1099,
+                ppid: Some(1050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.vscode\extensions\google\bin\agy.exe"),
+                args: vec!["--hub".into(), "--add-dir=F:\\proj-1".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1150,
+                ppid: Some(1000),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1199,
+                ppid: Some(1150),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.vscode\extensions\google\bin\agy.exe"),
+                args: vec!["--hub".into(), "--add-dir=F:\\proj-2".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1250,
+                ppid: Some(1000),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1299,
+                ppid: Some(1250),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.vscode\extensions\google\bin\agy.exe"),
+                args: vec!["--hub".into(), "--add-dir=F:\\proj-3".into()],
+            },
+        ];
+
+        let hubs = vec![
+            DiscoveredHub {
+                pid: 1099,
+                ppid: Some(1050),
+                http_port: port_w1,
+                https_port: 0,
+                csrf_token: "csrf-1".into(),
+                ls_version: Some("2.43.0".into()),
+                workspace_dir: Some(r"F:\proj-1".into()),
+            },
+            DiscoveredHub {
+                pid: 1199,
+                ppid: Some(1150),
+                http_port: port_w2,
+                https_port: 0,
+                csrf_token: "csrf-2".into(),
+                ls_version: Some("2.43.0".into()),
+                workspace_dir: Some(r"F:\proj-2".into()),
+            },
+            DiscoveredHub {
+                pid: 1299,
+                ppid: Some(1250),
+                http_port: port_w3,
+                https_port: 0,
+                csrf_token: "csrf-3".into(),
+                ls_version: Some("2.43.0".into()),
+                workspace_dir: Some(r"F:\proj-3".into()),
+            },
+        ];
+
+        let tmp = TempDir::new().unwrap();
+        let ops = Arc::new(RecordingReconnectOps {
+            entries,
+            vault_root: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        });
+
+        let report = hot_reconnect_hub_list(&hubs, "new@gmail.com", Some(1050), ops.clone())
+            .await
+            .unwrap();
+
+        assert!(report.initiator_reconnect_required);
+        assert_eq!(report.outcome.mode, "hub_reconnected");
+
+        // Window 1 (1099) & Window 2 (1199) run staggered Case 1; Window 3 (1299) runs Case 2 in-place!
+        assert_eq!(*ops.terminated_pids.lock().unwrap(), vec![1099, 1199]);
+        assert_eq!(counters_w1.auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(counters_w2.auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(counters_w3.auth_calls.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            *ops.staggered_checkpoints.lock().unwrap(),
+            vec![
+                (vec![cid_win1.to_string()], vec![cid_win2.to_string()]),
+                (vec![cid_win2.to_string()], vec![cid_win1.to_string()]),
+            ]
+        );
+        assert_eq!(
+            *ops.staggered_guards.lock().unwrap(),
+            vec![
+                (vec![cid_win1.to_string()], vec![cid_win2.to_string()]),
+                (vec![cid_win2.to_string()], vec![cid_win1.to_string()]),
+            ]
+        );
+        assert_eq!(
+            *ops.peer_notifications.lock().unwrap(),
+            vec![
+                (vec![1050], vec![1050, 1099]),
+                (vec![1150], vec![1150, 1199]),
+            ]
+        );
+
+        // Final `.reconnect-peers.json` MUST target ONLY Window 2 (1150/1199) and NEVER touch idle Window 3 (1250)!
+        let raw_json = fs::read_to_string(tmp.path().join(RECONNECT_PEERS_FILE)).unwrap();
+        let decoded: PeerReconnectSignal = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(decoded.peer_root_pids, vec![1150]);
+        assert_eq!(decoded.peer_tree_pids, vec![1150, 1199]);
     }
 }

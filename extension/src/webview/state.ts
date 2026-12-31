@@ -24,10 +24,7 @@ const DEFAULT_SNAPSHOT: SidebarSnapshot = {
     enabled: false,
     threshold: 5,
     pool: 'any',
-    threadMode: 'safe',
   },
-  cleanRestartOnSwitch: true,
-  deferredSwitch: null,
   activity: null,
   pollIntervalMs: 60_000,
   lastUpdatedMs: null,
@@ -42,7 +39,6 @@ export interface UiStore {
   snapshot: SidebarSnapshot;
   hasHydrated: boolean;
   loading: boolean;
-  restartInfoOpen: boolean;
   openAsMenu: AutoSwitchMenuKind | null;
   claudeFoldOpen: boolean;
   expandedStandbyIds: Set<string>;
@@ -86,7 +82,6 @@ export function createInitialStore(): UiStore {
     snapshot: hasValidSnapshot ? { ...DEFAULT_SNAPSHOT, ...persisted.snapshot } : { ...DEFAULT_SNAPSHOT },
     hasHydrated: hasValidSnapshot,
     loading: !hasValidSnapshot,
-    restartInfoOpen: false,
     openAsMenu: null,
     claudeFoldOpen: false,
     expandedStandbyIds: new Set<string>(),
