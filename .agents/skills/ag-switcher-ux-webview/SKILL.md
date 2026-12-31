@@ -18,7 +18,7 @@ description: >-
 
 Run this gate **before** choosing fonts, spacing, icons, or CSS. Any violation blocks merge.
 
-### 1.1 Surface Hierarchy & Quiet Operate Minimalism (`docs/UI_DESIGN.md`)
+### 1.1 Surface Hierarchy & Quiet Operate Minimalism (`docs/architecture/ui-design-system.md`)
 - **Hybrid Surface Contract:** Use native VS Code primitives for global editor integration (**1** `StatusBarItem` + Markdown Hover -> `QuickPick` -> `view/title` & `webview/context` Menus -> Native Settings -> Notifications), paired with the Vanilla TS/CSS **2-Tab Sidebar `WebviewView` (`Accounts` & `Activity`)** and on-demand **Activity & Cost Explorer** Editor Panel.
 - **No Unjustified Webviews:** Never build custom Webviews for Settings, multi-step onboarding wizards, or promotions — route settings exclusively to VS Code Native Settings.
 - **Quiet Operate Minimalism (v2):** Keep `92%` architectural neutrals (`1px` `--vscode-panel-border` / `--vscode-widget-border` hairlines, monochrome tier pills and healthy `5h`/`7d` quota meters) with **color-by-exception** (green active dot, amber `<= quotaAlertThreshold`, coral `0%`/banned/expired, and single `--vscode-button-background` control accent).

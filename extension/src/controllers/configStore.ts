@@ -26,15 +26,18 @@ export class ConfigStore {
   }
 
   public getQuotaAlertThreshold(): number {
-    return this.cfg().get<number>('quotaAlertThreshold', 5);
+    return clampFiniteInt(this.cfg().get<unknown>('quotaAlertThreshold', 5), 0, 50, 5);
   }
 
   public getAutoSwitchConfig(): AutoSwitchConfigView {
     const c = this.cfg();
+    const rawPool = c.get<unknown>('autoSwitchPool', 'any');
+    const pool: AutoSwitchPoolMode =
+      rawPool === 'gemini' || rawPool === 'claude' || rawPool === 'any' ? rawPool : 'any';
     return {
-      enabled: c.get<boolean>('autoSwitchEnabled', false),
-      threshold: c.get<number>('quotaAlertThreshold', 5),
-      pool: c.get<AutoSwitchPoolMode>('autoSwitchPool', 'any'),
+      enabled: Boolean(c.get<unknown>('autoSwitchEnabled', false)),
+      threshold: this.getQuotaAlertThreshold(),
+      pool,
     };
   }
 
@@ -43,20 +46,23 @@ export class ConfigStore {
     if (typeof patch.enabled === 'boolean') {
       await c.update('autoSwitchEnabled', patch.enabled, vscode.ConfigurationTarget.Global);
     }
-    if (typeof patch.threshold === 'number') {
-      await c.update('quotaAlertThreshold', patch.threshold, vscode.ConfigurationTarget.Global);
+    if (typeof patch.threshold === 'number' && Number.isFinite(patch.threshold)) {
+      const safeThreshold = clampFiniteInt(patch.threshold, 0, 50, 5);
+      await c.update('quotaAlertThreshold', safeThreshold, vscode.ConfigurationTarget.Global);
     }
-    if (patch.pool) {
+    if (patch.pool === 'any' || patch.pool === 'gemini' || patch.pool === 'claude') {
       await c.update('autoSwitchPool', patch.pool, vscode.ConfigurationTarget.Global);
     }
   }
 
   public getPollIntervalMs(): number {
-    return Math.max(30, this.cfg().get<number>('pollIntervalSeconds', 60)) * 1000;
+    const secs = clampFiniteInt(this.cfg().get<unknown>('pollIntervalSeconds', 60), 30, 3600, 60);
+    return secs * 1000;
   }
 
   public async setPollIntervalMs(ms: number): Promise<number> {
-    const secs = Math.max(30, Math.round(ms / 1000));
+    const rawSecs = typeof ms === 'number' && Number.isFinite(ms) ? Math.round(ms / 1000) : 60;
+    const secs = clampFiniteInt(rawSecs, 30, 3600, 60);
     await this.cfg().update('pollIntervalSeconds', secs, vscode.ConfigurationTarget.Global);
     return secs * 1000;
   }
@@ -89,4 +95,12 @@ export class ConfigStore {
   public async saveMuteMap(next: LowQuotaMuteMap): Promise<void> {
     await this.context.globalState.update(MUTED_LOW_QUOTA_STATE_KEY, next);
   }
+}
+
+function clampFiniteInt(raw: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  if (!Number.isFinite(num)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, Math.round(num)));
 }

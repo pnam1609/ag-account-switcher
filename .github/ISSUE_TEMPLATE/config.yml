@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "🔒 Report a Security Vulnerability (Private Advisory)"
+    url: https://github.com/pnam1609/ag-account-switcher/security/advisories/new
+    about: Never report OAuth token, Vault, CSP, or SQLite security issues in public issues — submit a private advisory instead.
+  - name: "🛠️ Troubleshooting, Keychain / Headless Linux / WSL2 Setup & FAQ"
+    url: https://github.com/pnam1609/ag-account-switcher/blob/main/docs/guides/troubleshooting-and-faq.md
+    about: Check common solutions for macOS Keychain prompts, Linux headless 0600 fallback, WSL2 sync, and blocked sessions first.
+  - name: "💬 Questions, Ideas & Architectural RFCs (GitHub Discussions)"
+    url: https://github.com/pnam1609/ag-account-switcher/discussions
+    about: Ask usage questions, share workflow tips, or debate major architectural proposals before opening an issue.

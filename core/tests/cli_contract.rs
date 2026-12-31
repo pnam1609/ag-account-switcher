@@ -1,0 +1,271 @@
+//! End-to-End JSON CLI Contract, Secret Redaction & PKCE Loopback Tests (`ag-switcher-core`).
+//!
+//! Exercises the real compiled `ag-switcher-core` binary via `std::process::Command` (`shell: false`)
+//! against isolated temporary vaults (`AG_SWITCHER_VAULT_DIR`).
+
+use ag_switcher_core::domain::{GrantTrack, OAuthGrant};
+use ag_switcher_core::vault::Vault;
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use tempfile::tempdir;
+
+fn core_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ag-switcher-core")
+}
+
+fn run_cli(vault_dir: &Path, args: &[&str], stdin_data: Option<&str>) -> Output {
+    let mut cmd = Command::new(core_bin());
+    cmd.args(args)
+        .env("AG_SWITCHER_VAULT_DIR", vault_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
+    let mut child = cmd.spawn().expect("spawn ag-switcher-core");
+    if let Some(input) = stdin_data {
+        if let Some(mut pipe) = child.stdin.take() {
+            pipe.write_all(input.as_bytes()).expect("write stdin");
+        }
+    }
+    child.wait_with_output().expect("wait ag-switcher-core")
+}
+
+fn parse_single_json_envelope(out: &Output) -> Value {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    let lines: Vec<&str> = trimmed.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "Expected single-line JSON envelope on stdout, got {} lines: {:?} (stderr: {})",
+        lines.len(),
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_str(lines[0]).expect("valid JSON ResponseEnvelope")
+}
+
+#[test]
+fn cli_ping_list_backup_remove_and_redacted_account_views() {
+    let tmp = tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("Nguyễn Nam Vault");
+
+    // 1. `ping --json` creates/reports the isolated vault path
+    let ping_out = run_cli(&vault_dir, &["--json", "ping"], None);
+    assert!(ping_out.status.success());
+    let ping_json = parse_single_json_envelope(&ping_out);
+    assert_eq!(ping_json["ok"], true);
+    assert_eq!(ping_json["data"]["account_count"], 0);
+
+    // 2. Seed 2 accounts directly in the isolated vault, then test `list`, `export-backup`, `remove`, `import-backup`
+    let raw_refresh_a = "1//0gSUPER_SECRET_REFRESH_TOKEN_ALPHA_1234567890";
+    let raw_access_a = "ya29.a0SUPER_SECRET_ACCESS_TOKEN_ALPHA_1234567890";
+    let vault = Vault::open_at(vault_dir.clone()).expect("open vault");
+    let (acc_a, _) = vault
+        .upsert_grant(
+            Some("alpha@example.com"),
+            Some("Alpha Team".to_string()),
+            Some("proj-alpha".to_string()),
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: raw_access_a.to_string(),
+                refresh_token: raw_refresh_a.to_string(),
+                expires_in: 3600,
+                expires_at: 1_950_000_000,
+                token_type: "Bearer".to_string(),
+                id_token: None,
+            },
+            None,
+            false,
+        )
+        .expect("seed alpha")
+        .expect("alpha created");
+
+    let list_out = run_cli(&vault_dir, &["--json", "list"], None);
+    assert!(list_out.status.success());
+    let list_raw = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        !list_raw.contains(raw_refresh_a) && !list_raw.contains(raw_access_a),
+        "ZERO-SECRET INVARIANT VIOLATION: list --json leaked raw OAuth token"
+    );
+    let list_json = parse_single_json_envelope(&list_out);
+    assert_eq!(list_json["ok"], true);
+    assert_eq!(
+        list_json["data"]["accounts"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        list_json["data"]["accounts"][0]["email"],
+        "alpha@example.com"
+    );
+
+    // 3. `recommend-fallback --json` & `conv-catalog --json` return valid single-line envelopes
+    let rec_out = run_cli(
+        &vault_dir,
+        &[
+            "--json",
+            "recommend-fallback",
+            "--pool",
+            "gemini",
+            "--threshold",
+            "5",
+        ],
+        None,
+    );
+    assert!(rec_out.status.success());
+    let rec_json = parse_single_json_envelope(&rec_out);
+    assert_eq!(rec_json["ok"], true);
+    assert_eq!(rec_json["data"]["should_switch"], false);
+
+    // 4. `export-backup --json --out <path>` -> `remove --json --id <id>` -> `import-backup --json --in <path>`
+    let backup_file = tmp.path().join("backups").join("portable-vault.json");
+    let backup_str = backup_file.to_string_lossy().into_owned();
+    let exp_out = run_cli(
+        &vault_dir,
+        &["--json", "export-backup", "--out", &backup_str],
+        None,
+    );
+    assert!(exp_out.status.success());
+    let exp_json = parse_single_json_envelope(&exp_out);
+    assert_eq!(exp_json["ok"], true);
+    assert_eq!(exp_json["data"]["count"], 1);
+    assert!(backup_file.is_file());
+
+    let rem_out = run_cli(&vault_dir, &["--json", "remove", "--id", &acc_a.id], None);
+    assert!(rem_out.status.success());
+    assert_eq!(
+        parse_single_json_envelope(&rem_out)["data"]["removed"],
+        true
+    );
+    assert!(
+        !vault.suppressed_fingerprints().is_empty(),
+        "Tombstone digest must be recorded on remove"
+    );
+
+    let vault_dir_restored = tmp.path().join("restored-vault");
+    let imp_out = run_cli(
+        &vault_dir_restored,
+        &["--json", "import-backup", "--in", &backup_str],
+        None,
+    );
+    assert!(imp_out.status.success());
+    let imp_json = parse_single_json_envelope(&imp_out);
+    assert_eq!(imp_json["ok"], true);
+    assert_eq!(imp_json["data"]["imported"], 1);
+}
+
+#[test]
+fn cli_error_envelopes_and_stdin_secret_redaction_never_leak_credentials() {
+    let tmp = tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("err-vault");
+
+    // 1. Unknown command -> structured UNKNOWN_COMMAND envelope + non-zero exit
+    let unk = run_cli(&vault_dir, &["--json", "non-existent-subcommand"], None);
+    assert!(!unk.status.success());
+    let unk_json = parse_single_json_envelope(&unk);
+    assert_eq!(unk_json["ok"], false);
+    assert_eq!(unk_json["error"]["code"], "UNKNOWN_COMMAND");
+
+    // 2. Missing account on `copy-token` -> ACCOUNT_NOT_FOUND
+    let miss = run_cli(
+        &vault_dir,
+        &["--json", "copy-token", "--id", "missing-id-01"],
+        None,
+    );
+    assert!(!miss.status.success());
+    let miss_json = parse_single_json_envelope(&miss);
+    assert_eq!(miss_json["ok"], false);
+    assert_eq!(miss_json["error"]["code"], "ACCOUNT_NOT_FOUND");
+
+    // 3. `add-token` over stdin with a short-lived `ya29.` access token -> rejected offline with redacted error!
+    let embedded_secret = "ya29.a0AfH6SMC_SENSITIVE_LEAK_PROBE_9876543210abcdef";
+    let bad_stdin = format!("{{\"token_input\":\"{}\"}}", embedded_secret);
+    let add_out = run_cli(&vault_dir, &["--json", "add-token"], Some(&bad_stdin));
+    assert!(!add_out.status.success());
+    let stdout_str = String::from_utf8_lossy(&add_out.stdout);
+    let stderr_str = String::from_utf8_lossy(&add_out.stderr);
+    assert!(!stdout_str.contains(embedded_secret));
+    assert!(!stderr_str.contains(embedded_secret));
+    let add_json = parse_single_json_envelope(&add_out);
+    assert_eq!(add_json["ok"], false);
+    assert_eq!(add_json["error"]["code"], "INVALID_TOKEN");
+}
+
+#[test]
+fn cli_oauth_login_streams_ndjson_pkce_auth_url_and_rejects_csrf_state_mismatch() {
+    let tmp = tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("oauth-vault");
+
+    let mut child = Command::new(core_bin())
+        .args(["--json", "oauth-login", "--channel", "unified"])
+        .env("AG_SWITCHER_VAULT_DIR", &vault_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn oauth-login");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut reader = BufReader::new(stdout);
+
+    // Line 1 MUST be immediate NDJSON `auth_url` event bound strictly to 127.0.0.1 with PKCE S256
+    let mut line_1 = String::new();
+    reader.read_line(&mut line_1).expect("read auth_url event");
+    let evt: Value = serde_json::from_str(line_1.trim()).expect("parse auth_url event");
+    assert_eq!(evt["event"], "auth_url");
+    assert_eq!(evt["channel"], "unified");
+    let auth_url = evt["auth_url"].as_str().expect("auth_url string");
+    let redirect_uri = evt["redirect_uri"].as_str().expect("redirect_uri string");
+    let state = evt["state"].as_str().expect("csrf state string");
+
+    assert!(
+        auth_url.contains("code_challenge_method=S256"),
+        "PKCE S256 required"
+    );
+    assert!(
+        redirect_uri.starts_with("http://127.0.0.1:"),
+        "OAuth loopback listener must bind strictly to 127.0.0.1, got {}",
+        redirect_uri
+    );
+    assert!(state.len() >= 16);
+
+    // Hit loopback listener directly with a mismatched CSRF `state` -> 400 Bad Request + OAUTH_FAILED envelope!
+    let host_port = redirect_uri
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .expect("127.0.0.1:port");
+    let mut stream = TcpStream::connect(host_port).expect("connect oauth loopback");
+    write!(
+        stream,
+        "GET /oauth-callback?code=fake_code_123&state=wrong_tampered_state HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        host_port
+    )
+    .expect("send forged callback");
+    let mut http_resp = String::new();
+    let _ = stream.read_to_string(&mut http_resp);
+    assert!(
+        http_resp.starts_with("HTTP/1.1 400"),
+        "Expected HTTP 400 on CSRF state mismatch, got: {}",
+        http_resp
+    );
+
+    let mut line_2 = String::new();
+    reader
+        .read_line(&mut line_2)
+        .expect("read final error envelope");
+    let status = child.wait().expect("wait oauth-login exit");
+    assert!(!status.success());
+
+    let final_env: Value = serde_json::from_str(line_2.trim()).expect("parse final envelope");
+    assert_eq!(final_env["ok"], false);
+    assert_eq!(final_env["error"]["code"], "OAUTH_FAILED");
+}

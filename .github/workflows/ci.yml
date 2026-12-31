@@ -86,6 +86,52 @@ jobs:
         working-directory: core
         run: cargo test
 
+      - name: Verify headless Linux file-fallback & 0600 permissions without D-Bus
+        if: runner.os == 'Linux'
+        working-directory: core
+        shell: bash
+        run: |
+          set -euo pipefail
+          env -u DBUS_SESSION_BUS_ADDRESS -u DISPLAY -u WAYLAND_DISPLAY \
+            cargo test --test vscdb_and_keyring_targets --test cli_contract
+
+      - name: Verify macOS ephemeral Keychain & Mach-O Sidecar IPC (Suite A)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEMP_KC="${RUNNER_TEMP}/ag-switcher-ci.keychain-db"
+          KC_PASS="ag-ci-ephemeral-pass"
+          ORIG_KCS="$(security list-keychains -d user | tr -d '"' | awk '{$1=$1};1')"
+          cleanup_kc() {
+            security delete-keychain "${TEMP_KC}" >/dev/null 2>&1 || true
+            if [ -n "${ORIG_KCS}" ]; then
+              # shellcheck disable=SC2086
+              security list-keychains -d user -s ${ORIG_KCS} >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_kc EXIT
+
+          security create-keychain -p "${KC_PASS}" "${TEMP_KC}"
+          security set-keychain-settings -lut 300 "${TEMP_KC}"
+          security unlock-keychain -p "${KC_PASS}" "${TEMP_KC}"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "${TEMP_KC}" ${ORIG_KCS}
+
+          (cd core && cargo test --lib targets::keyring_store)
+
+          mkdir -p extension/bin
+          cp core/target/debug/ag-switcher-core extension/bin/ag-switcher-core
+          chmod +x extension/bin/ag-switcher-core
+
+          (
+            cd extension
+            npm ci --ignore-scripts
+            npm run typecheck
+            npm run compile -- --production
+            node test/run-qa.mjs --suite-a-only
+          )
+
   extension:
     name: Extension & QA (${{ matrix.os }})
     needs: preflight
