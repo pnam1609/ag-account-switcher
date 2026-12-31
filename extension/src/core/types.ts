@@ -173,30 +173,12 @@ export interface HubCascadeModelConfigData {
   clientModelConfigs?: Array<ClientModelConfig>;
 }
 
-export interface HubCreditBalance {
-  creditAmount?: string;
-  creditType: string;
-}
-
 export interface HubUserTierPayload {
-  availableCredits?: Array<HubCreditBalance>;
   name?: string;
   id?: string;
 }
 
-export interface HubPlanLimits {
-  monthlyFlowCredits?: number;
-  monthlyPromptCredits?: number;
-}
-
-export interface HubPlanStatusPayload {
-  planInfo?: HubPlanLimits;
-  availableFlowCredits?: number;
-  availablePromptCredits?: number;
-}
-
 export interface HubUserStatusPayload {
-  planStatus?: HubPlanStatusPayload;
   userTier?: HubUserTierPayload;
   cascadeModelConfigData?: HubCascadeModelConfigData;
   name?: string;
@@ -223,12 +205,7 @@ export interface QuotaSummaryGroup {
   name: string;
 }
 
-export interface AccountCreditMetrics {
-  flowCreditsMax: number | null;
-  promptCreditsMax: number | null;
-  flowCredits: number | null;
-  promptCredits: number | null;
-  aiCredits: number | null;
+export interface AccountTierIdentity {
   tierId?: string | null;
   tierName: string | null;
 }
@@ -244,7 +221,7 @@ export interface AccountLifecycleFlags {
   isActive: boolean;
 }
 
-export interface AccountCard extends AccountCreditMetrics, AccountLifecycleFlags {
+export interface AccountCard extends AccountTierIdentity, AccountLifecycleFlags {
   dataTimestamp?: number;
   pendingEmail?: string;
   errorMessage?: string;

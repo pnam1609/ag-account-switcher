@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Cleaner Active Account Hero Card Header (Removed Legacy Static `credits` Label):**
+  - Removed the deprecated `500 credits` legacy Hub `planStatus` readout from the Active Account Hero Card header so `5h`/`7d` quota meters remain the single authoritative usage signal and long email addresses have full horizontal space beside the Tier Pill and `[🔑]` Copy Refresh Token button.
+
 ### Fixed
 
 - **Zero macOS Keychain Password Prompts on Startup, Background Sync & Account Switch:**

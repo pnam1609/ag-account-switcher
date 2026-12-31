@@ -623,13 +623,6 @@ body.ag-theme-recalc {
   gap: 6px;
 }
 
-.hero-credits {
-  flex-shrink: 0;
-  font-size: 10.5px;
-  color: var(--ag-fg-muted);
-  white-space: nowrap;
-}
-
 .card-divider {
   height: 1px;
   background: var(--ag-border-subtle);
@@ -1535,10 +1528,6 @@ body.ag-theme-recalc {
   }
 
   .chip-caret {
-    display: none;
-  }
-
-  .hero-credits {
     display: none;
   }
 
