@@ -9,7 +9,7 @@ Distilled from `microsoft/vscode-docs/api/extension-guides/webview.md`, `getsent
 ### 1.1 Safe Subprocess Invocation (`coreClient.ts`)
 - **Always** invoke `ag-switcher-core` via `child_process.execFile(binaryPath, ['--json', ...args], options)` (or `child_process.spawn(binaryPath, ['--json', ...args], { shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })` for NDJSON streaming commands) — NEVER `exec()`, `execSync()`, or `shell: true`.
 - **Always** enforce explicit bounds on one-shot `execFile` commands:
-  - `timeout`: `5_000ms` (`ping`), `10_000–15_000ms` (`list`/`status`/`prepare-relaunch`/`backup`/`conv-catalog`), `30_000–60_000ms` (`capture`/`quota`), `45_000ms` (`switch`/`add-token`).
+  - `timeout`: `5_000ms` (`ping`), `10_000–15_000ms` (`list`/`status`/`backup`/`conv-catalog`), `30_000–60_000ms` (`capture`/`quota`), `45_000ms` (`switch`/`add-token`).
   - `maxBuffer`: `4 * 1024 * 1024` (4 MB ceiling).
   - `windowsHide: true` (prevents flashing console windows on Windows).
 - **Stdin Secret Delivery (Zero-Argv Exposure):**
@@ -30,7 +30,7 @@ Distilled from `microsoft/vscode-docs/api/extension-guides/webview.md`, `getsent
 
 | Data Class | Authorized Store | Forbidden Stores |
 | :--- | :--- | :--- |
-| OAuth `access_token`, `refresh_token`, `id_token`, Telemetry IDs | Rust HKDF + AES-256-GCM AAD Vault (`~/.antigravity-switcher/`) + OS Keyring | `settings.json`, `globalState`, `workspaceState`, `OutputChannel`, `console.log`, tooltips |
+| OAuth `access_token`, `refresh_token`, `id_token`, Telemetry IDs | Rust HKDF + AES-256-GCM AAD Vault (`~/.antigravity-switcher/`) + OS Keyring | `settings.json`, `globalState`, `workspaceState`, `.reconnect-peers.json`, `OutputChannel`, `console.log`, tooltips |
 | Extension-managed secrets *(if any added in future)* | `context.secrets` (`vscode.SecretStorage`), passed via `stdin` | CLI `argv`, `settings.json`, `globalState`, `workspaceState`, plain JSON files |
 | Non-sensitive UI prefs (alert threshold, poll interval, WSL toggle, muted alert IDs) | VS Code `configuration` (`settings.json`) / `context.globalState` | Hardcoded constants or unencrypted custom dotfiles |
 

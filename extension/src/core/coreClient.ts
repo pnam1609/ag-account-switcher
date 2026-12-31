@@ -12,12 +12,10 @@ import type {
   FallbackRecommendation,
   HubStatusResponse,
   ImportSummary,
-  InspectRelaunchInterruptsResponse,
   ListResponse,
   OAuthAuthUrlEvent,
   OAuthLoginResult,
   PingResponse,
-  PrepareRelaunchResponse,
   QuotaRefreshReport,
   ResponseEnvelope,
   SwitchResponse,
@@ -206,8 +204,19 @@ export class CoreClient {
     syncWsl = true,
     isAuto = false,
     strategy: ThreadProtectionMode = 'safe',
+    hostPid: number = process.pid,
   ): Promise<SwitchResponse> {
-    const args = ['switch', '--id', accountId, '--targets', targets, '--strategy', strategy];
+    const args = [
+      'switch',
+      '--id',
+      accountId,
+      '--targets',
+      targets,
+      '--strategy',
+      strategy,
+      '--host-pid',
+      String(hostPid),
+    ];
     if (syncWsl) {
       args.push('--sync-wsl');
     }
@@ -215,37 +224,6 @@ export class CoreClient {
       args.push('--auto');
     }
     return this.execJson<SwitchResponse>(args, 45_000);
-  }
-
-  public inspectRelaunchInterrupts(
-    hostPid: number,
-    targets: 'all' | 'ide' | 'classic' | 'agy' = 'all',
-  ): Promise<InspectRelaunchInterruptsResponse> {
-    return this.execJson<InspectRelaunchInterruptsResponse>(
-      ['inspect-relaunch-interrupts', '--host-pid', String(hostPid), '--targets', targets],
-      2_000,
-    );
-  }
-
-  public prepareRelaunch(
-    accountId: string,
-    hostPid: number,
-    targets: 'all' | 'ide' | 'classic' | 'agy' = 'all',
-    syncWsl = true,
-  ): Promise<PrepareRelaunchResponse> {
-    const args = [
-      'prepare-relaunch',
-      '--id',
-      accountId,
-      '--host-pid',
-      String(hostPid),
-      '--targets',
-      targets,
-    ];
-    if (syncWsl) {
-      args.push('--sync-wsl');
-    }
-    return this.execJson<PrepareRelaunchResponse>(args, 15_000);
   }
 
   public refreshQuotas(accountId?: string): Promise<QuotaRefreshReport> {

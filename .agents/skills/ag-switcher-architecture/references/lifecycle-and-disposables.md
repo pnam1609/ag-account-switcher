@@ -99,14 +99,14 @@ panel.onDidDispose(() => {
 Inside Webview DOM code: never assign repeated `.onclick =` or leak `window.addEventListener('message', ...)` on re-render; attach listeners once or clean up with `AbortController` (`signal`).
 
 ### Pattern 5: Single-Flight / Concurrency Guard for Switch & Poll
-- Maintain an `inFlightSwitch: Promise<void> | null` guard so rapid double-clicks on Status Bar / TreeItem / Low-Quota Toast cannot launch concurrent `ag-switcher-core switch` processes that race on `state.vscdb` or Keyring writes.
+- Maintain an `inFlightSwitch: Promise<void> | null` guard so rapid double-clicks on Status Bar / Sidebar card / QuickPick / Low-Quota Toast cannot launch concurrent `ag-switcher-core switch` processes that race on Keyring writes or Hub hot-reconnects.
 - Maintain a `lastAlertedKey` + cooldown timestamp (plus user mute set) in `checkLowQuotaAlert` so polling every `pollIntervalSeconds` does not repeatedly pop identical `showWarningMessage` toasts.
 
 ### Quick Leak-Check Table
 
 | Resource | Must Do | Leak Anti-Pattern |
 | :--- | :--- | :--- |
-| `vscode.EventEmitter` | `.dispose()` via owner in `context.subscriptions` | Unregistered emitter on TreeProvider |
+| `vscode.EventEmitter` / `ExternalSyncWatcher` | `.dispose()` via owner in `context.subscriptions` | Unregistered emitter or `.reconnect-peers.json` file watcher |
 | `setInterval` / `setTimeout` | Clear on `onDidDispose` and `deactivate()` | Uncleaned timer firing on disposed panel |
 | Command / refresh subscriptions | `MutableDisposable` (max 1 active) | `context.subscriptions.push(...)` inside handler |
 | Webview `onDidReceiveMessage` | Dispose inside `panel.onDidDispose` | Registering on `context.subscriptions` per open/close |

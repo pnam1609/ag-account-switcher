@@ -45,9 +45,9 @@ We aim to acknowledge reports within **48 hours** and provide a coordinated reme
 - **Zero Secrets in OS Process `argv`:** Sensitive inputs (`add-token`, manual OAuth callbacks, `copy-token` clipboard piping) flow exclusively over child `stdin` pipes so they never appear in `ps`, `Task Manager`, or OS process audit logs.
 - **Zero Secrets in Output DTOs & Logs:** `core/src/protocol.rs` exposes only redacted `AccountView` DTOs. Raw OAuth tokens, refresh tokens, and Bearer headers are stripped/redacted via `core/src/utils/redact.rs` before reaching `stdout`, `OutputChannel`, tooltips, or notifications.
 
-### 4. Marketplace-Safe Coordinated Detached Relaunch (`prepare-relaunch` / `finish-relaunch`)
-- Clean IDE restarts close the initiator and any open peer IDEs via `vscode.commands.executeCommand('workbench.action.quit')` (falling back strictly to non-destructive `WM_CLOSE` / `SIGTERM` for Desktop App or peers without the extension — never force-killing user IDE windows and allowlisting only known IDE executables so shells/terminals are never targeted).
-- Post-exit offline credential injection and staggered cascade resumption coordinate via bounded, nonce-verified `~/.antigravity-switcher/.relaunch.json` (`300s` TTL) and `~/.antigravity-switcher/.relaunch-peers.json` (`60s` max age) files stored under `.vault.lock` containing zero raw OAuth secrets.
+### 4. Marketplace-Safe Subprocess-Only Hot-Reconnect (`switcher/hub_rpc.rs`)
+- Account switches inside VS Code and Antigravity IDE never close or terminate user editor windows, integrated terminals, tasks, or debug sessions; `ag-switcher-core` recycles strictly the child `agy --hub` / `language_server` daemon and triggers official `antigravity.reconnect` (coordinating open peer IDEs via an ephemeral `~/.antigravity-switcher/.reconnect-peers.json` signal under `.vault.lock` containing zero OAuth secrets).
+- Standalone `Antigravity Desktop >= 2.40.0` restarts enforce ancestor self-termination protection and spawn via Win32 `CreateProcessW` (`bInheritHandles = FALSE`, `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`) or Unix `Stdio::null()` + `process_group(0)`.
 
 ### 5. Strict Webview Content Security Policy (CSP)
 - Both the 2-Tab Sidebar `WebviewView` and the `Activity & Cost Explorer` panel enforce a strict CSP:
@@ -63,4 +63,4 @@ We aim to acknowledge reports within **48 hours** and provide a coordinated reme
 - All native Status Bar tooltips enforce `isTrusted = false` (`supportThemeIcons = true`, `supportHtml = true` strictly for a single XML-escaped `<img src="data:image/svg+xml;base64,...">` card rendered inside Chromium's script-disabled image document) to prevent `command:` URI injection or XSS from hostile metadata.
 
 ### 6. Offline-Only SQLite Safety (`core/src/targets/vscdb_store.rs`)
-- `state.vscdb` mutations (`stage_profile_in_vscdb`, `sync_offline_onboarding_stores`) execute strictly while the target IDE is closed (during `finish-relaunch` after IDE exit or when updating a stopped client), never while Electron Main Process caches `state.vscdb` in RAM. Before mutating any `state.vscdb`, the Rust core creates a `.vscdb.backup` snapshot, configures `busy_timeout(2000ms)`, and commits inside an `IMMEDIATE` transaction.
+- `state.vscdb` mutations (`stage_profile_in_vscdb`, `sync_offline_onboarding_stores`) execute strictly while the target client is closed (when updating a stopped client or during standalone Desktop `>= 2.40.0` restart after Desktop exits), never while Electron Main Process caches `state.vscdb` in RAM. Before mutating any `state.vscdb`, the Rust core creates a `.vscdb.backup` snapshot, configures `busy_timeout(2000ms)`, and commits inside an `IMMEDIATE` transaction.

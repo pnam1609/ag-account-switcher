@@ -41,7 +41,6 @@ export class SwitcherStatusBar implements vscode.Disposable {
   private lastLocalData: LocalQuotaData | null = null;
   private deferredSwitch: DeferredSwitchView | null = null;
   private autoSwitchConfig: AutoSwitchConfigView | null = null;
-  private cleanRestartOnSwitch = true;
 
   constructor() {
     this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -81,13 +80,6 @@ export class SwitcherStatusBar implements vscode.Disposable {
     }
   }
 
-  public setCleanRestartOnSwitch(enabled: boolean): void {
-    this.cleanRestartOnSwitch = enabled;
-    if (this.lastState) {
-      this.render();
-    }
-  }
-
   public update(
     state: ListResponse | null,
     alertThreshold: number,
@@ -102,7 +94,6 @@ export class SwitcherStatusBar implements vscode.Disposable {
   private getTooltipContext(): StatusBarTooltipContext {
     return {
       autoSwitch: this.autoSwitchConfig,
-      cleanRestartOnSwitch: this.cleanRestartOnSwitch,
       themeKind: vscode.window.activeColorTheme?.kind,
     };
   }

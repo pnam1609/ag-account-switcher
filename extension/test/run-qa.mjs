@@ -5,12 +5,12 @@
  *
  * Runs TWO comprehensive suites:
  *   Suite A: Host Modules, License & Manifest Hygiene, and Security Audit
- *     - Dead-File Absence Gate (all 22 deleted legacy files/dirs absent)
+ *     - Dead-File Absence Gate (all 34 deleted legacy files/dirs absent)
  *     - Secret Redaction (`utils/redact.ts`)
  *     - Pure Services (`helpers`, `accountCardBuilder`, `activityAggregator`, `alerts`, `externalSyncWatcher`)
  *     - Native Surfaces (`SwitcherStatusBar`, `showAccountQuickPick`)
  *     - Strict Webview Security (`SidebarProvider`, `ActivityExplorerPanel`, `isValidWebviewMessage`)
- *     - Manifest & Static Source Security Audit (`package.json`, zero `exec()`, zero raw `#hex`/`rgb`/`rgba`, zero inline `style=`)
+ *     - Manifest & Static Source Security Audit (`package.json`, zero `exec()`, zero `workbench.action.quit`, zero raw `#hex`/`rgb`/`rgba`, zero inline `style=`)
  *     - Cross-OS Workflows, Case-Sensitive Imports, CRLF Safety & `.agents/` Pure-Markdown Audit
  *
  *   Suite B: Real Headless Chromium (CDP) Dirty Stress Matrix
@@ -20,7 +20,7 @@
  *       real CDP keyboard Tab `:focus-visible` using `--vscode-focusBorder` beating pointer `:hover`)
  *     - 2-Tab Segmented Control (`Accounts` | `Activity`), zero horizontal tablist scroll,
  *       ArrowRight / ArrowLeft keyboard switching, and `vscode.getState()` Frame-1 rehydration
- *     - v2 UX Requirements: `Restart IDE ⓘ` popover within viewport bounds + Escape dismissal,
+ *     - v2 UX Requirements: Single-row `Auto-Switch` Control Pod (0 `Restart IDE`, dropdowns within viewport bounds + Escape dismissal),
  *       minimalist Footer (`Updated ...`, ZERO `WSL`, ZERO `Zero-Interrupt`), 240px `.claude-compact-fold`,
  *       150-char email ellipsis without pushing action buttons outside cards
  *     - Dirty Stress & XSS Defense: 30+ duplicate-email accounts, 150-char hostile strings,
@@ -682,8 +682,8 @@ async function loadExtensionModules() {
     export * as sidebarProvider from './src/ui/sidebarProvider.ts';
     export * as activityExplorerPanel from './src/ui/activityExplorerPanel.ts';
     export * as syncWatcher from './src/core/externalSyncWatcher.ts';
+    export * as coreClient from './src/core/coreClient.ts';
     export * as configStore from './src/controllers/configStore.ts';
-    export * as relaunchInterruptGuard from './src/controllers/relaunchInterruptGuard.ts';
     export * as switcherController from './src/controllers/switcherController.ts';
   `;
 
@@ -774,12 +774,12 @@ async function runSuiteA() {
     sidebarProvider,
     activityExplorerPanel,
     syncWatcher,
+    coreClient,
     configStore,
-    relaunchInterruptGuard,
     switcherController,
   } = ctx.mods;
 
-  await test('Dead-File Absence Gate: all 32 deleted legacy & proxy files/directories do NOT exist', () => {
+  await test('Dead-File Absence Gate: all 34 deleted legacy & proxy files/directories do NOT exist', () => {
     const legacyPaths = [
       path.join(repoRoot, 'core', 'src', 'guard'),
       path.join(repoRoot, 'core', 'src', 'proxy'),
@@ -793,6 +793,8 @@ async function runSuiteA() {
       path.join(repoRoot, 'core', 'src', 'utils', 'protobuf.rs'),
       path.join(repoRoot, 'core', 'src', 'switcher', 'process.rs'),
       path.join(repoRoot, 'core', 'src', 'switcher', 'recommend.rs'),
+      path.join(repoRoot, 'core', 'src', 'switcher', 'relaunch.rs'),
+      path.join(extDir, 'src', 'controllers', 'relaunchInterruptGuard.ts'),
       path.join(extDir, 'src', 'core', 'proxyManager.ts'),
       path.join(extDir, 'src', 'services', 'tokenBase.ts'),
       path.join(extDir, 'src', 'services', 'contextWindow.ts'),
@@ -1169,9 +1171,8 @@ async function runSuiteA() {
     sb.setLoading('Switching…');
     assert.equal(item.text, '$(sync~spin) Switching…');
 
-    // Feed autoSwitch & cleanRestartOnSwitch context for compact footer
+    // Feed autoSwitch context for compact footer
     sb.setAutoSwitchConfig({ enabled: true, threshold: 5, pool: 'any', threadMode: 'safe' });
-    sb.setCleanRestartOnSwitch(true);
 
     // Fixture account[0]: Gemini 5h=94%, 7d=88%, Claude 5h=4%, 7d=62%
     // Status Bar MUST default to Gemini 5h · 7d (NOT switch to Claude, NO email!)
@@ -1203,13 +1204,16 @@ async function runSuiteA() {
       'Dark Ultra tier pill must use v2.3 pastel violet palette',
     );
     assert.ok(darkSvg.includes('Queued → team@corp.example (1 thread)'), 'Deferred queued strip must appear inside SVG');
-    assert.ok(darkSvg.includes('Auto-Switch: On · Restart: On · IDE, agy'), 'Compact footer summary must appear inside SVG');
-    sb.setCleanRestartOnSwitch(false);
     assert.ok(
-      decodeTooltipSvg(item.tooltip.value).includes('Auto-Switch: On · Restart: Off · IDE, agy'),
-      'Toggling Clean Restart off must update Status Bar SVG footer to Restart: Off',
+      darkSvg.includes('Auto-Switch: On (≤ 5%) · IDE, agy') && !darkSvg.includes('Restart:'),
+      'Compact footer summary must render Auto-Switch: On (≤ 5%) · IDE, agy with zero Restart segment',
     );
-    sb.setCleanRestartOnSwitch(true);
+    sb.setAutoSwitchConfig({ enabled: false, threshold: 5, pool: 'any', threadMode: 'safe' });
+    assert.ok(
+      decodeTooltipSvg(item.tooltip.value).includes('Auto-Switch: Off · IDE, agy'),
+      'Disabling Auto-Switch must update Status Bar SVG footer to Auto-Switch: Off · IDE, agy',
+    );
+    sb.setAutoSwitchConfig({ enabled: true, threshold: 5, pool: 'any', threadMode: 'safe' });
     assert.ok(darkSvg.includes('>Click status bar to switch account<'), 'Upright footer hint must appear inside SVG');
     assert.ok(!item.tooltip.value.includes('mailto:'), 'Hover markdown must never auto-link email as mailto:');
     const gIdx = darkSvg.indexOf('>Gemini<');
@@ -1402,7 +1406,7 @@ async function runSuiteA() {
     );
   });
 
-  await test('Strict Webview Security (isValidWebviewMessage & resolveAccountIdFromCommandArg): accepts all 17 valid variants, rejects hostile & removed proxy payloads', () => {
+  await test('Strict Webview Security (isValidWebviewMessage & resolveAccountIdFromCommandArg): accepts all 16 valid variants, rejects hostile & removed payloads', () => {
     const validMessages = [
       { type: 'ready' },
       { type: 'refresh' },
@@ -1418,7 +1422,6 @@ async function runSuiteA() {
       { type: 'updateAutoSwitch', patch: { pool: 'claude', threadMode: 'force', threshold: 0 } },
       { type: 'forceDeferredSwitch' },
       { type: 'cancelDeferredSwitch' },
-      { type: 'toggleCleanRestart' },
       { type: 'setActivityRange', range: '24h' },
       { type: 'setActivityRange', range: '7d' },
       { type: 'setActivityRange', range: '30d' },
@@ -1443,6 +1446,8 @@ async function runSuiteA() {
       { type: 'toggleProxy' },
       { type: 'copyProxyUrl' },
       { type: 'copyProxyKey' },
+      { type: 'toggleCleanRestart' },
+      { type: 'toggle-clean-restart' },
       { type: 'switchAccount', accountId: '' },
       { type: 'switchAccount', accountId: '   ' },
       { type: 'switchAccount', accountId: 'x'.repeat(161) },
@@ -1491,7 +1496,6 @@ async function runSuiteA() {
       onUpdateAutoSwitch: async (p) => calls.push(['updateAutoSwitch', p]),
       onForceDeferredSwitch: async () => calls.push(['forceDeferredSwitch']),
       onCancelDeferredSwitch: async () => calls.push(['cancelDeferredSwitch']),
-      onToggleCleanRestart: async () => calls.push(['toggleCleanRestart']),
       onSetActivityRange: async (r) => calls.push(['setActivityRange', r]),
       onOpenActivityExplorer: async () => calls.push(['openActivityExplorer']),
       onSetPollInterval: async (ms) => calls.push(['setPollInterval', ms]),
@@ -1569,10 +1573,11 @@ async function runSuiteA() {
 
       if (round === 9) {
         onMsg({ type: 'evil', payload: 123 });
+        onMsg({ type: 'toggleCleanRestart' });
+        onMsg({ type: 'toggle-clean-restart' });
         onMsg({ type: 'switchAccount', accountId: 'dup-19' });
         onMsg({ type: 'copyAccountToken', accountId: 'dup-19' });
         onMsg({ type: 'updateAutoSwitch', patch: { enabled: true, pool: 'claude' } });
-        onMsg({ type: 'toggleCleanRestart' });
         onMsg({ type: 'setActivityRange', range: '30d' });
         onMsg({ type: 'openActivityExplorer' });
         await new Promise((r) => setTimeout(r, 10));
@@ -1594,7 +1599,6 @@ async function runSuiteA() {
       ['switchAccount', 'dup-19'],
       ['copyAccountToken', 'dup-19'],
       ['updateAutoSwitch', { enabled: true, pool: 'claude' }],
-      ['toggleCleanRestart'],
       ['setActivityRange', '30d'],
       ['openActivityExplorer'],
     ]);
@@ -1613,7 +1617,6 @@ async function runSuiteA() {
     const baseSnapshot = {
       accountCards: [],
       autoSwitch: { enabled: false, threshold: 5, pool: 'any', threadMode: 'safe' },
-      cleanRestartOnSwitch: true,
       deferredSwitch: null,
       activity: createDirtyActivitySummary('7d', 5),
       pollIntervalMs: 60_000,
@@ -1671,37 +1674,57 @@ async function runSuiteA() {
     explorer.dispose();
   });
 
-  await test('SwitcherController Clean IDE Restart & Auto-Switch Safety: prepareRelaunch + workbench.action.quit on manual switch, abort-safe on preflight error, in-place RPC on Auto-Switch / Restart OFF', async () => {
+  await test('SwitcherController In-Place Hub Hot-Reconnect, Peer Broadcast & Auto-Switch Safety: antigravity.reconnect at 0ms backoff, .reconnect-peers.json watcher & ZERO workbench.action.quit', async () => {
     ctx.configMap.clear();
     ctx.executedCommands.length = 0;
+
+    // 0. CoreClient boundary contract: switchAccount passes --host-pid, prepareRelaunch/inspectRelaunchInterrupts removed
+    assert.equal(
+      'prepareRelaunch' in coreClient.CoreClient.prototype,
+      false,
+      'prepareRelaunch must be removed from CoreClient',
+    );
+    assert.equal(
+      'inspectRelaunchInterrupts' in coreClient.CoreClient.prototype,
+      false,
+      'inspectRelaunchInterrupts must be removed from CoreClient',
+    );
+    const capturedExecArgs = [];
+    const probeClient = Object.create(coreClient.CoreClient.prototype);
+    probeClient.execJson = async (args, timeoutMs) => {
+      capturedExecArgs.push({ args, timeoutMs });
+      return { account_id: 'acc-1', email: 'a@b.com', outcomes: [] };
+    };
+    await probeClient.switchAccount('acc-1', 'ide', true, false, 'force', 4242);
+    await probeClient.switchAccount('acc-2', 'all', false, true, 'safe', 9001);
+    assert.deepEqual(capturedExecArgs, [
+      {
+        args: ['switch', '--id', 'acc-1', '--targets', 'ide', '--strategy', 'force', '--host-pid', '4242', '--sync-wsl'],
+        timeoutMs: 45_000,
+      },
+      {
+        args: ['switch', '--id', 'acc-2', '--targets', 'all', '--strategy', 'safe', '--host-pid', '9001', '--auto'],
+        timeoutMs: 45_000,
+      },
+    ]);
 
     const fixture = createDirtyStressList(2);
     const targetAcc = fixture.accounts[3];
     const coreCalls = [];
-    let failPrepareRelaunch = false;
+    let nextSwitchDeferred = false;
+    let nextSwitchOutcomes = [{ target: 'ide', mode: 'hub_reconnected', detail: 'ok' }];
 
     const fakeCore = {
-      prepareRelaunch: async (accountId, hostPid, targets, syncWsl) => {
-        coreCalls.push(['prepareRelaunch', accountId, hostPid, targets, syncWsl]);
-        if (failPrepareRelaunch) {
-          throw new Error('Network unreachable while refreshing OAuth token');
-        }
+      switchAccount: async (accountId, targets, syncWsl, isAuto, strategy, hostPid) => {
+        coreCalls.push(['switchAccount', accountId, targets, syncWsl, isAuto, strategy, hostPid]);
         return {
           account_id: accountId,
           email: targetAcc.email,
-          host_root_pid: 4242,
-          host_kind: 'vscode',
-          exe_path: 'Code.exe',
-          armed: true,
-        };
-      },
-      switchAccount: async (accountId, targets, syncWsl, isAuto, strategy) => {
-        coreCalls.push(['switchAccount', accountId, targets, syncWsl, isAuto, strategy]);
-        return {
-          account_id: accountId,
-          email: targetAcc.email,
-          deferred: false,
-          outcomes: [{ target: 'ide', mode: 'hot_switch_in_place', detail: 'ok' }],
+          deferred: nextSwitchDeferred,
+          active_cascades: nextSwitchDeferred
+            ? [{ cascade_id: 'c1', status: 'CASCADE_RUN_STATUS_RUNNING', summary: 'Chat', hub_pid: 123 }]
+            : undefined,
+          outcomes: nextSwitchOutcomes,
         };
       },
       list: async () => fixture,
@@ -1736,7 +1759,6 @@ async function runSuiteA() {
       onUpdateAutoSwitch: async () => {},
       onForceDeferredSwitch: async () => {},
       onCancelDeferredSwitch: async () => {},
-      onToggleCleanRestart: async () => {},
       onSetActivityRange: async () => {},
       onOpenActivityExplorer: async () => {},
       onSetPollInterval: async () => {},
@@ -1746,10 +1768,14 @@ async function runSuiteA() {
       onRefresh: async () => {},
       onSetActivityRange: async () => {},
     });
-    const out = ctx.mockVscode.window.createOutputChannel();
+    const outLines = [];
+    const out = {
+      appendLine: (line) => outLines.push(line),
+      show: () => {},
+      dispose: () => {},
+    };
 
-    // 1. Pre-flight error safety: if prepareRelaunch throws, IDE must NEVER quit!
-    const ctrl1 = new switcherController.SwitcherController(
+    const ctrl = new switcherController.SwitcherController(
       fakeCore,
       cfg,
       sb,
@@ -1758,101 +1784,94 @@ async function runSuiteA() {
       expPanel,
       out,
     );
-    assert.equal(ctrl1.buildSnapshot().cleanRestartOnSwitch, true, 'Default cleanRestartOnSwitch must be true');
-    failPrepareRelaunch = true;
-    await ctrl1.runSwitch(targetAcc, 'all', false);
-    assert.equal(coreCalls.length, 1);
-    assert.equal(coreCalls[0][0], 'prepareRelaunch');
-    assert.deepEqual(ctx.executedCommands, [], 'Must NEVER quit IDE when prepareRelaunch fails');
+    assert.equal(
+      'cleanRestartOnSwitch' in ctrl.buildSnapshot(),
+      false,
+      'SidebarSnapshot must NOT contain legacy cleanRestartOnSwitch field',
+    );
 
-    // 2. Manual switch with Restart IDE ON -> arms prepareRelaunch + calls workbench.action.quit
-    coreCalls.length = 0;
-    failPrepareRelaunch = false;
-    await ctrl1.runSwitch(targetAcc, 'all', false);
-    assert.deepEqual(coreCalls, [['prepareRelaunch', targetAcc.id, process.pid, 'all', true]]);
-    assert.deepEqual(ctx.executedCommands, [['workbench.action.quit']]);
-    ctrl1.dispose();
+    // 1. Manual switch (isAuto=false, target='all') -> calls switchAccount('force', process.pid), triggers antigravity.reconnect, NEVER calls workbench.action.quit
+    await ctrl.runSwitch(targetAcc, 'all', false);
+    assert.deepEqual(coreCalls, [
+      ['switchAccount', targetAcc.id, 'all', true, false, 'force', process.pid],
+    ]);
+    assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
+    assert.equal(
+      ctx.executedCommands.some((c) => c[0] === 'workbench.action.quit'),
+      false,
+      'Manual switch must NEVER call workbench.action.quit',
+    );
 
-    // 3. Toggle Restart IDE OFF -> manual switch uses in-place switchAccount('force') without quitting IDE
+    // 2. Manual switch targeting 'agy' only (CLI credentials) -> does NOT trigger antigravity.reconnect or quit
     coreCalls.length = 0;
     ctx.executedCommands.length = 0;
-    const ctrl2 = new switcherController.SwitcherController(
-      fakeCore,
-      cfg,
-      sb,
-      fakeActivityService,
-      sbProvider,
-      expPanel,
-      out,
-    );
-    await ctrl2.toggleCleanRestart();
-    assert.equal(cfg.isCleanRestartOnSwitchEnabled(), false);
-    assert.equal(ctrl2.buildSnapshot().cleanRestartOnSwitch, false);
-    await ctrl2.runSwitch(targetAcc, 'all', false);
-    assert.deepEqual(coreCalls, [['switchAccount', targetAcc.id, 'all', true, false, 'force']]);
-    assert.deepEqual(ctx.executedCommands, [], 'Manual switch with Restart IDE OFF must not quit IDE');
+    nextSwitchOutcomes = [{ target: 'agy', mode: 'synced', detail: 'ok' }];
+    await ctrl.runSwitch(targetAcc, 'agy', false);
+    assert.deepEqual(coreCalls, [
+      ['switchAccount', targetAcc.id, 'agy', true, false, 'force', process.pid],
+    ]);
+    assert.deepEqual(ctx.executedCommands, [], 'agy-only switch must not trigger antigravity.reconnect');
 
-    // 4. Toggle Restart IDE back ON -> background Auto-Switch (isAuto=true) still uses switchAccount('safe') and NEVER quits IDE!
+    // 3. Auto-Switch with threadProtectionMode='safe' & active cascade (deferred=true) -> queues switch, does NOT reconnect yet, NEVER quits
     coreCalls.length = 0;
-    await ctrl2.toggleCleanRestart();
-    assert.equal(cfg.isCleanRestartOnSwitchEnabled(), true);
-    await ctrl2.runSwitch(targetAcc, 'all', true);
-    assert.deepEqual(coreCalls, [['switchAccount', targetAcc.id, 'all', true, true, 'safe']]);
-    assert.deepEqual(ctx.executedCommands, [], 'Background Auto-Switch must NEVER quit IDE');
+    ctx.executedCommands.length = 0;
+    nextSwitchDeferred = true;
+    nextSwitchOutcomes = [{ target: 'ide', mode: 'deferred_active_thread', detail: 'running' }];
+    await ctrl.runSwitch(targetAcc, 'all', true);
+    assert.deepEqual(coreCalls, [
+      ['switchAccount', targetAcc.id, 'all', true, true, 'safe', process.pid],
+    ]);
+    assert.deepEqual(ctx.executedCommands, [], 'Deferred Safe Auto-Switch must not call antigravity.reconnect while stream runs');
+    assert.equal(ctrl.buildSnapshot().deferredSwitch?.accountId, targetAcc.id);
+    ctrl.cancelDeferredSwitch();
 
-    // 5. Accurate host target routing: switching target='classic' from inside Antigravity IDE or VS Code must NOT close the IDE!
-    assert.equal(
-      switcherController.doesTargetIncludeCurrentHost(
-        'classic',
-        'Antigravity IDE',
-        'C:\\Users\\dev\\AppData\\Local\\Programs\\Antigravity IDE\\Antigravity IDE.exe',
-      ),
-      false,
-      'Antigravity IDE must not treat target=classic as current host',
-    );
-    assert.equal(
-      switcherController.doesTargetIncludeCurrentHost(
-        'ide',
-        'Antigravity IDE',
-        'C:\\Users\\dev\\AppData\\Local\\Programs\\Antigravity IDE\\Antigravity IDE.exe',
-      ),
-      true,
-    );
-    assert.equal(
-      switcherController.doesTargetIncludeCurrentHost(
-        'classic',
-        'Antigravity',
-        'C:\\Users\\dev\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe',
-      ),
-      true,
-    );
-    assert.equal(
-      switcherController.doesTargetIncludeCurrentHost(
-        'agy',
-        'Visual Studio Code',
-        'C:\\Program Files\\Microsoft VS Code\\Code.exe',
-      ),
-      false,
-    );
+    // 4. Auto-Switch with threadProtectionMode='force' -> passes 'force', triggers antigravity.reconnect, NEVER quits
+    await ctrl.updateAutoSwitch({ threadMode: 'force' });
+    coreCalls.length = 0;
+    ctx.executedCommands.length = 0;
+    nextSwitchDeferred = false;
+    nextSwitchOutcomes = [{ target: 'ide', mode: 'hub_reconnected', detail: 'ok' }];
+    await ctrl.runSwitch(targetAcc, 'all', true);
+    assert.deepEqual(coreCalls, [
+      ['switchAccount', targetAcc.id, 'all', true, true, 'force', process.pid],
+    ]);
+    assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
 
-    // 6. Coordinated Multi-IDE Peer Quit Broadcast (.relaunch-peers.json): matching peer_tree_pids invokes workbench.action.quit once
-    const tmpPeerVault = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-peer-quit-'));
+    // 5. Peer Hub Hot-Reconnect Broadcast (.reconnect-peers.json): triggers antigravity.reconnect once per nonce, NEVER quits
+    const tmpPeerVault = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-peer-reconnect-'));
     const prevVaultEnv = process.env.AG_SWITCHER_VAULT_DIR;
     process.env.AG_SWITCHER_VAULT_DIR = tmpPeerVault;
     try {
-      const quitNonces = [];
+      ctx.executedCommands.length = 0;
+      outLines.length = 0;
+      const handledNonces = [];
       const watcher = new syncWatcher.ExternalSyncWatcher(
         fakeCore,
         out,
         () => false,
         async () => {},
-        (nonce) => {
-          quitNonces.push(nonce);
+        async (nonce) => {
+          handledNonces.push(nonce);
+          await ctrl.handlePeerHubReconnect(nonce);
         },
       );
       const nowSec = Math.floor(Date.now() / 1000);
+
+      // Stale (> 60s old) signal -> ignored
       fs.writeFileSync(
-        path.join(tmpPeerVault, '.relaunch-peers.json'),
+        path.join(tmpPeerVault, '.reconnect-peers.json'),
+        JSON.stringify({
+          nonce: 'stale-nonce-000',
+          created_at_unix: nowSec - 120,
+          peer_root_pids: [77777],
+          peer_tree_pids: [77777, 88888],
+        }),
+      );
+      assert.equal(watcher.checkPeerReconnectSignal(88888, nowSec), null);
+
+      // Fresh signal -> unmatched PID ignored, matched tree/root PID handled once
+      fs.writeFileSync(
+        path.join(tmpPeerVault, '.reconnect-peers.json'),
         JSON.stringify({
           nonce: 'peer-nonce-001',
           created_at_unix: nowSec,
@@ -1860,13 +1879,41 @@ async function runSuiteA() {
           peer_tree_pids: [77777, 88888],
         }),
       );
-      // Unmatched PID -> ignored
-      assert.equal(watcher.checkPeerRelaunchSignal(99999, 11111), false);
-      assert.deepEqual(quitNonces, []);
-      // Matched descendant PID -> triggers once and pauses watcher against duplicate triggers
-      assert.equal(watcher.checkPeerRelaunchSignal(88888, 77777), true);
-      assert.deepEqual(quitNonces, ['peer-nonce-001']);
-      assert.equal(watcher.checkPeerRelaunchSignal(88888, 77777), false);
+      assert.equal(watcher.checkPeerReconnectSignal(99999, nowSec), null);
+      assert.deepEqual(handledNonces, []);
+
+      assert.equal(watcher.checkPeerReconnectSignal(88888, nowSec), 'peer-nonce-001');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(handledNonces, ['peer-nonce-001']);
+      assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
+      assert.ok(
+        outLines.some((l) =>
+          l.includes('[LiveSync] Peer hub hot-reconnect signal (peer-nonce-001); triggering antigravity.reconnect.'),
+        ),
+        'Peer reconnect handler must log [LiveSync] Peer hub hot-reconnect signal',
+      );
+      // Duplicate nonce must be ignored
+      assert.equal(watcher.checkPeerReconnectSignal(88888, nowSec), null);
+
+      // Subsequent NEW nonce must still be processed (watcher stays alive because IDE never quits!)
+      fs.writeFileSync(
+        path.join(tmpPeerVault, '.reconnect-peers.json'),
+        JSON.stringify({
+          nonce: 'peer-nonce-002',
+          created_at_unix: nowSec + 5,
+          peer_root_pids: [77777],
+          peer_tree_pids: [77777],
+        }),
+      );
+      assert.equal(watcher.checkPeerReconnectSignal(77777, nowSec + 5), 'peer-nonce-002');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(handledNonces, ['peer-nonce-001', 'peer-nonce-002']);
+      assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect'], ['antigravity.reconnect']]);
+      assert.equal(
+        ctx.executedCommands.some((c) => c[0] === 'workbench.action.quit'),
+        false,
+        'Peer reconnect must NEVER call workbench.action.quit',
+      );
       watcher.dispose();
     } finally {
       if (prevVaultEnv === undefined) {
@@ -1877,101 +1924,7 @@ async function runSuiteA() {
       fs.rmSync(tmpPeerVault, { recursive: true, force: true });
     }
 
-    // 7. Smart Pre-Restart Interrupt Guard: modal formatting, secret redaction, 4-item cap & 3-button flows
-    const sanitized = relaunchInterruptGuard.sanitizeCommandLabel(
-      'node server.js --token=ya29.secret_tok -p mypass123',
-    );
-    assert.ok(!sanitized.includes('ya29.') && !sanitized.includes('mypass123'));
-
-    const multiModal = relaunchInterruptGuard.buildRestartConfirmModal('bob@gmail.com', {
-      hostCount: 2,
-      peerHostCount: 1,
-      items: [
-        { kind: 'debug', label: 'Launch API', hostLabel: 'VS Code', source: 'extension' },
-        { kind: 'task', label: 'tsc: watch', hostLabel: 'VS Code', source: 'extension' },
-        { kind: 'terminal', label: 'vite', hostLabel: 'VS Code', source: 'sidecar' },
-        { kind: 'terminal', label: 'cargo build', hostLabel: 'Antigravity IDE', source: 'sidecar' },
-        { kind: 'terminal', label: 'docker compose up', hostLabel: 'VS Code', source: 'sidecar' },
-      ],
-    });
-    assert.equal(multiModal.title, 'Restart open IDEs to switch to bob@gmail.com?');
-    assert.ok(multiModal.detail.includes('5 active processes:'));
-    assert.ok(multiModal.detail.includes('• and 1 more'));
-    assert.ok(multiModal.detail.includes('Unsaved files and running AI tasks are preserved.'));
-
-    // Live SwitcherController flow with an active terminal command on peer IDE: Cancel, Switch Without Restart, Restart Anyway
-    let mockSidecarInterrupts = {
-      host_count: 2,
-      peer_host_count: 1,
-      items: [
-        {
-          kind: 'terminal',
-          label: 'cargo build',
-          host_kind: 'ide',
-          host_label: 'Antigravity IDE',
-          pid: 5555,
-        },
-      ],
-    };
-    const coreWithGuard = {
-      ...fakeCore,
-      inspectRelaunchInterrupts: async () => mockSidecarInterrupts,
-    };
-    const ctrl3 = new switcherController.SwitcherController(
-      coreWithGuard,
-      cfg,
-      sb,
-      fakeActivityService,
-      sbProvider,
-      expPanel,
-      out,
-    );
-
-    // 7a. Cancel -> neither prepareRelaunch nor switchAccount nor quit runs
-    coreCalls.length = 0;
-    ctx.executedCommands.length = 0;
-    ctx.warningPrompts.length = 0;
-    ctx.setNextWarningResponse(undefined);
-    await ctrl3.runSwitch(targetAcc, 'all', false);
-    assert.equal(ctx.warningPrompts.length, 1);
-    assert.equal(ctx.warningPrompts[0].optionsOrItem?.modal, true);
-    assert.deepEqual(coreCalls, [], 'Cancel must abort without calling prepareRelaunch or switchAccount');
-    assert.deepEqual(ctx.executedCommands, [], 'Cancel must never quit IDE');
-
-    // 7b. Switch Without Restart -> falls back to in-place switchAccount('force') without quitting IDE
-    ctx.setNextWarningResponse('Switch Without Restart');
-    await ctrl3.runSwitch(targetAcc, 'all', false);
-    assert.deepEqual(coreCalls, [['switchAccount', targetAcc.id, 'all', true, false, 'force']]);
-    assert.deepEqual(ctx.executedCommands, [], 'Switch Without Restart must not quit IDE');
-
-    // 7c. Restart Anyway -> proceeds cleanly to prepareRelaunch + workbench.action.quit
-    coreCalls.length = 0;
-    ctx.setNextWarningResponse('Restart Anyway');
-    await ctrl3.runSwitch(targetAcc, 'all', false);
-    assert.deepEqual(coreCalls, [['prepareRelaunch', targetAcc.id, process.pid, 'all', true]]);
-    assert.deepEqual(ctx.executedCommands, [['workbench.action.quit']]);
-
-    // 7d. Idle (0 interrupts) -> zero confirmation popup, proceeds straight to restart
-    mockSidecarInterrupts = { host_count: 1, peer_host_count: 0, items: [] };
-    coreCalls.length = 0;
-    ctx.executedCommands.length = 0;
-    ctx.warningPrompts.length = 0;
-    const ctrl4 = new switcherController.SwitcherController(
-      coreWithGuard,
-      cfg,
-      sb,
-      fakeActivityService,
-      sbProvider,
-      expPanel,
-      out,
-    );
-    await ctrl4.runSwitch(targetAcc, 'all', false);
-    assert.equal(ctx.warningPrompts.length, 0, 'Idle IDE must never show confirmation modal');
-    assert.deepEqual(ctx.executedCommands, [['workbench.action.quit']]);
-
-    ctrl3.dispose();
-    ctrl4.dispose();
-    ctrl2.dispose();
+    ctrl.dispose();
     sbProvider.dispose();
     expPanel.dispose();
     sb.dispose();
@@ -2070,18 +2023,13 @@ async function runSuiteA() {
     assert.ok(!pkgRaw.includes('copyProxyEndpoint'), 'Zero copyProxyEndpoint leftovers in package.json');
     assert.ok(!pkgRaw.includes('proxyPort'), 'Zero proxyPort leftovers in package.json');
     assert.ok(!pkgRaw.includes('proxyEnabled'), 'Zero proxyEnabled leftovers in package.json');
-    assert.ok(
-      pkg.contributes.commands.some((c) => c.command === 'antigravitySwitcher.toggleCleanRestart'),
-      'toggleCleanRestart command must be registered',
-    );
-    assert.ok(
-      'antigravitySwitcher.cleanRestartOnSwitch' in pkg.contributes.configuration.properties,
-      'antigravitySwitcher.cleanRestartOnSwitch configuration setting must be registered',
-    );
+    assert.ok(!pkgRaw.includes('toggleCleanRestart'), 'Zero toggleCleanRestart leftovers in package.json');
+    assert.ok(!pkgRaw.includes('cleanRestartOnSwitch'), 'Zero cleanRestartOnSwitch leftovers in package.json');
 
-    // 1. Static scan across extension/src/** for forbidden shell exec calls and legacy publisher hardcodes
+    // 1. Static scan across extension/src/** for forbidden shell exec calls, workbench.action.quit, and legacy publisher hardcodes
     const allSrcTs = walkFiles(path.join(extDir, 'src'), (f) => f.endsWith('.ts'));
     const execViolations = [];
+    const quitViolations = [];
     const hardcodedPublisherViolations = [];
     for (const file of allSrcTs) {
       const content = fs.readFileSync(file, 'utf8');
@@ -2093,11 +2041,15 @@ async function runSuiteA() {
       ) {
         execViolations.push(path.relative(extDir, file));
       }
+      if (content.includes('workbench.action.quit')) {
+        quitViolations.push(path.relative(extDir, file));
+      }
       if (content.includes('antigravity-community')) {
         hardcodedPublisherViolations.push(path.relative(extDir, file));
       }
     }
     assert.deepEqual(execViolations, [], `Forbidden shell exec calls found: ${execViolations.join(', ')}`);
+    assert.deepEqual(quitViolations, [], `Forbidden workbench.action.quit calls found: ${quitViolations.join(', ')}`);
     assert.deepEqual(
       hardcodedPublisherViolations,
       [],
@@ -2978,7 +2930,6 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         ],
         queuedAtMs: Date.now(),
       },
-      cleanRestartOnSwitch: true,
       activity: createDirtyActivitySummary('7d', 24),
       pollIntervalMs: 60_000,
       lastUpdatedMs: Date.now() - 25_000,
@@ -3345,90 +3296,91 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       await applyThemeInPage('vscode-dark');
     });
 
-    await test('v2 UX: Restart IDE ⓘ info button placement, toggle interaction, popover within viewport bounds & Escape dismissal', async () => {
+    await test('v2 UX: Single-Row Auto-Switch Control Pod (0 Restart IDE clutter) & Dropdown Interaction across 240px / 320px / 600px', async () => {
       for (const width of [240, 320, 600]) {
         await setViewport(width);
-        const before = await cdp.evalJson(`(() => {
-          const btn = document.getElementById('restartInfoBtn');
-          const pop = document.getElementById('restartInfoPopover');
-          const label = btn?.previousElementSibling;
+        const podCheck = await cdp.evalJson(`(() => {
+          const pod = document.querySelector('section.control-pod');
+          const rows = pod ? [...pod.querySelectorAll('.pod-row')] : [];
+          const podText = pod?.textContent || '';
           return {
-            btnExists: Boolean(btn),
-            prevLabelText: label?.textContent?.trim(),
-            btnRightOfLabel: btn && label ? btn.getBoundingClientRect().left >= label.getBoundingClientRect().right - 6 : false,
-            expandedBefore: btn?.getAttribute('aria-expanded'),
-            hiddenBefore: pop?.classList.contains('hidden'),
+            ariaLabel: pod?.getAttribute('aria-label'),
+            rowCount: rows.length,
+            hasDivider: Boolean(document.querySelector('.pod-divider')),
+            hasRestartBtn: Boolean(document.getElementById('restartInfoBtn')),
+            hasRestartPopover: Boolean(document.getElementById('restartInfoPopover')),
+            hasToggleCleanRestart: Boolean(document.querySelector('[data-action="toggle-clean-restart"]')),
+            hasRestartIdeText: /restart\\s+ide/i.test(podText),
+            thresholdExpandedBefore: document.getElementById('asThresholdBtn')?.getAttribute('aria-expanded'),
+            thresholdHiddenBefore: document.getElementById('asThresholdMenu')?.classList.contains('hidden'),
           };
         })()`);
-        assert.equal(before.btnExists, true, `width=${width}: #restartInfoBtn must exist`);
-        assert.equal(before.prevLabelText, 'Restart IDE', `width=${width}: #restartInfoBtn must sit immediately after "Restart IDE"`);
-        assert.equal(before.btnRightOfLabel, true, `width=${width}: #restartInfoBtn must be visually right of Restart IDE`);
-        assert.equal(before.expandedBefore, 'false');
-        assert.equal(before.hiddenBefore, true);
+        assert.equal(podCheck.ariaLabel, 'Auto-Switch Settings', `width=${width}: control-pod aria-label`);
+        assert.equal(podCheck.rowCount, 1, `width=${width}: .control-pod must contain strictly 1 .pod-row`);
+        assert.equal(podCheck.hasDivider, false, `width=${width}: 0 .pod-divider`);
+        assert.equal(podCheck.hasRestartBtn, false, `width=${width}: 0 #restartInfoBtn`);
+        assert.equal(podCheck.hasRestartPopover, false, `width=${width}: 0 #restartInfoPopover`);
+        assert.equal(podCheck.hasToggleCleanRestart, false, `width=${width}: 0 toggle-clean-restart button`);
+        assert.equal(podCheck.hasRestartIdeText, false, `width=${width}: 0 "Restart IDE" text`);
+        assert.equal(podCheck.thresholdExpandedBefore, 'false');
+        assert.equal(podCheck.thresholdHiddenBefore, true);
 
-        // Open popover via click
-        await cdp.evalJson(`document.getElementById('restartInfoBtn').click();`);
+        // Open threshold dropdown via click & verify viewport bounds + 0 horizontal overflow
+        await cdp.evalJson(`document.getElementById('asThresholdBtn').click();`);
         await waitFrames();
         const opened = await cdp.evalJson(`(() => {
-          const btn = document.getElementById('restartInfoBtn');
-          const pop = document.getElementById('restartInfoPopover');
-          const r = pop.getBoundingClientRect();
+          const btn = document.getElementById('asThresholdBtn');
+          const menu = document.getElementById('asThresholdMenu');
+          const r = menu.getBoundingClientRect();
           return {
             expanded: btn.getAttribute('aria-expanded'),
-            hidden: pop.classList.contains('hidden'),
-            titleText: pop.querySelector('.info-pop-title')?.textContent?.trim(),
-            bodyText: pop.querySelector('.info-pop-body')?.textContent?.trim(),
-            noteText: pop.querySelector('.info-pop-note-text')?.textContent?.trim(),
+            hidden: menu.classList.contains('hidden'),
             left: r.left,
             right: r.right,
-            top: r.top,
             height: r.height,
             innerWidth: window.innerWidth,
             docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
           };
         })()`);
-        assert.equal(opened.expanded, 'true', `width=${width}: aria-expanded must become true`);
-        assert.equal(opened.hidden, false, `width=${width}: #restartInfoPopover must become visible`);
-        assert.equal(opened.titleText, 'Clean IDE Restart on Switch');
+        assert.equal(opened.expanded, 'true', `width=${width}: threshold aria-expanded must become true`);
+        assert.equal(opened.hidden, false, `width=${width}: #asThresholdMenu must become visible`);
+        assert.ok(opened.height > 20, `width=${width}: dropdown must have visible height`);
         assert.ok(
-          opened.bodyText?.includes('Restarts open VS Code and Antigravity windows cleanly on manual switch'),
-          'Popover body must concisely explain Clean IDE Restart behavior',
+          opened.left >= 0 && opened.right <= opened.innerWidth + 0.5,
+          `width=${width}: dropdown must stay inside viewport bounds (left=${opened.left}, right=${opened.right}, vw=${opened.innerWidth})`,
         );
-        assert.ok(
-          opened.noteText?.includes('active terminal command, task, or debug session'),
-          'Popover must note that confirmation is shown before interrupting active terminal commands, tasks, or debug sessions',
-        );
-        assert.ok(opened.height > 20, `width=${width}: popover must have visible height`);
-        assert.ok(opened.left >= 0 && opened.right <= opened.innerWidth + 0.5, `width=${width}: popover must stay inside viewport bounds (left=${opened.left}, right=${opened.right}, vw=${opened.innerWidth})`);
-        assert.equal(opened.docOverflow, false, `width=${width}: open popover must not cause horizontal overflow`);
+        assert.equal(opened.docOverflow, false, `width=${width}: open dropdown must not cause horizontal overflow`);
 
-        // Press real CDP Escape key -> closes popover and resets aria-expanded="false"
+        // Press real CDP Escape key -> closes dropdown and restores focus to #asThresholdBtn
         await pressKey('Escape', 'Escape', 27);
         const closed = await cdp.evalJson(`({
-          expanded: document.getElementById('restartInfoBtn').getAttribute('aria-expanded'),
-          hidden: document.getElementById('restartInfoPopover').classList.contains('hidden'),
+          expanded: document.getElementById('asThresholdBtn').getAttribute('aria-expanded'),
+          hidden: document.getElementById('asThresholdMenu').classList.contains('hidden'),
           activeId: document.activeElement?.id,
         })`);
         assert.equal(closed.expanded, 'false', `width=${width}: Escape must set aria-expanded="false"`);
-        assert.equal(closed.hidden, true, `width=${width}: Escape must hide #restartInfoPopover`);
-        assert.equal(closed.activeId, 'restartInfoBtn', `width=${width}: Escape must restore focus to #restartInfoBtn`);
+        assert.equal(closed.hidden, true, `width=${width}: Escape must hide #asThresholdMenu`);
+        assert.equal(closed.activeId, 'asThresholdBtn', `width=${width}: Escape must restore focus to #asThresholdBtn`);
       }
 
-      // Verify toggle switch flips aria-checked and posts toggleCleanRestart
+      // Verify Auto-Switch toggle switch flips aria-checked and posts updateAutoSwitch
       const toggled = await cdp.evalJson(`(() => {
         window.__postedMessages = [];
-        const sw = document.querySelector('button[data-action="toggle-clean-restart"]');
+        const sw = document.querySelector('button[data-action="toggle-autoswitch"]');
         const beforeChecked = sw?.getAttribute('aria-checked');
         sw?.click();
-        const afterOff = document.querySelector('button[data-action="toggle-clean-restart"]')?.getAttribute('aria-checked');
-        document.querySelector('button[data-action="toggle-clean-restart"]')?.click();
-        const afterOn = document.querySelector('button[data-action="toggle-clean-restart"]')?.getAttribute('aria-checked');
+        const afterOff = document.querySelector('button[data-action="toggle-autoswitch"]')?.getAttribute('aria-checked');
+        document.querySelector('button[data-action="toggle-autoswitch"]')?.click();
+        const afterOn = document.querySelector('button[data-action="toggle-autoswitch"]')?.getAttribute('aria-checked');
         return { beforeChecked, afterOff, afterOn, msgs: window.__postedMessages };
       })()`);
       assert.equal(toggled.beforeChecked, 'true');
       assert.equal(toggled.afterOff, 'false');
       assert.equal(toggled.afterOn, 'true');
-      assert.deepEqual(toggled.msgs, [{ type: 'toggleCleanRestart' }, { type: 'toggleCleanRestart' }]);
+      assert.deepEqual(toggled.msgs, [
+        { type: 'updateAutoSwitch', patch: { enabled: false } },
+        { type: 'updateAutoSwitch', patch: { enabled: true } },
+      ]);
     });
 
     await test('240px Narrow Floor: .claude-compact-fold visible, 150-char email ellipsis without pushing actions out & 0 overflow on Accounts + Activity (24h/7d/30d)', async () => {
@@ -3710,7 +3662,6 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         snapshot: {
           accountCards: [],
           autoSwitch: { enabled: false, threshold: 5, pool: 'any', threadMode: 'safe' },
-          cleanRestartOnSwitch: true,
           deferredSwitch: null,
           activity: {
             range: '7d',
@@ -3815,7 +3766,6 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         document.querySelector('button[data-action="reauth-account"][data-id="acc-blocked-02"]').click();
         document.querySelector('button[data-action="force-deferred-switch"]').click();
         document.querySelector('button[data-action="cancel-deferred-switch"]').click();
-        document.querySelector('button[data-action="toggle-clean-restart"]').click();
         return {
           focusAction: active?.dataset?.action,
           focusId: active?.dataset?.id,
@@ -3835,7 +3785,6 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         { type: 'reauthAccount', accountId: 'acc-blocked-02' },
         { type: 'forceDeferredSwitch' },
         { type: 'cancelDeferredSwitch' },
-        { type: 'toggleCleanRestart' },
       ]);
     });
 
@@ -3919,7 +3868,6 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       const sampleFixture = createDirtyStressList(1);
       const md = statusBarTooltip.buildStreamlinedTooltip(sampleFixture.accounts[0], sampleFixture, 5, null, {
         autoSwitch: { enabled: true, threshold: 5, pool: 'any', threadMode: 'safe' },
-        cleanRestartOnSwitch: true,
         themeKind: 2,
       });
       const svgMatch = md.value.match(/src="(data:image\/svg\+xml;base64,[A-Za-z0-9+/=]+)"/);

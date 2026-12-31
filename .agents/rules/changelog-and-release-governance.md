@@ -22,7 +22,7 @@ These rules apply across **all** coding, QA, and review tasks — regardless of 
 Both root `CHANGELOG.md` (GitHub + automated GitHub Release notes) and `extension/CHANGELOG.md` (packaged `.vsix` Marketplace / Open VSX Changelog tab) MUST follow **Keep a Changelog**:
 
 1. **When to add entries (User-Facing Changes):**
-   - Any PR targeting `develop` that changes end-user behavior (`feat`, `fix`, `security`, UI/UX, commands/settings, Local AI Proxy, switching, vault/sync) MUST add concise, user-facing bullet(s) under **`## [Unreleased]`** using standard headings (`### Added`, `### Changed`, `### Deprecated`, `### Removed`, `### Fixed`, `### Security` — omit empty headings).
+   - Any PR targeting `develop` that changes end-user behavior (`feat`, `fix`, `security`, UI/UX, commands/settings, switching, vault/sync) MUST add concise, user-facing bullet(s) under **`## [Unreleased]`** using standard headings (`### Added`, `### Changed`, `### Deprecated`, `### Removed`, `### Fixed`, `### Security` — omit empty headings).
    - Never invent dated version headers (e.g., `## [1.0.1] - YYYY-MM-DD`) on `develop` PRs.
 2. **When to omit entries (Internal-Only Changes):**
    - Purely internal changes (`ci`, `test`, `chore`, `refactor`, `.agents/` skills/rules, internal build tooling) that do **not** alter extension behavior MUST NOT add noise to `CHANGELOG.md` or `extension/CHANGELOG.md`.

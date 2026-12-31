@@ -295,18 +295,6 @@ pub async fn sync_credentials_to_wsl_async(_profile: &AccountProfile) -> Result<
     Ok(0)
 }
 
-/// Synchronous bridge for detached post-exit relaunch worker (`execute_finish_relaunch`).
-pub fn sync_credentials_to_wsl_blocking(profile: &AccountProfile) -> Result<usize, String> {
-    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        rt.block_on(sync_credentials_to_wsl_async(profile))
-    } else {
-        Ok(0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

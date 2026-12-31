@@ -11,6 +11,7 @@ use crate::spec::{
     VSCDB_KEY_UNIFIED_OAUTH,
 };
 use crate::targets::keyring_store::DiscoveredExternalGrant;
+use crate::targets::runtime_probe::detect_running_editor_storage_folders;
 use crate::vault::write_atomic_private;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Map, Value};
@@ -77,7 +78,10 @@ pub fn find_client_vscdb_file(kind: StorageClientKind) -> Option<PathBuf> {
     None
 }
 
-fn collect_all_editor_vscdb_paths() -> Vec<PathBuf> {
+fn collect_offline_editor_vscdb_paths(
+    running_folders: &std::collections::HashSet<&'static str>,
+    any_editor_running: bool,
+) -> Vec<PathBuf> {
     let mut dbs = Vec::new();
     let editor_folders = [
         "Antigravity IDE",
@@ -95,6 +99,9 @@ fn collect_all_editor_vscdb_paths() -> Vec<PathBuf> {
 
     if let Some(base) = platform_roaming_config_base() {
         for folder in editor_folders {
+            if running_folders.contains(folder) {
+                continue;
+            }
             let user_dir = base.join(folder).join("User");
             let root_db = user_dir.join("globalStorage").join("state.vscdb");
             if root_db.is_file() {
@@ -111,13 +118,15 @@ fn collect_all_editor_vscdb_paths() -> Vec<PathBuf> {
         }
     }
 
-    if let Some(home) = dirs::home_dir() {
-        let shared_db = home
-            .join(".vscode-shared")
-            .join("sharedStorage")
-            .join("state.vscdb");
-        if shared_db.is_file() {
-            dbs.push(shared_db);
+    if !any_editor_running {
+        if let Some(home) = dirs::home_dir() {
+            let shared_db = home
+                .join(".vscode-shared")
+                .join("sharedStorage")
+                .join("state.vscdb");
+            if shared_db.is_file() {
+                dbs.push(shared_db);
+            }
         }
     }
 
@@ -513,12 +522,13 @@ pub fn sync_telemetry_storage_json(
 }
 
 /// Offline-only synchronization of onboarding & ToS markers across existing `app_storage.json` files
-/// and all installed VS Code / fork / Antigravity `state.vscdb` databases (including custom profiles and `.vscode-shared`).
-/// Must ONLY be called while target IDEs are closed (e.g., `finish-relaunch` post-exit or stopped clients).
+/// and closed VS Code / fork / Antigravity `state.vscdb` databases (including custom profiles and `.vscode-shared`).
+/// Strictly skips any editor that is currently running so Electron's in-RAM `BaseStorageMain` is never mutated live.
 pub fn sync_offline_onboarding_stores(email: &str, is_gcp_tos: bool) -> usize {
+    let (running_folders, any_editor_running) = detect_running_editor_storage_folders();
     let mut updated = 0usize;
 
-    for db_path in collect_all_editor_vscdb_paths() {
+    for db_path in collect_offline_editor_vscdb_paths(&running_folders, any_editor_running) {
         let Ok(ro_conn) = open_vscdb_readonly(&db_path) else {
             continue;
         };
@@ -560,6 +570,9 @@ pub fn sync_offline_onboarding_stores(email: &str, is_gcp_tos: bool) -> usize {
             "AntigravityIDE",
             "antigravity_ide",
         ] {
+            if running_folders.contains(app_folder) {
+                continue;
+            }
             let app_storage_path = base.join(app_folder).join("app_storage.json");
             if !app_storage_path.is_file() {
                 continue;

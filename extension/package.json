@@ -1,7 +1,7 @@
 {
   "name": "ag-account-switcher",
   "displayName": "AG Account Switcher — Auto-Switch for Antigravity",
-  "description": "Minimalist multi-account switcher, active-thread auto-switch, clean IDE restart, and token activity explorer for VS Code & Antigravity IDE — powered by a Rust core sidecar.",
+  "description": "Minimalist multi-account switcher, active-thread auto-switch, in-place hub hot-reconnect, and token activity explorer for VS Code & Antigravity IDE — powered by a Rust core sidecar.",
   "version": "1.0.0",
   "publisher": "pnam1609",
   "icon": "media/icon.png",
@@ -144,11 +144,6 @@
         "icon": "$(graph)"
       },
       {
-        "command": "antigravitySwitcher.toggleCleanRestart",
-        "category": "Antigravity",
-        "title": "Toggle Clean IDE Restart on Switch"
-      },
-      {
         "command": "antigravitySwitcher.exportBackup",
         "category": "Antigravity",
         "title": "Export Account Backup…"
@@ -203,11 +198,6 @@
           "command": "antigravitySwitcher.refreshAll",
           "when": "view == antigravitySwitcher.accountsView",
           "group": "navigation@4"
-        },
-        {
-          "command": "antigravitySwitcher.toggleCleanRestart",
-          "when": "view == antigravitySwitcher.accountsView",
-          "group": "2_switch@1"
         },
         {
           "command": "antigravitySwitcher.openActivityExplorer",
@@ -295,7 +285,7 @@
             "force"
           ],
           "default": "safe",
-          "description": "Zero-Interrupt thread protection: 'safe' tries in-place GetAuthStatus reload first and queues restart while any chat thread is running; 'force' restarts immediately if in-place reload is unavailable."
+          "description": "Auto-Switch thread protection: 'safe' checks active chat cascades before mutating credentials and queues the switch until running turns finish; 'force' hot-reconnects the hub immediately while preserving running chat turns."
         },
         "antigravitySwitcher.pollIntervalSeconds": {
           "type": "number",
@@ -318,11 +308,6 @@
           "type": "boolean",
           "default": true,
           "description": "Immediately detect and sync account changes performed by external switchers or another editor window."
-        },
-        "antigravitySwitcher.cleanRestartOnSwitch": {
-          "type": "boolean",
-          "default": true,
-          "description": "Restart open VS Code and Antigravity windows cleanly on manual account switch. Preserves unsaved files, skips Welcome prompts, and continues running AI tasks on the new account. Prompts to confirm (with a Switch Without Restart option) if an active terminal command, task, or debug session is running. When disabled, reloads in-place via Hub RPC."
         },
         "antigravitySwitcher.modelPricing": {
           "type": "object",

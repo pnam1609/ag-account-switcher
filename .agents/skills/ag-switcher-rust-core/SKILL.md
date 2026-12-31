@@ -2,10 +2,10 @@
 name: ag-switcher-rust-core
 description: >-
   Use when designing, implementing, refactoring, or auditing the Rust sidecar
-  (core/ -> ag-switcher-core): Job-Breakaway Clean IDE Restart & active-cascade
-  resume guard, Pre-Mutation Safe 3-Tier Hub RPC, HKDF + AES-256-GCM AAD Vault &
-  cross-process locking, bundled Rusqlite/prost/Keyring offline credential injection,
-  PKCE S256 OAuth2, async WSL /proc probes, and zero-panic/zero-secret Rust safety.
+  (core/ -> ag-switcher-core): In-Place Hub Hot-Reconnect & staggered active-cascade
+  auto-resume, Pre-Mutation Safe trajectory guard, standalone Desktop 2.40+ detached
+  relaunch, HKDF + AES-256-GCM AAD Vault & cross-process locking, bundled Rusqlite/prost/Keyring
+  offline credential injection, PKCE S256 OAuth2, async WSL /proc probes, and zero-panic/zero-secret Rust safety.
 ---
 
 # Antigravity Account Switcher — Clean-Room Rust Core Engineering
@@ -14,25 +14,23 @@ Distilled from `microsoft/rust-guidelines` (Pragmatic Rust Guidelines), `trailof
 
 ## 1. Core Architectural & Security Invariants
 
-1. **Coordinated Multi-IDE Clean Restart & Staggered Cascade Resume (`switcher/relaunch.rs`, `cascade_resume.rs`, `targets/runtime_probe.rs`):**
-   - `prepare-relaunch` pre-refreshes OAuth grants while open, discovers Initiator + participating peer IDE/Desktop hosts via strict IDE binary allowlisting (never shells/terminals), partitions active `CASCADE_RUN_STATUS_RUNNING` cascades per `host_root_pid`, writes `.relaunch.json` (`300s` TTL, zero secrets), and spawns `finish-relaunch` (and relaunched GUI clients in `start_executable_detached`) via Win32 `CreateProcessW` (`bInheritHandles = FALSE`, Job-Breakaway) or Unix `Stdio::null()` + `process_group(0)` so child handles never block `execFile`.
-   - After Initiator confirms quit, `finish-relaunch` broadcasts `.relaunch-peers.json` (Tier A `workbench.action.quit` + Tier B non-destructive `WM_CLOSE`/`SIGTERM`, never `/F`), runs single-pass offline `vscdb_store::sync_offline_onboarding_stores`, and executes **Per-Host Staggered Checkpoint Handoff** (`apply_staggered_cascade_checkpoint` + `guard_staggered_cascades_until_new_hub_starts`) so each IDE resumes only its own cascades without cross-IDE hijacking.
+1. **In-Place Hub Hot-Reconnect & Active-Cascade Auto-Resume (`switcher/hub_rpc.rs`, `switcher/cascade_resume.rs`, `targets/mod.rs`, `targets/runtime_probe.rs`):**
+   - **Never Close IDE Windows & Never Auto-Launch Stopped Apps:** VS Code, VS Code forks, and Antigravity IDE windows NEVER close on switch (integrated terminals, tasks, debug sessions, and unsaved files stay untouched). Stopped apps (`ide`, `classic`, `agy`) receive silent offline credential writes (`mode: "credentials_only"`) and are never auto-launched.
+   - **Pre-Mutation `Safe` Guard:** Under `Safe` mode (`Auto-Switch` with `threadProtectionMode = "safe"`), discover `~/.gemini/antigravity/daemon/hub_*.json` + single `sysinfo` snapshot (zero PowerShell / `netstat`) and probe `GetAllCascadeTrajectories` *before* mutating OS Keyring or `~/.gemini/*`; if any cascade is `CASCADE_RUN_STATUS_RUNNING` (or probing fails), return `deferred = true` with zero credential mutations.
+   - **Direct Child-Hub Termination & Checkpoint Auto-Resume:** On manual switch (or `Force` / idle `Auto-Switch`), snapshot `running_cascade_ids` partitioned per `host_root_pid` via `GetAllCascadeTrajectories`, write OS Keyring (`Unified` + `Standard`) + `~/.gemini/*`, directly terminate only verified child `agy --hub` / `language_server` subprocesses (**NEVER** call `GetAuthStatus` or `/Restart` RPC on an account-changing live hub, which wipes `workspaceState["lastConversationId"]` and cancels running turns), re-assert Keyring, and stamp `RUNNING` resume checkpoints in `agyhub_summaries_proto.pb` & `conversation_summaries.db` (staggered per host when 2+ open IDEs own active cascades) so `antigravity.reconnect` (plus zero-secret `.reconnect-peers.json` peer signal) reconnects in `1–2s` with `0ms` backoff without hitting Google's 3-crash-per-10-min limit.
 2. **Cancellation-Safe RAII & Poison-Safe Concurrency:** Guard filesystem locks (`AdvisoryLock`) and shared state with Drop-based RAII and recover poisoned `std::sync::Mutex` locks (`unwrap_or_else(|e| e.into_inner())`).
-3. **Pre-Mutation `Safe` 3-Tier Zero-Interrupt Switching & `trait ClientTarget` (`targets/mod.rs`, `switcher/hub_rpc.rs`):**
-   - **Stopped apps stay closed:** Write offline credentials silently (`mode: "credentials_only"`); NEVER auto-launch stopped IDE or Desktop processes.
-   - **Pre-Mutation `Safe` Guard:** In `Safe` mode (and Auto-Switch), probe `GetAllCascadeTrajectories` *before* mutating OS Keyring or `~/.gemini/*`; if any cascade is `RUNNING`, return `deferred = true` with zero credential mutations.
-   - **Live Hub adoption (`switcher/hub_rpc.rs`):** Discover `~/.gemini/antigravity/daemon/hub_*.json` + single `sysinfo` snapshot (zero PowerShell / `netstat`). Execute **Tier 1** (`GetAuthStatus` in-place reload `<= 6s`) -> **Tier 2** (`GetAllCascadeTrajectories`) -> **Tier 3** (`Restart` RPC `<= 8s`).
-   - **Fallbacks:** Clean shutdown + relaunch for running Desktop `>= 2.40.0` (with ancestor self-termination protection); classic descendant `language_server` Hot-Switch (`<= 15s`) for legacy IDE `<= 2.5`.
+3. **Standalone Desktop `2.40+` Relaunch, Legacy Fallback & Fail-Closed Auto-Switch (`targets/`, `targets/wsl_bridge.rs`):**
+   - **Standalone `Antigravity Desktop >= 2.40.0` (`classic`):** When running, pre-verify Unified keyring grant alignment, perform clean shutdown (with ancestor self-termination protection) -> offline `state.vscdb` + onboarding sync -> zero-handle-inheritance `CreateProcessW` (`bInheritHandles = FALSE`, `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`; Unix `Stdio::null()` + `process_group(0)`) relaunch (`start_executable_detached`). Legacy IDE `<= 2.5` uses descendant `language_server` Hot-Switch (`<= 15s`).
    - **Fail-Closed Auto-Switch:** Abort `--auto` switches when any standalone `agy` CLI runs on host or WSL (`targets/wsl_bridge.rs` async `/proc` probe, including `Unverifiable`) + enforce 60s cooldown.
 4. **HKDF-AEAD Encrypted Vault & Anti-Resurrection (`vault/mod.rs`, `vault/cipher.rs`):**
    - Encrypt all OAuth tokens at rest with **HKDF-SHA256 (RFC 5869) + AES-256-GCM** (`agsv3:`, fresh 96-bit `OsRng` nonce per write, profile-bound AAD).
    - Serialize mutations under `.vault.lock` (`OpenOptions::create_new(true)`, `3s` timeout, `15s` stale lock recovery, RAII `AdvisoryLock`) + atomic `.<name>.tmp.<uuid>` rename (`0600` on Unix).
    - Check `tombstone_digests` **inside the vault lock** so in-flight quota/auto-capture calls never resurrect deleted accounts.
 5. **Offline-Only SQLite, `prost` Codec & `compositeTokenStorage` Keyring Fidelity (`targets/vscdb_store.rs`, `codec/mod.rs`, `targets/keyring_store.rs`):**
-   - Mutate `state.vscdb` (`stage_profile_in_vscdb`, `sync_offline_onboarding_stores`) **strictly while the target IDE is closed** (`finish-relaunch` or `!running` -> `credentials_only`), never against a running Hub-RPC IDE whose Electron `BaseStorageMain` caches `state.vscdb` in RAM. Always copy `.vscdb.backup` first, set `busy_timeout(2000ms)`, use `IMMEDIATE` transactions, encode Protobuf state via `prost`, clear stale `jetskiStateSync.agentManagerInitState`, and sync nested `google.google-antigravity["antigravity-storage"]` across profiles and `~/.vscode-shared`.
+   - Mutate `state.vscdb` (`stage_profile_in_vscdb`, `sync_offline_onboarding_stores`) **strictly while the target client is closed** (`!running` -> `credentials_only` or standalone Desktop `2.40+` post-exit), never against a running IDE whose Electron `BaseStorageMain` caches `state.vscdb` in RAM. Always copy `.vscdb.backup` first, set `busy_timeout(2000ms)`, use `IMMEDIATE` transactions, encode Protobuf state via `prost`, clear stale `jetskiStateSync.agentManagerInitState`, and sync nested `google.google-antigravity["antigravity-storage"]` across profiles and `~/.vscode-shared`.
    - Enforce strict slot isolation for `agy 1.6.5+` `compositeTokenStorage`: `gemini:antigravity-unified` is hard-bound to `884354919052-...` whenever `"token"` is non-null, while `gemini:antigravity` is hard-bound to `1071006060591-...`. Switching to a Standard-only account MUST write `{"token": null, "aicode_scope_sign_out_attempted_at": ...}` to `gemini:antigravity-unified` and remove `~/.gemini/antigravity-unified-session`; switching to a Unified-only account MUST write `{"token": null}` to `gemini:antigravity`.
 6. **Zero Secret Leakage & Channel Separation:**
-   - `stdout` emits **only** `ResponseEnvelope<T>` JSON (or documented NDJSON events for `oauth-login`); all `tracing` diagnostics go strictly to `stderr`.
+   - `stdout` emits **only** `ResponseEnvelope<T>` JSON (or documented NDJSON events for `oauth-login`); all `tracing` diagnostics go strictly to `stderr`; never emit secrets in `protocol.rs` or `.reconnect-peers.json`.
    - Read sensitive runtime inputs (`add-token`, manual OAuth callback) from `stdin`, NEVER CLI `argv`, and pipe clipboard tokens directly via child `stdin` (`copy-token`).
    - Redact tokens/headers/JWTs via `utils::redact::redact_secrets` on every error path and log message.
 
@@ -56,5 +54,5 @@ cd core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && car
 
 | Task | Load Reference |
 | :--- | :--- |
-| Clean IDE Restart (`relaunch`, `cascade_resume`), Pre-Mutation `Safe` 3-Tier `hub_rpc`, `trait ClientTarget`, async WSL guard | [references/async-proxy-and-hub-rpc.md](./references/async-proxy-and-hub-rpc.md) |
+| In-Place Hub Hot-Reconnect (`hub_rpc`, `cascade_resume`), Pre-Mutation `Safe` guard, Desktop `2.40+` detached relaunch, `trait ClientTarget`, async WSL guard | [references/async-proxy-and-hub-rpc.md](./references/async-proxy-and-hub-rpc.md) |
 | HKDF-AEAD Vault, `.vault.lock`, `rusqlite` + `prost` safety, OS Keyring Unified/Standard rules, redaction | [references/vault-sqlite-and-systems-security.md](./references/vault-sqlite-and-systems-security.md) |

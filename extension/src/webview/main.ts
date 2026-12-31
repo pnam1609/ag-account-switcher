@@ -162,7 +162,6 @@ function renderApp(): void {
         : store.activeTab === 'accounts'
           ? `<div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-accounts">` +
             renderAccountsTab(store.snapshot, {
-              restartInfoOpen: store.restartInfoOpen,
               openAsMenu: store.openAsMenu,
               claudeFoldOpen: store.claudeFoldOpen,
               expandedStandbyIds: store.expandedStandbyIds,
@@ -190,7 +189,6 @@ function renderApp(): void {
 function switchTab(nextTab: SidebarTab, focusTab = false): void {
   if (store.surface !== 'sidebar' || store.activeTab === nextTab) return;
   store.activeTab = nextTab;
-  store.restartInfoOpen = false;
   store.openAsMenu = null;
   persistStore(store);
   renderApp();
@@ -204,9 +202,6 @@ function setOpenAsMenu(nextMenu: AutoSwitchMenuKind | null, returnFocus = false)
   const prevMenu = store.openAsMenu;
   if (prevMenu === nextMenu) return;
   store.openAsMenu = nextMenu;
-  if (nextMenu) {
-    store.restartInfoOpen = false;
-  }
   renderApp();
   if (nextMenu) {
     const menuId = nextMenu === 'threshold' ? 'asThresholdMenu' : 'asPoolMenu';
@@ -218,27 +213,6 @@ function setOpenAsMenu(nextMenu: AutoSwitchMenuKind | null, returnFocus = false)
   }
 }
 
-function setRestartInfoOpen(open: boolean, returnFocus = false): void {
-  if (store.restartInfoOpen === open) return;
-  store.restartInfoOpen = open;
-  if (open && store.openAsMenu) {
-    store.openAsMenu = null;
-    renderApp();
-    return;
-  }
-  const pop = document.getElementById('restartInfoPopover');
-  const btn = document.getElementById('restartInfoBtn');
-  if (pop && btn) {
-    pop.classList.toggle('hidden', !open);
-    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-    if (!open && returnFocus) {
-      btn.focus();
-    }
-  } else {
-    renderApp();
-  }
-}
-
 function handleClick(event: MouseEvent): void {
   const rawTarget = event.target;
   if (!(rawTarget instanceof Element)) return;
@@ -246,15 +220,6 @@ function handleClick(event: MouseEvent): void {
   // Close Auto-Switch dropdown menu when clicking outside
   if (store.openAsMenu && !rawTarget.closest('.as-dropdown')) {
     setOpenAsMenu(null);
-  }
-
-  // Close Restart IDE info popover when clicking outside both popover and trigger button
-  if (store.restartInfoOpen) {
-    const insidePopover = Boolean(rawTarget.closest('#restartInfoPopover'));
-    const insideTrigger = Boolean(rawTarget.closest('#restartInfoBtn'));
-    if (!insidePopover && !insideTrigger) {
-      setRestartInfoOpen(false);
-    }
   }
 
   const actionEl = rawTarget.closest<HTMLElement>('[data-action]');
@@ -327,25 +292,6 @@ function handleClick(event: MouseEvent): void {
       renderApp();
       postToHost({ type: 'updateAutoSwitch', patch: { threadMode: nextMode } });
       announceStatus(nextMode === 'safe' ? 'Thread mode set to Safe' : 'Thread mode set to Instant');
-      break;
-    }
-    case 'toggle-clean-restart': {
-      const nextRestart = !store.snapshot.cleanRestartOnSwitch;
-      store.snapshot = {
-        ...store.snapshot,
-        cleanRestartOnSwitch: nextRestart,
-      };
-      renderApp();
-      postToHost({ type: 'toggleCleanRestart' });
-      announceStatus(
-        nextRestart
-          ? 'Clean IDE Restart on switch enabled'
-          : 'Clean IDE Restart on switch disabled',
-      );
-      break;
-    }
-    case 'toggle-restart-info': {
-      setRestartInfoOpen(!store.restartInfoOpen);
       break;
     }
     case 'toggle-standby-expand': {
@@ -471,11 +417,6 @@ function handleKeydown(event: KeyboardEvent): void {
     if (store.openAsMenu) {
       event.preventDefault();
       setOpenAsMenu(null, true);
-      return;
-    }
-    if (store.restartInfoOpen) {
-      event.preventDefault();
-      setRestartInfoOpen(false, true);
       return;
     }
   }

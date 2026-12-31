@@ -9,7 +9,7 @@ use crate::auth::{ensure_fresh_grants, refresh_and_verify_token};
 use crate::domain::{
     token_digest_hex, AccountProfile, ActiveClientsStatus, ClientRuntimeStatus, OAuthGrant,
 };
-use crate::protocol::{ClientSwitchOutcome, SwitchResponse};
+use crate::protocol::{ClientSwitchOutcome, RunningCascadeInfo, SwitchResponse};
 use crate::switcher::hub_rpc::{self, SwitchStrategy};
 use crate::targets::keyring_store::{
     has_unified_environment_markers, read_standard_slot, read_unified_slot,
@@ -96,11 +96,6 @@ impl ClientTarget for IdeClientAdapter {
         _defer_restart: bool,
     ) -> Result<ClientSwitchOutcome, String> {
         let running = is_client_running(DetectedBinaryRole::AntigravityIde);
-        let (snap_exe, snap_args) = if running {
-            snapshot_client_launch_command(DetectedBinaryRole::AntigravityIde)
-        } else {
-            (None, Vec::new())
-        };
 
         if !running {
             self.stage_credentials(profile, false)?;
@@ -112,22 +107,21 @@ impl ClientTarget for IdeClientAdapter {
             });
         }
 
-        // Offline-only state.vscdb invariant: when live `agy --hub` handled reload in-place,
-        // NEVER touch `state.vscdb` while Electron Main Process holds it in RAM.
+        // Offline-only state.vscdb invariant: NEVER touch `state.vscdb` while an IDE is running
+        // and holding `BaseStorageMain` in RAM, and NEVER close any IDE window.
+        let _ = write_unified_slot(profile, false);
+        let _ = write_standard_slot(profile);
+        let _ = write_gemini_fallback_files(profile, GeminiFileScope::AllLocal);
+
         if hub_handled {
-            let _ = write_unified_slot(profile, false);
-            let _ = write_standard_slot(profile);
-            let _ = write_gemini_fallback_files(profile, GeminiFileScope::AllLocal);
             return Ok(ClientSwitchOutcome {
                 target: "ide".to_string(),
                 mode: "credentials_only".to_string(),
                 detail:
-                    "Updated OS Keyring & shared credentials; delegated reload to live agy hub RPC."
+                    "Updated OS Keyring & shared credentials; delegated reload to live agy hub."
                         .to_string(),
             });
         }
-
-        self.stage_credentials(profile, false)?;
 
         let terminated = terminate_client_language_servers(DetectedBinaryRole::AntigravityIde);
         if !terminated.is_empty()
@@ -143,17 +137,10 @@ impl ClientTarget for IdeClientAdapter {
             });
         }
 
-        shutdown_sibling_client(DetectedBinaryRole::AntigravityIde, 20)?;
-        self.stage_credentials(profile, false)?;
-        relaunch_client(
-            DetectedBinaryRole::AntigravityIde,
-            snap_exe.as_deref(),
-            &snap_args,
-        )?;
         Ok(ClientSwitchOutcome {
             target: "ide".to_string(),
-            mode: "restarted".to_string(),
-            detail: "Restarted running Antigravity IDE with updated credentials.".to_string(),
+            mode: "credentials_only".to_string(),
+            detail: "Antigravity IDE is running without a live agy hub; updated OS Keyring & shared credentials in-place without closing IDE window.".to_string(),
         })
     }
 }
@@ -208,7 +195,9 @@ impl ClientTarget for DesktopClientAdapter {
         }
 
         if defer_restart {
-            self.stage_credentials(profile, needs_full_restart)?;
+            let _ = write_unified_slot(profile, needs_full_restart);
+            let _ = write_standard_slot(profile);
+            let _ = write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub);
             return Ok(ClientSwitchOutcome {
                 target: "classic".to_string(),
                 mode: "deferred_active_thread".to_string(),
@@ -219,7 +208,9 @@ impl ClientTarget for DesktopClientAdapter {
         }
 
         if !needs_full_restart {
-            self.stage_credentials(profile, false)?;
+            let _ = write_unified_slot(profile, false);
+            let _ = write_standard_slot(profile);
+            let _ = write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub);
             let terminated = terminate_client_language_servers(DetectedBinaryRole::DesktopApp);
             if !terminated.is_empty()
                 && await_language_server_respawn(DetectedBinaryRole::DesktopApp, 15, &terminated)
@@ -445,7 +436,8 @@ pub async fn prepare_account_for_switch(
     Ok(profile)
 }
 
-/// Execute multi-target account switch respecting Safe-mode active cascade guards and stopped-app invariants.
+/// Execute multi-target account switch respecting Safe-mode active cascade guards,
+/// In-Place Hub Hot-Reconnect & Active-Cascade Auto-Resume, and stopped-app invariants.
 pub async fn execute_account_switch(
     vault: &Vault,
     account_id: &str,
@@ -453,9 +445,13 @@ pub async fn execute_account_switch(
     sync_wsl: bool,
     is_auto_switch: bool,
     strategy: SwitchStrategy,
+    initiator_host_pid: Option<u32>,
 ) -> Result<SwitchResponse, String> {
     if is_auto_switch {
-        if is_standalone_agy_cli_active() {
+        let cli_active = tokio::task::spawn_blocking(is_standalone_agy_cli_active)
+            .await
+            .map_err(|e| format!("CLI probe worker join error: {}", e))?;
+        if cli_active {
             return Err(
                 "Auto-switch aborted: active standalone agy CLI session detected.".to_string(),
             );
@@ -486,50 +482,87 @@ pub async fn execute_account_switch(
     let wants_classic = targets.contains(&"classic");
     let wants_agy = targets.contains(&"agy");
 
+    let live_hubs = if wants_ide || (strategy == SwitchStrategy::Safe && wants_classic) {
+        tokio::task::spawn_blocking(hub_rpc::discover_live_hubs)
+            .await
+            .map_err(|e| format!("Hub discovery worker join error: {}", e))?
+    } else {
+        Vec::new()
+    };
+
     // Pre-mutation Safe-mode guard: check active cascades BEFORE mutating shared OS Keyring!
-    if strategy == SwitchStrategy::Safe && (wants_ide || wants_classic) {
-        let live_hubs = hub_rpc::discover_live_hubs();
-        if let Ok(running_list) =
-            hub_rpc::probe_pending_hubs_for_running_cascades(&live_hubs, &profile.email).await
+    if strategy == SwitchStrategy::Safe && (wants_ide || wants_classic) && !live_hubs.is_empty() {
+        let running_list = match hub_rpc::probe_pending_hubs_for_running_cascades(
+            &live_hubs,
+            &profile.email,
+        )
+        .await
         {
-            if !running_list.is_empty() {
-                return Ok(SwitchResponse {
-                    account_id: profile.id,
-                    email: profile.email,
-                    deferred: true,
-                    active_cascades: running_list,
-                    outcomes: vec![ClientSwitchOutcome {
-                        target: "hub".to_string(),
-                        mode: "deferred_active_thread".to_string(),
-                        detail: "Active chat thread detected; switch queued until idle."
-                            .to_string(),
-                    }],
-                });
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(error = %err, "[HubSwitch] Safe-mode probe client error; deferring fail-closed");
+                vec![RunningCascadeInfo {
+                    cascade_id: "unverified-hub-client".to_string(),
+                    summary: "Active hub session (unverified state)".to_string(),
+                    status: "CASCADE_RUN_STATUS_RUNNING".to_string(),
+                    hub_pid: live_hubs.first().map(|h| h.pid).unwrap_or(0),
+                }]
             }
+        };
+        if !running_list.is_empty() {
+            return Ok(SwitchResponse {
+                account_id: profile.id,
+                email: profile.email,
+                deferred: true,
+                active_cascades: running_list,
+                outcomes: vec![ClientSwitchOutcome {
+                    target: "hub".to_string(),
+                    mode: "deferred_active_thread".to_string(),
+                    detail: "Active chat thread detected; switch queued until idle.".to_string(),
+                }],
+            });
         }
     }
 
     let mut outcomes = Vec::new();
-    let mut deferred = false;
-    let mut active_cascades = Vec::new();
+    let deferred = false;
+    let active_cascades = Vec::new();
 
-    // Note: Do NOT mutate VS Code / Antigravity IDE `state.vscdb` onboarding while open in RAM;
-    // pre-write OS Keyring + `~/.gemini/*` only so live `agy --hub` instances adopt immediately.
+    // When `wants_ide` is true:
+    // - Case A (`live_hubs.is_empty()`): write OS Keyring + `~/.gemini/*` and delegate to `IdeClientAdapter`.
+    // - Case B & C (`!live_hubs.is_empty()`): snapshot active cascades BEFORE mutating Keyring,
+    //   then hot-reconnect child `agy --hub` subprocesses (or in-place refresh if already on email).
     let hub_handled = if wants_ide {
-        let _ = write_unified_slot(&profile, false);
-        let _ = write_standard_slot(&profile);
-        let _ = write_gemini_fallback_files(&profile, GeminiFileScope::AllLocal);
-
-        match hub_rpc::adopt_credentials_on_hubs(&profile.email, strategy).await {
-            Ok(report) if report.outcome.mode != "credentials_only" => {
-                if report.deferred {
-                    deferred = true;
-                    active_cascades = report.active_cascades;
-                }
-                outcomes.push(report.outcome);
-                true
+        if live_hubs.is_empty() {
+            let profile_creds = profile.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = write_unified_slot(&profile_creds, false);
+                let _ = write_standard_slot(&profile_creds);
+                let _ = write_gemini_fallback_files(&profile_creds, GeminiFileScope::AllLocal);
+            })
+            .await
+            .map_err(|e| format!("Credential write worker join error: {}", e))?;
+            false
+        } else {
+            let report = hub_rpc::hot_reconnect_hubs(
+                vault,
+                &profile,
+                &live_hubs,
+                strategy,
+                initiator_host_pid,
+            )
+            .await?;
+            if report.deferred {
+                return Ok(SwitchResponse {
+                    account_id: profile.id,
+                    email: profile.email,
+                    deferred: true,
+                    active_cascades: report.active_cascades,
+                    outcomes: vec![report.outcome],
+                });
             }
-            _ => false,
+            outcomes.push(report.outcome);
+            true
         }
     } else {
         false

@@ -23,7 +23,6 @@ export interface SidebarActions {
   onUpdateAutoSwitch(patch: Partial<AutoSwitchConfigView>): Promise<void>;
   onForceDeferredSwitch(): Promise<void>;
   onCancelDeferredSwitch(): Promise<void>;
-  onToggleCleanRestart(): Promise<void>;
   onSetActivityRange(range: ActivityRange): Promise<void>;
   onOpenActivityExplorer(): Promise<void>;
   onSetPollInterval(ms: number): Promise<void>;
@@ -45,7 +44,6 @@ export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMe
     case 'addAccountByToken':
     case 'forceDeferredSwitch':
     case 'cancelDeferredSwitch':
-    case 'toggleCleanRestart':
     case 'openActivityExplorer':
       return true;
     case 'switchAccount':
@@ -126,7 +124,6 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
   private snapshot: SidebarSnapshot = {
     accountCards: [],
     autoSwitch: { enabled: false, threshold: 5, pool: 'any', threadMode: 'safe' },
-    cleanRestartOnSwitch: true,
     deferredSwitch: null,
     activity: null,
     pollIntervalMs: 60_000,
@@ -262,9 +259,6 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         break;
       case 'cancelDeferredSwitch':
         await this.actions.onCancelDeferredSwitch();
-        break;
-      case 'toggleCleanRestart':
-        await this.actions.onToggleCleanRestart();
         break;
       case 'setActivityRange':
         await this.actions.onSetActivityRange(raw.range);

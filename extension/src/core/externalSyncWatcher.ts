@@ -17,10 +17,10 @@ export interface ExternalSyncEvent {
 const FOCUSED_HEARTBEAT_MS = 3_000;
 const UNFOCUSED_HEARTBEAT_MS = 15_000;
 const FS_DEBOUNCE_MS = 350;
-const PEER_SIGNAL_FILE = '.relaunch-peers.json';
+const PEER_RECONNECT_FILE = '.reconnect-peers.json';
 const PEER_SIGNAL_MAX_AGE_SEC = 60;
 
-interface PeerQuitSignalPayload {
+interface PeerReconnectSignalPayload {
   nonce?: unknown;
   created_at_unix?: unknown;
   peer_root_pids?: unknown;
@@ -54,7 +54,7 @@ export class ExternalSyncWatcher implements vscode.Disposable {
   private paused = false;
   private suppressVaultUntilMs = 0;
   private pendingVaultChange = false;
-  private lastHandledPeerNonce = '';
+  private lastHandledReconnectNonce = '';
   private isFocused = vscode.window.state.focused;
 
   constructor(
@@ -62,7 +62,7 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     private readonly output: vscode.OutputChannel,
     private readonly isEnabled: () => boolean,
     private readonly onExternalChange: (evt: ExternalSyncEvent) => Promise<void>,
-    private readonly onPeerQuitRequested?: (nonce: string) => Promise<void> | void,
+    private readonly onPeerHubReconnect?: (nonce: string) => Promise<void> | void,
   ) {}
 
   public start(initialStatus?: ActiveClientsStatus): void {
@@ -107,63 +107,58 @@ export class ExternalSyncWatcher implements vscode.Disposable {
   }
 
   /**
-   * Checks `~/.antigravity-switcher/.relaunch-peers.json` with 0ms debounce so a peer open IDE
-   * (e.g. Antigravity IDE alongside VS Code) quits gracefully via official `workbench.action.quit`
-   * during Coordinated Multi-IDE Clean Restart — preserving Hot Exit & multi-window layouts.
+   * Checks `~/.antigravity-switcher/.reconnect-peers.json` with 0ms debounce so open peer IDEs
+   * (e.g. Antigravity IDE alongside VS Code) trigger in-place `antigravity.reconnect` immediately
+   * without closing windows or interrupting active terminals, tasks, or debug sessions.
    */
-  public checkPeerRelaunchSignal(
+  public checkPeerReconnectSignal(
     currentPid = process.pid,
-    parentPid = process.ppid,
-  ): boolean {
-    if (this.paused || !this.onPeerQuitRequested) {
-      return false;
+    nowUnixSec = Math.floor(Date.now() / 1000),
+  ): string | null {
+    if (this.paused) {
+      return null;
     }
 
-    const signalPath = path.join(this.resolveVaultDir(), PEER_SIGNAL_FILE);
+    const signalPath = path.join(this.resolveVaultDir(), PEER_RECONNECT_FILE);
     let raw: string;
     try {
       if (!fs.existsSync(signalPath)) {
-        return false;
+        return null;
       }
       raw = fs.readFileSync(signalPath, 'utf8');
     } catch {
-      return false;
+      return null;
     }
 
-    let parsed: PeerQuitSignalPayload;
+    let parsed: PeerReconnectSignalPayload;
     try {
-      parsed = JSON.parse(raw) as PeerQuitSignalPayload;
+      parsed = JSON.parse(raw) as PeerReconnectSignalPayload;
     } catch {
-      return false;
+      return null;
     }
 
     const nonce = typeof parsed.nonce === 'string' ? parsed.nonce.trim() : '';
-    if (!nonce || nonce === this.lastHandledPeerNonce) {
-      return false;
+    if (!nonce || nonce === this.lastHandledReconnectNonce) {
+      return null;
     }
 
     const createdAt = typeof parsed.created_at_unix === 'number' ? parsed.created_at_unix : NaN;
-    const nowUnix = Math.floor(Date.now() / 1000);
-    const ageSec = nowUnix - createdAt;
+    const ageSec = nowUnixSec - createdAt;
     if (!Number.isFinite(ageSec) || ageSec < -5 || ageSec > PEER_SIGNAL_MAX_AGE_SEC) {
-      return false;
+      return null;
     }
 
     const treePids = Array.isArray(parsed.peer_tree_pids) ? parsed.peer_tree_pids : [];
     const rootPids = Array.isArray(parsed.peer_root_pids) ? parsed.peer_root_pids : [];
-    const matchesTree = treePids.includes(currentPid);
-    const matchesRoot =
-      rootPids.includes(currentPid) ||
-      (typeof parentPid === 'number' && parentPid > 1 && rootPids.includes(parentPid));
-
-    if (!matchesTree && !matchesRoot) {
-      return false;
+    if (!treePids.includes(currentPid) && !rootPids.includes(currentPid)) {
+      return null;
     }
 
-    this.lastHandledPeerNonce = nonce;
-    this.paused = true;
-    void Promise.resolve(this.onPeerQuitRequested(nonce)).catch(() => undefined);
-    return true;
+    this.lastHandledReconnectNonce = nonce;
+    if (this.onPeerHubReconnect) {
+      void Promise.resolve(this.onPeerHubReconnect(nonce)).catch(() => undefined);
+    }
+    return nonce;
   }
 
   private attachFileWatchers(): void {
@@ -188,7 +183,7 @@ export class ExternalSyncWatcher implements vscode.Disposable {
         dir: vaultDir,
         isVault: true,
         isVaultRoot: true,
-        filter: (name) => name === 'index.json' || name === PEER_SIGNAL_FILE,
+        filter: (name) => name === 'index.json' || name === PEER_RECONNECT_FILE,
       },
       {
         dir: path.join(vaultDir, 'accounts'),
@@ -215,12 +210,12 @@ export class ExternalSyncWatcher implements vscode.Disposable {
           const nameStr = filename ? filename.toString() : '';
           if (
             target.isVaultRoot &&
-            (!nameStr || nameStr === PEER_SIGNAL_FILE || nameStr.includes('relaunch-peers'))
+            (!nameStr || nameStr === PEER_RECONNECT_FILE || nameStr.includes('reconnect-peers'))
           ) {
-            if (this.checkPeerRelaunchSignal()) {
+            if (this.checkPeerReconnectSignal()) {
               return;
             }
-            if (nameStr === PEER_SIGNAL_FILE) {
+            if (nameStr === PEER_RECONNECT_FILE) {
               return;
             }
           }
@@ -254,9 +249,7 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     }
     const interval = this.isFocused ? FOCUSED_HEARTBEAT_MS : UNFOCUSED_HEARTBEAT_MS;
     this.heartbeatTimer = setInterval(() => {
-      if (this.checkPeerRelaunchSignal()) {
-        return;
-      }
+      this.checkPeerReconnectSignal();
       if (this.isEnabled() && !this.paused) {
         void this.runCheck();
       }

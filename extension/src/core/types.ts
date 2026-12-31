@@ -22,6 +22,7 @@ export type SwitchOutcomeMode =
   | 'restarted'
   | 'hot_switch'
   | 'suppressed'
+  | 'hub_reconnected'
   | 'hub_restarted'
   | 'deferred_active_thread'
   | 'hot_switch_in_place'
@@ -57,7 +58,6 @@ export interface SidebarSnapshot {
   lastUpdatedMs: number | null;
   pollIntervalMs: number;
   activity: ActivitySummaryView | null;
-  cleanRestartOnSwitch: boolean;
   deferredSwitch: DeferredSwitchView | null;
   autoSwitch: AutoSwitchConfigView;
   accountCards: Array<AccountCard>;
@@ -77,7 +77,6 @@ export type WebviewToExtensionMessage =
   | { accountId: string; type: 'attachToken' }
   | { accountId: string; type: 'copyAccountToken' }
   | { patch: Partial<AutoSwitchConfigView>; type: 'updateAutoSwitch' }
-  | { type: 'toggleCleanRestart' }
   | { accountId: string; type: 'reauthAccount' }
   | { type: 'cancelDeferredSwitch' }
   | { accountId: string; type: 'switchAccount' }
@@ -396,30 +395,6 @@ export interface SwitchResponse {
   deferred?: boolean;
   email: string;
   account_id: string;
-}
-
-export interface PrepareRelaunchResponse {
-  armed: boolean;
-  peer_host_count?: number;
-  exe_path: string;
-  host_kind: string;
-  host_root_pid: number;
-  email: string;
-  account_id: string;
-}
-
-export interface RelaunchInterruptItem {
-  kind: string;
-  label: string;
-  host_kind: string;
-  host_label: string;
-  pid: number;
-}
-
-export interface InspectRelaunchInterruptsResponse {
-  host_count: number;
-  peer_host_count: number;
-  items: Array<RelaunchInterruptItem>;
 }
 
 export interface OAuthAuthUrlEvent {

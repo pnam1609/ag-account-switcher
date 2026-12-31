@@ -66,16 +66,16 @@ export class ConfigStore {
     return secs * 1000;
   }
 
-  public isCleanRestartOnSwitchEnabled(): boolean {
-    return this.cfg().get<boolean>('cleanRestartOnSwitch', true);
+  public getThreadProtectionMode(): ThreadProtectionMode {
+    return this.cfg().get<ThreadProtectionMode>('threadProtectionMode', 'safe');
   }
 
-  public async setCleanRestartOnSwitch(enabled: boolean): Promise<void> {
-    await this.cfg().update('cleanRestartOnSwitch', enabled, vscode.ConfigurationTarget.Global);
+  public getSyncWsl(): boolean {
+    return this.cfg().get<boolean>('syncWsl', true);
   }
 
   public isSyncWslEnabled(): boolean {
-    return this.cfg().get<boolean>('syncWsl', true);
+    return this.getSyncWsl();
   }
 
   public isAutoCaptureOnStartupEnabled(): boolean {

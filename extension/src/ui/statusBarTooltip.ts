@@ -18,7 +18,6 @@ import {
 
 export interface StatusBarTooltipContext {
   autoSwitch?: AutoSwitchConfigView | null;
-  cleanRestartOnSwitch?: boolean;
   themeKind?: vscode.ColorThemeKind;
 }
 
@@ -264,10 +263,11 @@ function buildCompactFooterLine(
 ): string {
   const parts: string[] = [];
   if (ctx?.autoSwitch) {
-    parts.push(`Auto-Switch: ${ctx.autoSwitch.enabled ? 'On' : 'Off'}`);
-  }
-  if (typeof ctx?.cleanRestartOnSwitch === 'boolean') {
-    parts.push(`Restart: ${ctx.cleanRestartOnSwitch ? 'On' : 'Off'}`);
+    parts.push(
+      ctx.autoSwitch.enabled
+        ? `Auto-Switch: On (≤ ${ctx.autoSwitch.threshold}%)`
+        : 'Auto-Switch: Off',
+    );
   }
   parts.push(formatCompactClients(clients));
   return parts.join(' · ');

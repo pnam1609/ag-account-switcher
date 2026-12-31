@@ -17,14 +17,14 @@ Perform reviews **read-only** on the checkout (never mutate `HEAD` or working tr
 Trace every boundary touched by the diff:
 - **Extension Host inputs:** VS Code settings, `QuickPick`/`InputBox` values, file open/save paths, `postMessage` payloads, OAuth callback URLs.
 - **IPC boundary (`coreClient.ts` <-> `protocol.rs`):** `execFile` args (zero shell interpolation), timeout/buffer caps, strict `ResponseEnvelope<T>` parsing, zero raw secrets in DTO/stdout/OutputChannel.
-- **Rust Core boundaries (`core/`):** SQLite `state.vscdb` (`busy_timeout` + `.vscdb.backup`), OS Keyring FFI, AES-256-GCM vault atomicity, `sysinfo` process killing (only descendant `language_server`/`agy`, never launch stopped apps), WSL path handling.
+- **Rust Core boundaries (`core/`):** Offline-only SQLite `state.vscdb` (`busy_timeout` + `.vscdb.backup`), OS Keyring FFI, AES-256-GCM vault atomicity, `sysinfo` process termination (only verified child `agy --hub` / `language_server` daemons or standalone Desktop `2.40+` shutdown; never close IDE windows or auto-launch stopped apps), WSL path handling.
 - **Lifecycle & Memory:** `context.subscriptions`, `EventEmitter.dispose()`, `MutableDisposable` in repeated handlers, `setInterval`/`setTimeout` cleanup, `onDidDispose` cleanup.
 
 ### Phase 3 — High-Confidence Security & Bug Checklist
 Report ONLY **HIGH-CONFIDENCE** issues traced through actual data flow (skip theoretical noise and stylistic nitpicks):
 - [ ] **Command / SQL / HTML / Markdown Injection:** `exec()` shell calls, unparameterized SQL, unescaped Webview `innerHTML`, `MarkdownString.isTrusted = true` with dynamic strings.
 - [ ] **Webview CSP & Isolation:** missing per-render `nonce`, `unsafe-inline`, broad `localResourceRoots`, leaked `acquireVsCodeApi()` on `window`, unvalidated `postMessage`.
-- [ ] **Secrets Disclosure:** raw tokens in `protocol.rs`, error strings, `OutputChannel`, `globalState`, or tooltips.
+- [ ] **Secrets Disclosure:** raw tokens in `protocol.rs`, `.reconnect-peers.json`, error strings, `OutputChannel`, `globalState`, or tooltips.
 - [ ] **Concurrency & Race Conditions:** concurrent `switch` clicks, overlapping quota polls, exit write-back race on `state.vscdb`, stale async refresh overwriting newer switch state.
 - [ ] **Resource Leaks:** undisposed emitters, listeners pushed in repeated commands, dangling intervals, `retainContextWhenHidden: true` without justification.
 - [ ] **Macro-UX & Theme Regressions:** horizontal tablist scroll at `240px`, hardcoded hex colors, broken Light/HC themes, unbounded badge `.map()`, notification spam.

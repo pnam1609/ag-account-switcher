@@ -85,22 +85,21 @@ Distilled from `trailofbits/post-patch-validation` Evidence Contract (comparing 
 
 #### Playbook B — UI / 2-Tab Webview / Host Feature PR (`microsoft/vscode:validate-ui-scenario`)
 1. Build `$wtDir/extension` (`npm ci --ignore-scripts && npm run typecheck && npm run compile -- --production`).
-2. Launch Headless Chrome/Edge CDP (`findBrowserBinary()` + `CdpSession` pattern from `extension/test/run-qa.mjs`) loading `$wtDir/extension/media/panel.css` + `$wtDir/extension/dist/webview.js` under strict nonce CSP.
+2. Launch Headless Chrome/Edge CDP (`findBrowserBinary()` + `CdpSession` pattern from `extension/test/run-qa.mjs`) loading `$wtDir/extension/media/sidebar.css` (`explorer.css` for Explorer) + `$wtDir/extension/dist/webview.js` under strict nonce CSP.
 3. Follow `microsoft/vscode:validate-ui-scenario` rules:
    - Assert **DOM/ARIA/computed styles & separate `postMessage` state signals** — never screenshots alone.
    - Drive **real keyboard (`Tab`/`Enter`/`Escape`) and pointer events** (never assume synthetic `.focus()` sets `:focus-visible`), and scroll lists end-to-end.
    - Exercise `240px` narrow floor (`scrollWidth <= clientWidth`), `320px`, `600px`, `150`-char strings, `30+` duplicate accounts, and all 4 themes (`vscode-dark`, `vscode-light`, `vscode-high-contrast`, `vscode-high-contrast-light`).
 4. Save visual PNG snapshots (`Page.captureScreenshot`) to `<artifactDir>/pr-<ID>-preview-*.png` for 5-second maintainer inspection.
 
-#### Playbook C — Rust Core / Vault / SQLite / 3-Tier Hub RPC Feature PR
+#### Playbook C — Rust Core / Vault / Offline SQLite / In-Place Hub Hot-Reconnect Feature PR
 1. Build `$wtDir/core` (`cargo build`).
-2. Seed `$env:AG_SWITCHER_VAULT_DIR`, create a temp `state.vscdb` (`ItemTable`), and (when Hub RPC is touched) boot a loopback mock Hub HTTP server (`127.0.0.1:0`) + temp `hub_<pid>.json` simulating `/GetAuthStatus`, `/GetUserStatus`, `/GetAllCascadeTrajectories` (`RUNNING` vs idle), and `/Restart`.
-3. Execute `ag-switcher-core --json <subcommand>` via `execFile` (argv array, never shell string) and verify `ResponseEnvelope` JSON, `.vscdb.backup` creation, and zero raw secrets in `stdout`/`stderr`.
+2. Seed `$env:AG_SWITCHER_VAULT_DIR`, create a temp offline `state.vscdb` (`ItemTable`), and (when Hub Hot-Reconnect is touched) boot a loopback mock Hub HTTP server (`127.0.0.1:0`) + temp `hub_<port>.json` simulating `/GetAllCascadeTrajectories` (`CASCADE_RUN_STATUS_RUNNING` vs idle) — verifying `Safe` mode returns `deferred = true` (`0` credential mutations) while running, whereas manual/`Force` switch snapshots `running_cascade_ids`, never calls `/GetAuthStatus` or `/Restart`, stamps resume checkpoints in temp `.pb` / `conversation_summaries.db`, and never mutates a running IDE's `state.vscdb`.
+3. Execute `ag-switcher-core --json <subcommand>` via `execFile` (argv array, never shell string) and verify `ResponseEnvelope` JSON, offline `.vscdb.backup` creation, and zero raw secrets in `stdout`/`stderr`.
 
-#### Playbook D — Local AI Proxy (`127.0.0.1`) SSE & Drain-to-Zero Feature PR
-1. Start a loopback mock upstream HTTP server (`127.0.0.1:0`) streaming chunked SSE events and programmable `429`/`403` statuses.
-2. Spawn `$wtDir` `ag-switcher-core --json proxy start --port <ephemeral_port> --config-stdin` (delivering `api_key` + `admin_token` via `stdin`).
-3. Verify real client SSE streams across mid-stream `/admin/switch` or `429` failover complete with `0ms` account overlap and `401` fail-closed auth on unauthenticated calls.
+#### Playbook D — Multi-IDE Peer Reconnect (`.reconnect-peers.json`), Loopback PKCE OAuth & Fail-Closed WSL Guard PR
+1. Exercise multi-host `running_cascade_ids` partitioning + staggered resume checkpointing across 2+ simulated `host_root_pid` trees and verify `.reconnect-peers.json` contains zero secrets, enforces short TTL + nonce deduplication, and triggers `antigravity.reconnect` via `ExternalSyncWatcher`.
+2. For OAuth or WSL changes: verify `oauth-login` binds strictly to `127.0.0.1:0` with PKCE `S256` + `state` verification (accepting manual callbacks over `stdin`), and verify `--auto` switches fail closed when WSL `/proc` probing detects standalone `agy` or returns `Unverifiable`.
 
 ### 2.4 Mandatory Full Regression Suite (`suite` Check Inside `$wtDir`)
 ```bash
@@ -116,7 +115,7 @@ cd ../extension && npm run typecheck && npm run compile -- --production && npm t
 | :--- | :-: | :--- |
 | **1. Security, Secrets & Supply-Chain** (`SUP-*`, `SEC-*`) | **25** | `-25` per 🔴 Critical, `-10` per 🟠 High, `-4` per 🟡 Medium, `-1` per 🔵 Low |
 | **2. Spec Compliance & Post-Patch Local Proof** (`CLM-*` + `PPV_REACHED` + Suite) | **25** | `-15` per `contradicted`/`absent` primary claim or broken suite, `-8` per `partial` claim / failed `variant`, `-3` per minor gap |
-| **3. Core Switcher, Vault & Proxy Invariants** (`PRX-*`, `SWT-*`, `VLT-*`) | **20** | `-15` per 🔴 Critical, `-8` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
+| **3. Core Switcher, Concurrency & Vault Invariants** (`CON-*`, `SWT-*`, `VLT-*`) | **20** | `-15` per 🔴 Critical, `-8` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
 | **4. Extension Lifecycle, Performance & Disposables** (`EXT-*`) | **10** | `-5` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
 | **5. 2-Tab UI/UX, `240px` Layout, 4-Theme & A11y** (`UIX-*`) *(full `10` if N/A)* | **10** | `-5` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
 | **6. Code Quality, Differential Blast Radius & Docs** (`CQL-*`) | **10** | `-5` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
@@ -195,12 +194,12 @@ cd ../extension && npm run typecheck && npm run compile -- --production && npm t
 | `CHK-002` | Differential git-blame check clear (no silent removal of prior `fix`/`security` guards)? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-003` | Zero direct or `Holder+Sink` generated secret serialization leaks (`Debug`/`Serialize`/JSON)? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-004` | Safe IPC & Webview boundaries (`execFile`/`spawn`, nonce CSP, `isTrusted=false`, type guards)? | ✅/⚠️/❌/N/A | {notes} |
-| `CHK-005` | Stopped apps stay closed (`credentials_only`) & 3-Tier Hub `Safe` defer preserved? | ✅/⚠️/❌/N/A | {notes} |
-| `CHK-006` | Auto-Switch & WSL `/proc` probe fail closed (including `ProbeUnavailable` & 60s cooldown)? | ✅/⚠️/❌/N/A | {notes} |
-| `CHK-007` | Proxy holds RAII `AccountLease` across full SSE stream (`0ms` overlap, `127.0.0.1`, CT auth)? | ✅/⚠️/❌/N/A | {notes} |
-| `CHK-008` | Async `axum` free of Tokio thread blocking, `MutexGuard` across `.await`, & `0`/empty cliffs? | ✅/⚠️/❌/N/A | {notes} |
+| `CHK-005` | IDE windows never closed on switch, stopped apps stay closed (`credentials_only`), & `Safe` pre-mutation defer preserved? | ✅/⚠️/❌/N/A | {notes} |
+| `CHK-006` | In-place switch never calls `GetAuthStatus`/`Restart` on live hub, stamps per-host checkpoints, & reconnects via `antigravity.reconnect`? | ✅/⚠️/❌/N/A | {notes} |
+| `CHK-007` | Auto-Switch & WSL `/proc` probe fail closed (`Unverifiable` & 60s cooldown), and Desktop `2.40+` spawns detached (`bInheritHandles=FALSE`)? | ✅/⚠️/❌/N/A | {notes} |
+| `CHK-008` | Async Rust free of Tokio thread blocking, `MutexGuard` across `.await`, non-loopback OAuth bind, & `0`/empty config cliffs? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-009` | Vault uses `agsv3:` HKDF-AEAD AAD `OsRng` nonce, validated `account_id`, `.vault.lock`, & anti-resurrection? | ✅/⚠️/❌/N/A | {notes} |
-| `CHK-010` | SQLite creates `.vscdb.backup`, sets `busy_timeout(2000ms)`, & aligns Unified Keyring grant? | ✅/⚠️/❌/N/A | {notes} |
+| `CHK-010` | SQLite mutates `state.vscdb` strictly offline (`.vscdb.backup` + `busy_timeout(2000ms)`) & isolates Unified/Standard Keyring slots? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-011` | Rust free of `DLOCK` scrutinee deadlocks, `ARITHOFL` silent wrap, `STRSLICE` UTF-8 & `UNWRAP` panics? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-012` | Rust telemetry clean (`M-LOG-NOT-PRINT` stderr only, `#[expect]` over `#[allow]`)? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-013` | Extension lifecycle leak-free (no `"*"`, all `Disposable`/`MutableDisposable` & `getState()`)? | ✅/⚠️/❌/N/A | {notes} |
@@ -217,7 +216,7 @@ cd ../extension && npm run typecheck && npm run compile -- --production && npm t
 | :--- | :-: | :-: |
 | Security, Secrets & Supply-Chain | {s1} | 25 |
 | Spec Compliance & Post-Patch Local Proof | {s2} | 25 |
-| Core Switcher, Vault & Proxy Invariants | {s3} | 20 |
+| Core Switcher, Concurrency & Vault Invariants | {s3} | 20 |
 | Extension Lifecycle, Performance & Disposables | {s4} | 10 |
 | 2-Tab UI/UX, `240px` Layout, 4-Theme & A11y | {s5} | 10 |
 | Code Quality, Differential Blast Radius & Docs | {s6} | 10 |

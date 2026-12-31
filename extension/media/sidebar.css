@@ -310,7 +310,7 @@ select:disabled {
   color: var(--ag-error);
 }
 
-/* ─── Unified Automation & Switch Behavior Pod ─── */
+/* ─── Single-Row Auto-Switch Control Pod ─── */
 
 .control-pod {
   background: var(--ag-bg-card);
@@ -326,11 +326,6 @@ select:disabled {
   gap: 6px;
   padding: 7px 10px;
   min-height: 34px;
-}
-
-.pod-divider {
-  height: 1px;
-  background: var(--ag-border-subtle);
 }
 
 .pod-left {
@@ -527,29 +522,6 @@ select:disabled {
   color: var(--ag-warn);
 }
 
-.info-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  margin-left: -2px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--ag-fg-muted);
-  transition: background-color 150ms ease, color 150ms ease;
-}
-
-.info-btn:not(:disabled):hover,
-.info-btn[aria-expanded='true'] {
-  color: var(--ag-fg-primary);
-  background: var(--ag-hover);
-}
-
 .icon-dismiss-btn {
   appearance: none;
   display: inline-flex;
@@ -569,54 +541,6 @@ select:disabled {
 .icon-dismiss-btn:not(:disabled):hover {
   color: var(--ag-fg-primary);
   background: var(--ag-hover);
-}
-
-/* Inline Info Explanation Popover (inside pod, never clipped) */
-.info-popover {
-  margin: 0 8px 8px;
-  padding: 9px 10px;
-  border-radius: 6px;
-  background: var(--ag-bg-card-active);
-  border: 1px solid var(--ag-border-strong);
-}
-
-.info-pop-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--ag-fg-primary);
-  margin-bottom: 4px;
-  overflow-wrap: anywhere;
-}
-
-.info-pop-body {
-  margin: 0;
-  font-size: 10.5px;
-  line-height: 1.45;
-  color: var(--ag-fg-muted);
-}
-
-.info-pop-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin-top: 7px;
-  padding-top: 7px;
-  border-top: 1px solid var(--ag-border-subtle);
-  font-size: 10.5px;
-  line-height: 1.45;
-  color: var(--ag-fg-muted);
-}
-
-.info-pop-note-icon {
-  flex: 0 0 auto;
-  color: var(--ag-warn);
-  display: inline-flex;
-  margin-top: 1px;
-}
-
-.info-pop-note-text {
-  min-width: 0;
-  overflow-wrap: anywhere;
 }
 
 /* ─── Contextual Notice Strips ─── */
@@ -1803,7 +1727,6 @@ body.vscode-high-contrast
   :is(
     .seg-tabs,
     .control-pod,
-    .info-popover,
     .as-menu,
     .notice-strip,
     .hero-card,
@@ -1829,7 +1752,6 @@ body.vscode-high-contrast-light
   :is(
     .seg-tabs,
     .control-pod,
-    .info-popover,
     .as-menu,
     .notice-strip,
     .hero-card,
@@ -1861,7 +1783,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light)
     .sw-toggle,
     .as-chip,
     .as-menu-opt,
-    .info-btn,
     .icon-dismiss-btn,
     .notice-link-btn,
     .standby-toggle-btn,
@@ -1885,7 +1806,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light)
     .seg-tab,
     .as-chip,
     .as-chip-mode,
-    .info-btn,
     .standby-toggle-btn,
     .range-chip
   ):not(:disabled, [aria-disabled='true'], :focus-visible):is([aria-expanded='true'], [aria-pressed='true'], [aria-selected='true']) {

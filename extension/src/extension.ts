@@ -66,9 +66,6 @@ export function activate(context: vscode.ExtensionContext): void {
       onCancelDeferredSwitch: async () => {
         controller.cancelDeferredSwitch();
       },
-      onToggleCleanRestart: async () => {
-        await controller.toggleCleanRestart();
-      },
       onSetActivityRange: async (range) => {
         await controller.refreshActivity(range, false);
       },

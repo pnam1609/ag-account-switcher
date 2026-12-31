@@ -190,7 +190,7 @@ pub struct FallbackRecommendation {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ClientSwitchOutcome {
     pub target: String,
-    pub mode: String, // "hot_switch_in_place" | "deferred_active_thread" | "hub_restarted" | "hot_switch" | "restarted" | "credentials_only" | "skipped" | "synced"
+    pub mode: String, // "hot_switch_in_place" | "hub_reconnected" | "deferred_active_thread" | "hot_switch" | "restarted" | "credentials_only" | "skipped" | "synced"
     pub detail: String,
 }
 
@@ -226,34 +226,6 @@ pub struct SwitchResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_cascades: Vec<RunningCascadeInfo>,
     pub outcomes: Vec<ClientSwitchOutcome>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrepareRelaunchResponse {
-    pub account_id: String,
-    pub email: String,
-    pub host_root_pid: u32,
-    pub host_kind: String,
-    pub exe_path: String,
-    #[serde(default)]
-    pub peer_host_count: usize,
-    pub armed: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RelaunchInterruptItem {
-    pub kind: String,
-    pub label: String,
-    pub host_kind: String,
-    pub host_label: String,
-    pub pid: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct InspectRelaunchInterruptsResponse {
-    pub host_count: usize,
-    pub peer_host_count: usize,
-    pub items: Vec<RelaunchInterruptItem>,
 }
 
 #[cfg(test)]

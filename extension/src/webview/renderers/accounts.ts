@@ -28,7 +28,6 @@ import {
   ICON_CHEVRON_RIGHT,
   ICON_CLOCK,
   ICON_ERROR,
-  ICON_INFO,
   ICON_KEY,
   ICON_ORBIT,
   ICON_SWAP,
@@ -45,7 +44,6 @@ const POOL_OPTIONS: ReadonlyArray<{ value: AutoSwitchConfigView['pool']; label: 
 ];
 
 export interface AccountsRenderOptions {
-  restartInfoOpen: boolean;
   openAsMenu: AutoSwitchMenuKind | null;
   claudeFoldOpen: boolean;
   expandedStandbyIds: ReadonlySet<string>;
@@ -53,15 +51,13 @@ export interface AccountsRenderOptions {
 
 function renderControlPod(
   autoSwitch: AutoSwitchConfigView,
-  cleanRestartOnSwitch: boolean,
-  restartInfoOpen: boolean,
   openAsMenu: AutoSwitchMenuKind | null,
 ): string {
   const threadSafe = autoSwitch.threadMode !== 'force';
   const modeLabel = threadSafe ? 'Safe' : 'Instant';
   const modeTitle = threadSafe
-    ? 'Safe mode: waits for active chat threads before restarting hub'
-    : 'Instant mode: switches immediately even if a chat thread is active';
+    ? 'Safe mode: waits for active chat threads before reconnecting hub'
+    : 'Instant mode: hot-reconnects immediately even if a chat thread is active';
 
   const activePoolLabel =
     POOL_OPTIONS.find((p) => p.value === autoSwitch.pool)?.label ?? 'Any';
@@ -92,7 +88,7 @@ function renderControlPod(
   }).join('');
 
   return (
-    `<section class="control-pod" aria-label="Automation and Switch Behavior">` +
+    `<section class="control-pod" aria-label="Auto-Switch Settings">` +
     `<div class="pod-row">` +
     `<div class="pod-left">` +
     `<button type="button" role="switch" aria-checked="${autoSwitch.enabled ? 'true' : 'false'}" aria-label="Enable Auto-Switch" class="sw-toggle" data-action="toggle-autoswitch"></button>` +
@@ -112,22 +108,6 @@ function renderControlPod(
     `<div id="asPoolMenu" class="as-menu${poolOpen ? '' : ' hidden'}" role="listbox" aria-label="Monitored quota pool">${poolOptsHtml}</div>` +
     `</div>` +
     `<button type="button" class="as-chip as-chip-mode" data-action="toggle-thread-mode" aria-pressed="${threadSafe ? 'false' : 'true'}" title="${escHtml(modeTitle)}">${modeLabel}</button>` +
-    `</div>` +
-    `</div>` +
-    `<div class="pod-divider" role="separator"></div>` +
-    `<div class="pod-row">` +
-    `<div class="pod-left">` +
-    `<button type="button" role="switch" aria-checked="${cleanRestartOnSwitch ? 'true' : 'false'}" aria-label="Restart IDE on manual account switch" class="sw-toggle" data-action="toggle-clean-restart"></button>` +
-    `<span class="pod-label">Restart IDE</span>` +
-    `<button type="button" id="restartInfoBtn" class="info-btn" data-action="toggle-restart-info" aria-label="About Restart IDE on Switch" aria-expanded="${restartInfoOpen ? 'true' : 'false'}" aria-controls="restartInfoPopover" title="About Restart IDE on Switch">${ICON_INFO}</button>` +
-    `</div>` +
-    `</div>` +
-    `<div id="restartInfoPopover" class="info-popover${restartInfoOpen ? '' : ' hidden'}" role="region" aria-label="Clean IDE Restart details">` +
-    `<div class="info-pop-title">Clean IDE Restart on Switch</div>` +
-    `<p class="info-pop-body">Restarts open VS Code and Antigravity windows cleanly on manual switch. Unsaved files are preserved, Welcome prompts are skipped, and running AI tasks continue automatically on the new account. When off, reloads in-place without closing windows (running tasks may stop and a Welcome prompt may appear).</p>` +
-    `<div class="info-pop-note" role="note">` +
-    `<span class="info-pop-note-icon" aria-hidden="true">${ICON_WARN}</span>` +
-    `<span class="info-pop-note-text">Note: You will be asked to confirm if an active terminal command, task, or debug session would be interrupted.</span>` +
     `</div>` +
     `</div>` +
     `</section>`
@@ -432,14 +412,7 @@ export function renderAccountsTab(
   const standbyCards = activeCard ? cards.filter((c) => c !== activeCard) : cards;
 
   const parts: string[] = [];
-  parts.push(
-    renderControlPod(
-      snapshot.autoSwitch,
-      snapshot.cleanRestartOnSwitch ?? true,
-      opts.restartInfoOpen,
-      opts.openAsMenu,
-    ),
-  );
+  parts.push(renderControlPod(snapshot.autoSwitch, opts.openAsMenu));
 
   const deferredHtml = renderDeferredNotice(snapshot.deferredSwitch);
   if (deferredHtml) parts.push(deferredHtml);
