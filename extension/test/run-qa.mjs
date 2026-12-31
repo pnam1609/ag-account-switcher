@@ -2626,6 +2626,374 @@ async function runSuiteA() {
     }
   });
 
+  await test('Full-Loop Auto-Switch & Low-Quota Alert E2E (Live Hub Quota -> Real recommend-fallback -> 60s Cooldown, Settings Trigger & Mute Rollover)', async () => {
+    const coreBinName = process.platform === 'win32' ? 'ag-switcher-core.exe' : 'ag-switcher-core';
+    const coreBinPath = path.join(extDir, 'bin', coreBinName);
+    if (!fs.existsSync(coreBinPath)) {
+      console.log(`        (Note: skipped real Auto-Switch E2E — ${coreBinPath} not staged)`);
+      return;
+    }
+
+    // 1. Unit assertions for resolveLiveActivePoolPct across pools, freshness & missing snapshots
+    const nowSec = Math.floor(Date.now() / 1000);
+    const storedAcc = {
+      id: 'auto-active-01',
+      email: 'active@corp.example',
+      channels: ['unified'],
+      has_device_profile: true,
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      active_on: ['ide'],
+      quota: {
+        gemini_pct: 45,
+        claude_pct: 52,
+        last_updated: nowSec - 90,
+        is_forbidden: false,
+        groups: [
+          {
+            display_name: 'Gemini',
+            buckets: [{ bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.45 }],
+          },
+        ],
+      },
+    };
+    const makeLiveHub = (email, gemFrac, claFrac) => ({
+      userStatus: {
+        email,
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            {
+              label: 'Gemini 3.1 Pro',
+              modelOrAlias: { model: 'MODEL_GOOGLE_GEMINI_3_1_PRO' },
+              quotaInfo: { remainingFraction: gemFrac },
+            },
+            {
+              label: 'Claude Sonnet 4.6',
+              modelOrAlias: { model: 'MODEL_ANTHROPIC_CLAUDE_SONNET_4_6' },
+              quotaInfo: { remainingFraction: claFrac },
+            },
+          ],
+        },
+      },
+    });
+
+    const freshAtMs = Date.now();
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(storedAcc, makeLiveHub('other@corp.example', 0.03, 0.08), freshAtMs, 'any'),
+      undefined,
+      'Mismatched hub email must never override active account quota',
+    );
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(storedAcc, makeLiveHub('active@corp.example', 0.03, 0.08), (nowSec - 88) * 1000, 'any'),
+      undefined,
+      'Hub snapshot within <= 5s of stored CloudCode snapshot must defer to stored snapshot',
+    );
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(storedAcc, makeLiveHub('ACTIVE@corp.example', 0.03, 0.19), freshAtMs, 'gemini'),
+      3,
+    );
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(storedAcc, makeLiveHub('ACTIVE@corp.example', 0.25, 0.04), freshAtMs, 'claude'),
+      4,
+    );
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(storedAcc, makeLiveHub('ACTIVE@corp.example', 0.25, 0.04), freshAtMs, 'any'),
+      4,
+    );
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct({ ...storedAcc, quota: undefined }, makeLiveHub('active@corp.example', 0.04, 0.6), 1000, 'gemini'),
+      4,
+      'Missing stored quota snapshot must immediately fall back to live hub 5h quota',
+    );
+
+    // 2. Full-Loop E2E with real ag-switcher-core binary (`list` + `recommend-fallback`) & sandboxed `switchAccount`
+    const tempBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-autoswitch-e2e-'));
+    const tempVault = path.join(tempBase, 'vault');
+    const prevVaultEnv = process.env.AG_SWITCHER_VAULT_DIR;
+    process.env.AG_SWITCHER_VAULT_DIR = tempVault;
+
+    const fakeGlobalState = new Map();
+    const extContext = {
+      subscriptions: [],
+      extensionUri: ctx.mockVscode.Uri.file(extDir),
+      extensionPath: extDir,
+      globalStorageUri: ctx.mockVscode.Uri.file(path.join(tempBase, 'globalStorage')),
+      extension: { id: 'pnam1609.ag-account-switcher' },
+      asAbsolutePath: (rel) => path.join(extDir, rel),
+      globalState: {
+        get: (k, d) => (fakeGlobalState.has(k) ? fakeGlobalState.get(k) : d),
+        update: async (k, v) => {
+          fakeGlobalState.set(k, v);
+        },
+      },
+    };
+
+    const realCore = new coreClient.CoreClient(extContext);
+    const seedPath = path.join(tempBase, 'autoswitch-seed.json');
+    const futureReset = new Date(Date.now() + 3 * 3600_000).toISOString();
+    fs.writeFileSync(
+      seedPath,
+      JSON.stringify({
+        magic: 'ag-account-switcher-archive-v2',
+        exported_at: nowSec,
+        profiles: [
+          {
+            id: 'auto-active-01',
+            email: 'active@corp.example',
+            preferred_track: 'unified',
+            grants: {
+              unified: {
+                access_token: 'ya29.mock_auto_act',
+                refresh_token: '1//0gMockAutoSwitchActiveToken111111',
+                expires_in: 3600,
+                expires_at: nowSec + 3600,
+                token_type: 'Bearer',
+              },
+            },
+            quota: {
+              subscription_tier: 'Google AI Pro',
+              last_updated: nowSec - 120,
+              is_forbidden: false,
+              models: [],
+              groups: [
+                {
+                  display_name: 'Gemini',
+                  buckets: [
+                    { bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.45, reset_time: futureReset },
+                    { bucket_id: 'g-7d', window: '7d', remaining_fraction: 0.88, reset_time: futureReset },
+                  ],
+                },
+              ],
+            },
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            created_at: nowSec,
+            last_used: nowSec,
+          },
+          {
+            id: 'auto-standby-02',
+            email: 'standby@corp.example',
+            preferred_track: 'unified',
+            grants: {
+              unified: {
+                access_token: 'ya29.mock_auto_stb',
+                refresh_token: '1//0gMockAutoSwitchStandbyToken222222',
+                expires_in: 3600,
+                expires_at: nowSec + 3600,
+                token_type: 'Bearer',
+              },
+            },
+            quota: {
+              subscription_tier: 'Google AI Ultra',
+              last_updated: nowSec - 20,
+              is_forbidden: false,
+              models: [],
+              groups: [
+                {
+                  display_name: 'Gemini',
+                  buckets: [
+                    { bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.9, reset_time: futureReset },
+                    { bucket_id: 'g-7d', window: '7d', remaining_fraction: 0.95, reset_time: futureReset },
+                  ],
+                },
+              ],
+            },
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            created_at: nowSec,
+            last_used: nowSec,
+          },
+        ],
+      }),
+      'utf8',
+    );
+    await realCore.importBackup(seedPath);
+
+    let liveGemFraction = 0.04; // Live hub dropped to 4% while disk still says 45%!
+    let switchBehavior = 'ok';
+    const switchCalls = [];
+    const recommendSpy = [];
+    const origRecommend = realCore.recommendFallback.bind(realCore);
+    realCore.recommendFallback = async (opts) => {
+      recommendSpy.push(opts);
+      return origRecommend(opts);
+    };
+    realCore.hubStatus = async () => ({
+      hubs: [],
+      running_cascades: [],
+      primary_user_status: makeLiveHub('active@corp.example', liveGemFraction, 0.8),
+    });
+    realCore.refreshQuotas = async () => ({ results: [] });
+    realCore.switchAccount = async (id, targets, syncWsl, isAuto, hostPid) => {
+      switchCalls.push({ id, targets, syncWsl, isAuto, hostPid });
+      if (switchBehavior === 'cli_busy') {
+        throw new coreClient.CoreError(
+          'SWITCH_FAILED',
+          'Auto-switch aborted: active standalone agy CLI session detected.',
+        );
+      }
+      return {
+        account_id: id,
+        email: 'standby@corp.example',
+        initiator_reconnect_required: true,
+        outcomes: [{ target: 'ide', mode: 'hub_reconnected', detail: 'auto ok' }],
+      };
+    };
+
+    ctx.configMap.set('autoSwitchEnabled', false);
+    ctx.configMap.set('quotaAlertThreshold', 10);
+    ctx.configMap.set('autoSwitchPool', 'gemini');
+    ctx.configMap.set('liveExternalSync', false);
+    ctx.configMap.set('autoCaptureOnStartup', false);
+
+    const cfg = new configStore.ConfigStore(extContext);
+    const sb = new statusBar.SwitcherStatusBar();
+    const out = ctx.mockVscode.window.createOutputChannel('AutoSwitchE2E');
+    const sbProvider = new sidebarProvider.SidebarProvider(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onCaptureCurrent: async () => {},
+      onAddAccount: async () => {},
+      onAddAccountByToken: async () => {},
+      onSwitchAccount: async () => {},
+      onReauthAccount: async () => {},
+      onAttachToken: async () => {},
+      onCopyAccountToken: async () => {},
+      onRemoveAccount: async () => {},
+      onUpdateAutoSwitch: async () => {},
+      onSetActivityRange: async () => {},
+      onOpenActivityExplorer: async () => {},
+      onSetPollInterval: async () => {},
+    });
+    const expPanel = new activityExplorerPanel.ActivityExplorerPanel(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onSetActivityRange: async () => {},
+    });
+    const fakeAct = {
+      getCachedSummary: () => createDirtyActivitySummary('24h', 0),
+      getSummary: async () => createDirtyActivitySummary('24h', 0),
+      updateUserPricing: () => undefined,
+    };
+
+    const ctrl = new switcherController.SwitcherController(
+      realCore,
+      cfg,
+      sb,
+      fakeAct,
+      sbProvider,
+      expPanel,
+      out,
+    );
+
+    const waitForAutoCheck = async () => {
+      for (let i = 0; i < 60; i++) {
+        if (!ctrl.autoCheckInFlight && !ctrl.isBusy) {
+          await new Promise((r) => setTimeout(r, 25));
+          if (!ctrl.autoCheckInFlight && !ctrl.isBusy) return;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    try {
+      // Phase A: Auto-Switch OFF -> live 4% triggers Low-Quota Warning Toast & Mute persistence
+      ctx.warningPrompts.length = 0;
+      ctx.setNextWarningResponse('Mute');
+      await ctrl.refreshState(false);
+      await waitForAutoCheck();
+
+      assert.ok(recommendSpy.length >= 1, 'refreshState must invoke real recommendFallback');
+      assert.equal(recommendSpy[0].activePct, 4, 'Live hub 4% must be forwarded via --active-pct overriding stale 45% disk quota');
+      assert.equal(switchCalls.length, 0, 'Auto-Switch OFF must not auto-switch');
+      assert.equal(ctx.warningPrompts.length, 1, 'Low quota with Auto-Switch OFF must show warning prompt');
+      assert.ok(
+        ctx.warningPrompts[0].message.includes('active@corp.example is low (4%)') &&
+          ctx.warningPrompts[0].message.includes('standby@corp.example (90%)'),
+        `Unexpected low-quota prompt: ${ctx.warningPrompts[0].message}`,
+      );
+      assert.ok('auto-active-01' in cfg.getMuteMap(), 'Clicking Mute must persist account mute in ConfigStore');
+
+      // Muted account suppresses subsequent warning even after prompt cooldown resets
+      ctrl.lastLowQuotaPromptAt = 0;
+      ctx.warningPrompts.length = 0;
+      await ctrl.refreshState(false);
+      await waitForAutoCheck();
+      assert.equal(ctx.warningPrompts.length, 0, 'Muted account must suppress low-quota warning');
+
+      // Live quota recovery (75% > 10%) automatically clears mute entry
+      liveGemFraction = 0.75;
+      await ctrl.refreshState(false);
+      await waitForAutoCheck();
+      assert.equal('auto-active-01' in cfg.getMuteMap(), false, 'Quota recovery above threshold must auto-unmute account');
+
+      // Phase B: Live quota drops to 4% -> enabling Auto-Switch immediately switches with 0s lag + 60s cooldown
+      liveGemFraction = 0.04;
+      await ctrl.refreshState(false);
+      await waitForAutoCheck();
+      ctx.executedCommands.length = 0;
+
+      await ctrl.updateAutoSwitch({ enabled: true, threshold: 10, pool: 'gemini' });
+      await waitForAutoCheck();
+
+      assert.equal(switchCalls.length, 1, 'Enabling Auto-Switch when live quota is 4% must switch immediately without waiting 60s');
+      assert.deepEqual(switchCalls[0], {
+        id: 'auto-standby-02',
+        targets: 'all',
+        syncWsl: true,
+        isAuto: true,
+        hostPid: process.pid,
+      });
+      assert.ok(
+        ctx.executedCommands.some((c) => c[0] === 'antigravity.reconnect'),
+        'Auto-Switch Case 1 outcome must trigger antigravity.reconnect',
+      );
+      assert.equal(
+        ctx.executedCommands.some((c) => c[0] === 'workbench.action.quit'),
+        false,
+        'Auto-Switch must NEVER close IDE windows',
+      );
+
+      // Immediate back-to-back refresh within 60s cooldown must NOT trigger a second switch
+      await ctrl.refreshState(false);
+      await waitForAutoCheck();
+      assert.equal(switchCalls.length, 1, '60s AUTO_SWITCH_COOLDOWN_MS must block back-to-back auto-switches');
+
+      // Phase C: Native VS Code Settings change after cooldown + CLI fail-closed abort logs silently (0 error modal spam)
+      ctrl.lastAutoSwitchAt = 0;
+      switchBehavior = 'cli_busy';
+      ctx.errorMessages.length = 0;
+      ctrl.handleConfigurationChange({
+        affectsConfiguration: (k) => k === 'antigravitySwitcher.quotaAlertThreshold',
+      });
+      await waitForAutoCheck();
+
+      assert.equal(switchCalls.length, 2, 'Native VS Code Settings threshold update must immediately evaluate Auto-Switch');
+      assert.equal(ctx.errorMessages.length, 0, 'Fail-closed CLI auto-switch abort must NOT spam modal error popups');
+      assert.ok(
+        out.lines.some((l) => l.includes('Auto-switch skipped') && l.includes('standalone agy CLI')),
+        'Fail-closed CLI abort must log cleanly to OutputChannel',
+      );
+      assert.ok(ctrl.lastAutoSwitchAt > 0, 'Failed auto-switch attempt must still arm 60s cooldown against retry storms');
+    } finally {
+      ctrl.dispose();
+      sbProvider.dispose();
+      expPanel.dispose();
+      sb.dispose();
+      out.dispose();
+      ctx.configMap.clear();
+      if (prevVaultEnv === undefined) {
+        delete process.env.AG_SWITCHER_VAULT_DIR;
+      } else {
+        process.env.AG_SWITCHER_VAULT_DIR = prevVaultEnv;
+      }
+      fs.rmSync(tempBase, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
   await test('ConfigStore CON-005 Cliffs, Logger Secret Redaction, All 14 Commands & Full extension.ts Activation/Deactivation', async () => {
     // 1. Logger floor filtering & OutputChannel secret redaction (`logger.ts`)
     const outChan = ctx.mockVscode.window.createOutputChannel('TestLog');

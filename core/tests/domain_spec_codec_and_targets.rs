@@ -10,7 +10,10 @@ use ag_switcher_core::domain::{
     QuotaSnapshot, TelemetryIds,
 };
 use ag_switcher_core::spec::{build_hub_user_agent, is_personal_consumer_email};
-use ag_switcher_core::targets::{parse_targets_spec, prepare_account_for_switch};
+use ag_switcher_core::targets::{
+    parse_targets_spec, prepare_account_for_switch, verify_auto_switch_cli_safety_with,
+    wsl_bridge::WslCliSafety,
+};
 use ag_switcher_core::vault::Vault;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -342,4 +345,75 @@ fn vault_sabotage_corrupt_manifest_path_traversal_and_200_tombstone_fifo_cap() {
         suppressed.contains(&token_digest_hex(&last_token)),
         "Newest deleted account digest must be retained in FIFO window"
     );
+}
+
+#[tokio::test]
+async fn auto_switch_cli_safety_enforces_fail_closed_host_and_wsl_guards() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    // 1. Manual switch (is_auto_switch = false) bypasses both host & WSL CLI blocks
+    let manual_ok = verify_auto_switch_cli_safety_with(
+        false,
+        true,
+        || true,
+        || async { WslCliSafety::ActiveSession("Ubuntu-24.04".to_string()) },
+    )
+    .await;
+    assert!(
+        manual_ok.is_ok(),
+        "Manual switch must never be blocked by CLI guard"
+    );
+
+    // 2. Auto-switch aborts when standalone host `agy` CLI is running
+    let host_err =
+        verify_auto_switch_cli_safety_with(true, true, || true, || async { WslCliSafety::Idle })
+            .await
+            .expect_err("Host agy CLI must abort auto-switch");
+    assert!(host_err.contains("active standalone agy CLI session detected"));
+
+    // 3. Auto-switch aborts when WSL distro has an active standalone `agy` CLI session
+    let wsl_active_err = verify_auto_switch_cli_safety_with(
+        true,
+        true,
+        || false,
+        || async { WslCliSafety::ActiveSession("Ubuntu-24.04".to_string()) },
+    )
+    .await
+    .expect_err("Active WSL agy CLI must abort auto-switch");
+    assert!(wsl_active_err.contains("WSL 'Ubuntu-24.04'"));
+
+    // 4. Auto-switch fails closed when WSL check is unverifiable (e.g. wsl.exe hung or /proc error)
+    let wsl_unverifiable_err = verify_auto_switch_cli_safety_with(
+        true,
+        true,
+        || false,
+        || async { WslCliSafety::Unverifiable("wsl probe timed out".to_string()) },
+    )
+    .await
+    .expect_err("Unverifiable WSL probe must fail closed");
+    assert!(wsl_unverifiable_err.contains("fail-closed"));
+    assert!(wsl_unverifiable_err.contains("wsl probe timed out"));
+
+    // 5. Auto-switch skips WSL probe when sync_wsl = false, and succeeds when both host & WSL are idle
+    let wsl_probed = Arc::new(AtomicBool::new(false));
+    let wsl_probed_clone = Arc::clone(&wsl_probed);
+    verify_auto_switch_cli_safety_with(
+        true,
+        false,
+        || false,
+        move || async move {
+            wsl_probed_clone.store(true, Ordering::SeqCst);
+            WslCliSafety::ActiveSession("ShouldNotRun".to_string())
+        },
+    )
+    .await
+    .expect("sync_wsl=false skips WSL probe when host CLI is idle");
+    assert!(!wsl_probed.load(Ordering::SeqCst));
+
+    verify_auto_switch_cli_safety_with(true, true, || false, || async { WslCliSafety::Idle })
+        .await
+        .expect("Idle host & WSL allows auto-switch");
 }

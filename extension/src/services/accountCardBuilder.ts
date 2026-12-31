@@ -6,6 +6,7 @@
 import type {
   AccountCard,
   AccountView,
+  AutoSwitchPoolMode,
   HubUserStatusPayload,
   ListResponse,
   LocalQuotaData,
@@ -364,4 +365,50 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
 
   builtCards.sort(compareAccountCards);
   return builtCards;
+}
+
+/**
+ * Resolves the active account's live `5h` percentage for the monitored Auto-Switch pool
+ * when local `agy --hub` telemetry (`localData`) matches `account.email` and is fresher than
+ * (or fills in for a missing) persisted vault `QuotaSnapshot`.
+ */
+export function resolveLiveActivePoolPct(
+  account: AccountView,
+  localData: LocalQuotaData | null,
+  localDataAt: number,
+  pool: AutoSwitchPoolMode,
+): number | undefined {
+  const hubEmail = normalizeEmail(localData?.userStatus?.email);
+  if (!hubEmail || hubEmail !== normalizeEmail(account.email)) {
+    return undefined;
+  }
+
+  const hasStoredSnapshot =
+    Boolean(account.quota) &&
+    ((account.quota?.groups?.length ?? 0) > 0 ||
+      account.quota?.gemini_pct != null ||
+      account.quota?.claude_pct != null);
+  const storedAtMs = (account.quota?.last_updated ?? 0) * 1_000;
+  if (hasStoredSnapshot && localDataAt <= storedAtMs + 5_000) {
+    return undefined;
+  }
+
+  const livePools = extractLiveHubFallbackPools(localData);
+  if (livePools.length === 0) {
+    return undefined;
+  }
+
+  const geminiPct = livePools.find((g) => g.shortName === 'Gemini')?.fiveHour?.percentage;
+  const claudePct = livePools.find((g) => g.shortName === 'Claude / 3P')?.fiveHour?.percentage;
+
+  if (pool === 'gemini') {
+    return geminiPct;
+  }
+  if (pool === 'claude') {
+    return claudePct;
+  }
+  if (geminiPct !== undefined && claudePct !== undefined) {
+    return Math.min(geminiPct, claudePct);
+  }
+  return geminiPct ?? claudePct;
 }

@@ -15,7 +15,9 @@ use ag_switcher_core::codec::{
 use ag_switcher_core::domain::{
     fraction_to_pct, AccountProfile, GrantTrack, OAuthGrant, QuotaBucket, QuotaGroup, QuotaSnapshot,
 };
-use ag_switcher_core::policy::{select_failover_candidate, MonitoredQuotaPool};
+use ag_switcher_core::policy::{
+    select_failover_candidate, select_failover_candidate_with_live_pct, MonitoredQuotaPool,
+};
 use ag_switcher_core::targets::keyring_store::{
     build_standard_slot_wire, build_unified_slot_wire, parse_stored_grant_wire,
 };
@@ -39,7 +41,10 @@ fn make_grant(access: &str, refresh: &str, expires_at: i64) -> OAuthGrant {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 128,
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(128),
         failure_persistence: None,
         .. ProptestConfig::default()
     })]
@@ -298,6 +303,25 @@ proptest! {
 
             let reserve_7d = fraction_to_pct(snap.groups[0].buckets[1].remaining_fraction);
             prop_assert!(reserve_7d > 0, "Failover must never pick an account with 0% 7d reserve");
+        }
+
+        // Verify live_active_pct override monotonicity & clamping across [-20, 120]
+        let live_raw = active_5h.saturating_sub(15);
+        let live_clamped = live_raw.clamp(0, 100);
+        let rec_live = select_failover_candidate_with_live_pct(
+            &profiles,
+            Some("active-0"),
+            &MonitoredQuotaPool::GeminiPool,
+            threshold,
+            min_gain,
+            Some(live_raw),
+        );
+        prop_assert_eq!(rec_live.active_pct, Some(live_clamped));
+        if live_clamped > threshold {
+            prop_assert!(!rec_live.should_switch);
+        } else if rec_live.should_switch {
+            let live_floor = live_clamped.saturating_add(min_gain).max(threshold.saturating_add(1));
+            prop_assert!(rec_live.candidate_pct.unwrap_or(0) >= live_floor);
         }
     }
 

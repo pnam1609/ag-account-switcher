@@ -269,3 +269,161 @@ fn cli_oauth_login_streams_ndjson_pkce_auth_url_and_rejects_csrf_state_mismatch(
     assert_eq!(final_env["ok"], false);
     assert_eq!(final_env["error"]["code"], "OAUTH_FAILED");
 }
+
+#[test]
+fn cli_recommend_fallback_supports_live_active_pct_and_rejects_malformed_arg() {
+    let tmp = tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("policy-cli-vault");
+    let archive_path = tmp.path().join("policy-seed.json");
+    let now = chrono::Utc::now().timestamp();
+
+    let archive = serde_json::json!({
+        "magic": "ag-account-switcher-archive-v2",
+        "exported_at": now,
+        "profiles": [
+            {
+                "id": "acc-active",
+                "email": "active@example.com",
+                "preferred_track": "unified",
+                "grants": {
+                    "unified": {
+                        "access_token": "ya29.mock_act",
+                        "refresh_token": "1//0gMockRefreshActive1111111111",
+                        "expires_in": 3600,
+                        "expires_at": now + 3600,
+                        "token_type": "Bearer"
+                    }
+                },
+                "quota": {
+                    "subscription_tier": "Google AI Pro",
+                    "last_updated": now - 120,
+                    "is_forbidden": false,
+                    "models": [],
+                    "groups": [{
+                        "display_name": "Gemini",
+                        "buckets": [
+                            { "bucket_id": "g-5h", "window": "5h", "remaining_fraction": 0.42 },
+                            { "bucket_id": "g-7d", "window": "7d", "remaining_fraction": 0.85 }
+                        ]
+                    }]
+                },
+                "disabled": false,
+                "banned": false,
+                "validation_blocked": false,
+                "created_at": now,
+                "last_used": now
+            },
+            {
+                "id": "acc-standby",
+                "email": "standby@example.com",
+                "preferred_track": "unified",
+                "grants": {
+                    "unified": {
+                        "access_token": "ya29.mock_stb",
+                        "refresh_token": "1//0gMockRefreshStandby222222222",
+                        "expires_in": 3600,
+                        "expires_at": now + 3600,
+                        "token_type": "Bearer"
+                    }
+                },
+                "quota": {
+                    "subscription_tier": "Google AI Ultra",
+                    "last_updated": now - 30,
+                    "is_forbidden": false,
+                    "models": [],
+                    "groups": [{
+                        "display_name": "Gemini",
+                        "buckets": [
+                            { "bucket_id": "g-5h", "window": "5h", "remaining_fraction": 0.88 },
+                            { "bucket_id": "g-7d", "window": "7d", "remaining_fraction": 0.92 }
+                        ]
+                    }]
+                },
+                "disabled": false,
+                "banned": false,
+                "validation_blocked": false,
+                "created_at": now,
+                "last_used": now
+            }
+        ]
+    });
+    std::fs::write(&archive_path, serde_json::to_vec_pretty(&archive).unwrap()).unwrap();
+
+    let imp = run_cli(
+        &vault_dir,
+        &[
+            "--json",
+            "import-backup",
+            "--in",
+            archive_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(imp.status.success());
+
+    // 1. Without --active-pct: cached 42% > 10% threshold -> should_switch = false
+    let stale_res = run_cli(
+        &vault_dir,
+        &[
+            "--json",
+            "recommend-fallback",
+            "--exclude",
+            "acc-active",
+            "--pool",
+            "gemini",
+            "--threshold",
+            "10",
+            "--min-gain",
+            "10",
+        ],
+        None,
+    );
+    assert!(stale_res.status.success());
+    let stale_env = parse_single_json_envelope(&stale_res);
+    assert_eq!(stale_env["ok"], true);
+    assert_eq!(stale_env["data"]["should_switch"], false);
+    assert_eq!(stale_env["data"]["active_pct"], 42);
+
+    // 2. With --active-pct 4: overrides stale 42% disk snapshot -> recommends acc-standby (88%)
+    let live_res = run_cli(
+        &vault_dir,
+        &[
+            "--json",
+            "recommend-fallback",
+            "--exclude",
+            "acc-active",
+            "--pool",
+            "gemini",
+            "--threshold",
+            "10",
+            "--min-gain",
+            "10",
+            "--active-pct",
+            "4",
+        ],
+        None,
+    );
+    assert!(live_res.status.success());
+    let live_env = parse_single_json_envelope(&live_res);
+    assert_eq!(live_env["ok"], true);
+    assert_eq!(live_env["data"]["should_switch"], true);
+    assert_eq!(live_env["data"]["active_pct"], 4);
+    assert_eq!(live_env["data"]["candidate_id"], "acc-standby");
+    assert_eq!(live_env["data"]["candidate_pct"], 88);
+
+    // 3. Malformed --active-pct -> structured INVALID_ARGS envelope
+    let bad_res = run_cli(
+        &vault_dir,
+        &[
+            "--json",
+            "recommend-fallback",
+            "--active-pct",
+            "not_a_number",
+        ],
+        None,
+    );
+    assert!(!bad_res.status.success());
+    let bad_env = parse_single_json_envelope(&bad_res);
+    assert_eq!(bad_env["ok"], false);
+    assert_eq!(bad_env["error"]["code"], "INVALID_ARGS");
+}

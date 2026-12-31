@@ -453,6 +453,48 @@ pub async fn prepare_account_for_switch(
     Ok(profile)
 }
 
+/// Enforce fail-closed standalone `agy` CLI safety on host and WSL before an automatic switch.
+/// Manual switches (`is_auto_switch == false`) always proceed uninterrupted.
+pub async fn verify_auto_switch_cli_safety_with<H, W, Fut>(
+    is_auto_switch: bool,
+    sync_wsl: bool,
+    host_cli_probe: H,
+    wsl_cli_probe: W,
+) -> Result<(), String>
+where
+    H: FnOnce() -> bool + Send + 'static,
+    W: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = WslCliSafety>,
+{
+    if !is_auto_switch {
+        return Ok(());
+    }
+    let cli_active = tokio::task::spawn_blocking(host_cli_probe)
+        .await
+        .map_err(|e| format!("CLI probe worker join error: {}", e))?;
+    if cli_active {
+        return Err("Auto-switch aborted: active standalone agy CLI session detected.".to_string());
+    }
+    if sync_wsl {
+        match wsl_cli_probe().await {
+            WslCliSafety::Idle => {}
+            WslCliSafety::ActiveSession(distro) => {
+                return Err(format!(
+                    "Auto-switch aborted: active agy CLI session detected in WSL '{}'.",
+                    distro
+                ));
+            }
+            WslCliSafety::Unverifiable(reason) => {
+                return Err(format!(
+                    "Auto-switch aborted (fail-closed): WSL check failed ({}).",
+                    reason
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Execute multi-target account switch using Per-Window Adaptive Hub Switch (`Case 1` active
 /// hot-reconnect + `cascade_resume` vs `Case 2` idle `GetAuthStatus` in-place), non-closing
 /// Desktop hot-switch, fail-closed Auto-Switch CLI guards, and stopped-app invariants.
@@ -464,33 +506,13 @@ pub async fn execute_account_switch(
     is_auto_switch: bool,
     initiator_host_pid: Option<u32>,
 ) -> Result<SwitchResponse, String> {
-    if is_auto_switch {
-        let cli_active = tokio::task::spawn_blocking(is_standalone_agy_cli_active)
-            .await
-            .map_err(|e| format!("CLI probe worker join error: {}", e))?;
-        if cli_active {
-            return Err(
-                "Auto-switch aborted: active standalone agy CLI session detected.".to_string(),
-            );
-        }
-        if sync_wsl {
-            match check_wsl_agy_safety_async().await {
-                WslCliSafety::Idle => {}
-                WslCliSafety::ActiveSession(distro) => {
-                    return Err(format!(
-                        "Auto-switch aborted: active agy CLI session detected in WSL '{}'.",
-                        distro
-                    ));
-                }
-                WslCliSafety::Unverifiable(reason) => {
-                    return Err(format!(
-                        "Auto-switch aborted (fail-closed): WSL check failed ({}).",
-                        reason
-                    ));
-                }
-            }
-        }
-    }
+    verify_auto_switch_cli_safety_with(
+        is_auto_switch,
+        sync_wsl,
+        is_standalone_agy_cli_active,
+        check_wsl_agy_safety_async,
+    )
+    .await?;
 
     let targets = parse_targets_spec(targets_spec)?;
     let profile = prepare_account_for_switch(vault, account_id).await?;
