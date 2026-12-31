@@ -1,0 +1,269 @@
+import * as vscode from 'vscode';
+import type { ClientTargetKey } from '../core/externalSyncWatcher';
+import type {
+  AccountView,
+  ActiveClientsStatus,
+  AutoSwitchConfigView,
+  ListResponse,
+  LocalQuotaData,
+} from '../core/types';
+import { convertRustGroupsToSummary } from '../services/accountCardBuilder';
+import { pickGeminiQuotaGroup } from '../shared/helpers';
+import {
+  buildExternalAccountTooltip,
+  buildStreamlinedTooltip,
+  type StatusBarTooltipContext,
+} from './statusBarTooltip';
+
+export interface ResolvedActiveDisplay {
+  account?: AccountView;
+  externalEmail?: string;
+  sourceTarget?: ClientTargetKey;
+}
+
+const LOGO_ICON = '$(ag-switcher-logo)';
+const MIDDLE_DOT = '·';
+
+/**
+ * Single right-aligned native `StatusBarItem`:
+ * - Custom app logo `$(ag-switcher-logo)` with compact Gemini `5h: xx% · 7d: xx%` telemetry (zero email clutter)
+ * - Uses `$(sync~spin)` while switching
+ * - Streamlined Option A read-only Markdown Hover Tooltip (`isTrusted = false`) with active email, Tier pill,
+ *   theme-synced Gemini & Claude 5h/7d progress bars, and compact 1-line status footer.
+ */
+export class SwitcherStatusBar implements vscode.Disposable {
+  private readonly item: vscode.StatusBarItem;
+  private readonly themeListener?: vscode.Disposable;
+  private lastState: ListResponse | null = null;
+  private lastThreshold = 5;
+  private lastPreferredTarget?: ClientTargetKey;
+  private lastLocalData: LocalQuotaData | null = null;
+  private autoSwitchConfig: AutoSwitchConfigView | null = null;
+
+  constructor() {
+    this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+    this.item.command = 'antigravitySwitcher.openQuickPick';
+    this.item.text = `${LOGO_ICON} 5h: — ${MIDDLE_DOT} 7d: —`;
+    this.item.tooltip = 'Click to switch Antigravity account';
+    this.item.show();
+
+    if (typeof vscode.window.onDidChangeActiveColorTheme === 'function') {
+      this.themeListener = vscode.window.onDidChangeActiveColorTheme(() => {
+        if (this.lastState) {
+          this.render();
+        }
+      });
+    }
+  }
+
+  public setLoading(label = 'Switching…'): void {
+    this.item.text = `$(sync~spin) ${label}`;
+    this.item.backgroundColor = undefined;
+  }
+
+  public setLocalData(localData: LocalQuotaData | null): void {
+    this.lastLocalData = localData;
+    this.render();
+  }
+
+  public setAutoSwitchConfig(config: AutoSwitchConfigView | null): void {
+    this.autoSwitchConfig = config;
+    if (this.lastState) {
+      this.render();
+    }
+  }
+
+  public update(
+    state: ListResponse | null,
+    alertThreshold: number,
+    preferredTarget?: ClientTargetKey,
+  ): void {
+    this.lastState = state;
+    this.lastThreshold = alertThreshold;
+    this.lastPreferredTarget = preferredTarget;
+    this.render();
+  }
+
+  private getTooltipContext(): StatusBarTooltipContext {
+    return {
+      autoSwitch: this.autoSwitchConfig,
+      themeKind: vscode.window.activeColorTheme?.kind,
+    };
+  }
+
+  private render(): void {
+    const state = this.lastState;
+    const alertThreshold = this.lastThreshold;
+    const preferredTarget = this.lastPreferredTarget;
+
+    if (!state) {
+      this.item.text = `${LOGO_ICON} Sign In`;
+      this.item.backgroundColor = undefined;
+      this.item.tooltip = 'Click to add or capture an Antigravity account';
+      return;
+    }
+
+    const resolved = resolvePrimaryActiveDisplay(state, preferredTarget, this.lastLocalData);
+
+    if (!resolved.account && resolved.externalEmail) {
+      this.item.text = `${LOGO_ICON} Syncing…`;
+      this.item.backgroundColor = undefined;
+      this.item.tooltip = buildExternalAccountTooltip(
+        resolved.externalEmail,
+        state.clients,
+        this.getTooltipContext(),
+      );
+      return;
+    }
+
+    if (!resolved.account) {
+      this.item.text =
+        state.accounts.length === 0 ? `${LOGO_ICON} Sign In` : `${LOGO_ICON} Select`;
+      this.item.backgroundColor = undefined;
+      this.item.tooltip =
+        state.accounts.length === 0
+          ? 'Click to add or capture an Antigravity account'
+          : 'Click to select an active Antigravity account';
+      return;
+    }
+
+    const active = resolved.account;
+    const isBlocked = Boolean(active.banned || active.validation_blocked);
+
+    if (isBlocked) {
+      this.item.text = `${LOGO_ICON} Verify`;
+      this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+      this.item.tooltip = buildStreamlinedTooltip(
+        active,
+        state,
+        alertThreshold,
+        this.getTooltipContext(),
+      );
+      return;
+    }
+
+    // Status Bar always displays Gemini 5h & 7d by default (email omitted)
+    const groups = convertRustGroupsToSummary(active.quota?.groups);
+    const gemini = pickGeminiQuotaGroup(groups);
+    const gemini5h = gemini?.fiveHour?.percentage ?? active.quota?.gemini_pct ?? undefined;
+    const gemini7d = gemini?.weekly?.percentage ?? undefined;
+
+    const metricSegments: string[] = [];
+    if (gemini5h != null) metricSegments.push(`5h: ${gemini5h}%`);
+    if (gemini7d != null) metricSegments.push(`7d: ${gemini7d}%`);
+    const metricText =
+      metricSegments.length > 0
+        ? metricSegments.join(` ${MIDDLE_DOT} `)
+        : `5h: — ${MIDDLE_DOT} 7d: —`;
+
+    this.item.text = `${LOGO_ICON} ${metricText}`;
+
+    if (gemini5h != null && gemini5h <= 0) {
+      this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+    } else if (gemini5h != null && gemini5h <= alertThreshold) {
+      this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    } else {
+      this.item.backgroundColor = undefined;
+    }
+
+    this.item.tooltip = buildStreamlinedTooltip(
+      active,
+      state,
+      alertThreshold,
+      this.getTooltipContext(),
+    );
+  }
+
+  public dispose(): void {
+    this.themeListener?.dispose();
+    this.item.dispose();
+  }
+}
+
+function getClientPriorityOrder(
+  clients: ActiveClientsStatus,
+  preferredTarget?: ClientTargetKey,
+): ClientTargetKey[] {
+  const isAntigravityIdeHost = vscode.env.appName.toLowerCase().includes('antigravity');
+  const baseOrder: ClientTargetKey[] = isAntigravityIdeHost
+    ? ['ide', 'agy', 'classic']
+    : [
+        ...(clients.agy.active_email ? (['agy'] as ClientTargetKey[]) : []),
+        ...(clients.ide.running ? (['ide'] as ClientTargetKey[]) : []),
+        ...(clients.classic.running ? (['classic'] as ClientTargetKey[]) : []),
+        'agy',
+        'ide',
+        'classic',
+      ];
+
+  const ordered: ClientTargetKey[] = [];
+  if (preferredTarget) {
+    ordered.push(preferredTarget);
+  }
+  for (const t of baseOrder) {
+    if (!ordered.includes(t)) {
+      ordered.push(t);
+    }
+  }
+  return ordered;
+}
+
+export function resolvePrimaryActiveDisplay(
+  state: ListResponse,
+  preferredTarget?: ClientTargetKey,
+  localData?: LocalQuotaData | null,
+): ResolvedActiveDisplay {
+  const hubEmail = localData?.userStatus?.email?.trim();
+  if (hubEmail) {
+    const matched = state.accounts.find(
+      (a) => a.email.toLowerCase() === hubEmail.toLowerCase(),
+    );
+    if (matched) {
+      return { account: matched, sourceTarget: 'agy' };
+    }
+    return { externalEmail: hubEmail, sourceTarget: 'agy' };
+  }
+
+  const order = getClientPriorityOrder(state.clients, preferredTarget);
+  for (const target of order) {
+    const client = state.clients[target];
+    if (client.suppressed && !client.active_account_id) {
+      continue;
+    }
+    if (client.active_account_id) {
+      const matched = state.accounts.find((a) => a.id === client.active_account_id);
+      if (matched) {
+        return { account: matched, sourceTarget: target };
+      }
+    }
+    if (client.active_email) {
+      const matchedByEmail = state.accounts.find(
+        (a) => a.email.toLowerCase() === client.active_email!.toLowerCase(),
+      );
+      if (matchedByEmail) {
+        return { account: matchedByEmail, sourceTarget: target };
+      }
+      return { externalEmail: client.active_email, sourceTarget: target };
+    }
+  }
+
+  return { account: state.accounts[0] };
+}
+
+export function pickPrimaryActiveAccount(
+  state: ListResponse,
+  preferredTarget?: ClientTargetKey,
+  localData?: LocalQuotaData | null,
+): AccountView | undefined {
+  return resolvePrimaryActiveDisplay(state, preferredTarget, localData).account;
+}
+
+/** Backwards-compatible export for tests and direct callers. */
+export function buildMarkdownTooltip(
+  account: AccountView,
+  state: ListResponse,
+  alertThreshold = 5,
+  ctx?: StatusBarTooltipContext,
+): vscode.MarkdownString {
+  return buildStreamlinedTooltip(account, state, alertThreshold, ctx);
+}

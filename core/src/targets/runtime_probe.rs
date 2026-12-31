@@ -1,0 +1,1564 @@
+//! Process inspection, client runtime classification, version reading (`windows-sys`), and child hub lifecycle helpers.
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::os::unix::process::CommandExt as UnixCommandExt;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const WIN_DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(target_os = "windows")]
+const WIN_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(target_os = "windows")]
+const WIN_CREATE_UNICODE_ENV: u32 = 0x0000_0400;
+#[cfg(target_os = "windows")]
+const WIN_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+#[cfg(target_os = "windows")]
+const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedBinaryRole {
+    AntigravityIde,
+    DesktopApp,
+    SwitcherSidecar,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessEntrySnapshot {
+    pub pid: u32,
+    pub ppid: Option<u32>,
+    pub name: String,
+    pub exe_path: PathBuf,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedHostProcess {
+    pub root_pid: u32,
+    pub host_kind: &'static str,
+    pub exe_path: PathBuf,
+    pub relaunch_args: Vec<String>,
+}
+
+fn capture_system_full() -> System {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet),
+    );
+    sys
+}
+
+fn capture_system_exe_only() -> System {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    sys
+}
+
+/// Classify a running process strictly from its executable path & binary stem so Microsoft VS Code,
+/// Cursor, Windsurf, or `ag-switcher-core` are never misclassified as Antigravity Desktop / IDE.
+pub fn identify_binary_role(name: &str, exe_display: &str) -> DetectedBinaryRole {
+    let norm_path = exe_display.replace('\\', "/").to_ascii_lowercase();
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+
+    if stem.contains("ag-switcher-core") || norm_path.contains("ag-switcher-core") {
+        return DetectedBinaryRole::SwitcherSidecar;
+    }
+
+    if norm_path.contains("microsoft vs code")
+        || norm_path.contains("/cursor/")
+        || norm_path.contains("/windsurf/")
+        || norm_path.contains("/vscodium/")
+        || matches!(
+            stem.as_str(),
+            "code" | "code - insiders" | "cursor" | "windsurf" | "codium"
+        )
+    {
+        return DetectedBinaryRole::Other;
+    }
+
+    if norm_path.contains("antigravity ide")
+        || norm_path.contains("antigravity-ide")
+        || norm_path.contains("antigravity_ide")
+        || stem == "antigravity ide"
+        || stem == "antigravity-ide"
+    {
+        return DetectedBinaryRole::AntigravityIde;
+    }
+
+    if stem == "antigravity"
+        || norm_path.ends_with("/antigravity.exe")
+        || norm_path.contains("/antigravity.app/")
+        || norm_path.ends_with("/programs/antigravity/antigravity")
+    {
+        return DetectedBinaryRole::DesktopApp;
+    }
+
+    DetectedBinaryRole::Other
+}
+
+fn is_hub_or_language_server_binary(proc_name: &str, exe_display: &str) -> bool {
+    let lower_name = proc_name.to_ascii_lowercase();
+    let lower_exe = exe_display.replace('\\', "/").to_ascii_lowercase();
+    lower_name.starts_with("language_server")
+        || lower_name == "agy"
+        || lower_name == "agy.exe"
+        || lower_exe.contains("language_server")
+        || lower_exe.ends_with("/agy")
+        || lower_exe.ends_with("/agy.exe")
+}
+
+fn find_top_level_client_pids(sys: &System, role: DetectedBinaryRole) -> Vec<u32> {
+    let matching: HashSet<u32> = sys
+        .processes()
+        .iter()
+        .filter_map(|(pid, proc_)| {
+            let exe = proc_
+                .exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let args_has_subproc = proc_
+                .cmd()
+                .iter()
+                .any(|a| a.to_string_lossy().starts_with("--type="));
+            if args_has_subproc {
+                return None;
+            }
+            (identify_binary_role(&proc_.name().to_string_lossy(), &exe) == role)
+                .then_some(pid.as_u32())
+        })
+        .collect();
+
+    let mut roots: Vec<u32> = matching
+        .iter()
+        .copied()
+        .filter(|&pid| {
+            let parent = sys
+                .process(Pid::from_u32(pid))
+                .and_then(|p| p.parent())
+                .map(|pp| pp.as_u32());
+            match parent {
+                Some(ppid) => !matching.contains(&ppid),
+                None => true,
+            }
+        })
+        .collect();
+    roots.sort_unstable();
+    roots
+}
+
+pub fn is_client_running(role: DetectedBinaryRole) -> bool {
+    let sys = capture_system_full();
+    !find_top_level_client_pids(&sys, role).is_empty()
+}
+
+/// Returns `true` ONLY when a standalone terminal `agy` CLI session is running (excluding IDE-embedded `--hub` daemons).
+pub fn is_standalone_agy_cli_active() -> bool {
+    let sys = capture_system_full();
+    for proc_ in sys.processes().values() {
+        let stem = Path::new(&*proc_.name().to_string_lossy())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if stem != "agy" {
+            continue;
+        }
+        let joined_args = proc_
+            .cmd()
+            .iter()
+            .skip(1)
+            .map(|a| a.to_string_lossy().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let is_daemon = [
+            "--hub",
+            "--hub-port",
+            "--standalone",
+            "--subclient_type",
+            "--lsp",
+            "language_server",
+        ]
+        .iter()
+        .any(|flag| joined_args.contains(flag));
+        if !is_daemon {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn snapshot_client_launch_command(role: DetectedBinaryRole) -> (Option<PathBuf>, Vec<String>) {
+    let sys = capture_system_full();
+    for root_pid in find_top_level_client_pids(&sys, role) {
+        if let Some(proc_) = sys.process(Pid::from_u32(root_pid)) {
+            let exe = proc_.exe().map(Path::to_path_buf);
+            let raw_args: Vec<String> = proc_
+                .cmd()
+                .iter()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            return (exe, extract_safe_profile_relaunch_args(&raw_args));
+        }
+    }
+    (None, Vec::new())
+}
+
+pub fn locate_default_client_binary(role: DetectedBinaryRole) -> Option<PathBuf> {
+    if let (Some(live_exe), _) = snapshot_client_launch_command(role) {
+        if live_exe.exists() {
+            return Some(live_exe);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let progs = PathBuf::from(std::env::var("LOCALAPPDATA").ok()?).join("Programs");
+        let list = match role {
+            DetectedBinaryRole::AntigravityIde => vec![
+                progs.join("Antigravity IDE").join("Antigravity IDE.exe"),
+                progs.join("antigravity-ide").join("Antigravity IDE.exe"),
+            ],
+            DetectedBinaryRole::DesktopApp => {
+                vec![progs.join("Antigravity").join("Antigravity.exe")]
+            }
+            _ => Vec::new(),
+        };
+        list.into_iter().find(|p| p.exists())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let list = match role {
+            DetectedBinaryRole::AntigravityIde => {
+                vec![PathBuf::from("/Applications/Antigravity IDE.app")]
+            }
+            DetectedBinaryRole::DesktopApp => {
+                vec![PathBuf::from("/Applications/Antigravity.app")]
+            }
+            _ => Vec::new(),
+        };
+        list.into_iter().find(|p| p.exists())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let list = match role {
+            DetectedBinaryRole::AntigravityIde => vec![
+                PathBuf::from("/usr/bin/antigravity-ide"),
+                PathBuf::from("/usr/local/bin/antigravity-ide"),
+            ],
+            DetectedBinaryRole::DesktopApp => vec![
+                PathBuf::from("/usr/bin/antigravity"),
+                PathBuf::from("/usr/local/bin/antigravity"),
+            ],
+            _ => Vec::new(),
+        };
+        list.into_iter().find(|p| p.exists())
+    }
+}
+
+pub fn compare_version_tuples(left: &str, right: &str) -> Ordering {
+    let split_nums = |s: &str| -> Vec<u32> {
+        s.split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| part.parse::<u32>().ok())
+            .collect()
+    };
+    let a = split_nums(left);
+    let b = split_nums(right);
+    for idx in 0..a.len().max(b.len()) {
+        let av = a.get(idx).copied().unwrap_or(0);
+        let bv = b.get(idx).copied().unwrap_or(0);
+        if av != bv {
+            return av.cmp(&bv);
+        }
+    }
+    Ordering::Equal
+}
+
+pub fn query_client_semver(
+    role: DetectedBinaryRole,
+    preferred_exe: Option<&Path>,
+) -> Option<String> {
+    let target_exe = preferred_exe
+        .map(Path::to_path_buf)
+        .or_else(|| locate_default_client_binary(role))?;
+    read_binary_version(&target_exe)
+}
+
+#[cfg(target_os = "windows")]
+fn read_binary_version(exe_path: &Path) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+    };
+
+    let wide_path: Vec<u16> = exe_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut unused_handle = 0u32;
+    let blob_len = unsafe { GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut unused_handle) };
+    if blob_len == 0 {
+        return None;
+    }
+
+    let mut buffer = vec![0u8; blob_len as usize];
+    let ok = unsafe {
+        GetFileVersionInfoW(
+            wide_path.as_ptr(),
+            0,
+            blob_len,
+            buffer.as_mut_ptr() as *mut _,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    let root_subblock: Vec<u16> = OsStr::new("\\").encode_wide().chain(Some(0)).collect();
+    let mut info_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut info_len = 0u32;
+    let q_ok = unsafe {
+        VerQueryValueW(
+            buffer.as_ptr() as *const _,
+            root_subblock.as_ptr(),
+            &mut info_ptr,
+            &mut info_len,
+        )
+    };
+    if q_ok == 0
+        || info_ptr.is_null()
+        || (info_len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+    {
+        return None;
+    }
+
+    let fixed = unsafe { &*(info_ptr as *const VS_FIXEDFILEINFO) };
+    let major = (fixed.dwFileVersionMS >> 16) & 0xffff;
+    let minor = fixed.dwFileVersionMS & 0xffff;
+    let patch = (fixed.dwFileVersionLS >> 16) & 0xffff;
+    Some(format!("{}.{}.{}", major, minor, patch))
+}
+
+#[cfg(target_os = "macos")]
+fn read_binary_version(exe_path: &Path) -> Option<String> {
+    let raw = exe_path.to_string_lossy();
+    let bundle_dir = match raw.find(".app") {
+        Some(idx) => PathBuf::from(raw.get(..idx + 4)?),
+        None => exe_path.to_path_buf(),
+    };
+    let plist_text = std::fs::read_to_string(bundle_dir.join("Contents/Info.plist")).ok()?;
+    let marker = plist_text.find("CFBundleShortVersionString")?;
+    let tail = plist_text.get(marker..)?;
+    let open = tail.find("<string>")? + "<string>".len();
+    let inner = tail.get(open..)?;
+    let close = inner.find("</string>")?;
+    Some(inner.get(..close)?.trim().to_string())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn read_binary_version(_exe_path: &Path) -> Option<String> {
+    None
+}
+
+fn collect_descendant_hub_pids(sys: &System, root_pids: &[u32]) -> Vec<u32> {
+    if root_pids.is_empty() {
+        return Vec::new();
+    }
+    let mut visited: HashSet<u32> = root_pids.iter().copied().collect();
+    let mut stack = root_pids.to_vec();
+    let mut children = Vec::new();
+
+    while let Some(curr) = stack.pop() {
+        for (pid, proc_) in sys.processes() {
+            if proc_.parent().map(|p| p.as_u32()) == Some(curr) {
+                let child_u32 = pid.as_u32();
+                if visited.insert(child_u32) {
+                    children.push(child_u32);
+                    stack.push(child_u32);
+                }
+            }
+        }
+    }
+
+    children
+        .into_iter()
+        .filter(|&pid| {
+            sys.process(Pid::from_u32(pid)).is_some_and(|p| {
+                let exe = p
+                    .exe()
+                    .map(|e| e.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                is_hub_or_language_server_binary(&p.name().to_string_lossy(), &exe)
+            })
+        })
+        .collect()
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(WIN_CREATE_NO_WINDOW)
+            .output();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+    }
+}
+
+pub fn terminate_client_language_servers(role: DetectedBinaryRole) -> Vec<u32> {
+    let sys = capture_system_full();
+    let roots = find_top_level_client_pids(&sys, role);
+    let pids = collect_descendant_hub_pids(&sys, &roots);
+    for &pid in &pids {
+        kill_process_tree(pid);
+    }
+    pids
+}
+
+pub fn await_language_server_respawn(
+    role: DetectedBinaryRole,
+    max_wait_secs: u64,
+    previous_pids: &[u32],
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(max_wait_secs);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(120));
+        let sys = capture_system_exe_only();
+        let roots = find_top_level_client_pids(&sys, role);
+        let live = collect_descendant_hub_pids(&sys, &roots);
+        if live.iter().any(|p| !previous_pids.contains(p)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_ancestor_pid(sys: &System, possible_ancestor: u32, mut leaf_pid: u32) -> bool {
+    if possible_ancestor == leaf_pid {
+        return true;
+    }
+    let mut seen = HashSet::new();
+    seen.insert(leaf_pid);
+    while let Some(proc_) = sys.process(Pid::from_u32(leaf_pid)) {
+        let Some(ppid) = proc_.parent().map(|p| p.as_u32()) else {
+            break;
+        };
+        if ppid == possible_ancestor {
+            return true;
+        }
+        if !seen.insert(ppid) {
+            break;
+        }
+        leaf_pid = ppid;
+    }
+    false
+}
+
+/// Pure ancestor & host-binary safety check ensuring `force_terminate_pid` never terminates
+/// `ag-switcher-core`, any ancestor process in its chain, or a supported IDE host executable.
+pub fn should_allow_force_terminate_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    target_pid: u32,
+    self_pid: u32,
+) -> bool {
+    if target_pid == 0 || target_pid == self_pid {
+        return false;
+    }
+
+    let lookup = |pid: u32| entries.iter().find(|e| e.pid == pid);
+    let mut curr = self_pid;
+    let mut seen = HashSet::from([self_pid]);
+    while let Some(entry) = lookup(curr) {
+        let Some(ppid) = entry.ppid else {
+            break;
+        };
+        if ppid == target_pid {
+            return false;
+        }
+        if !seen.insert(ppid) {
+            break;
+        }
+        curr = ppid;
+    }
+
+    if let Some(target) = lookup(target_pid) {
+        if is_supported_ide_host_executable(&target.name, &target.exe_path) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Force-terminate a specific child `agy --hub` / `language_server` process PID without touching
+/// IDE windows or any ancestor of the current `ag-switcher-core` process.
+pub fn force_terminate_pid(pid: u32) -> bool {
+    let self_pid = std::process::id();
+    if pid == 0 || pid == self_pid {
+        return false;
+    }
+
+    let sys = capture_system_exe_only();
+    if is_ancestor_pid(&sys, pid, self_pid) {
+        tracing::warn!(
+            pid,
+            self_pid,
+            "Refusing to force-terminate ancestor process of ag-switcher-core"
+        );
+        return false;
+    }
+    if let Some(proc_) = sys.process(Pid::from_u32(pid)) {
+        let exe_path = proc_.exe().unwrap_or_else(|| Path::new(""));
+        if is_supported_ide_host_executable(&proc_.name().to_string_lossy(), exe_path) {
+            tracing::warn!(
+                pid,
+                "Refusing to force-terminate supported IDE host executable"
+            );
+            return false;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
+        };
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return Command::new("taskkill")
+                    .args(["/F", "/PID", &pid.to_string()])
+                    .creation_flags(WIN_CREATE_NO_WINDOW)
+                    .output()
+                    .is_ok();
+            }
+            let terminated = TerminateProcess(handle, 0) != 0;
+            if terminated {
+                let _ = WaitForSingleObject(handle, 1_500);
+            } else {
+                let already_exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+                CloseHandle(handle);
+                return already_exited;
+            }
+            CloseHandle(handle);
+            true
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let ok = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .output()
+            .is_ok();
+        if ok {
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            let mut check_sys = System::new();
+            while Instant::now() < deadline {
+                check_sys.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+                    ProcessRefreshKind::new(),
+                );
+                if check_sys.process(Pid::from_u32(pid)).is_none() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        ok
+    }
+}
+
+/// Shut down a sibling Antigravity client gracefully first, falling back to process-tree termination if stuck.
+/// Never self-terminates an ancestor of the running `ag-switcher-core` process.
+pub fn shutdown_sibling_client(role: DetectedBinaryRole, budget_secs: u64) -> Result<(), String> {
+    let sys = capture_system_full();
+    let self_pid = std::process::id();
+    let roots = find_top_level_client_pids(&sys, role);
+    if roots.is_empty() {
+        return Ok(());
+    }
+    if roots.iter().any(|&r| is_ancestor_pid(&sys, r, self_pid)) {
+        return Err(
+            "Refusing to terminate ancestor process of running ag-switcher-core sidecar."
+                .to_string(),
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for pid in &roots {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string()])
+                .creation_flags(WIN_CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for pid in &roots {
+            let _ = Command::new("kill")
+                .args(["-15", &pid.to_string()])
+                .output();
+        }
+    }
+
+    let soft_wait = Duration::from_secs(((budget_secs * 6) / 10).clamp(2, 8));
+    let soft_deadline = Instant::now() + soft_wait;
+    while Instant::now() < soft_deadline {
+        if !is_client_running(role) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    let sys_retry = capture_system_full();
+    for pid in find_top_level_client_pids(&sys_retry, role) {
+        if !is_ancestor_pid(&sys_retry, pid, self_pid) {
+            kill_process_tree(pid);
+        }
+    }
+
+    let hard_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < hard_deadline {
+        if !is_client_running(role) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    if is_client_running(role) {
+        Err("Timed out waiting for sibling Antigravity client to exit".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn is_stripped_relaunch_env_key(key: &std::ffi::OsStr) -> bool {
+    let raw = key.to_string_lossy();
+    let upper = raw.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "ELECTRON_RUN_AS_NODE" | "ELECTRON_NO_ATTACH_CONSOLE" | "CHROME_CRASHPAD_PIPE_NAME"
+    ) || upper.starts_with("VSCODE_")
+        || upper.starts_with("ANTIGRAVITY_IPC_")
+}
+
+pub fn sanitize_ide_relaunch_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if is_stripped_relaunch_env_key(&k) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn build_sanitized_win32_env_block() -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut pairs: Vec<(String, Vec<u16>, Vec<u16>)> = std::env::vars_os()
+        .filter(|(k, _)| !k.is_empty() && !is_stripped_relaunch_env_key(k))
+        .map(|(k, v)| {
+            let sort_key = k.to_string_lossy().to_ascii_uppercase();
+            let kw: Vec<u16> = k.encode_wide().filter(|&c| c != 0).collect();
+            let vw: Vec<u16> = v.encode_wide().filter(|&c| c != 0).collect();
+            (sort_key, kw, vw)
+        })
+        .filter(|(_, kw, _)| !kw.is_empty())
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if pairs.is_empty() {
+        return vec![0, 0];
+    }
+
+    let mut block = Vec::with_capacity(pairs.len() * 48 + 2);
+    for (_, kw, vw) in pairs {
+        block.extend_from_slice(&kw);
+        block.push(u16::from(b'='));
+        block.extend_from_slice(&vw);
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+pub fn start_executable_detached(exe: &Path, args: &[String]) -> Result<(), String> {
+    if !exe.exists() {
+        return Err(format!("Executable path does not exist: {:?}", exe));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Stdio;
+
+        let raw = exe.to_string_lossy();
+        if let Some(idx) = raw.find(".app") {
+            let app_bundle = raw.get(..idx + 4).unwrap_or(&raw);
+            let mut cmd = Command::new("open");
+            sanitize_ide_relaunch_env(&mut cmd);
+            cmd.arg("-a").arg(app_bundle);
+            if !args.is_empty() {
+                cmd.arg("--args").args(args);
+            }
+            return cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Failed launching {:?}: {}", exe, e));
+        }
+
+        let mut cmd = Command::new(exe);
+        sanitize_ide_relaunch_env(&mut cmd);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed launching {:?}: {}", exe, e))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // Use direct Win32 CreateProcessW with `bInheritHandles = FALSE` and Job-Breakaway so
+        // relaunched GUI clients (`Antigravity.exe`, `Code.exe`, `Antigravity IDE.exe`) NEVER
+        // inherit `CoreClient.execJson` stdout/stderr pipes (eliminating 45s IPC hangs when
+        // Desktop restarts in-place) and never attach to the dying Extension Host Job Object.
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let env_block = build_sanitized_win32_env_block();
+        let work_dir = exe.parent();
+        let primary_flags =
+            WIN_CREATE_BREAKAWAY_FROM_JOB | WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP;
+        match spawn_win32_no_inherit_with_env(
+            exe,
+            &arg_refs,
+            primary_flags,
+            Some(&env_block),
+            work_dir,
+        ) {
+            Ok(()) => Ok(()),
+            Err(5) => spawn_win32_no_inherit_with_env(
+                exe,
+                &arg_refs,
+                WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP,
+                Some(&env_block),
+                work_dir,
+            )
+            .map_err(|code| format!("Failed launching {:?} (Win32 error {})", exe, code)),
+            Err(code) => Err(format!("Failed launching {:?} (Win32 error {})", exe, code)),
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::process::Stdio;
+
+        let mut cmd = Command::new(exe);
+        sanitize_ide_relaunch_env(&mut cmd);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed launching {:?}: {}", exe, e))
+    }
+}
+
+pub fn relaunch_client(
+    role: DetectedBinaryRole,
+    preferred_exe: Option<&Path>,
+    args: &[String],
+) -> Result<(), String> {
+    let exe = preferred_exe
+        .filter(|p| p.exists())
+        .map(Path::to_path_buf)
+        .or_else(|| locate_default_client_binary(role))
+        .ok_or_else(|| "Unable to locate Antigravity client executable".to_string())?;
+    start_executable_detached(&exe, args)
+}
+
+// ---------------------------------------------------------------------------
+// Electron Host-Root Resolution & Peer Tree Discovery
+// ---------------------------------------------------------------------------
+
+pub fn capture_process_entries_snapshot() -> Vec<ProcessEntrySnapshot> {
+    let sys = capture_system_full();
+    sys.processes()
+        .iter()
+        .map(|(pid, proc_)| ProcessEntrySnapshot {
+            pid: pid.as_u32(),
+            ppid: proc_.parent().map(|p| p.as_u32()),
+            name: proc_.name().to_string_lossy().into_owned(),
+            exe_path: proc_.exe().map(Path::to_path_buf).unwrap_or_default(),
+            args: proc_
+                .cmd()
+                .iter()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+        })
+        .collect()
+}
+
+pub fn app_identity_key(exe_path: &Path) -> Option<String> {
+    let raw = exe_path.to_string_lossy();
+    let cleaned = raw.strip_suffix(" (deleted)").unwrap_or(&raw).trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let norm = cleaned.replace('\\', "/").to_ascii_lowercase();
+    if let Some(app_idx) = norm.find(".app/") {
+        if let Some(prefix) = norm.get(..app_idx + 4) {
+            return Some(prefix.to_string());
+        }
+    }
+    Some(norm)
+}
+
+pub fn canonical_launch_path(exe_path: &Path) -> PathBuf {
+    let raw = exe_path.to_string_lossy();
+    let cleaned = raw.strip_suffix(" (deleted)").unwrap_or(&raw).trim();
+    let lower = cleaned.to_ascii_lowercase();
+    if let Some(app_idx) = lower.find(".app/") {
+        if let Some(prefix) = cleaned.get(..app_idx + 4) {
+            return PathBuf::from(prefix);
+        }
+    }
+    PathBuf::from(cleaned)
+}
+
+pub fn extract_safe_profile_relaunch_args(args: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].trim();
+        let lower = arg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "--user-data-dir" | "--extensions-dir" | "--profile"
+        ) {
+            if let Some(val) = args.get(idx + 1) {
+                if !val.trim().is_empty() {
+                    kept.push(arg.to_string());
+                    kept.push(val.clone());
+                }
+                idx += 2;
+                continue;
+            }
+        }
+        if lower.starts_with("--user-data-dir=")
+            || lower.starts_with("--extensions-dir=")
+            || lower.starts_with("--profile=")
+        {
+            kept.push(arg.to_string());
+        }
+        idx += 1;
+    }
+    kept
+}
+
+pub fn resolve_host_root_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    start_pid: u32,
+) -> Result<ResolvedHostProcess, String> {
+    let lookup = |pid: u32| entries.iter().find(|e| e.pid == pid);
+    let mut current = lookup(start_pid)
+        .ok_or_else(|| format!("Host process PID {} is not running", start_pid))?;
+    let base_key = app_identity_key(&current.exe_path)
+        .ok_or_else(|| format!("Host process PID {} has no executable path", start_pid))?;
+
+    let mut visited = HashSet::new();
+    visited.insert(current.pid);
+
+    while let Some(ppid) = current.ppid {
+        if !visited.insert(ppid) {
+            break;
+        }
+        let Some(parent) = lookup(ppid) else {
+            break;
+        };
+        if app_identity_key(&parent.exe_path).as_deref() == Some(base_key.as_str()) {
+            current = parent;
+        } else {
+            break;
+        }
+    }
+
+    let launch_path = canonical_launch_path(&current.exe_path);
+    let exe_str = current.exe_path.to_string_lossy();
+    let host_kind = match identify_binary_role(&current.name, &exe_str) {
+        DetectedBinaryRole::AntigravityIde => "ide",
+        DetectedBinaryRole::DesktopApp => "classic",
+        DetectedBinaryRole::SwitcherSidecar | DetectedBinaryRole::Other => "vscode",
+    };
+
+    Ok(ResolvedHostProcess {
+        root_pid: current.pid,
+        host_kind,
+        exe_path: launch_path,
+        relaunch_args: extract_safe_profile_relaunch_args(&current.args),
+    })
+}
+
+pub fn resolve_host_root_process(host_pid: u32) -> Result<ResolvedHostProcess, String> {
+    let mut sys = capture_system_exe_only();
+    let prelim_entries: Vec<ProcessEntrySnapshot> = sys
+        .processes()
+        .iter()
+        .map(|(pid, proc_)| ProcessEntrySnapshot {
+            pid: pid.as_u32(),
+            ppid: proc_.parent().map(|p| p.as_u32()),
+            name: proc_.name().to_string_lossy().into_owned(),
+            exe_path: proc_.exe().map(Path::to_path_buf).unwrap_or_default(),
+            args: Vec::new(),
+        })
+        .collect();
+
+    let prelim = resolve_host_root_from_entries(&prelim_entries, host_pid)?;
+    if !prelim.exe_path.exists() {
+        return Err(format!(
+            "Resolved host executable {:?} does not exist on disk",
+            prelim.exe_path
+        ));
+    }
+
+    let root_sys_pid = Pid::from_u32(prelim.root_pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[root_sys_pid]),
+        ProcessRefreshKind::new()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::Always),
+    );
+    let root_args: Vec<String> = sys
+        .process(root_sys_pid)
+        .map(|p| {
+            p.cmd()
+                .iter()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let entries: Vec<ProcessEntrySnapshot> = prelim_entries
+        .into_iter()
+        .map(|mut e| {
+            if e.pid == prelim.root_pid {
+                e.args.clone_from(&root_args);
+            }
+            e
+        })
+        .collect();
+    resolve_host_root_from_entries(&entries, host_pid)
+}
+
+/// Strictly allowlist known VS Code-family & Antigravity IDE/Desktop binaries so peer IDE
+/// reconnect discovery can NEVER target shells (`pwsh`, `cmd`, `bash`, `WindowsTerminal`),
+/// browsers, or standalone CLI tools even if an `agy` hub was launched manually inside one.
+pub fn is_supported_ide_host_executable(name: &str, exe_path: &Path) -> bool {
+    !classify_editor_storage_folders_for_process(name, exe_path).is_empty()
+}
+
+/// Classify which `%APPDATA%/<Folder>` / `~/Library/Application Support/<Folder>` / `~/.config/<Folder>`
+/// storage directories belong to a running editor executable so `sync_offline_onboarding_stores`
+/// never mutates `state.vscdb` while an editor holds it in RAM.
+pub fn classify_editor_storage_folders_for_process(
+    name: &str,
+    exe_path: &Path,
+) -> &'static [&'static str] {
+    let exe_str = exe_path.to_string_lossy();
+    if exe_str.trim().is_empty() || is_hub_or_language_server_binary(name, &exe_str) {
+        return &[];
+    }
+
+    match identify_binary_role(name, &exe_str) {
+        DetectedBinaryRole::SwitcherSidecar => return &[],
+        DetectedBinaryRole::AntigravityIde => {
+            return &[
+                "Antigravity IDE",
+                "antigravity-ide",
+                "AntigravityIDE",
+                "antigravity_ide",
+            ];
+        }
+        DetectedBinaryRole::DesktopApp => return &["Antigravity", "antigravity"],
+        DetectedBinaryRole::Other => {}
+    }
+
+    let norm = exe_str.replace('\\', "/").to_ascii_lowercase();
+    let file_stem = binary_stem_lower(name, exe_path);
+
+    if matches!(file_stem.as_str(), "code - insiders" | "code-insiders")
+        || norm.contains("code - insiders")
+        || norm.contains("/visual studio code - insiders.app/")
+        || norm.contains("/usr/share/code-insiders/")
+    {
+        &["Code - Insiders"]
+    } else if file_stem == "code"
+        || norm.contains("microsoft vs code")
+        || norm.contains("/visual studio code.app/")
+        || norm.contains("/usr/share/code/")
+    {
+        &["Code"]
+    } else if matches!(file_stem.as_str(), "codium" | "vscodium")
+        || norm.contains("/vscodium.app/")
+        || norm.contains("/usr/share/codium/")
+    {
+        &["VSCodium"]
+    } else if file_stem == "cursor" || norm.contains("/cursor.app/") || norm.contains("/cursor/") {
+        &["Cursor"]
+    } else if file_stem == "windsurf"
+        || norm.contains("/windsurf.app/")
+        || norm.contains("/windsurf/")
+    {
+        &["Windsurf"]
+    } else {
+        &[]
+    }
+}
+
+/// Returns the set of roaming config folder names belonging to currently running IDE/Desktop
+/// processes, plus a boolean indicating whether any supported editor host is open.
+pub fn detect_running_editor_storage_folders() -> (HashSet<&'static str>, bool) {
+    let sys = capture_system_exe_only();
+    let mut folders = HashSet::new();
+    for proc_ in sys.processes().values() {
+        let exe_path = proc_.exe().unwrap_or_else(|| Path::new(""));
+        for &folder in
+            classify_editor_storage_folders_for_process(&proc_.name().to_string_lossy(), exe_path)
+        {
+            folders.insert(folder);
+        }
+    }
+    let any_open = !folders.is_empty();
+    (folders, any_open)
+}
+
+/// Walk up parent links from a descendant `agy --hub` process to locate its owning Electron IDE
+/// Main Process (`root_pid`), returning `None` if the hub was spawned outside a supported IDE.
+pub fn resolve_ide_host_for_descendant_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    descendant_pid: u32,
+) -> Option<ResolvedHostProcess> {
+    let lookup = |pid: u32| entries.iter().find(|e| e.pid == pid);
+    let mut curr = lookup(descendant_pid)?;
+    let mut visited = HashSet::new();
+    visited.insert(curr.pid);
+
+    let mut matched_ide_pid = None;
+    if is_supported_ide_host_executable(&curr.name, &curr.exe_path) {
+        matched_ide_pid = Some(curr.pid);
+    } else {
+        while let Some(ppid) = curr.ppid {
+            if !visited.insert(ppid) {
+                break;
+            }
+            let Some(parent) = lookup(ppid) else {
+                break;
+            };
+            if is_supported_ide_host_executable(&parent.name, &parent.exe_path) {
+                matched_ide_pid = Some(parent.pid);
+                break;
+            }
+            curr = parent;
+        }
+    }
+
+    let ide_pid = matched_ide_pid?;
+    let resolved = resolve_host_root_from_entries(entries, ide_pid).ok()?;
+    let root_entry = lookup(resolved.root_pid)?;
+    if root_entry.args.iter().any(|a| a.starts_with("--type=")) {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Resolve both the top-level Electron `root_pid` AND the per-window host process PID
+/// (`window_host_pid`, e.g. that project window's Extension Host utility process) for a descendant
+/// `agy --hub` or Extension Host PID so multiple open VS Code / Antigravity IDE windows are
+/// partitioned independently.
+pub fn resolve_ide_window_host_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    descendant_pid: u32,
+) -> Option<(u32, u32)> {
+    let lookup = |pid: u32| entries.iter().find(|e| e.pid == pid);
+    let mut curr = lookup(descendant_pid)?;
+    let mut visited = HashSet::new();
+    visited.insert(curr.pid);
+
+    let mut nearest_ide_pid = None;
+    if is_supported_ide_host_executable(&curr.name, &curr.exe_path) {
+        nearest_ide_pid = Some(curr.pid);
+    } else {
+        while let Some(ppid) = curr.ppid {
+            if !visited.insert(ppid) {
+                break;
+            }
+            let Some(parent) = lookup(ppid) else {
+                break;
+            };
+            if is_supported_ide_host_executable(&parent.name, &parent.exe_path) {
+                nearest_ide_pid = Some(parent.pid);
+                break;
+            }
+            curr = parent;
+        }
+    }
+
+    let window_host_pid = nearest_ide_pid?;
+    let resolved = resolve_host_root_from_entries(entries, window_host_pid).ok()?;
+    let root_entry = lookup(resolved.root_pid)?;
+    if root_entry.args.iter().any(|a| a.starts_with("--type=")) {
+        return None;
+    }
+    Some((resolved.root_pid, window_host_pid))
+}
+
+/// Collect `root_pids` plus all transitive child/descendant PIDs from a snapshot table.
+pub fn collect_process_tree_pids_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    root_pids: &[u32],
+) -> Vec<u32> {
+    let mut visited: HashSet<u32> = root_pids.iter().copied().collect();
+    let mut stack: Vec<u32> = root_pids.to_vec();
+
+    while let Some(curr) = stack.pop() {
+        for entry in entries {
+            if entry.ppid == Some(curr) && visited.insert(entry.pid) {
+                stack.push(entry.pid);
+            }
+        }
+    }
+
+    let mut all: Vec<u32> = visited.into_iter().collect();
+    all.sort_unstable();
+    all
+}
+
+/// Collect `root_pids` plus all current descendant PIDs so peer Extension Host processes can
+/// match their own `process.pid` against `.reconnect-peers.json` in O(1) without spawning helpers.
+pub fn collect_process_tree_pids(root_pids: &[u32]) -> Vec<u32> {
+    if root_pids.is_empty() {
+        return Vec::new();
+    }
+    let sys = capture_system_exe_only();
+    let entries: Vec<ProcessEntrySnapshot> = sys
+        .processes()
+        .iter()
+        .map(|(pid, proc_)| ProcessEntrySnapshot {
+            pid: pid.as_u32(),
+            ppid: proc_.parent().map(|p| p.as_u32()),
+            name: String::new(),
+            exe_path: PathBuf::new(),
+            args: Vec::new(),
+        })
+        .collect();
+    collect_process_tree_pids_from_entries(&entries, root_pids)
+}
+
+fn portable_file_name(raw: &str) -> &str {
+    raw.rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(raw)
+}
+
+fn portable_file_stem_lower(raw: &str) -> String {
+    let fname = portable_file_name(raw);
+    match fname.rfind('.') {
+        Some(dot) if dot > 0 => fname.get(..dot).unwrap_or(fname).to_ascii_lowercase(),
+        _ => fname.to_ascii_lowercase(),
+    }
+}
+
+fn binary_stem_lower(name: &str, exe_path: &Path) -> String {
+    let exe_str = exe_path.to_string_lossy();
+    let trimmed_exe = exe_str.trim();
+    if !trimmed_exe.is_empty() {
+        let stem = portable_file_stem_lower(trimmed_exe);
+        if !stem.is_empty() {
+            return stem;
+        }
+    }
+    portable_file_stem_lower(name.trim())
+}
+
+#[cfg(target_os = "windows")]
+fn quote_win32_arg(arg: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = arg.encode_wide().collect();
+    let needs_quotes = wide.is_empty()
+        || wide
+            .iter()
+            .any(|&c| c == u16::from(b' ') || c == u16::from(b'\t') || c == u16::from(b'"'));
+    if !needs_quotes {
+        return wide;
+    }
+
+    let mut out = Vec::with_capacity(wide.len() + 2);
+    out.push(u16::from(b'"'));
+    let mut backslashes = 0usize;
+    for &c in &wide {
+        if c == u16::from(b'\\') {
+            backslashes += 1;
+        } else if c == u16::from(b'"') {
+            out.extend(std::iter::repeat(u16::from(b'\\')).take(backslashes * 2 + 1));
+            out.push(u16::from(b'"'));
+            backslashes = 0;
+        } else {
+            out.extend(std::iter::repeat(u16::from(b'\\')).take(backslashes));
+            out.push(c);
+            backslashes = 0;
+        }
+    }
+    out.extend(std::iter::repeat(u16::from(b'\\')).take(backslashes * 2));
+    out.push(u16::from(b'"'));
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_win32_no_inherit_with_env(
+    exe: &Path,
+    args: &[&str],
+    creation_flags: u32,
+    env_block: Option<&[u16]>,
+    working_dir: Option<&Path>,
+) -> Result<(), u32> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let app_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut cmd_wide = quote_win32_arg(exe.as_os_str());
+    for a in args {
+        cmd_wide.push(u16::from(b' '));
+        cmd_wide.extend(quote_win32_arg(OsStr::new(a)));
+    }
+    cmd_wide.push(0);
+
+    let cwd_wide: Option<Vec<u16>> =
+        working_dir.map(|d| d.as_os_str().encode_wide().chain(Some(0)).collect());
+    let cwd_ptr = cwd_wide
+        .as_ref()
+        .map(|v| v.as_ptr())
+        .unwrap_or(std::ptr::null());
+    let env_ptr = env_block
+        .map(|b| b.as_ptr() as *const std::ffi::c_void)
+        .unwrap_or(std::ptr::null());
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    let ok = unsafe {
+        CreateProcessW(
+            app_wide.as_ptr(),
+            cmd_wide.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0, // bInheritHandles = FALSE
+            creation_flags | WIN_CREATE_UNICODE_ENV,
+            env_ptr,
+            cwd_ptr,
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(unsafe { GetLastError() });
+    }
+    unsafe {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_role_classifier_isolates_vscode_from_antigravity_clients() {
+        assert_eq!(
+            identify_binary_role(
+                "Code.exe",
+                r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe"
+            ),
+            DetectedBinaryRole::Other
+        );
+        assert_eq!(
+            identify_binary_role(
+                "Antigravity IDE.exe",
+                r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe"
+            ),
+            DetectedBinaryRole::AntigravityIde
+        );
+        assert_eq!(
+            identify_binary_role(
+                "Antigravity.exe",
+                r"C:\Users\dev\AppData\Local\Programs\Antigravity\Antigravity.exe"
+            ),
+            DetectedBinaryRole::DesktopApp
+        );
+    }
+
+    #[test]
+    fn resolves_root_electron_pid_across_utility_children() {
+        let table = vec![
+            ProcessEntrySnapshot {
+                pid: 1000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--profile".into(), "Work".into(), "--reuse-window".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 2040,
+                ppid: Some(1000),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--type=utility".into()],
+            },
+        ];
+        let resolved = resolve_host_root_from_entries(&table, 2040).unwrap();
+        assert_eq!(resolved.root_pid, 1000);
+        assert_eq!(resolved.host_kind, "vscode");
+        assert_eq!(resolved.relaunch_args, vec!["--profile", "Work"]);
+    }
+
+    #[test]
+    fn resolves_peer_ide_hosts_from_hub_descendants_while_ignoring_terminal_shells() {
+        let table = vec![
+            // VS Code root + Extension Host + agy --hub
+            ProcessEntrySnapshot {
+                pid: 1000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 1050,
+                ppid: Some(1000),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1099,
+                ppid: Some(1050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.vscode\extensions\google\bin\agy.exe"),
+                args: vec!["--hub".into()],
+            },
+            // Antigravity IDE root + Extension Host + agy --hub
+            ProcessEntrySnapshot {
+                pid: 2000,
+                ppid: Some(4),
+                name: "Antigravity IDE.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+                ),
+                args: vec!["--profile".into(), "Agent".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 2050,
+                ppid: Some(2000),
+                name: "Antigravity IDE.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+                ),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 2099,
+                ppid: Some(2050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\resources\app\extensions\antigravity\bin\agy.exe",
+                ),
+                args: vec!["--hub".into()],
+            },
+            // Standalone PowerShell terminal running `agy --hub` manually (MUST NEVER be closed!)
+            ProcessEntrySnapshot {
+                pid: 3000,
+                ppid: Some(4),
+                name: "pwsh.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 3099,
+                ppid: Some(3000),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\bin\agy.exe"),
+                args: vec!["--hub".into()],
+            },
+        ];
+
+        let vscode_host = resolve_ide_host_for_descendant_from_entries(&table, 1099).unwrap();
+        assert_eq!(vscode_host.root_pid, 1000);
+        assert_eq!(vscode_host.host_kind, "vscode");
+
+        let ag_ide_host = resolve_ide_host_for_descendant_from_entries(&table, 2099).unwrap();
+        assert_eq!(ag_ide_host.root_pid, 2000);
+        assert_eq!(ag_ide_host.host_kind, "ide");
+        assert_eq!(ag_ide_host.relaunch_args, vec!["--profile", "Agent"]);
+
+        assert!(
+            resolve_ide_host_for_descendant_from_entries(&table, 3099).is_none(),
+            "Terminal shell pwsh.exe must never be classified as an IDE host"
+        );
+
+        let tree_pids = collect_process_tree_pids_from_entries(&table, &[2000]);
+        assert_eq!(tree_pids, vec![2000, 2050, 2099]);
+    }
+
+    #[test]
+    fn start_executable_detached_does_not_leak_piped_stdio_handles() {
+        use std::process::Stdio;
+
+        if std::env::var_os("AG_TEST_DETACHED_LAUNCH_HELPER").is_some() {
+            #[cfg(target_os = "windows")]
+            {
+                let ping = PathBuf::from(r"C:\Windows\System32\PING.EXE");
+                if ping.exists() {
+                    start_executable_detached(
+                        &ping,
+                        &["-n".into(), "8".into(), "127.0.0.1".into()],
+                    )
+                    .unwrap();
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let sleep_bin = PathBuf::from("/bin/sleep");
+                if sleep_bin.exists() {
+                    start_executable_detached(&sleep_bin, &["6".into()]).unwrap();
+                }
+            }
+            print!("LAUNCH_HELPER_OK");
+            return;
+        }
+
+        let current_test_bin = std::env::current_exe().unwrap();
+        let started = Instant::now();
+        let out = Command::new(current_test_bin)
+            .args([
+                "--exact",
+                "targets::runtime_probe::tests::start_executable_detached_does_not_leak_piped_stdio_handles",
+                "--nocapture",
+            ])
+            .env("AG_TEST_DETACHED_LAUNCH_HELPER", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+
+        assert!(out.status.success());
+        let stdout_text = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout_text.contains("LAUNCH_HELPER_OK"));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "Piped parent hung for {:?} — start_executable_detached leaked stdio pipe handles!",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn force_terminate_guard_protects_self_ancestors_and_ide_hosts_while_allowing_child_hubs() {
+        let entries = vec![
+            ProcessEntrySnapshot {
+                pid: 1000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 1050,
+                ppid: Some(1000),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1099,
+                ppid: Some(1050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.vscode\extensions\google\bin\agy.exe"),
+                args: vec!["--hub".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1200,
+                ppid: Some(1050),
+                name: "ag-switcher-core.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\ag-switcher-core.exe"),
+                args: vec!["--json".into(), "switch".into()],
+            },
+        ];
+
+        assert!(!should_allow_force_terminate_from_entries(
+            &entries, 0, 1200
+        ));
+        assert!(!should_allow_force_terminate_from_entries(
+            &entries, 1200, 1200
+        ));
+        assert!(!should_allow_force_terminate_from_entries(
+            &entries, 1050, 1200
+        ));
+        assert!(!should_allow_force_terminate_from_entries(
+            &entries, 1000, 1200
+        ));
+        assert!(should_allow_force_terminate_from_entries(
+            &entries, 1099, 1200
+        ));
+        assert!(!force_terminate_pid(0));
+        assert!(!force_terminate_pid(std::process::id()));
+    }
+}

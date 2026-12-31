@@ -1,0 +1,62 @@
+---
+name: ag-switcher-ux-webview
+description: >-
+  Use when designing, building, prototyping (Figma or code), or auditing UI/UX
+  for AG Account Switcher (`ag-account-switcher`): Native VS Code surfaces
+  (Activity Bar, Status Bar, QuickPick, Hover Tooltips, Notifications, Context
+  Menus, Settings) and the 2-Tab narrow-sidebar Webview (`Accounts` & `Activity`)
+  + Activity & Cost Explorer panel. Enforces Macro-UX/IA before Micro-UI,
+  240px-360px narrow budget, dynamic collection caps, 100% VS Code Theme Parity
+  (Dark/Light/HC), and A11y.
+---
+
+# Antigravity Account Switcher — UX & Webview Discipline
+
+**Pure Operate-mode tool.** The extension must disappear into the developer's workflow with native VS Code familiarity, calm status visibility, and zero clutter.
+
+## 1. Macro-UX & Information Architecture Gate (MUST Pass First)
+
+Run this gate **before** choosing fonts, spacing, icons, or CSS. Any violation blocks merge.
+
+### 1.1 Surface Hierarchy & Quiet Operate Minimalism (`docs/UI_DESIGN.md`)
+- **Hybrid Surface Contract:** Use native VS Code primitives for global editor integration (**1** `StatusBarItem` + Markdown Hover -> `QuickPick` -> `view/title` & `webview/context` Menus -> Native Settings -> Notifications), paired with the Vanilla TS/CSS **2-Tab Sidebar `WebviewView` (`Accounts` & `Activity`)** and on-demand **Activity & Cost Explorer** Editor Panel.
+- **No Unjustified Webviews:** Never build custom Webviews for Settings, multi-step onboarding wizards, or promotions — route settings exclusively to VS Code Native Settings.
+- **Quiet Operate Minimalism (v2):** Keep `92%` architectural neutrals (`1px` `--vscode-panel-border` / `--vscode-widget-border` hairlines, monochrome tier pills and healthy `5h`/`7d` quota meters) with **color-by-exception** (green active dot, amber `<= quotaAlertThreshold`, coral `0%`/banned/expired, and single `--vscode-button-background` control accent).
+- **Status Bar cap:** strictly **1** `StatusBarItem` (right-aligned contextual switcher with custom app logo font `$(ag-switcher-logo)` and compact email-free Gemini quota: `$(ag-switcher-logo) 5h: 94% · 7d: 88%`). Reserve `statusBarItem.warningBackground` / `errorBackground` strictly for actionable low-quota (`<= threshold`) or blocked/0% states.
+- **Notification restraint:** never spam `showInformationMessage` on background polls. Follow the VS Code notification decision tree: discreet progress -> Status Bar `$(sync~spin)`; routine completion -> brief single toast; recurring warning (low quota) -> deduplicated per account/window with cooldown and a `Do not show again` / silence path.
+
+### 1.2 Narrow Sidebar Budget (`240px–360px`)
+Every Sidebar view (`WebviewView`) must work cleanly at **`240px` width**:
+- **Zero horizontal tablist scrolling:** `overflow-x: auto` on a tablist or segmented control is a **merge blocker**.
+- **Working-memory ceiling:** `<= 3–4` visual blocks/groups visible simultaneously (Cowan's `<= 4` rule). Never nest cards inside cards.
+- **Action budget:** **`1` Primary CTA + `More (⋯)`** overflow (and `<= 4` compact icon actions in the native View Title toolbar).
+- **Say It Once:** never repeat identical account/quota text across adjacent regions (e.g., header restating row text, or duplicate in-webview action toolbars).
+- **Separate telemetry from detail:** keep standby account rows compact (`5h`/`7d` summary meters + `[⇄]` icon button), and push full Gemini & Claude `5h`/`7d` progress bars, active email/tier identity, and runtime status into the Active Hero Card or streamlined read-only Status Bar Hover Tooltip.
+
+### 1.3 Dynamic Collection Hardening
+- **Never render unbounded `.map()` collections** of pills, channels, client badges, or per-model rows inline.
+- Deduplicate items, cap visible inline badges/chips at **`<= 3–4`**, and fold overflow into a **`+N` disclosure or QuickPick**.
+- For large lists (`> 50` accounts/threads), keep DOM rendering lean and bounded.
+
+## 2. 100% VS Code Theme Parity & Accessibility
+
+- **Zero hardcoded hex colors** in CSS/TS UI code (only `0` and structural `%` are exempt). Use `vscode.ThemeColor` in Extension Host and `var(--vscode-*)` in Webviews/SVGs, paired with **Codicons** (`$(account)`, `$(arrow-swap)`, `$(pass-filled)`, `$(warning)`, `$(error)`, `$(sync~spin)`).
+- **Four-theme baseline:** verify legible foreground/background pairs across **Dark, Light, HC Dark (`.vscode-high-contrast`), and HC Light (`.vscode-high-contrast-light`)**.
+- **Contrast floor:** `>= 4.5:1` for text/placeholders; `>= 3:1` for operable icons, controls, and focus indicators. Never convey status by color alone — pair with Codicons and explicit labels (`C:4%`, `Validation Required`).
+- **HC interaction contract:** remove `box-shadow` in HC; use `contrastBorder` for container edges; define `--ag-*` tokens on `:root` only (never duplicate `:root, body, .ag-root`), use `var(--vscode-sideBar-background)` / `var(--vscode-foreground)` directly on `html, body`, register dynamic surface/text/border/focus custom properties with typed `@property` (`syntax: '<color>'; inherits: true`), use direct `body.vscode-high-contrast` / `body.vscode-high-contrast-light` selectors (plus `forced-color-adjust: none`), and in `run-qa.mjs` inject `--vscode-*` theme tokens strictly on `:root` / `html.<theme>` (never shadow `:root` inline styles with `body.<theme>` rules) so Blink's `MatchedPropertiesCache` never serves stale HC Dark colors on HC Light switches; preserve state precedence — keyboard `:focus-visible` (`1px solid var(--vscode-focusBorder)`) MUST win over pointer hover (dashed `contrastActiveBorder`) and open/expanded state (solid `contrastActiveBorder`).
+- **Text overflow contract:** every truncatable single-line label MUST combine `min-width: 0` (on flex children) + `overflow: hidden; white-space: nowrap; text-overflow: ellipsis` + full-text hover tooltip.
+- **Keyboard & Screen Reader:** semantic `<button>`/`<a>` (never `<div onClick>`), localized `aria-label` on icon-only controls, `aria-hidden="true"` on decorative icons, `aria-live="polite"` for async updates, `Escape` dismissal, honor `prefers-reduced-motion` / `body.vscode-reduce-motion`, and `font-variant-numeric: tabular-nums` for percentages/reset countdowns.
+
+## 3. Microcopy, Menus & Calm Operate Craft
+
+- **Active voice & specific verbs:** `"Switch to bob.pro@gmail.com"`, `"Capture Current Account"`, `"Remove Account"` — never generic `"OK"`, `"Continue"`, or `"Submit"`. Use `…` for commands requesting input/confirmation and loading labels (`"Switching…"`).
+- **Actionable errors:** state *what failed*, *why* (no raw error codes as primary text), and *next recovery step* (e.g., retry or open logs).
+- **Context menu order:** group related actions together (`1_switch`, `2_manage`, `3_danger`), keep inline hover actions duplicated in the context menu, and always place destructive actions (`Remove Account`) **last** with verb-named confirmation.
+- **Empty states teach action:** explain why `~/.antigravity-switcher/` is empty and present **1 primary button** + concise secondary links (avoid a wall of 3+ competing primary buttons).
+
+## 4. On-Demand References (Load Only What You Need)
+
+| Task | Load Reference |
+| :--- | :--- |
+| Native surfaces (Sidebar, TreeView, Welcome, Status Bar, Hover, QuickPick, Notifications, Menus, Settings, Walkthrough) | [references/native-vscode-surfaces.md](./references/native-vscode-surfaces.md) |
+| Narrow Webview (`240px–360px`), CSS overflow/layout, ThemeColor & `--vscode-*` token map, HC state matrix, A11y & Copy critique | [references/narrow-webview-and-theming.md](./references/narrow-webview-and-theming.md) |

@@ -1,3 +1,4 @@
+use crate::domain::{AccountProfile, ActiveClientsStatus, QuotaGroup};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -44,4 +45,202 @@ pub struct PingResponse {
     pub arch: String,
     pub vault_dir: String,
     pub account_count: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QuotaView {
+    pub claude_pct: Option<i32>,
+    pub gemini_pct: Option<i32>,
+    pub subscription_tier: Option<String>,
+    pub last_updated: i64,
+    pub is_forbidden: bool,
+    pub groups: Vec<QuotaGroup>,
+}
+
+/// Redacted account DTO sent to VS Code extension (never exposes raw OAuth tokens).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AccountView {
+    pub id: String,
+    pub email: String,
+    pub name: Option<String>,
+    pub channels: Vec<String>,
+    pub has_device_profile: bool,
+    pub disabled: bool,
+    pub banned: bool,
+    pub validation_blocked: bool,
+    pub active_on: Vec<String>,
+    pub quota: Option<QuotaView>,
+    pub last_used: i64,
+}
+
+impl AccountView {
+    pub fn from_account(account: &AccountProfile, active: &ActiveClientsStatus) -> Self {
+        let mut active_on = Vec::new();
+        if active.ide.active_account_id.as_deref() == Some(account.id.as_str())
+            || active
+                .ide
+                .active_email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&account.email))
+        {
+            active_on.push("ide".to_string());
+        }
+        if active.classic.active_account_id.as_deref() == Some(account.id.as_str())
+            || active
+                .classic
+                .active_email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&account.email))
+        {
+            active_on.push("classic".to_string());
+        }
+        if active.agy.active_account_id.as_deref() == Some(account.id.as_str())
+            || active
+                .agy
+                .active_email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&account.email))
+        {
+            active_on.push("agy".to_string());
+        }
+
+        let quota = account.quota.as_ref().map(|q| {
+            let (claude_pct, gemini_pct) = q.summary_percentages();
+            QuotaView {
+                claude_pct,
+                gemini_pct,
+                subscription_tier: q.subscription_tier.clone(),
+                last_updated: q.last_updated,
+                is_forbidden: q.is_forbidden,
+                groups: q.groups.clone(),
+            }
+        });
+
+        Self {
+            id: account.id.clone(),
+            email: account.email.clone(),
+            name: account.display_name.clone(),
+            channels: account.track_labels(),
+            has_device_profile: account.telemetry.is_some(),
+            disabled: account.disabled,
+            banned: account.banned,
+            validation_blocked: account.validation_blocked,
+            active_on,
+            quota,
+            last_used: account.last_used,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ListResponse {
+    pub accounts: Vec<AccountView>,
+    pub clients: ActiveClientsStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunningCascadeInfo {
+    pub cascade_id: String,
+    pub summary: String,
+    pub status: String,
+    pub hub_pid: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubInfo {
+    pub pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<u32>,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub https_port: Option<u16>,
+    pub protocol: String,
+    pub csrf_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ls_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_email: Option<String>,
+    pub running_cascades: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubStatusResponse {
+    pub hubs: Vec<HubInfo>,
+    pub running_cascades: Vec<RunningCascadeInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_user_status: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FallbackRecommendation {
+    pub should_switch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_pct: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_pct: Option<i32>,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ClientSwitchOutcome {
+    pub target: String,
+    pub mode: String, // "hot_switch_in_place" | "hub_reconnected" | "hot_switch" | "restarted" | "credentials_only" | "skipped" | "synced"
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationCatalogItem {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub mtime_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationCatalogResponse {
+    pub items: Vec<ConversationCatalogItem>,
+}
+
+/// Redacted response returned after copying an account refresh token directly to the OS clipboard.
+/// Never emits the raw secret over stdout or JSON IPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopyTokenResponse {
+    pub account_id: String,
+    pub email: String,
+    pub copied: bool,
+    pub channel: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SwitchResponse {
+    pub account_id: String,
+    pub email: String,
+    #[serde(default)]
+    pub initiator_reconnect_required: bool,
+    pub outcomes: Vec<ClientSwitchOutcome>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_envelope_err_redacts_secrets() {
+        let env = ResponseEnvelope::<()>::err(
+            "OAUTH_FAILED",
+            "Failed with ya29.secret_tok and 1//0g_refresh and client_secret=GOCSPX-xyz",
+        );
+        assert!(!env.ok);
+        let msg = env.error.unwrap().message;
+        assert!(!msg.contains("ya29."));
+        assert!(!msg.contains("1//"));
+        assert!(!msg.contains("GOCSPX-"));
+        assert!(msg.contains("[REDACTED]"));
+    }
 }

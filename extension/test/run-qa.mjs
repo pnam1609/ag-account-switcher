@@ -1,0 +1,4016 @@
+#!/usr/bin/env node
+/**
+ * Adversarial 2-Tab QA & Chromium Dirty Stress Verification Suite
+ * for Antigravity Account Switcher v2 (Quiet Operate Minimalism + Rust Core Sidecar).
+ *
+ * Runs TWO comprehensive suites:
+ *   Suite A: Host Modules, License & Manifest Hygiene, and Security Audit
+ *     - Dead-File Absence Gate (all 35 deleted legacy files/dirs absent)
+ *     - Secret Redaction (`utils/redact.ts`)
+ *     - Pure Services (`helpers`, `accountCardBuilder`, `activityAggregator`, `alerts`, `externalSyncWatcher`)
+ *     - Native Surfaces (`SwitcherStatusBar`, `showAccountQuickPick`)
+ *     - Strict Webview Security (`SidebarProvider`, `ActivityExplorerPanel`, `isValidWebviewMessage`)
+ *     - Manifest & Static Source Security Audit (`package.json`, zero `exec()`, zero `workbench.action.quit`, zero raw `#hex`/`rgb`/`rgba`, zero inline `style=`)
+ *     - Cross-OS Workflows, Case-Sensitive Imports, CRLF Safety & `.agents/` Pure-Markdown Audit
+ *
+ *   Suite B: Real Headless Chromium (CDP) Dirty Stress Matrix
+ *     - Renders real compiled `media/sidebar.css`, `media/explorer.css`, and `dist/webview.js`
+ *     - Widths: 240px, 320px, 600px, 240 -> 600 -> 240 resize roundtrip, and 960px Explorer panel
+ *     - All 4 VS Code Themes: Dark, Light, HC Dark, HC Light (0 overflow, 0 boxShadow in HC,
+ *       real CDP keyboard Tab `:focus-visible` using `--vscode-focusBorder` beating pointer `:hover`)
+ *     - 2-Tab Segmented Control (`Accounts` | `Activity`), zero horizontal tablist scroll,
+ *       ArrowRight / ArrowLeft keyboard switching, and `vscode.getState()` Frame-1 rehydration
+ *     - v2 UX Requirements: Single-row `Auto-Switch` Control Pod (0 `Restart IDE`, dropdowns within viewport bounds + Escape dismissal),
+ *       minimalist Footer (`Updated ...`, ZERO `WSL`, ZERO `Zero-Interrupt`), 240px `.claude-compact-fold`,
+ *       150-char email ellipsis without pushing action buttons outside cards
+ *     - Dirty Stress & XSS Defense: 30+ duplicate-email accounts, 150-char hostile strings,
+ *       `<img src=x onerror="window.__xss=1">` across Accounts, Activity & Explorer,
+ *       Sidebar caps (`<= 4` models + `+N`, `<= 3` threads + `+N`), Explorer caps (`<= 20` threads),
+ *       Empty states, Error banner dismiss, and 10x rapid snapshot re-renders with 0 console/page errors.
+ */
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as http from 'node:http';
+import { createRequire } from 'node:module';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as vm from 'node:vm';
+import * as esbuild from 'esbuild';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const extDir = path.resolve(__dirname, '..');
+const repoRoot = path.resolve(extDir, '..');
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  PASS  ${name}`);
+  } catch (err) {
+    failed++;
+    console.error(`  FAIL  ${name}`);
+    console.error(`        ${err instanceof Error ? err.stack || err.message : String(err)}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dirty Stress Fixture Builders
+// ---------------------------------------------------------------------------
+const XSS_IMG_PAYLOAD = '<img src=x onerror="window.__xss=1">';
+
+function createDirtyStressList(extraDuplicates = 30) {
+  const longEmail =
+    'very.long.enterprise.engineering.automation.service.account.subteam.production.cluster.001@extremely-long-corporate-subdomain-example-organization.internal.example.com';
+  const future5h = new Date(Date.now() + 4 * 3600_000 + 55 * 60_000).toISOString();
+  const future7d = new Date(Date.now() + 5 * 86400_000 + 2 * 3600_000).toISOString();
+  const future2h = new Date(Date.now() + 2 * 3600_000 + 14 * 60_000).toISOString();
+
+  const accounts = [
+    {
+      id: 'acc-long-01',
+      email: longEmail,
+      name: '🔥 開発チーム / فريق التطوير — Primary Production Account [DO NOT CLIP]',
+      channels: ['standard', 'unified', 'gcp', 'STANDARD', 'vertex-eu', 'vertex-us', 'legacy-extra'],
+      has_device_profile: true,
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      active_on: ['ide', 'agy'],
+      last_used: Math.floor(Date.now() / 1000) - 30,
+      quota: {
+        claude_pct: 4,
+        gemini_pct: 94,
+        subscription_tier: 'Google AI Ultra',
+        last_updated: Math.floor(Date.now() / 1000) - 20,
+        is_forbidden: false,
+        groups: [
+          {
+            display_name: 'Claude / 3P',
+            buckets: [
+              { bucket_id: 'c-5h', window: '5h', remaining_fraction: 0.04, reset_time: future2h },
+              { bucket_id: 'c-wk', window: 'weekly', remaining_fraction: 0.62, reset_time: future7d },
+            ],
+          },
+          {
+            display_name: 'Gemini',
+            buckets: [
+              { bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.94, reset_time: future5h },
+              { bucket_id: 'g-wk', window: '7d', remaining_fraction: 0.88, reset_time: future7d },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      id: 'acc-blocked-02',
+      email: `locked+[evil](https://evil.example)${XSS_IMG_PAYLOAD}@gmail.com`,
+      channels: ['standard'],
+      has_device_profile: false,
+      disabled: false,
+      banned: false,
+      validation_blocked: true,
+      active_on: [],
+      last_used: Math.floor(Date.now() / 1000) - 3600,
+      quota: {
+        claude_pct: 0,
+        gemini_pct: 0,
+        last_updated: Math.floor(Date.now() / 1000) - 3600,
+        is_forbidden: true,
+        groups: [],
+      },
+    },
+    {
+      id: 'acc-no-quota-03',
+      email: 'fresh.free.user@example.org',
+      channels: ['standard'],
+      has_device_profile: false,
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      active_on: [],
+      last_used: Math.floor(Date.now() / 1000) - 7200,
+      quota: undefined,
+    },
+  ];
+
+  const tiers = ['Pro', 'Plus', 'Enterprise', 'Free', undefined];
+  for (let i = 1; i <= extraDuplicates; i++) {
+    const id = `dup-${String(i).padStart(2, '0')}`;
+    const g5 = i === 1 ? 3 : ((i * 17) % 91) + 8;
+    const g7 = ((i * 23) % 85) + 12;
+    const c5 = ((i * 13) % 91) + 8;
+    accounts.push({
+      id,
+      email: i === 2 ? `very.long.standby.duplicate.email.${'x'.repeat(115)}@corp.example` : 'team@corp.example',
+      name: 'Shared Team Account',
+      channels: ['standard', 'unified', 'gcp', 'enterprise', 'standard', 'extra'],
+      has_device_profile: false,
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      active_on: [],
+      last_used: Math.floor(Date.now() / 1000) - i * 60,
+      quota: {
+        claude_pct: c5,
+        gemini_pct: g5,
+        subscription_tier: tiers[i % tiers.length],
+        last_updated: Math.floor(Date.now() / 1000) - 20,
+        is_forbidden: false,
+        groups: [
+          {
+            display_name: 'Gemini',
+            buckets: [
+              { bucket_id: 'g-5h', window: '5h', remaining_fraction: g5 / 100, reset_time: future5h },
+              { bucket_id: 'g-wk', window: '7d', remaining_fraction: g7 / 100, reset_time: i === 2 ? '' : future7d },
+            ],
+          },
+          {
+            display_name: 'Claude / 3P',
+            buckets: [
+              { bucket_id: 'c-5h', window: '5h', remaining_fraction: c5 / 100, reset_time: future2h },
+              { bucket_id: 'c-wk', window: '7d', remaining_fraction: ((i * 19) % 80) / 100 + 0.15, reset_time: future7d },
+            ],
+          },
+        ],
+      },
+    });
+  }
+
+  return {
+    clients: {
+      ide: { running: true, active_account_id: 'acc-long-01', active_email: longEmail },
+      classic: { running: false, version: '2.42.0' },
+      agy: { running: true, active_account_id: 'acc-long-01', active_email: longEmail },
+    },
+    accounts,
+  };
+}
+
+function createSampleLocalData(email) {
+  const future5h = new Date(Date.now() + 4 * 3600_000).toISOString();
+  return {
+    userStatus: {
+      email,
+      name: 'Live Hub User',
+      userTier: {
+        id: 'g1-ultra-tier',
+        name: 'Google AI Ultra',
+        availableCredits: [{ creditType: 'GOOGLE_ONE_AI', creditAmount: '25000' }],
+      },
+      planStatus: {
+        availablePromptCredits: 480,
+        availableFlowCredits: 120,
+        planInfo: { monthlyPromptCredits: 500, monthlyFlowCredits: 200 },
+      },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          {
+            label: 'Gemini 3.1 Pro (Low)',
+            modelOrAlias: { model: 'MODEL_GOOGLE_GEMINI_3_1_PRO_LOW' },
+            quotaInfo: { remainingFraction: 0.94, resetTime: future5h },
+          },
+          {
+            label: 'Claude Sonnet 4.6 (Thinking)',
+            modelOrAlias: { model: 'MODEL_ANTHROPIC_CLAUDE_SONNET_4_6' },
+            quotaInfo: { remainingFraction: 0.04, resetTime: future5h },
+          },
+          {
+            label: 'Tab Autocomplete',
+            modelId: 'tab_autocomplete_v2',
+            quotaInfo: { remainingFraction: 0.01, resetTime: future5h },
+          },
+        ],
+      },
+    },
+  };
+}
+
+function createDirtyActivitySummary(range = '7d', threadCount = 24) {
+  const nowMs = Date.now();
+  const bucketCount = range === '24h' ? 24 : range === '30d' ? 30 : 7;
+  const weekday = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+  const buckets = Array.from({ length: bucketCount }, (_, idx) => {
+    const label =
+      range === '24h'
+        ? String(idx).padStart(2, '0')
+        : range === '30d'
+          ? String(idx + 1)
+          : weekday[idx % 7];
+    const tokens = ((idx + 1) * 85_000) % 620_000;
+    return {
+      label,
+      fullLabel: `Bucket ${idx + 1}`,
+      tokens,
+      inputTokens: Math.round(tokens * 0.25),
+      outputTokens: Math.round(tokens * 0.15),
+      cacheTokens: Math.round(tokens * 0.6),
+      costUsd: Math.round((tokens / 1e6) * 2.1 * 100) / 100,
+      turns: Math.max(1, (idx % 9) + 1),
+      isCurrent: idx === bucketCount - 1,
+    };
+  });
+
+  // 8 entries with 1 duplicate displayName (case difference) -> 7 unique after dedupe -> Sidebar caps at 4 (+3)
+  const models = [
+    {
+      family: 'gemini',
+      displayName: 'Gemini 3.1 Pro',
+      tokens: 1_240_000,
+      inputTokens: 200_000,
+      outputTokens: 50_000,
+      cacheTokens: 990_000,
+      percentage: 42.5,
+      costUsd: 1.85,
+      turns: 28,
+    },
+    {
+      family: 'claude',
+      displayName: 'Claude Sonnet 4.6',
+      tokens: 610_000,
+      inputTokens: 120_000,
+      outputTokens: 40_000,
+      cacheTokens: 450_000,
+      percentage: 21.0,
+      costUsd: 1.42,
+      turns: 16,
+    },
+    {
+      family: 'claude',
+      displayName: 'claude sonnet 4.6', // Duplicate by case — must be merged by dedupeModels()
+      tokens: 90_000,
+      inputTokens: 20_000,
+      outputTokens: 10_000,
+      cacheTokens: 60_000,
+      percentage: 3.0,
+      costUsd: 0.22,
+      turns: 3,
+    },
+    {
+      family: 'claude',
+      displayName: `Claude Opus ${XSS_IMG_PAYLOAD} 4.6`,
+      tokens: 410_000,
+      inputTokens: 90_000,
+      outputTokens: 20_000,
+      cacheTokens: 300_000,
+      percentage: 14.0,
+      costUsd: 1.9,
+      turns: 9,
+    },
+    {
+      family: 'gemini',
+      displayName: 'Gemini 3 Flash',
+      tokens: 260_000,
+      inputTokens: 60_000,
+      outputTokens: 20_000,
+      cacheTokens: 180_000,
+      percentage: 9.0,
+      costUsd: 0.14,
+      turns: 14,
+    },
+    {
+      family: 'other',
+      displayName: 'GPT-OSS 120B',
+      tokens: 140_000,
+      inputTokens: 40_000,
+      outputTokens: 15_000,
+      cacheTokens: 85_000,
+      percentage: 5.0,
+      costUsd: 0.28,
+      turns: 6,
+    },
+    {
+      family: 'claude',
+      displayName: 'Claude Haiku 4.5',
+      tokens: 100_000,
+      inputTokens: 30_000,
+      outputTokens: 10_000,
+      cacheTokens: 60_000,
+      percentage: 3.5,
+      costUsd: 0.08,
+      turns: 5,
+    },
+    {
+      family: 'gemini',
+      displayName: 'Gemini 2.5 Flash Lite',
+      tokens: 60_000,
+      inputTokens: 15_000,
+      outputTokens: 5_000,
+      cacheTokens: 40_000,
+      percentage: 2.0,
+      costUsd: 0.02,
+      turns: 4,
+    },
+  ];
+
+  const recentThreads = Array.from({ length: threadCount }, (_, i) => ({
+    id: `thread-${String(i + 1).padStart(2, '0')}`,
+    title:
+      i === 0
+        ? `Hostile Thread ${XSS_IMG_PAYLOAD} ${'t'.repeat(130)}`
+        : `Refactor auth pipeline #${i + 1} (${'long-context-'.repeat(6)})`,
+    updatedAtMs: nowMs - (i + 1) * 180_000,
+    tokens: 320_000 - i * 8_000,
+    costUsd: Math.max(0.05, Math.round((1.2 - i * 0.04) * 100) / 100),
+    turns: 12 + (i % 7),
+    primaryModel: i % 2 === 0 ? 'Gemini 3.1 Pro' : 'Claude Sonnet 4.6',
+  }));
+
+  return {
+    range,
+    dateLabel: range === '24h' ? 'Last 24 hours' : range === '30d' ? 'Last 30 days' : 'Last 7 days',
+    totalTokens: 2_910_000,
+    inputTokens: 575_000,
+    outputTokens: 170_000,
+    cacheTokens: 2_165_000,
+    reasoningTokens: 45_000,
+    estimatedCostUsd: 5.91,
+    cacheSavedUsd: 4.82,
+    cacheHitPct: 79,
+    apiTurns: 85,
+    activeThreads: threadCount,
+    buckets,
+    models,
+    recentThreads,
+    scanning: false,
+    error: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Load Extension TS Modules in-memory via esbuild + minimal VS Code Mock
+// ---------------------------------------------------------------------------
+async function loadExtensionModules() {
+  const statusBarItemsCreated = [];
+  const createdPanels = [];
+  const createdQuickPicks = [];
+  const quickPickInvocations = [];
+  let nextQuickPickSelection = undefined;
+  let nextQuickPickDriver = undefined;
+  let activePanelListeners = 0;
+  let activeThemeListeners = 0;
+  let activeQuickPickListeners = 0;
+  const themeChangeHandlers = new Set();
+
+  class MockMarkdownString {
+    constructor(value = '', supportThemeIcons = false) {
+      this.value = value;
+      this.supportThemeIcons = supportThemeIcons;
+      this.supportHtml = false;
+      this.isTrusted = undefined;
+    }
+    appendMarkdown(str) {
+      this.value += str;
+      return this;
+    }
+  }
+
+  class MockThemeColor {
+    constructor(id) {
+      this.id = id;
+    }
+  }
+
+  class MockThemeIcon {
+    constructor(id) {
+      this.id = id;
+    }
+  }
+
+  const executedCommands = [];
+  const warningPrompts = [];
+  let nextWarningResponse = undefined;
+  const configMap = new Map();
+
+  const mockVscode = {
+    env: { appName: 'Antigravity' },
+    ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
+    StatusBarAlignment: { Left: 1, Right: 2 },
+    ColorThemeKind: { Light: 1, Dark: 2, HighContrast: 3, HighContrastLight: 4 },
+    QuickPickItemKind: { Separator: -1, Default: 0 },
+    ViewColumn: { Active: -1, Beside: -2, One: 1 },
+    MarkdownString: MockMarkdownString,
+    ThemeColor: MockThemeColor,
+    ThemeIcon: MockThemeIcon,
+    debug: {
+      activeDebugSession: undefined,
+      onDidStartDebugSession: () => ({ dispose() {} }),
+      onDidTerminateDebugSession: () => ({ dispose() {} }),
+    },
+    tasks: {
+      taskExecutions: [],
+    },
+    extensions: {
+      getExtension: () => undefined,
+    },
+    commands: {
+      executeCommand: async (cmd, ...args) => {
+        executedCommands.push([cmd, ...args]);
+        return undefined;
+      },
+    },
+    Uri: {
+      file: (p) => ({ fsPath: p, toString: () => `file://${p}` }),
+      joinPath: (base, ...segs) => {
+        const joined = [base.fsPath.replace(/[\\/]+$/, ''), ...segs].join('/');
+        return { fsPath: joined, toString: () => `vscode-webview://test/${segs.join('/')}` };
+      },
+    },
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: extDir }, name: 'extension' }],
+      textDocuments: [],
+      getConfiguration: () => ({
+        get: (k, d) => (configMap.has(k) ? configMap.get(k) : d),
+        update: async (k, v) => {
+          configMap.set(k, v);
+        },
+      }),
+    },
+    window: {
+      state: { focused: true },
+      activeColorTheme: { kind: 2 },
+      showInformationMessage: async () => undefined,
+      showWarningMessage: async (message, optionsOrItem, ...items) => {
+        warningPrompts.push({ message, optionsOrItem, items });
+        const resp = nextWarningResponse;
+        nextWarningResponse = undefined;
+        return typeof resp === 'function' ? resp(message, optionsOrItem, items) : resp;
+      },
+      showErrorMessage: async () => undefined,
+      createOutputChannel: () => ({
+        appendLine() {},
+        show() {},
+        dispose() {},
+      }),
+      onDidChangeActiveColorTheme: (cb) => {
+        activeThemeListeners++;
+        themeChangeHandlers.add(cb);
+        return {
+          dispose() {
+            if (themeChangeHandlers.delete(cb)) {
+              activeThemeListeners--;
+            }
+          },
+        };
+      },
+      onDidChangeWindowState: () => ({ dispose() {} }),
+      createStatusBarItem: (alignment, priority) => {
+        const item = {
+          alignment,
+          priority,
+          text: '',
+          tooltip: undefined,
+          backgroundColor: undefined,
+          command: undefined,
+          shown: false,
+          disposed: false,
+          show() {
+            this.shown = true;
+          },
+          dispose() {
+            this.disposed = true;
+          },
+        };
+        statusBarItemsCreated.push(item);
+        return item;
+      },
+      showQuickPick: async (items, options) => {
+        quickPickInvocations.push({ items, options });
+        if (typeof nextQuickPickSelection === 'function') {
+          return nextQuickPickSelection(items, options);
+        }
+        return nextQuickPickSelection;
+      },
+      createQuickPick: () => {
+        const acceptHandlers = new Set();
+        const buttonHandlers = new Set();
+        const itemButtonHandlers = new Set();
+        const hideHandlers = new Set();
+        const register = (set, cb) => {
+          set.add(cb);
+          activeQuickPickListeners++;
+          let disposed = false;
+          return {
+            dispose() {
+              if (!disposed) {
+                disposed = true;
+                set.delete(cb);
+                activeQuickPickListeners--;
+              }
+            },
+          };
+        };
+        const qp = {
+          title: '',
+          placeholder: '',
+          matchOnDescription: false,
+          matchOnDetail: false,
+          items: [],
+          selectedItems: [],
+          buttons: [],
+          shown: false,
+          hidden: false,
+          disposed: false,
+          onDidAccept: (cb) => register(acceptHandlers, cb),
+          onDidTriggerButton: (cb) => register(buttonHandlers, cb),
+          onDidTriggerItemButton: (cb) => register(itemButtonHandlers, cb),
+          onDidHide: (cb) => register(hideHandlers, cb),
+          fireAccept(item) {
+            qp.selectedItems = item ? [item] : [];
+            for (const cb of [...acceptHandlers]) cb();
+          },
+          fireTriggerButton(button) {
+            for (const cb of [...buttonHandlers]) cb(button);
+          },
+          fireTriggerItemButton(item, button) {
+            for (const cb of [...itemButtonHandlers]) cb({ item, button });
+          },
+          fireHide() {
+            for (const cb of [...hideHandlers]) cb();
+          },
+          show() {
+            qp.shown = true;
+            quickPickInvocations.push({ items: qp.items, options: { title: qp.title, placeHolder: qp.placeholder } });
+            const driver = nextQuickPickDriver;
+            nextQuickPickDriver = undefined;
+            queueMicrotask(() => {
+              if (typeof driver === 'function') {
+                driver(qp);
+              } else {
+                qp.fireHide();
+              }
+            });
+          },
+          hide() {
+            qp.hidden = true;
+          },
+          dispose() {
+            qp.disposed = true;
+          },
+        };
+        createdQuickPicks.push(qp);
+        return qp;
+      },
+      createWebviewPanel: (viewType, title, _column, options) => {
+        const postedMessages = [];
+        let onMsgHandler = null;
+        let onDisposeHandler = null;
+        const panel = {
+          viewType,
+          title,
+          options,
+          revealedCount: 0,
+          disposed: false,
+          postedMessages,
+          webview: {
+            cspSource: 'vscode-webview://test',
+            html: '',
+            options,
+            asWebviewUri: (u) => u,
+            postMessage: async (msg) => {
+              if (panel.disposed) {
+                throw new Error('postMessage called on disposed panel');
+              }
+              postedMessages.push(msg);
+              return true;
+            },
+            onDidReceiveMessage: (cb, _thisArg, disposables) => {
+              onMsgHandler = cb;
+              activePanelListeners++;
+              let disposed = false;
+              const d = {
+                dispose: () => {
+                  if (!disposed) {
+                    disposed = true;
+                    onMsgHandler = null;
+                    activePanelListeners--;
+                  }
+                },
+              };
+              disposables?.push(d);
+              return d;
+            },
+          },
+          reveal() {
+            this.revealedCount++;
+          },
+          onDidDispose: (cb, _thisArg, disposables) => {
+            onDisposeHandler = cb;
+            activePanelListeners++;
+            let disposed = false;
+            const d = {
+              dispose: () => {
+                if (!disposed) {
+                  disposed = true;
+                  onDisposeHandler = null;
+                  activePanelListeners--;
+                }
+              },
+            };
+            disposables?.push(d);
+            return d;
+          },
+          simulateMessage(raw) {
+            onMsgHandler?.(raw);
+          },
+          dispose() {
+            if (!this.disposed) {
+              this.disposed = true;
+              const cb = onDisposeHandler;
+              cb?.();
+            }
+          },
+        };
+        createdPanels.push(panel);
+        return panel;
+      },
+    },
+  };
+
+  const entrySource = `
+    export * as redact from './src/utils/redact.ts';
+    export * as helpers from './src/shared/helpers.ts';
+    export * as cardBuilder from './src/services/accountCardBuilder.ts';
+    export * as activityAggregator from './src/services/activityAggregator.ts';
+    export * as alerts from './src/ui/alerts.ts';
+    export * as statusBar from './src/ui/statusBar.ts';
+    export * as statusBarTooltip from './src/ui/statusBarTooltip.ts';
+    export * as quickPick from './src/ui/quickPick.ts';
+    export * as sidebarProvider from './src/ui/sidebarProvider.ts';
+    export * as activityExplorerPanel from './src/ui/activityExplorerPanel.ts';
+    export * as syncWatcher from './src/core/externalSyncWatcher.ts';
+    export * as coreClient from './src/core/coreClient.ts';
+    export * as configStore from './src/controllers/configStore.ts';
+    export * as switcherController from './src/controllers/switcherController.ts';
+  `;
+
+  const result = await esbuild.build({
+    stdin: {
+      contents: entrySource,
+      resolveDir: extDir,
+      loader: 'ts',
+    },
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    platform: 'node',
+    target: 'node20',
+    external: ['vscode'],
+  });
+
+  const code = result.outputFiles[0].text;
+  const mod = { exports: {} };
+  const nodeRequire = createRequire(import.meta.url);
+  const customRequire = (spec) => {
+    if (spec === 'vscode') return mockVscode;
+    return nodeRequire(spec);
+  };
+  const fn = new vm.Script(`(function(require, module, exports){ ${code}\n})`).runInThisContext();
+  fn(customRequire, mod, mod.exports);
+
+  return {
+    mods: mod.exports,
+    mockVscode,
+    statusBarItemsCreated,
+    createdPanels,
+    createdQuickPicks,
+    quickPickInvocations,
+    executedCommands,
+    warningPrompts,
+    configMap,
+    setNextWarningResponse: (val) => {
+      nextWarningResponse = val;
+    },
+    setNextQuickPickSelection: (val) => {
+      nextQuickPickSelection = val;
+    },
+    setNextQuickPickDriver: (fn) => {
+      nextQuickPickDriver = fn;
+    },
+    setMockColorThemeKind: (kind) => {
+      mockVscode.window.activeColorTheme = { kind };
+      for (const cb of themeChangeHandlers) cb({ kind });
+    },
+    getActiveThemeListeners: () => activeThemeListeners,
+    getActivePanelListeners: () => activePanelListeners,
+    getActiveQuickPickListeners: () => activeQuickPickListeners,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// File Walking Helper for Static Audits
+// ---------------------------------------------------------------------------
+function walkFiles(dir, predicate) {
+  let out = [];
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out = out.concat(walkFiles(full, predicate));
+    } else if (!predicate || predicate(full)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Suite A: Host Modules, License & Manifest Hygiene, and Security Audit
+// ---------------------------------------------------------------------------
+async function runSuiteA() {
+  console.log('\n=== Suite A: Host Modules, License & Manifest Hygiene, and Security Audit ===');
+  const ctx = await loadExtensionModules();
+  const {
+    redact,
+    helpers,
+    cardBuilder,
+    activityAggregator,
+    alerts,
+    statusBar,
+    quickPick,
+    sidebarProvider,
+    activityExplorerPanel,
+    syncWatcher,
+    coreClient,
+    configStore,
+    switcherController,
+  } = ctx.mods;
+
+  await test('Dead-File Absence Gate: all 35 deleted legacy & proxy files/directories do NOT exist', () => {
+    const legacyPaths = [
+      path.join(repoRoot, 'core', 'src', 'guard'),
+      path.join(repoRoot, 'core', 'src', 'proxy'),
+      path.join(repoRoot, 'core', 'src', 'credentials'),
+      path.join(repoRoot, 'core', 'src', 'models'),
+      path.join(repoRoot, 'core', 'src', 'oauth'),
+      path.join(repoRoot, 'core', 'src', 'quota'),
+      path.join(repoRoot, 'core', 'src', 'store'),
+      path.join(repoRoot, 'core', 'src', 'wsl'),
+      path.join(repoRoot, 'core', 'src', 'utils', 'crypto.rs'),
+      path.join(repoRoot, 'core', 'src', 'utils', 'protobuf.rs'),
+      path.join(repoRoot, 'core', 'src', 'switcher', 'process.rs'),
+      path.join(repoRoot, 'core', 'src', 'switcher', 'recommend.rs'),
+      path.join(repoRoot, 'core', 'src', 'switcher', 'relaunch.rs'),
+      path.join(extDir, 'src', 'controllers', 'deferredSwitchController.ts'),
+      path.join(extDir, 'src', 'controllers', 'relaunchInterruptGuard.ts'),
+      path.join(extDir, 'src', 'core', 'proxyManager.ts'),
+      path.join(extDir, 'src', 'services', 'tokenBase.ts'),
+      path.join(extDir, 'src', 'services', 'contextWindow.ts'),
+      path.join(extDir, 'src', 'services', 'contextDetailService.ts'),
+      path.join(extDir, 'src', 'services', 'liveStream.ts'),
+      path.join(extDir, 'src', 'services', 'usage'),
+      path.join(extDir, 'src', 'shared', 'db.ts'),
+      path.join(extDir, 'src', 'shared', 'protobuf.ts'),
+      path.join(extDir, 'src', 'shared', 'titleResolver.ts'),
+      path.join(extDir, 'src', 'ui', 'contextDetailPanel.ts'),
+      path.join(extDir, 'src', 'ui', 'usageStatsPanel.ts'),
+      path.join(extDir, 'src', 'ui', 'quotaViewProvider.ts'),
+      path.join(extDir, 'src', 'webview', 'renderers', 'tokens.ts'),
+      path.join(extDir, 'src', 'webview', 'renderers', 'workspace.ts'),
+      path.join(extDir, 'media', 'panel.css'),
+      path.join(extDir, 'media', 'context-detail.css'),
+      path.join(repoRoot, 'docs', 'CORE_EXTRACTION_MAP.md'),
+      path.join(repoRoot, 'docs', 'IMPLEMENTATION_PLAN.md'),
+      path.join(repoRoot, 'docs', 'PROXY_GUIDE.md'),
+      path.join(repoRoot, 'docs', 'images', 'marketplace-proxy-guard.png'),
+    ];
+    const leftovers = legacyPaths
+      .filter((p) => fs.existsSync(p))
+      .map((p) => path.relative(repoRoot, p));
+    assert.deepEqual(leftovers, [], `Legacy dead files still present on disk: ${leftovers.join(', ')}`);
+  });
+
+  await test('Secret Redaction (utils/redact.ts): masks OAuth, JWT, API keys, Bearer & CSRF while keeping safe text', () => {
+    const raw = [
+      'email=alice.dev@corp.example',
+      'access=ya29.a0AfH6SMC_fake_access_token_987654',
+      'refresh=1//0gFakeRefreshToken_ABCDEF1234567890',
+      'jwt=eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sigXYZ123',
+      'openai=sk-proj-abc123XYZ789',
+      'agkey=agk_secret_token_key_001122',
+      'Authorization: Bearer super_secret_bearer_token_999',
+      '{"csrf_token":"csrf-secret-999","x-codeium-csrf-token":"cod-secret-888","api_key":"ak_secret_777"}',
+      'status=Armed clean IDE restart for active session',
+    ].join('\n');
+
+    const safe = redact.redactSecrets(raw);
+    assert.ok(safe.includes('alice.dev@corp.example'), 'Normal email must survive redaction');
+    assert.ok(safe.includes('Armed clean IDE restart for active session'), 'Normal log message must survive');
+    assert.ok(!safe.includes('a0AfH6SMC_fake'), 'ya29.* token must be masked');
+    assert.ok(safe.includes('ya29.[REDACTED]'));
+    assert.ok(!safe.includes('0gFakeRefreshToken'), '1//* refresh token must be masked');
+    assert.ok(safe.includes('1//[REDACTED]'));
+    assert.ok(!safe.includes('eyJhbGciOiJSUzI1NiJ9'), 'JWT must be masked');
+    assert.ok(safe.includes('eyJ[REDACTED]'));
+    assert.ok(!safe.includes('proj-abc123XYZ789'), 'sk-* key must be masked');
+    assert.ok(safe.includes('sk-[REDACTED]'));
+    assert.ok(!safe.includes('secret_token_key_001122'), 'agk_* key must be masked');
+    assert.ok(safe.includes('agk_[REDACTED]'));
+    assert.ok(!safe.includes('super_secret_bearer_token_999'), 'Bearer token must be masked');
+    assert.ok(safe.includes('Bearer [REDACTED]'));
+    assert.ok(!safe.includes('csrf-secret-999'), 'csrf_token value must be masked');
+    assert.ok(!safe.includes('cod-secret-888'), 'x-codeium-csrf-token value must be masked');
+    assert.ok(!safe.includes('ak_secret_777'), 'api_key value must be masked');
+    assert.equal(redact.redactSecrets(''), '');
+  });
+
+  await test('Pure Services (helpers.ts): tier normalization, channel dedupe/cap, timeLeft, formatters & escaping', () => {
+    assert.deepEqual(helpers.formatTierBadge('Google AI Ultra'), {
+      label: 'Ultra',
+      variant: 'ultra',
+      tooltip: 'Google AI Ultra',
+    });
+    assert.deepEqual(helpers.formatTierBadge(null, 'g1-pro-tier'), {
+      label: 'Pro',
+      variant: 'pro',
+      tooltip: 'g1-pro-tier',
+    });
+    assert.deepEqual(helpers.formatTierBadge('Antigravity Plus'), {
+      label: 'Plus',
+      variant: 'plus',
+      tooltip: 'Antigravity Plus',
+    });
+    assert.deepEqual(helpers.formatTierBadge('Team Premium'), {
+      label: 'Team+',
+      variant: 'team',
+      tooltip: 'Team Premium',
+    });
+    assert.deepEqual(helpers.formatTierBadge('Pay As You Go'), {
+      label: 'PAYG',
+      variant: 'payg',
+      tooltip: 'Pay As You Go',
+    });
+    assert.deepEqual(helpers.formatTierBadge('Starter Quota'), {
+      label: 'Free',
+      variant: 'free',
+      tooltip: 'Starter Quota',
+    });
+    assert.equal(helpers.formatTierBadge(null), null);
+
+    const dedup = helpers.dedupeAndCapStrings(
+      ['standard', 'unified', 'gcp', 'STANDARD', '  ', 'vertex-eu', 'vertex-us'],
+      3,
+    );
+    assert.deepEqual(dedup.visible, ['standard', 'unified', 'gcp']);
+    assert.equal(dedup.overflow, 2);
+    assert.equal(dedup.allUnique.length, 5);
+
+    assert.equal(helpers.timeLeft(''), '');
+    assert.equal(helpers.timeLeft('not-a-date'), '');
+    assert.equal(helpers.timeLeft('3h 15m'), '3h 15m');
+    assert.equal(helpers.timeLeft(new Date(Date.now() - 10_000).toISOString()), 'Reset');
+    assert.match(helpers.timeLeft(new Date(Date.now() + 2 * 3600_000 + 30 * 60_000).toISOString()), /^2h 2[89]m|^2h 30m/);
+    assert.equal(helpers.formatDurationMs(2 * 86400_000 + 5 * 3600_000), '2d 5h');
+    assert.equal(helpers.localDateKey(new Date(2026, 11, 29)), '2026-12-29');
+    assert.equal(helpers.fmtShortDate('2026-12-29'), 'Dec 29');
+    assert.equal(helpers.isRecord({ a: 1 }), true);
+    assert.equal(helpers.isRecord([]), false);
+    assert.equal(helpers.errorMessage(new Error('boom')), 'boom');
+
+    assert.equal(
+      helpers.escHtml(`<img src="x" onerror='alert(1)'>&`),
+      '&lt;img src=&quot;x&quot; onerror=&#39;alert(1)&#39;&gt;&amp;',
+    );
+    const mdEsc = helpers.escapeMarkdownText('[evil](https://evil.example) | `code`\nnext');
+    assert.ok(mdEsc.includes('\\[evil\\]\\(https://evil.example\\)'));
+    assert.ok(!mdEsc.includes('\n'));
+  });
+
+  await test('Pure Services (accountCardBuilder.ts): empty/null quotas, Gemini-first sort, credits & UNSAVED fallback', () => {
+    assert.deepEqual(
+      cardBuilder.buildAccountCardsFromRust({
+        list: null,
+        localData: null,
+        localDataAt: 0,
+        activeEmailRaw: '',
+      }),
+      [],
+    );
+
+    const fixture = createDirtyStressList(3);
+    const localData = createSampleLocalData(fixture.accounts[0].email);
+    const cards = cardBuilder.buildAccountCardsFromRust({
+      list: fixture,
+      localData,
+      localDataAt: Date.now(),
+      activeEmailRaw: fixture.accounts[0].email,
+    });
+
+    assert.equal(cards.length, 6);
+    assert.equal(cards[0].id, 'acc-long-01', 'Active card sorts first');
+    assert.equal(cards[0].isActive, true);
+    assert.equal(cards[0].aiCredits, 25000);
+    assert.equal(cards[0].promptCredits, 480);
+    assert.equal(cards[0].quotaGroups[0].shortName, 'Gemini', 'Gemini always sorts before Claude / 3P');
+    assert.equal(cards[0].quotaGroups[1].shortName, 'Claude / 3P');
+    assert.equal('models' in cards[0], false, 'AccountCard must not carry per-model bloat');
+    assert.equal('isDeferredTarget' in cards[0], false, 'AccountCard must not carry removed isDeferredTarget field');
+
+    const blocked = cards.find((c) => c.id === 'acc-blocked-02');
+    assert.equal(blocked?.validationBlocked, true);
+    assert.equal(blocked?.isError, true);
+
+    const noQuota = cards.find((c) => c.id === 'acc-no-quota-03');
+    assert.deepEqual(noQuota?.quotaGroups, []);
+    assert.equal(noQuota?.isError, false);
+
+    // Unsaved active hub account synthesizes fallback groups & excludes internal tab_autocomplete
+    const unsaved = cardBuilder.buildAccountCardsFromRust({
+      list: { clients: fixture.clients, accounts: [] },
+      localData: createSampleLocalData('untracked.live@gmail.com'),
+      localDataAt: Date.now(),
+      activeEmailRaw: 'untracked.live@gmail.com',
+    });
+    assert.equal(unsaved.length, 1);
+    assert.equal(unsaved[0].isUntracked, true);
+    assert.equal(unsaved[0].isActive, true);
+    assert.equal(unsaved[0].quotaGroups.length, 2);
+    assert.equal(unsaved[0].quotaGroups[0].fiveHour?.percentage, 94);
+    assert.equal(unsaved[0].quotaGroups[1].fiveHour?.percentage, 4);
+  });
+
+  await test('Pure Services (activityAggregator.ts): 24h/7d/30d/all ranges, exact cost & cache-savings math, model dedupe & 20-thread cap', () => {
+    const now = new Date('2026-12-29T18:00:00.000Z');
+    const nowMs = now.getTime();
+    const HOUR = 3_600_000;
+    const DAY = 86_400_000;
+
+    // Empty aggregation checks across all 4 ranges
+    const empty24h = activityAggregator.aggregateActivity({}, '24h', activityAggregator.DEFAULT_RATES, now);
+    assert.equal(empty24h.buckets.length, 24);
+    assert.equal(empty24h.totalTokens, 0);
+    assert.equal(empty24h.cacheHitPct, 0);
+    assert.equal(activityAggregator.aggregateActivity({}, '7d', activityAggregator.DEFAULT_RATES, now).buckets.length, 7);
+    assert.equal(activityAggregator.aggregateActivity({}, '30d', activityAggregator.DEFAULT_RATES, now).buckets.length, 30);
+    assert.equal(activityAggregator.aggregateActivity({}, 'all', activityAggregator.DEFAULT_RATES, now).buckets.length, 0);
+
+    // Build turns spanning 2h ago, 3d ago, 15d ago, and 75d ago + duplicate model aliases (placeholder vs full ID)
+    const convos = {
+      'c-recent-sonnet': {
+        mtimeMs: nowMs - 2 * HOUR,
+        title: 'Recent Sonnet Turn',
+        turns: [
+          {
+            // Claude Sonnet: input=3, output=15, cache=0.3, reasoning=15 ($ per 1M)
+            // cost = (100k*3 + 50k*15 + 500k*0.3 + 10k*15)/1e6 = 1.35
+            // saved = (500k*(3 - 0.3))/1e6 = 1.35
+            inp: 100_000,
+            out: 50_000,
+            cache: 500_000,
+            reas: 10_000,
+            model: 'MODEL_ANTHROPIC_CLAUDE_SONNET_4_6',
+            tsMs: nowMs - 2 * HOUR,
+          },
+          {
+            // Same logical model via placeholder M35 -> must dedupe into single "Claude Sonnet 4.6" row!
+            // cost = (100k*3 + 0 + 0 + 0)/1e6 = 0.30
+            inp: 100_000,
+            out: 0,
+            cache: 0,
+            reas: 0,
+            model: 'MODEL_PLACEHOLDER_M35',
+            tsMs: nowMs - 1 * HOUR,
+          },
+        ],
+      },
+      'c-3d-gemini': {
+        mtimeMs: nowMs - 3 * DAY,
+        title: '3 Days Ago Gemini',
+        turns: [
+          {
+            // Gemini 3.1 Pro (M36): input=2, output=12, cache=0.2, reasoning=12
+            // cost = (200k*2 + 50k*12 + 400k*0.2)/1e6 = (400k + 600k + 80k)/1e6 = 1.08
+            // saved = (400k*(2 - 0.2))/1e6 = 0.72
+            inp: 200_000,
+            out: 50_000,
+            cache: 400_000,
+            reas: 0,
+            model: 'MODEL_PLACEHOLDER_M36',
+            tsMs: nowMs - 3 * DAY,
+          },
+        ],
+      },
+      'c-15d-flash': {
+        mtimeMs: nowMs - 15 * DAY,
+        title: '15 Days Ago Flash',
+        turns: [
+          {
+            inp: 100_000,
+            out: 20_000,
+            cache: 100_000,
+            reas: 0,
+            model: 'MODEL_PLACEHOLDER_M18',
+            tsMs: nowMs - 15 * DAY,
+          },
+        ],
+      },
+      'c-75d-old': {
+        mtimeMs: nowMs - 75 * DAY,
+        title: 'Old Multi-Month Turn',
+        turns: [
+          {
+            inp: 50_000,
+            out: 10_000,
+            cache: 0,
+            reas: 0,
+            model: 'MODEL_PLACEHOLDER_M26',
+            tsMs: nowMs - 75 * DAY,
+          },
+        ],
+      },
+    };
+
+    // Add 22 extra recent conversations to verify recentThreads cap <= 20
+    for (let i = 0; i < 22; i++) {
+      convos[`c-extra-${i}`] = {
+        mtimeMs: nowMs - (3 + i) * 60_000,
+        title: `Extra Thread ${i}`,
+        turns: [
+          {
+            inp: 1_000,
+            out: 500,
+            cache: 0,
+            reas: 0,
+            model: 'MODEL_ANTHROPIC_CLAUDE_SONNET_4_6',
+            tsMs: nowMs - (3 + i) * 60_000,
+          },
+        ],
+      };
+    }
+
+    // Exact cost & cache math on 24h window (only c-recent-sonnet + 22 tiny extras, test solo first)
+    const solo24h = activityAggregator.aggregateActivity(
+      { 'c-recent-sonnet': convos['c-recent-sonnet'] },
+      '24h',
+      activityAggregator.DEFAULT_RATES,
+      now,
+    );
+    assert.equal(solo24h.models.length, 1, 'Placeholder M35 and MODEL_ANTHROPIC_CLAUDE_SONNET_4_6 must merge');
+    assert.equal(solo24h.models[0].displayName, 'Claude Sonnet 4.6');
+    assert.equal(solo24h.models[0].turns, 2);
+    assert.equal(solo24h.totalTokens, 760_000);
+    assert.equal(solo24h.estimatedCostUsd, 1.65);
+    assert.equal(solo24h.cacheSavedUsd, 1.35);
+    assert.equal(solo24h.cacheHitPct, Math.round((500_000 / 700_000) * 100));
+
+    // Range filtering across 24h / 7d / 30d / all
+    const r24 = activityAggregator.aggregateActivity(convos, '24h', activityAggregator.DEFAULT_RATES, now);
+    const r7 = activityAggregator.aggregateActivity(convos, '7d', activityAggregator.DEFAULT_RATES, now);
+    const r30 = activityAggregator.aggregateActivity(convos, '30d', activityAggregator.DEFAULT_RATES, now);
+    const rAll = activityAggregator.aggregateActivity(convos, 'all', activityAggregator.DEFAULT_RATES, now);
+
+    assert.equal(r24.activeThreads, 23);
+    assert.equal(r24.recentThreads.length, 20, 'recentThreads must be capped at 20');
+    assert.equal(r7.activeThreads, 24, '7d includes 3d-ago Gemini turn');
+    assert.equal(r30.activeThreads, 25, '30d includes 15d-ago Flash turn');
+    assert.equal(rAll.activeThreads, 26, 'all includes 75d-ago Opus turn');
+    assert.ok(rAll.buckets.length >= 2, 'Multi-month "all" range aggregates into monthly buckets');
+    assert.match(rAll.dateLabel, /^All time · /);
+  });
+
+  await test('Pure Services (alerts.ts & externalSyncWatcher.ts): low-quota mute window rollover, 6h fallback & suppressed stale token', () => {
+    const fixture = createDirtyStressList(0);
+    const acc = structuredClone(fixture.accounts[0]);
+    let map = {};
+    assert.equal(alerts.isLowQuotaAlertMuted(map, acc), false);
+    map = alerts.withMutedAccount(map, acc, 1_000_000);
+    assert.equal(alerts.isLowQuotaAlertMuted(map, acc, 1_000_500), true);
+
+    // Roll over 5h reset_time -> automatically unmuted
+    const rolled = structuredClone(acc);
+    rolled.quota.groups[0].buckets[0].reset_time = new Date(Date.now() + 7 * 3600_000).toISOString();
+    assert.equal(alerts.isLowQuotaAlertMuted(map, rolled, 1_001_000), false);
+
+    // Explicit unmute
+    map = alerts.withoutMutedAccount(map, acc.id);
+    assert.equal(alerts.isLowQuotaAlertMuted(map, acc, 1_000_500), false);
+
+    // Fallback 6h cooldown when account has no reset_time
+    const noResetAcc = structuredClone(fixture.accounts[2]); // quota: undefined
+    let fallbackMap = alerts.withMutedAccount({}, noResetAcc, 10_000);
+    assert.equal(alerts.isLowQuotaAlertMuted(fallbackMap, noResetAcc, 10_000 + 5 * 3600_000), true);
+    assert.equal(alerts.isLowQuotaAlertMuted(fallbackMap, noResetAcc, 10_000 + 6 * 3600_000 + 1), false);
+
+    // Suppressed stale client fingerprint must NOT trigger capture
+    assert.equal(
+      syncWatcher.hasActiveTokenButNotInVault({
+        running: false,
+        active_email: 'deleted.stale@gmail.com',
+        token_fingerprint: '722603e8b367',
+        suppressed: true,
+      }),
+      false,
+    );
+    assert.equal(
+      syncWatcher.hasActiveTokenButNotInVault({
+        running: false,
+        active_email: 'brand.new@gmail.com',
+        token_fingerprint: 'aaaaaaaaaaaa',
+        suppressed: false,
+      }),
+      true,
+    );
+  });
+
+  await test('Native Surfaces (SwitcherStatusBar): 1 right-aligned item, $(ag-switcher-logo), Gemini 5h · 7d (0 email), 4-theme SVG hover & XSS-safe read-only tooltip', () => {
+    const fixture = createDirtyStressList(2);
+    const sb = new statusBar.SwitcherStatusBar();
+    assert.equal(ctx.statusBarItemsCreated.length, 1, 'Must create strictly 1 StatusBarItem');
+    assert.equal(ctx.getActiveThemeListeners(), 1, 'Must register 1 activeColorTheme listener');
+    const item = ctx.statusBarItemsCreated[0];
+    assert.equal(item.alignment, ctx.mockVscode.StatusBarAlignment.Right);
+
+    sb.update(null, 5);
+    assert.equal(item.text, '$(ag-switcher-logo) Sign In');
+
+    sb.setLoading('Switching…');
+    assert.equal(item.text, '$(sync~spin) Switching…');
+
+    // Feed autoSwitch context for compact footer
+    sb.setAutoSwitchConfig({ enabled: true, threshold: 5, pool: 'any' });
+
+    // Fixture account[0]: Gemini 5h=94%, 7d=88%, Claude 5h=4%, 7d=62%
+    // Status Bar MUST default to Gemini 5h · 7d (NOT switch to Claude, NO email!)
+    sb.update(fixture, 5);
+    assert.equal(item.text, '$(ag-switcher-logo) 5h: 94% · 7d: 88%');
+    assert.ok(!item.text.includes('@'), `StatusBar must omit email, got: ${item.text}`);
+    assert.ok(!/%\s*ctx\b/i.test(item.text), `StatusBar must have ZERO "% ctx" clutter, got: ${item.text}`);
+    assert.equal(item.backgroundColor, undefined, 'Healthy Gemini (94%) must not trigger warningBackground');
+    assert.equal(item.tooltip.isTrusted, false, 'Tooltip MarkdownString must keep isTrusted=false');
+    assert.equal(item.tooltip.supportHtml, true, 'Tooltip MarkdownString must enable supportHtml');
+    assert.equal(item.tooltip.supportThemeIcons, true, 'Tooltip MarkdownString must enable supportThemeIcons');
+
+    // Decode embedded Base64 unified SVG card and verify Figma Section 05B parity
+    const decodeTooltipSvg = (mdVal) => {
+      const m = mdVal.match(/src="data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+)"/);
+      assert.ok(m, 'Tooltip must embed a base64 SVG hover card image');
+      return Buffer.from(m[1], 'base64').toString('utf8');
+    };
+    const darkSvg = decodeTooltipSvg(item.tooltip.value);
+    assert.ok(darkSvg.includes('>Ultra<'), 'Unified SVG header must render Title Case tier pill');
+    assert.ok(
+      darkSvg.includes('fill="#2A223A" stroke="#4A3A6A"') && darkSvg.includes('fill="#C4A5F7"'),
+      'Dark Ultra tier pill must use v2.3 pastel violet palette',
+    );
+    assert.ok(!darkSvg.includes('Queued →'), 'Removed deferred queued strip must never appear inside SVG');
+    assert.ok(
+      darkSvg.includes('Auto-Switch: On (≤ 5%) · IDE, agy') && !darkSvg.includes('Restart:'),
+      'Compact footer summary must render Auto-Switch: On (≤ 5%) · IDE, agy with zero Restart segment',
+    );
+    sb.setAutoSwitchConfig({ enabled: false, threshold: 5, pool: 'any' });
+    assert.ok(
+      decodeTooltipSvg(item.tooltip.value).includes('Auto-Switch: Off · IDE, agy'),
+      'Disabling Auto-Switch must update Status Bar SVG footer to Auto-Switch: Off · IDE, agy',
+    );
+    sb.setAutoSwitchConfig({ enabled: true, threshold: 5, pool: 'any' });
+    assert.ok(darkSvg.includes('>Click status bar to switch account<'), 'Upright footer hint must appear inside SVG');
+    assert.ok(!item.tooltip.value.includes('mailto:'), 'Hover markdown must never auto-link email as mailto:');
+    const gIdx = darkSvg.indexOf('>Gemini<');
+    const cIdx = darkSvg.indexOf('>Claude / 3P<');
+    assert.ok(gIdx > 0 && cIdx > gIdx, 'Gemini must appear before Claude / 3P in SVG tooltip');
+    assert.ok(darkSvg.includes('>94%<') && darkSvg.includes('>88%<'), 'Gemini 5h/7d must appear in SVG');
+    assert.ok(darkSvg.includes('>4%<') && darkSvg.includes('>62%<'), 'Claude 5h/7d must appear in SVG');
+    assert.ok(darkSvg.includes('#58A6FF') && darkSvg.includes('#3D74B0'), 'Dark theme must use v2.3 Gemini sky blue 5h/7d colors');
+    assert.ok(darkSvg.includes('#D49B35'), 'Low Claude 4% must highlight in Dark amber exception color');
+    assert.ok(darkSvg.includes('#966240'), 'Healthy Claude 7d (62%) must use v2.3 muted warm orange color');
+    // Verify exact Figma 60:493 inner width (284px with 10px X padding) & fixed-column 7d track (188px)
+    assert.ok(darkSvg.includes('x="10" y="103" width="284" height="5"'), 'Healthy card Gemini 5h track must match Figma 284px inner width, 10px padding & y=103');
+    assert.equal(
+      (darkSvg.match(/width="188" height="3"/g) || []).length,
+      2,
+      'Both Gemini and Claude 7d tracks must share fixed 188px column width',
+    );
+
+    // Theme switch to Light / HC Dark / HC Light must immediately re-render tooltip SVG palette
+    ctx.setMockColorThemeKind(1); // Light
+    const lightSvg = decodeTooltipSvg(item.tooltip.value);
+    assert.ok(lightSvg.includes('#1A85FF') && lightSvg.includes('#85B8F2'), 'Light theme must use v2.3 Gemini blue 5h/7d colors');
+    assert.ok(lightSvg.includes('#F1ECFE') && lightSvg.includes('#6B3FA0'), 'Light Ultra tier pill must use pastel violet tokens');
+    ctx.setMockColorThemeKind(3); // HC Dark
+    const hcDarkSvg = decodeTooltipSvg(item.tooltip.value);
+    assert.ok(hcDarkSvg.includes('#75BEFF') && hcDarkSvg.includes('#6FC3DF'), 'HC Dark theme must use high-contrast Gemini blue & contrast border');
+    assert.ok(hcDarkSvg.includes('fill="#000000" stroke="#6FC3DF"'), 'HC Dark tier pill must use flat black fill with contrastBorder');
+    ctx.setMockColorThemeKind(4); // HC Light
+    const hcLightSvg = decodeTooltipSvg(item.tooltip.value);
+    assert.ok(hcLightSvg.includes('#0F4A85') && hcLightSvg.includes('fill="#FFFFFF" stroke="#0F4A85"'), 'HC Light theme must use HC Light contrast tokens');
+    ctx.setMockColorThemeKind(2); // Restore Dark
+
+    // Healthy account -> $(ag-switcher-logo) 5h: 94% · 7d: 88%
+    sb.update(fixture, 5);
+    assert.equal(item.text, '$(ag-switcher-logo) 5h: 94% · 7d: 88%');
+    assert.equal(item.backgroundColor, undefined);
+
+    // Healthy Claude + Pro tier verification -> warm orange Claude 5h (#E09158) + pastel blue Pro pill (#1B283A)
+    const healthyClaudePro = structuredClone(fixture);
+    healthyClaudePro.accounts[0].quota.subscription_tier = 'Google AI Pro';
+    healthyClaudePro.accounts[0].quota.claude_pct = 85;
+    healthyClaudePro.accounts[0].quota.groups[0].buckets[0].remaining_fraction = 0.85;
+    sb.update(healthyClaudePro, 5);
+    const proDarkSvg = decodeTooltipSvg(item.tooltip.value);
+    assert.ok(proDarkSvg.includes('x="10" y="103" width="284" height="5"'), 'Healthy card Gemini 5h track must sit at exact Figma rhythm y=103');
+    assert.ok(proDarkSvg.includes('#E09158'), 'Healthy Claude 5h must use v2.3 warm orange (#E09158)');
+    assert.ok(proDarkSvg.includes('fill="#1B283A" stroke="#2C486B"') && proDarkSvg.includes('>Pro<'), 'Pro tier pill must use v2.3 pastel blue palette');
+
+    // Low Gemini (4% <= threshold 5) -> warningBackground + Gemini 5h: 4% · 7d: 62%
+    const lowGeminiState = structuredClone(fixture);
+    lowGeminiState.accounts[0].quota.gemini_pct = 4;
+    lowGeminiState.accounts[0].quota.groups[1].buckets[0].remaining_fraction = 0.04;
+    lowGeminiState.accounts[0].quota.groups[1].buckets[1].remaining_fraction = 0.62;
+    sb.update(lowGeminiState, 5);
+    assert.equal(item.text, '$(ag-switcher-logo) 5h: 4% · 7d: 62%');
+    assert.equal(item.backgroundColor?.id, 'statusBarItem.warningBackground');
+
+    // Depleted Gemini (0%) -> errorBackground
+    const depletedState = structuredClone(lowGeminiState);
+    depletedState.accounts[0].quota.gemini_pct = 0;
+    depletedState.accounts[0].quota.groups[1].buckets[0].remaining_fraction = 0;
+    sb.update(depletedState, 5);
+    assert.equal(item.text, '$(ag-switcher-logo) 5h: 0% · 7d: 62%');
+    assert.equal(item.backgroundColor?.id, 'statusBarItem.errorBackground');
+
+    // Blocked account -> errorBackground, $(ag-switcher-logo) Verify, escapes hostile markdown & XSS
+    const blockedState = structuredClone(fixture);
+    blockedState.clients.ide = {
+      running: true,
+      active_account_id: 'acc-blocked-02',
+      active_email: blockedState.accounts[1].email,
+    };
+    sb.update(blockedState, 5);
+    assert.equal(item.text, '$(ag-switcher-logo) Verify');
+    assert.equal(item.backgroundColor?.id, 'statusBarItem.errorBackground');
+    assert.equal(item.tooltip.isTrusted, false);
+    assert.ok(!item.tooltip.value.includes('<img src=x'), 'Hostile XSS <img> tag must never appear raw in tooltip');
+    const blockedSvg = decodeTooltipSvg(item.tooltip.value);
+    assert.ok(!blockedSvg.includes('<img '), 'Hostile XSS <img> tag must be XML-escaped inside SVG');
+    assert.ok(blockedSvg.includes('Validation Required'), 'Blocked tooltip must explain validation requirement');
+
+    // Suppressed stale client must be ignored
+    const suppressedState = structuredClone(fixture);
+    suppressedState.clients.ide = {
+      running: false,
+      active_email: 'deleted.stale@gmail.com',
+      token_fingerprint: '722603e8b367',
+      suppressed: true,
+    };
+    const resolved = statusBar.resolvePrimaryActiveDisplay(suppressedState, 'ide', null);
+    assert.notEqual(resolved.externalEmail, 'deleted.stale@gmail.com');
+
+    sb.dispose();
+    assert.equal(item.disposed, true);
+    assert.equal(ctx.getActiveThemeListeners(), 0, 'dispose() must clean up activeColorTheme listener');
+  });
+
+  await test('Native Surfaces (showAccountQuickPick): Active/Standby ordering, Title Case tiers, $(clock) timers, item/title buttons & zero-leak dispose', async () => {
+    const fixture = createDirtyStressList(30);
+    // Move active account out of index 0 to prove Active pinning works regardless of input order
+    const [activeAcc] = fixture.accounts.splice(0, 1);
+    fixture.accounts.splice(5, 0, activeAcc);
+
+    // Give one standby account a lower Gemini 5h and another a higher Gemini 5h/7d to prove healthy-first sort
+    const lowStandby = fixture.accounts.find((a) => a.id === 'dup-02');
+    const highStandby = fixture.accounts.find((a) => a.id === 'dup-12');
+    lowStandby.quota.gemini_pct = 25;
+    lowStandby.quota.groups[0].buckets[0].remaining_fraction = 0.25;
+    highStandby.quota.gemini_pct = 100;
+    highStandby.quota.groups[0].buckets[0].remaining_fraction = 1.0;
+    highStandby.quota.groups[0].buckets[1].remaining_fraction = 1.0;
+
+    const items = quickPick.buildAccountQuickPickItems(fixture, 5);
+    const seps = items.filter((i) => i.kind === ctx.mockVscode.QuickPickItemKind.Separator);
+    assert.deepEqual(
+      seps.map((s) => s.label),
+      ['Active', 'Standby', 'Actions'],
+    );
+    const accItems = items.filter((i) => i.account);
+    assert.equal(accItems.length, 33);
+    assert.equal(new Set(accItems.map((i) => i.account.id)).size, 33, 'All 33 accounts must retain unique IDs');
+
+    // Active account must be pinned first with Title Case tier, friendly clients & zero Channels clutter
+    assert.equal(accItems[0].account.id, 'acc-long-01', 'Active account must be pinned at the top');
+    assert.match(accItems[0].label, /^\$\(check\)\s/);
+    assert.equal(accItems[0].description, 'Ultra · G 94% / 88% · C 4%');
+    assert.ok(accItems[0].detail.includes('$(clock) Gemini 5h:'), 'Detail must use native $(clock) Codicon');
+    assert.ok(accItems[0].detail.includes('Active (IDE, agy)'), 'Active detail must format friendly client labels');
+    assert.ok(!accItems[0].detail.includes('Channels:'), 'QuickPick detail must omit internal OAuth channel noise');
+    assert.equal(accItems[0].buttons?.length, 1, 'Account rows must expose inline Copy Refresh Token button');
+    assert.equal(accItems[0].buttons[0].iconPath.id, 'key');
+    assert.equal(accItems[0].action, 'switch');
+
+    // Standby accounts must sort healthiest Gemini 5h first and push blocked accounts to the bottom
+    assert.equal(accItems[1].account.id, 'dup-12', 'Highest Gemini 5h standby (100%) must sort first in Standby');
+    const blockedIdx = accItems.findIndex((i) => i.account.id === 'acc-blocked-02');
+    assert.equal(accItems[blockedIdx].action, 'reauth', 'Blocked account must map to reauth action');
+    assert.ok(blockedIdx >= accItems.length - 2, 'Blocked accounts must sort at the end of Standby');
+
+    // When no account is active, separator should be Accounts + Actions
+    const noActiveState = structuredClone(fixture);
+    for (const a of noActiveState.accounts) a.active_on = [];
+    const noActiveSeps = quickPick
+      .buildAccountQuickPickItems(noActiveState, 5)
+      .filter((i) => i.kind === ctx.mockVscode.QuickPickItemKind.Separator)
+      .map((s) => s.label);
+    assert.deepEqual(noActiveSeps, ['Accounts', 'Actions']);
+
+    const actions = items.filter((i) => !i.account && i.action).map((i) => i.action);
+    assert.deepEqual(actions, ['addOAuth', 'addByToken', 'capture', 'refresh']);
+
+    // 1. Accept account selection
+    ctx.setNextQuickPickDriver((qp) => {
+      assert.equal(qp.title, 'AG Account Switcher');
+      assert.ok(!/zero-interrupt/i.test(qp.placeholder), 'Placeholder must not include Zero-Interrupt jargon');
+      assert.deepEqual(
+        qp.buttons.map((b) => b.iconPath.id),
+        ['refresh', 'gear'],
+      );
+      qp.fireAccept(qp.items.find((i) => i.account?.id === 'dup-12'));
+    });
+    const chosen = await quickPick.showAccountQuickPick(fixture, 5);
+    assert.equal(chosen?.action, 'switch');
+    assert.equal(chosen?.account?.id, 'dup-12');
+
+    // 2. Inline item button: Copy Refresh Token
+    ctx.setNextQuickPickDriver((qp) => {
+      const target = qp.items.find((i) => i.account?.id === 'dup-02');
+      qp.fireTriggerItemButton(target, target.buttons[0]);
+    });
+    const copied = await quickPick.showAccountQuickPick(fixture, 5);
+    assert.equal(copied?.action, 'copyToken');
+    assert.equal(copied?.account?.id, 'dup-02');
+
+    // 3. Title buttons: Refresh & Settings
+    ctx.setNextQuickPickDriver((qp) => qp.fireTriggerButton(qp.buttons[0]));
+    assert.deepEqual(await quickPick.showAccountQuickPick(fixture, 5), { action: 'refresh' });
+    ctx.setNextQuickPickDriver((qp) => qp.fireTriggerButton(qp.buttons[1]));
+    assert.deepEqual(await quickPick.showAccountQuickPick(fixture, 5), { action: 'openSettings' });
+
+    // 4. Dismiss / Escape returns undefined and cleans up every listener & QuickPick instance
+    ctx.setNextQuickPickDriver((qp) => qp.fireHide());
+    const cancelled = await quickPick.showAccountQuickPick(fixture, 5);
+    assert.equal(cancelled, undefined);
+    assert.equal(ctx.getActiveQuickPickListeners(), 0, 'Every QuickPick invocation must dispose all listeners');
+    assert.ok(
+      ctx.createdQuickPicks.every((qp) => qp.disposed && qp.hidden),
+      'Every QuickPick instance must be hidden and disposed on close',
+    );
+  });
+
+  await test('Strict Webview Security (isValidWebviewMessage & resolveAccountIdFromCommandArg): accepts all 14 valid variants, rejects hostile & removed payloads', () => {
+    const validMessages = [
+      { type: 'ready' },
+      { type: 'refresh' },
+      { type: 'captureCurrent' },
+      { type: 'addAccount' },
+      { type: 'addAccountByToken' },
+      { type: 'switchAccount', accountId: 'dup-01' },
+      { type: 'copyAccountToken', accountId: 'dup-05' },
+      { type: 'reauthAccount', accountId: 'acc-blocked-02' },
+      { type: 'attachToken', accountId: 'dup-03' },
+      { type: 'removeAccount', accountId: 'dup-04' },
+      { type: 'updateAutoSwitch', patch: { enabled: true, threshold: 10, pool: 'gemini' } },
+      { type: 'updateAutoSwitch', patch: { pool: 'claude', threshold: 0 } },
+      { type: 'setActivityRange', range: '24h' },
+      { type: 'setActivityRange', range: '7d' },
+      { type: 'setActivityRange', range: '30d' },
+      { type: 'setActivityRange', range: 'all' },
+      { type: 'openActivityExplorer' },
+      { type: 'setPollInterval', ms: 60_000 },
+    ];
+    for (const msg of validMessages) {
+      assert.equal(sidebarProvider.isValidWebviewMessage(msg), true, `Should accept valid msg: ${JSON.stringify(msg)}`);
+    }
+
+    const invalidMessages = [
+      null,
+      undefined,
+      'ready',
+      [],
+      {},
+      { type: 'exec', cmd: 'whoami' },
+      { type: 'openFile', path: '/etc/passwd' },
+      { type: 'openContextDetail' },
+      { type: 'openUsageStats' },
+      { type: 'toggleProxy' },
+      { type: 'copyProxyUrl' },
+      { type: 'copyProxyKey' },
+      { type: 'toggleCleanRestart' },
+      { type: 'toggle-clean-restart' },
+      { type: 'forceDeferredSwitch' },
+      { type: 'cancelDeferredSwitch' },
+      { type: 'switchAccount', accountId: '' },
+      { type: 'switchAccount', accountId: '   ' },
+      { type: 'switchAccount', accountId: 'x'.repeat(161) },
+      { type: 'copyAccountToken', accountId: '' },
+      { type: 'copyAccountToken', accountId: 42 },
+      { type: 'removeAccount', accountId: 123 },
+      { type: 'setActivityRange', range: '90d' },
+      { type: 'setPollInterval', ms: 1_000 },
+      { type: 'setPollInterval', ms: 99_999_999 },
+      { type: 'setPollInterval', ms: Number.NaN },
+      { type: 'setPollInterval', ms: Number.POSITIVE_INFINITY },
+      { type: 'updateAutoSwitch', patch: null },
+      { type: 'updateAutoSwitch', patch: { enabled: 'true' } },
+      { type: 'updateAutoSwitch', patch: { threshold: -1 } },
+      { type: 'updateAutoSwitch', patch: { threshold: 51 } },
+      { type: 'updateAutoSwitch', patch: { pool: 'evil' } },
+      { type: 'updateAutoSwitch', patch: { threadMode: 'safe' } },
+      { type: 'updateAutoSwitch', patch: { threadMode: 'yolo' } },
+    ];
+    for (const msg of invalidMessages) {
+      assert.equal(sidebarProvider.isValidWebviewMessage(msg), false, `Should reject invalid msg: ${JSON.stringify(msg)}`);
+    }
+
+    assert.equal(
+      sidebarProvider.resolveAccountIdFromCommandArg({ webviewSection: 'accountCard', accountId: 'dup-09' }),
+      'dup-09',
+    );
+    assert.equal(sidebarProvider.resolveAccountIdFromCommandArg('acc-1'), 'acc-1');
+    assert.equal(sidebarProvider.resolveAccountIdFromCommandArg({ account: { id: 'acc-2' } }), 'acc-2');
+    assert.equal(sidebarProvider.resolveAccountIdFromCommandArg({ accountId: '  ' }), undefined);
+    assert.equal(sidebarProvider.resolveAccountIdFromCommandArg(null), undefined);
+  });
+
+  await test('Strict Webview Security (SidebarProvider): per-render nonce, strict CSP (zero unsafe-inline), localResourceRoots & 10x disposal zero-leak', async () => {
+    const calls = [];
+    const provider = new sidebarProvider.SidebarProvider(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => calls.push(['ready']),
+      onRefresh: async () => calls.push(['refresh']),
+      onCaptureCurrent: async () => calls.push(['captureCurrent']),
+      onAddAccount: async () => calls.push(['addAccount']),
+      onAddAccountByToken: async () => calls.push(['addAccountByToken']),
+      onSwitchAccount: async (id) => calls.push(['switchAccount', id]),
+      onCopyAccountToken: async (id) => calls.push(['copyAccountToken', id]),
+      onReauthAccount: async (id) => calls.push(['reauthAccount', id]),
+      onAttachToken: async (id) => calls.push(['attachToken', id]),
+      onRemoveAccount: async (id) => calls.push(['removeAccount', id]),
+      onUpdateAutoSwitch: async (p) => calls.push(['updateAutoSwitch', p]),
+      onSetActivityRange: async (r) => calls.push(['setActivityRange', r]),
+      onOpenActivityExplorer: async () => calls.push(['openActivityExplorer']),
+      onSetPollInterval: async (ms) => calls.push(['setPollInterval', ms]),
+    });
+
+    const nonces = new Set();
+    let activeListeners = 0;
+    let postAfterDisposeCount = 0;
+    assert.equal(provider.hasResolved, false);
+
+    for (let round = 0; round < 10; round++) {
+      let onMsg = null;
+      let onDispose = null;
+      let disposed = false;
+
+      const mockView = {
+        visible: true,
+        webview: {
+          cspSource: 'vscode-webview://test',
+          html: '',
+          options: undefined,
+          asWebviewUri: (u) => u,
+          postMessage: async () => {
+            if (disposed) postAfterDisposeCount++;
+            return true;
+          },
+          onDidReceiveMessage: (cb, _t, disposables) => {
+            onMsg = cb;
+            activeListeners++;
+            const d = {
+              dispose: () => {
+                onMsg = null;
+                activeListeners--;
+              },
+            };
+            disposables?.push(d);
+            return d;
+          },
+        },
+        onDidChangeVisibility: (_cb, _t, disposables) => {
+          activeListeners++;
+          const d = { dispose: () => activeListeners-- };
+          disposables?.push(d);
+          return d;
+        },
+        onDidDispose: (cb, _t, disposables) => {
+          onDispose = cb;
+          activeListeners++;
+          const d = { dispose: () => activeListeners-- };
+          disposables?.push(d);
+          return d;
+        },
+      };
+
+      provider.resolveWebviewView(mockView);
+      assert.equal(provider.hasResolved, true);
+      const html = mockView.webview.html;
+      const cspMatch = html.match(/Content-Security-Policy" content="([^"]+)"/);
+      assert.ok(cspMatch, 'CSP meta tag must exist');
+      const csp = cspMatch[1];
+
+      assert.ok(csp.includes("default-src 'none'"), 'CSP must include default-src none');
+      assert.ok(!csp.includes('unsafe-inline'), `CSP must NEVER contain unsafe-inline (got: ${csp})`);
+      assert.ok(!csp.includes('unsafe-eval'), 'CSP must NEVER contain unsafe-eval');
+      assert.match(csp, /style-src vscode-webview:\/\/test(?:;|$)/, 'style-src must restrict to cspSource without unsafe-inline');
+
+      const nonceMatch = csp.match(/script-src 'nonce-([^']+)'/);
+      assert.ok(nonceMatch && nonceMatch[1].length >= 16, 'script-src must use >=16-char cryptographic nonce');
+      assert.ok(html.includes(`<script nonce="${nonceMatch[1]}"`), 'script tag must match CSP nonce');
+      nonces.add(nonceMatch[1]);
+
+      assert.ok(html.includes('data-surface="sidebar"'), 'Sidebar HTML must set data-surface="sidebar"');
+      const roots = mockView.webview.options.localResourceRoots.map((u) => path.basename(u.fsPath));
+      assert.deepEqual(roots, ['media', 'dist'], 'localResourceRoots must be strictly restricted to media & dist');
+
+      if (round === 9) {
+        onMsg({ type: 'evil', payload: 123 });
+        onMsg({ type: 'toggleCleanRestart' });
+        onMsg({ type: 'toggle-clean-restart' });
+        onMsg({ type: 'switchAccount', accountId: 'dup-19' });
+        onMsg({ type: 'copyAccountToken', accountId: 'dup-19' });
+        onMsg({ type: 'updateAutoSwitch', patch: { enabled: true, pool: 'claude' } });
+        onMsg({ type: 'setActivityRange', range: '30d' });
+        onMsg({ type: 'openActivityExplorer' });
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      disposed = true;
+      onDispose();
+      assert.equal(activeListeners, 0, `Round ${round}: all listeners must be disposed on onDidDispose`);
+
+      // Verify post-dispose writes do not leak to disposed view
+      provider.postSnapshot(true);
+      provider.setLoading(true);
+      provider.setError('ignored after dispose');
+      assert.equal(postAfterDisposeCount, 0, 'Must not post messages to a disposed webview');
+    }
+
+    assert.equal(nonces.size, 10, 'Every SidebarProvider render must produce a unique nonce');
+    assert.deepEqual(calls, [
+      ['switchAccount', 'dup-19'],
+      ['copyAccountToken', 'dup-19'],
+      ['updateAutoSwitch', { enabled: true, pool: 'claude' }],
+      ['setActivityRange', '30d'],
+      ['openActivityExplorer'],
+    ]);
+    provider.dispose();
+  });
+
+  await test('Strict Webview Security (ActivityExplorerPanel): singleton reveal, unique nonce, strict CSP, localResourceRoots & zero post-dispose leaks', async () => {
+    const calls = [];
+    const explorer = new activityExplorerPanel.ActivityExplorerPanel(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => calls.push(['ready']),
+      onRefresh: async () => calls.push(['refresh']),
+      onSetActivityRange: async (r) => calls.push(['setActivityRange', r]),
+    });
+
+    const nonces = new Set();
+    const baseSnapshot = {
+      accountCards: [],
+      autoSwitch: { enabled: false, threshold: 5, pool: 'any' },
+      activity: createDirtyActivitySummary('7d', 5),
+      pollIntervalMs: 60_000,
+      lastUpdatedMs: Date.now(),
+      errorBanner: null,
+    };
+
+    for (let round = 0; round < 5; round++) {
+      const beforeCount = ctx.createdPanels.length;
+      explorer.show(baseSnapshot);
+      assert.equal(explorer.isOpen, true);
+      assert.equal(ctx.createdPanels.length, beforeCount + 1);
+      const panel = ctx.createdPanels[ctx.createdPanels.length - 1];
+
+      // Second show() reveals singleton rather than creating duplicate panel
+      explorer.show(baseSnapshot);
+      assert.equal(ctx.createdPanels.length, beforeCount + 1, 'Explorer panel must be a singleton');
+      assert.equal(panel.revealedCount, 1);
+
+      const html = panel.webview.html;
+      const cspMatch = html.match(/Content-Security-Policy" content="([^"]+)"/);
+      assert.ok(cspMatch);
+      const csp = cspMatch[1];
+      assert.ok(csp.includes("default-src 'none'"));
+      assert.ok(!csp.includes('unsafe-inline'), `Explorer CSP must NEVER allow unsafe-inline (got: ${csp})`);
+      const nonceMatch = csp.match(/script-src 'nonce-([^']+)'/);
+      assert.ok(nonceMatch && nonceMatch[1].length >= 16);
+      nonces.add(nonceMatch[1]);
+      assert.ok(html.includes('data-surface="explorer"'));
+      assert.ok(html.includes('media/sidebar.css') && html.includes('media/explorer.css'));
+
+      const roots = panel.options.localResourceRoots.map((u) => path.basename(u.fsPath));
+      assert.deepEqual(roots, ['media', 'dist']);
+
+      if (round === 4) {
+        panel.simulateMessage({ type: 'invalid', bad: true });
+        panel.simulateMessage({ type: 'ready' });
+        panel.simulateMessage({ type: 'setActivityRange', range: '24h' });
+        panel.simulateMessage({ type: 'refresh' });
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      panel.dispose();
+      assert.equal(explorer.isOpen, false);
+      assert.equal(ctx.getActivePanelListeners(), 0, `Round ${round}: explorer listeners must be 0 after dispose`);
+
+      // Post-dispose updates must be safe no-ops
+      explorer.updateSnapshot(baseSnapshot);
+      explorer.setLoading(false);
+      explorer.setError(null);
+    }
+
+    assert.equal(nonces.size, 5, 'Every Explorer render must generate a fresh nonce');
+    assert.deepEqual(calls, [['ready'], ['setActivityRange', '24h'], ['refresh']]);
+    explorer.dispose();
+  });
+
+  await test('SwitcherController In-Place Hub Hot-Reconnect, Peer Broadcast & Auto-Switch Safety: antigravity.reconnect at 0ms backoff, .reconnect-peers.json watcher & ZERO workbench.action.quit', async () => {
+    ctx.configMap.clear();
+    ctx.executedCommands.length = 0;
+
+    // 0. CoreClient boundary contract: switchAccount passes --host-pid, prepareRelaunch/inspectRelaunchInterrupts removed
+    assert.equal(
+      'prepareRelaunch' in coreClient.CoreClient.prototype,
+      false,
+      'prepareRelaunch must be removed from CoreClient',
+    );
+    assert.equal(
+      'inspectRelaunchInterrupts' in coreClient.CoreClient.prototype,
+      false,
+      'inspectRelaunchInterrupts must be removed from CoreClient',
+    );
+    const capturedExecArgs = [];
+    const probeClient = Object.create(coreClient.CoreClient.prototype);
+    probeClient.execJson = async (args, timeoutMs) => {
+      capturedExecArgs.push({ args, timeoutMs });
+      return { account_id: 'acc-1', email: 'a@b.com', outcomes: [] };
+    };
+    await probeClient.switchAccount('acc-1', 'ide', true, false, 4242);
+    await probeClient.switchAccount('acc-2', 'all', false, true, 9001);
+    assert.deepEqual(capturedExecArgs, [
+      {
+        args: ['switch', '--id', 'acc-1', '--targets', 'ide', '--host-pid', '4242', '--sync-wsl'],
+        timeoutMs: 45_000,
+      },
+      {
+        args: ['switch', '--id', 'acc-2', '--targets', 'all', '--host-pid', '9001', '--auto'],
+        timeoutMs: 45_000,
+      },
+    ]);
+
+    const fixture = createDirtyStressList(2);
+    const targetAcc = fixture.accounts[3];
+    const coreCalls = [];
+    let nextInitiatorReconnectRequired = undefined;
+    let nextSwitchOutcomes = [{ target: 'ide', mode: 'hub_reconnected', detail: 'ok' }];
+
+    const fakeCore = {
+      switchAccount: async (accountId, targets, syncWsl, isAuto, hostPid) => {
+        coreCalls.push(['switchAccount', accountId, targets, syncWsl, isAuto, hostPid]);
+        return {
+          account_id: accountId,
+          email: targetAcc.email,
+          initiator_reconnect_required: nextInitiatorReconnectRequired,
+          outcomes: nextSwitchOutcomes,
+        };
+      },
+      list: async () => fixture,
+      hubStatus: async () => null,
+      recommendFallback: async () => ({ should_switch: false, reason: 'healthy' }),
+    };
+
+    const fakeContext = {
+      globalState: {
+        get: (_k, d) => d,
+        update: async () => undefined,
+      },
+    };
+    const cfg = new configStore.ConfigStore(fakeContext);
+    const sb = new statusBar.SwitcherStatusBar();
+    const fakeActivityService = {
+      getCachedSummary: () => createDirtyActivitySummary('24h', 1),
+      getSummary: async () => createDirtyActivitySummary('24h', 1),
+      updateUserPricing: () => undefined,
+    };
+    const sbProvider = new sidebarProvider.SidebarProvider(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onCaptureCurrent: async () => {},
+      onAddAccount: async () => {},
+      onAddAccountByToken: async () => {},
+      onSwitchAccount: async () => {},
+      onReauthAccount: async () => {},
+      onAttachToken: async () => {},
+      onCopyAccountToken: async () => {},
+      onRemoveAccount: async () => {},
+      onUpdateAutoSwitch: async () => {},
+      onSetActivityRange: async () => {},
+      onOpenActivityExplorer: async () => {},
+      onSetPollInterval: async () => {},
+    });
+    const expPanel = new activityExplorerPanel.ActivityExplorerPanel(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onSetActivityRange: async () => {},
+    });
+    const outLines = [];
+    const out = {
+      appendLine: (line) => outLines.push(line),
+      show: () => {},
+      dispose: () => {},
+    };
+
+    const ctrl = new switcherController.SwitcherController(
+      fakeCore,
+      cfg,
+      sb,
+      fakeActivityService,
+      sbProvider,
+      expPanel,
+      out,
+    );
+    const builtSnap = ctrl.buildSnapshot();
+    assert.equal(
+      'cleanRestartOnSwitch' in builtSnap,
+      false,
+      'SidebarSnapshot must NOT contain legacy cleanRestartOnSwitch field',
+    );
+    assert.equal(
+      'deferredSwitch' in builtSnap,
+      false,
+      'SidebarSnapshot must NOT contain removed deferredSwitch field',
+    );
+    assert.equal(
+      'threadMode' in builtSnap.autoSwitch,
+      false,
+      'AutoSwitchConfigView must NOT contain removed threadMode field',
+    );
+    assert.equal(
+      'forceDeferredSwitch' in switcherController.SwitcherController.prototype,
+      false,
+      'forceDeferredSwitch must be removed from SwitcherController',
+    );
+    assert.equal(
+      'cancelDeferredSwitch' in switcherController.SwitcherController.prototype,
+      false,
+      'cancelDeferredSwitch must be removed from SwitcherController',
+    );
+
+    // 1. Manual switch (isAuto=false, target='all') -> calls switchAccount(process.pid), triggers antigravity.reconnect, NEVER calls workbench.action.quit
+    await ctrl.runSwitch(targetAcc, 'all', false);
+    assert.deepEqual(coreCalls, [
+      ['switchAccount', targetAcc.id, 'all', true, false, process.pid],
+    ]);
+    assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
+    assert.equal(
+      ctx.executedCommands.some((c) => c[0] === 'workbench.action.quit'),
+      false,
+      'Manual switch must NEVER call workbench.action.quit',
+    );
+
+    // 2. Manual switch targeting 'agy' only (CLI credentials) -> does NOT trigger antigravity.reconnect or quit
+    coreCalls.length = 0;
+    ctx.executedCommands.length = 0;
+    nextInitiatorReconnectRequired = false;
+    nextSwitchOutcomes = [{ target: 'agy', mode: 'synced', detail: 'ok' }];
+    await ctrl.runSwitch(targetAcc, 'agy', false);
+    assert.deepEqual(coreCalls, [
+      ['switchAccount', targetAcc.id, 'agy', true, false, process.pid],
+    ]);
+    assert.deepEqual(ctx.executedCommands, [], 'agy-only switch must not trigger antigravity.reconnect');
+
+    // 2b. Case 2 Idle Initiator Window (initiator_reconnect_required=false, mode='hot_switch_in_place') -> does NOT restart AG in idle window
+    coreCalls.length = 0;
+    ctx.executedCommands.length = 0;
+    nextInitiatorReconnectRequired = false;
+    nextSwitchOutcomes = [{ target: 'hub', mode: 'hot_switch_in_place', detail: 'GetAuthStatus in-place' }];
+    await ctrl.runSwitch(targetAcc, 'all', false);
+    assert.deepEqual(coreCalls, [
+      ['switchAccount', targetAcc.id, 'all', true, false, process.pid],
+    ]);
+    assert.deepEqual(
+      ctx.executedCommands,
+      [],
+      'Case 2 idle window in-place GetAuthStatus switch must NOT call antigravity.reconnect',
+    );
+    nextInitiatorReconnectRequired = undefined;
+
+    // 3. Auto-Switch (isAuto=true) -> uses unified Per-Window Adaptive Switch (no Safe/Instant queue), triggers antigravity.reconnect on Case 1, NEVER quits
+    coreCalls.length = 0;
+    ctx.executedCommands.length = 0;
+    nextSwitchOutcomes = [{ target: 'ide', mode: 'hub_reconnected', detail: 'ok' }];
+    await ctrl.runSwitch(targetAcc, 'all', true);
+    assert.deepEqual(coreCalls, [
+      ['switchAccount', targetAcc.id, 'all', true, true, process.pid],
+    ]);
+    assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
+
+    // 5. Peer Hub Hot-Reconnect Broadcast (.reconnect-peers.json): triggers antigravity.reconnect once per nonce, NEVER quits
+    const tmpPeerVault = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-peer-reconnect-'));
+    const prevVaultEnv = process.env.AG_SWITCHER_VAULT_DIR;
+    process.env.AG_SWITCHER_VAULT_DIR = tmpPeerVault;
+    try {
+      ctx.executedCommands.length = 0;
+      outLines.length = 0;
+      const handledNonces = [];
+      const watcher = new syncWatcher.ExternalSyncWatcher(
+        fakeCore,
+        out,
+        () => false,
+        async () => {},
+        async (nonce) => {
+          handledNonces.push(nonce);
+          await ctrl.handlePeerHubReconnect(nonce);
+        },
+      );
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      // Stale (> 60s old) signal -> ignored
+      fs.writeFileSync(
+        path.join(tmpPeerVault, '.reconnect-peers.json'),
+        JSON.stringify({
+          nonce: 'stale-nonce-000',
+          created_at_unix: nowSec - 120,
+          peer_root_pids: [77777],
+          peer_tree_pids: [77777, 88888],
+        }),
+      );
+      assert.equal(watcher.checkPeerReconnectSignal(88888, nowSec), null);
+
+      // Fresh signal -> unmatched PID ignored, matched tree/root PID handled once
+      fs.writeFileSync(
+        path.join(tmpPeerVault, '.reconnect-peers.json'),
+        JSON.stringify({
+          nonce: 'peer-nonce-001',
+          created_at_unix: nowSec,
+          peer_root_pids: [77777],
+          peer_tree_pids: [77777, 88888],
+        }),
+      );
+      assert.equal(watcher.checkPeerReconnectSignal(99999, nowSec), null);
+      assert.deepEqual(handledNonces, []);
+
+      assert.equal(watcher.checkPeerReconnectSignal(88888, nowSec), 'peer-nonce-001');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(handledNonces, ['peer-nonce-001']);
+      assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
+      assert.ok(
+        outLines.some((l) =>
+          l.includes('[LiveSync] Peer hub hot-reconnect signal (peer-nonce-001); triggering antigravity.reconnect.'),
+        ),
+        'Peer reconnect handler must log [LiveSync] Peer hub hot-reconnect signal',
+      );
+      // Duplicate nonce must be ignored
+      assert.equal(watcher.checkPeerReconnectSignal(88888, nowSec), null);
+
+      // Subsequent NEW nonce must still be processed (watcher stays alive because IDE never quits!)
+      fs.writeFileSync(
+        path.join(tmpPeerVault, '.reconnect-peers.json'),
+        JSON.stringify({
+          nonce: 'peer-nonce-002',
+          created_at_unix: nowSec + 5,
+          peer_root_pids: [77777],
+          peer_tree_pids: [77777],
+        }),
+      );
+      assert.equal(watcher.checkPeerReconnectSignal(77777, nowSec + 5), 'peer-nonce-002');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(handledNonces, ['peer-nonce-001', 'peer-nonce-002']);
+      assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect'], ['antigravity.reconnect']]);
+      assert.equal(
+        ctx.executedCommands.some((c) => c[0] === 'workbench.action.quit'),
+        false,
+        'Peer reconnect must NEVER call workbench.action.quit',
+      );
+
+      // Paused watcher (during initiator in-flight switchAccount) STILL processes idx=0 reconnect signal at 0ms backoff,
+      // and SwitcherController deduplicates so antigravity.reconnect fires strictly ONCE (no double iframe reload).
+      watcher.setPaused(true);
+      fs.writeFileSync(
+        path.join(tmpPeerVault, '.reconnect-peers.json'),
+        JSON.stringify({
+          nonce: 'initiator-stagger-nonce-003',
+          created_at_unix: nowSec + 8,
+          peer_root_pids: [77777],
+          peer_tree_pids: [77777],
+        }),
+      );
+      const origSwitchAccount = fakeCore.switchAccount;
+      fakeCore.switchAccount = async (...args) => {
+        assert.equal(
+          watcher.checkPeerReconnectSignal(77777, nowSec + 8),
+          'initiator-stagger-nonce-003',
+          'checkPeerReconnectSignal must fire at 0ms backoff even while watcher is paused during runSwitch',
+        );
+        await new Promise((r) => setTimeout(r, 15));
+        return origSwitchAccount(...args);
+      };
+      try {
+        ctx.executedCommands.length = 0;
+        nextInitiatorReconnectRequired = true;
+        await ctrl.runSwitch(targetAcc, 'all', false);
+        assert.deepEqual(
+          ctx.executedCommands,
+          [['antigravity.reconnect']],
+          'In-flight staggered reconnect signal must deduplicate post-switch reconnect to strictly 1 call',
+        );
+      } finally {
+        fakeCore.switchAccount = origSwitchAccount;
+      }
+
+      watcher.dispose();
+    } finally {
+      if (prevVaultEnv === undefined) {
+        delete process.env.AG_SWITCHER_VAULT_DIR;
+      } else {
+        process.env.AG_SWITCHER_VAULT_DIR = prevVaultEnv;
+      }
+      fs.rmSync(tmpPeerVault, { recursive: true, force: true });
+    }
+
+    // 6. VS Code google.google-antigravity exports.port exit-drain guard: waits for dying port to clear before antigravity.reconnect
+    let simulatedHubPort = 50703;
+    let portAtReconnectCall = 'not-called';
+    const origGetExtension = ctx.mockVscode.extensions.getExtension;
+    const origExecCmd = ctx.mockVscode.commands.executeCommand;
+    ctx.mockVscode.extensions.getExtension = (id) =>
+      id === 'google.google-antigravity'
+        ? {
+            isActive: true,
+            exports: {
+              get port() {
+                return simulatedHubPort;
+              },
+            },
+          }
+        : undefined;
+    ctx.mockVscode.commands.executeCommand = async (cmd, ...args) => {
+      if (cmd === 'antigravity.reconnect') {
+        portAtReconnectCall = simulatedHubPort;
+        simulatedHubPort = 56914;
+      }
+      ctx.executedCommands.push([cmd, ...args]);
+      return undefined;
+    };
+    try {
+      ctx.executedCommands.length = 0;
+      setTimeout(() => {
+        simulatedHubPort = undefined;
+      }, 45);
+      await ctrl.handlePeerHubReconnect('peer-nonce-port-drain');
+      assert.equal(
+        portAtReconnectCall,
+        undefined,
+        'antigravity.reconnect must wait for dying hub exports.port to drain to undefined so m.refresh() clears recovery_failed and spawns a new port',
+      );
+      assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
+    } finally {
+      ctx.mockVscode.extensions.getExtension = origGetExtension;
+      ctx.mockVscode.commands.executeCommand = origExecCmd;
+    }
+
+    ctrl.dispose();
+    sbProvider.dispose();
+    expPanel.dispose();
+    sb.dispose();
+  });
+
+  await test('Manifest & Static Source Security Audit: package.json hygiene, 0 shell exec(), 0 raw colors & 0 inline style=', () => {
+    const pkgRaw = fs.readFileSync(path.join(extDir, 'package.json'), 'utf8');
+    const pkg = JSON.parse(pkgRaw);
+
+    assert.equal(pkg.name, 'ag-account-switcher');
+    assert.ok(
+      typeof pkg.publisher === 'string' && pkg.publisher.trim().length > 0 && pkg.publisher !== 'antigravity-community',
+      `extension/package.json publisher must be configured (got "${pkg.publisher}")`,
+    );
+    assert.equal(pkg.license, 'MIT', 'extension/package.json license must be MIT');
+    assert.equal(pkg.icon, 'media/icon.png');
+    const iconPath = path.join(extDir, pkg.icon);
+    assert.ok(fs.existsSync(iconPath) && fs.statSync(iconPath).size > 0, 'media/icon.png must exist and be non-empty');
+
+    const rootLicense = fs.readFileSync(path.join(repoRoot, 'LICENSE'), 'utf8').replace(/\r\n/g, '\n');
+    const extLicense = fs.readFileSync(path.join(extDir, 'LICENSE'), 'utf8').replace(/\r\n/g, '\n');
+    assert.equal(extLicense, rootLicense, 'extension/LICENSE must stay synchronized with root LICENSE');
+    assert.ok(
+      rootLicense.includes('MIT License') && rootLicense.includes('Permission is hereby granted, free of charge'),
+      'LICENSE must contain standard MIT License text',
+    );
+
+    const rootChangelog = fs.readFileSync(path.join(repoRoot, 'CHANGELOG.md'), 'utf8').replace(/\r\n/g, '\n');
+    const extChangelog = fs.readFileSync(path.join(extDir, 'CHANGELOG.md'), 'utf8').replace(/\r\n/g, '\n');
+    assert.equal(extChangelog, rootChangelog, 'extension/CHANGELOG.md must stay synchronized with root CHANGELOG.md');
+
+    const extReadme = fs.readFileSync(path.join(extDir, 'README.md'), 'utf8');
+    assert.ok(
+      !extReadme.includes('antigravity-community'),
+      'extension/README.md must not reference placeholder antigravity-community URLs',
+    );
+
+    const logoIcon = pkg.contributes?.icons?.['ag-switcher-logo'];
+    assert.ok(logoIcon, 'contributes.icons["ag-switcher-logo"] must be declared');
+    assert.equal(logoIcon.default?.fontPath, './media/ag-icons.woff');
+    assert.equal(logoIcon.default?.fontCharacter, '\\ea01');
+    const woffPath = path.join(extDir, 'media', 'ag-icons.woff');
+    assert.ok(fs.existsSync(woffPath), 'extension/media/ag-icons.woff must exist');
+    const woffBytes = fs.readFileSync(woffPath);
+    assert.equal(woffBytes.subarray(0, 4).toString('ascii'), 'wOFF', 'ag-icons.woff must carry valid WOFF1 signature');
+
+    assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.length === 10, `Expected 10 SEO keywords, got ${pkg.keywords?.length}`);
+    assert.ok(pkg.keywords.every((k) => typeof k === 'string' && k.trim().length > 0));
+
+    assert.ok(!pkg.activationEvents.includes('*'), 'activationEvents must NEVER include "*"');
+
+    const containerTitle = pkg.contributes.viewsContainers.activitybar[0].title;
+    const viewName = pkg.contributes.views.antigravitySwitcher[0].name;
+    assert.equal(
+      viewName,
+      containerTitle,
+      `View name must match container title to suppress redundant subtitle (got "${viewName}" vs "${containerTitle}")`,
+    );
+
+    const navItems = pkg.contributes.menus['view/title'].filter((m) =>
+      String(m.group || '').startsWith('navigation'),
+    );
+    assert.ok(navItems.length <= 4, `menus["view/title"] navigation items must be <= 4, got ${navItems.length}`);
+    assert.ok(
+      navItems.some((m) => m.command === 'antigravitySwitcher.addAccountByToken'),
+      'addAccountByToken ($(key)) must be promoted to view/title navigation toolbar',
+    );
+    assert.ok(
+      pkg.contributes.commands.some((c) => c.command === 'antigravitySwitcher.copyAccountToken'),
+      'copyAccountToken command must be registered',
+    );
+    assert.ok(
+      pkg.contributes.menus['webview/context'].some((m) => m.command === 'antigravitySwitcher.copyAccountToken'),
+      'copyAccountToken must be registered in webview/context menu',
+    );
+
+    const cpItems = pkg.contributes.menus.commandPalette || [];
+    const cpCommands = cpItems.map((m) => m.command);
+    assert.equal(
+      new Set(cpCommands).size,
+      cpCommands.length,
+      `menus["commandPalette"] must not contain duplicate commands: ${cpCommands.join(', ')}`,
+    );
+    assert.ok(
+      cpItems.every((m) => !('group' in m)),
+      'menus["commandPalette"] items must not declare an invalid "group" property',
+    );
+    assert.ok(
+      cpItems.some((m) => m.command === 'antigravitySwitcher.copyAccountToken' && m.when === 'false'),
+      'copyAccountToken must be hidden from Command Palette via when="false"',
+    );
+
+    assert.ok(!pkgRaw.includes('openContextDetail'), 'Zero openContextDetail leftovers in package.json');
+    assert.ok(!pkgRaw.includes('openUsageStats'), 'Zero openUsageStats leftovers in package.json');
+    assert.ok(!pkgRaw.includes('toggleProxy'), 'Zero toggleProxy leftovers in package.json');
+    assert.ok(!pkgRaw.includes('copyProxyEndpoint'), 'Zero copyProxyEndpoint leftovers in package.json');
+    assert.ok(!pkgRaw.includes('proxyPort'), 'Zero proxyPort leftovers in package.json');
+    assert.ok(!pkgRaw.includes('proxyEnabled'), 'Zero proxyEnabled leftovers in package.json');
+    assert.ok(!pkgRaw.includes('toggleCleanRestart'), 'Zero toggleCleanRestart leftovers in package.json');
+    assert.ok(!pkgRaw.includes('cleanRestartOnSwitch'), 'Zero cleanRestartOnSwitch leftovers in package.json');
+
+    // 1. Static scan across extension/src/** for forbidden shell exec calls, workbench.action.quit, and legacy publisher hardcodes
+    const allSrcTs = walkFiles(path.join(extDir, 'src'), (f) => f.endsWith('.ts'));
+    const execViolations = [];
+    const quitViolations = [];
+    const hardcodedPublisherViolations = [];
+    for (const file of allSrcTs) {
+      const content = fs.readFileSync(file, 'utf8');
+      if (
+        /\b(?:child_process|cp)\.exec\s*\(/.test(content) ||
+        /\bexecSync\s*\(/.test(content) ||
+        /\bspawnSync\s*\(/.test(content) ||
+        /import\s*\{[^}]*\bexec\b[^}]*\}\s*from\s*['"](?:node:)?child_process['"]/.test(content)
+      ) {
+        execViolations.push(path.relative(extDir, file));
+      }
+      if (content.includes('workbench.action.quit')) {
+        quitViolations.push(path.relative(extDir, file));
+      }
+      if (content.includes('antigravity-community')) {
+        hardcodedPublisherViolations.push(path.relative(extDir, file));
+      }
+    }
+    assert.deepEqual(execViolations, [], `Forbidden shell exec calls found: ${execViolations.join(', ')}`);
+    assert.deepEqual(quitViolations, [], `Forbidden workbench.action.quit calls found: ${quitViolations.join(', ')}`);
+    assert.deepEqual(
+      hardcodedPublisherViolations,
+      [],
+      `Hardcoded placeholder publisher found in extension/src: ${hardcodedPublisherViolations.join(', ')}`,
+    );
+
+    // 2. Static scan across extension/media/*.css and extension/src/webview/** for raw #hex / rgb( / rgba(
+    const cssFiles = walkFiles(path.join(extDir, 'media'), (f) => f.endsWith('.css'));
+    const webviewFiles = walkFiles(path.join(extDir, 'src', 'webview'), (f) => f.endsWith('.ts'));
+    const colorViolations = [];
+    const inlineStyleViolations = [];
+
+    for (const file of cssFiles) {
+      const stripped = fs
+        .readFileSync(file, 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '');
+      // Inspect every CSS declaration value inside `{ ... }` (handles multi-line var(...) values too)
+      const blockRe = /\{([^{}]*)\}/g;
+      let blockMatch;
+      while ((blockMatch = blockRe.exec(stripped)) !== null) {
+        for (const decl of blockMatch[1].split(';')) {
+          const colonIdx = decl.indexOf(':');
+          if (colonIdx === -1) continue;
+          const val = decl.slice(colonIdx + 1);
+          if (/#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(/i.test(val)) {
+            colorViolations.push(`${path.relative(extDir, file)}: ${decl.trim().replace(/\s+/g, ' ')}`);
+          }
+        }
+      }
+    }
+
+    for (const file of webviewFiles) {
+      const raw = fs.readFileSync(file, 'utf8');
+      // Strip block & line comments to avoid flagging comment prose like "Zero raw hex"
+      const stripped = raw
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/[^\n]*/g, '');
+      // Exclude HTML entities like &#39;
+      const withoutEntities = stripped.replace(/&#\d+;/g, '');
+      if (/(?<![&\w])#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b|\brgba?\s*\(/i.test(withoutEntities)) {
+        colorViolations.push(path.relative(extDir, file));
+      }
+      if (/\bstyle\s*=\s*["'`]/i.test(stripped)) {
+        inlineStyleViolations.push(path.relative(extDir, file));
+      }
+    }
+
+    assert.deepEqual(colorViolations, [], `Raw color literals found: ${colorViolations.join(' | ')}`);
+    assert.deepEqual(inlineStyleViolations, [], `Inline style= attributes found in webview: ${inlineStyleViolations.join(', ')}`);
+  });
+
+  await test('Cross-OS Workflows, Case-Sensitive Imports, CRLF Safety & .agents/ Pure-Markdown Audit', async () => {
+    // Helper: exact case-sensitive existence check on disk (catches NTFS/APFS passing when Linux fails)
+    const dirEntriesCache = new Map();
+    const existsExactCase = (absTarget) => {
+      const rel = path.relative(repoRoot, absTarget);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+      const segments = rel.split(path.sep);
+      let cur = repoRoot;
+      for (const seg of segments) {
+        let entries = dirEntriesCache.get(cur);
+        if (!entries) {
+          if (!fs.existsSync(cur) || !fs.statSync(cur).isDirectory()) return false;
+          entries = new Set(fs.readdirSync(cur));
+          dirEntriesCache.set(cur, entries);
+        }
+        if (!entries.has(seg)) return false;
+        cur = path.join(cur, seg);
+      }
+      return true;
+    };
+
+    // 1. GitHub Actions cross-OS shell portability, SHA pinning, retired runners & script-injection audit
+    const workflowsDir = path.join(repoRoot, '.github', 'workflows');
+    const workflowFiles = walkFiles(workflowsDir, (f) => /\.ya?ml$/i.test(f));
+    assert.ok(workflowFiles.length >= 2, `Expected >= 2 workflow files in ${workflowsDir}`);
+
+    const shaPinViolations = [];
+    const retiredRunnerViolations = [];
+    const windowsShellViolations = [];
+    const injectionViolations = [];
+
+    const RETIRED_RUNNERS_RE = /\b(macos-12|macos-13|macos-14|ubuntu-20\.04|windows-2019)\b/i;
+    const UNTRUSTED_EXPR_RE =
+      /\$\{\{\s*github\.(?:event\.(?:issue|pull_request|comment|review|review_comment|discussion|pages|head_commit|commits)\b[^}]*\.(?:title|body|name|email|message|ref|label)|head_ref)\b[^}]*\}\}/;
+    const POSIX_IN_RUN_RULES = [
+      { label: 'POSIX ${VAR}', re: /(?<!\$)\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\}/ },
+      { label: 'POSIX set -e/-u/-o', re: /(?:^|[\s;&|])set\s+-[a-zA-Z]*[euo]/ },
+      { label: 'POSIX chmod', re: /(?:^|[\s;&|])chmod\s+[+0-7]/ },
+      { label: 'POSIX rm -rf', re: /(?:^|[\s;&|])rm\s+-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)\b/ },
+      { label: 'POSIX mkdir -p', re: /(?:^|[\s;&|])mkdir\s+-p\b/ },
+      { label: 'POSIX export VAR=', re: /(?:^|[\s;&|])export\s+[A-Za-z_][A-Za-z0-9_]*=/ },
+      { label: 'POSIX VAR= assignment', re: /^\s*[A-Za-z_][A-Za-z0-9_]*=/m },
+      { label: 'bash shopt', re: /(?:^|[\s;&|])shopt\b/ },
+    ];
+
+    for (const wfPath of workflowFiles) {
+      const relWf = path.relative(repoRoot, wfPath).replace(/\\/g, '/');
+      const wfRaw = fs.readFileSync(wfPath, 'utf8');
+      const lines = wfRaw.split(/\r?\n/);
+      const workflowHasBashDefault = /^defaults:\s*\r?\n\s+run:\s*\r?\n(?:[ \t]+[^\r\n]*\r?\n)*?[ \t]+shell:\s*bash\b/m.test(
+        wfRaw,
+      );
+
+      // 1a. 40-char SHA pinning & zero retired runners across all non-comment lines
+      for (let i = 0; i < lines.length; i++) {
+        const codePart = lines[i].replace(/#.*$/, '');
+        if (!codePart.trim()) continue;
+
+        const usesMatch = /^\s*(?:-\s*)?uses:\s*([^\s#]+)/.exec(codePart);
+        if (usesMatch) {
+          const ref = usesMatch[1].replace(/^['"]|['"]$/g, '');
+          if (!ref.startsWith('./') && !ref.startsWith('docker://') && !/^[^@\s]+@[0-9a-f]{40}$/i.test(ref)) {
+            shaPinViolations.push(`${relWf}:${i + 1} (${ref})`);
+          }
+        }
+        const retiredMatch = RETIRED_RUNNERS_RE.exec(codePart);
+        if (retiredMatch) {
+          retiredRunnerViolations.push(`${relWf}:${i + 1} (${retiredMatch[1]})`);
+        }
+      }
+
+      // 1b. Job & step block scan for Windows shell: bash & run: script-injection safety
+      const jobsStart = lines.findIndex((l) => /^jobs:\s*(?:#.*)?$/.test(l));
+      if (jobsStart === -1) continue;
+
+      const jobBlocks = [];
+      let curJob = null;
+      for (let i = jobsStart + 1; i < lines.length; i++) {
+        const line = lines[i];
+        if (/^[A-Za-z0-9_-]+:/.test(line)) break;
+        const jobMatch = /^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$/.exec(line);
+        if (jobMatch) {
+          if (curJob) jobBlocks.push(curJob);
+          curJob = { name: jobMatch[1], lines: [] };
+        } else if (curJob) {
+          curJob.lines.push({ lineNo: i + 1, text: line });
+        }
+      }
+      if (curJob) jobBlocks.push(curJob);
+
+      for (const job of jobBlocks) {
+        const stepsIdx = job.lines.findIndex((entry) => /^    steps:\s*(?:#.*)?$/.test(entry.text));
+        if (stepsIdx === -1) continue;
+
+        const headerText = job.lines
+          .slice(0, stepsIdx)
+          .map((e) => e.text.replace(/#.*$/, ''))
+          .join('\n');
+        const isWindowsCapable = /\bwindows-[a-z0-9.-]+\b/i.test(headerText);
+        const jobHasBashDefault =
+          workflowHasBashDefault || /defaults:\s*\n\s+run:\s*\n[\s\S]*?\bshell:\s*bash\b/i.test(headerText);
+
+        const stepLines = job.lines.slice(stepsIdx + 1);
+        const steps = [];
+        let curStep = null;
+        for (const entry of stepLines) {
+          if (/^    [A-Za-z0-9_-]+:/.test(entry.text)) break;
+          if (/^      -\s/.test(entry.text)) {
+            if (curStep) steps.push(curStep);
+            curStep = { entries: [entry] };
+          } else if (curStep) {
+            curStep.entries.push(entry);
+          }
+        }
+        if (curStep) steps.push(curStep);
+
+        for (const step of steps) {
+          let stepName = '(unnamed step)';
+          let stepShell = jobHasBashDefault ? 'bash' : '';
+          let stepIf = '';
+          const runBodyLines = [];
+          let runStartLine = step.entries[0].lineNo;
+
+          for (let idx = 0; idx < step.entries.length; idx++) {
+            const { lineNo, text } = step.entries[idx];
+            const nameMatch = /^\s*(?:-\s*)?name:\s*(.+)$/.exec(text);
+            if (nameMatch) stepName = nameMatch[1].trim();
+
+            const shellMatch = /^\s*(?:-\s*)?shell:\s*([^\s#]+)/.exec(text);
+            if (shellMatch) stepShell = shellMatch[1].trim().toLowerCase();
+
+            const ifMatch = /^\s*(?:-\s*)?if:\s*(.+)$/.exec(text);
+            if (ifMatch) stepIf = ifMatch[1].trim();
+
+            const runMatch = /^(\s*)(?:-\s*)?run:\s*(.*)$/.exec(text);
+            if (runMatch) {
+              runStartLine = lineNo;
+              const runIndent = runMatch[1].length + (text.trimStart().startsWith('- ') ? 2 : 0);
+              const inlineRest = runMatch[2].trim();
+              if (/^[|>][+-]?\s*(?:#.*)?$/.test(inlineRest)) {
+                for (let j = idx + 1; j < step.entries.length; j++) {
+                  const nextText = step.entries[j].text;
+                  if (nextText.trim() === '') {
+                    runBodyLines.push({ lineNo: step.entries[j].lineNo, text: '' });
+                    continue;
+                  }
+                  const nextIndent = nextText.match(/^(\s*)/)[1].length;
+                  if (nextIndent <= runIndent) {
+                    idx = j - 1;
+                    break;
+                  }
+                  runBodyLines.push({ lineNo: step.entries[j].lineNo, text: nextText });
+                  if (j === step.entries.length - 1) idx = j;
+                }
+              } else if (inlineRest) {
+                runBodyLines.push({ lineNo, text: inlineRest });
+              }
+            }
+          }
+
+          if (runBodyLines.length === 0) continue;
+
+          for (const rl of runBodyLines) {
+            if (UNTRUSTED_EXPR_RE.test(rl.text)) {
+              injectionViolations.push(`${relWf}:${rl.lineNo} [${job.name} / ${stepName}]`);
+            }
+          }
+
+          const nonWindowsOnlyIf =
+            /\b(?:matrix\.vsce_target\s*==\s*'(?:linux|darwin)-|matrix\.os\s*==\s*'(?:ubuntu|macos)-|runner\.os\s*!=\s*'Windows'|runner\.os\s*==\s*'(?:Linux|macOS)')/i.test(
+              stepIf,
+            );
+          if (isWindowsCapable && !nonWindowsOnlyIf && stepShell !== 'bash') {
+            const joinedRun = runBodyLines
+              .map((rl) => rl.text)
+              .filter((line) => !/^\s*#/.test(line))
+              .join('\n');
+            for (const rule of POSIX_IN_RUN_RULES) {
+              if (rule.re.test(joinedRun)) {
+                windowsShellViolations.push(
+                  `${relWf}:${runStartLine} [${job.name} / ${stepName}]: ${rule.label} without "shell: bash"`,
+                );
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    assert.deepEqual(shaPinViolations, [], `Unpinned GitHub Actions uses: found: ${shaPinViolations.join(', ')}`);
+    assert.deepEqual(retiredRunnerViolations, [], `Retired GitHub runner labels found: ${retiredRunnerViolations.join(', ')}`);
+    assert.deepEqual(
+      windowsShellViolations,
+      [],
+      `Windows-capable workflow steps using POSIX syntax without "shell: bash": ${windowsShellViolations.join(' | ')}`,
+    );
+    assert.deepEqual(
+      injectionViolations,
+      [],
+      `Untrusted GitHub expression interpolated in workflow run: block: ${injectionViolations.join(', ')}`,
+    );
+
+    // 2. .agents/ pure-Markdown supply-chain & skill-routing hygiene
+    const agentsDir = path.join(repoRoot, '.agents');
+    assert.ok(fs.existsSync(agentsDir), '.agents directory must exist');
+    const allAgentFiles = walkFiles(agentsDir, () => true);
+    const nonMdAgentFiles = allAgentFiles
+      .filter((f) => !f.endsWith('.md'))
+      .map((f) => path.relative(repoRoot, f).replace(/\\/g, '/'));
+    assert.deepEqual(nonMdAgentFiles, [], `Non-Markdown files forbidden under .agents/: ${nonMdAgentFiles.join(', ')}`);
+
+    const skillsDir = path.join(agentsDir, 'skills');
+    const skillDirs = fs
+      .readdirSync(skillsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name);
+    assert.ok(
+      skillDirs.length >= 1 && skillDirs.length <= 5,
+      `Expected 1..5 local skills, found ${skillDirs.length}: ${skillDirs.join(', ')}`,
+    );
+
+    const skillSizeViolations = [];
+    const brokenAgentLinks = [];
+    const mdLinkRe = /\]\((\.[^)#\s]+\.md)(?:#[^)]+)?\)/g;
+
+    for (const skillName of skillDirs) {
+      const skillMd = path.join(skillsDir, skillName, 'SKILL.md');
+      assert.ok(existsExactCase(skillMd), `Missing SKILL.md for skill '${skillName}'`);
+      const lineCount = fs.readFileSync(skillMd, 'utf8').split(/\r?\n/).length;
+      if (lineCount > 150) {
+        skillSizeViolations.push(`${skillName}/SKILL.md (${lineCount} lines > 150 cap)`);
+      }
+    }
+
+    for (const mdFile of allAgentFiles) {
+      const content = fs.readFileSync(mdFile, 'utf8');
+      mdLinkRe.lastIndex = 0;
+      let m;
+      while ((m = mdLinkRe.exec(content)) !== null) {
+        const target = path.resolve(path.dirname(mdFile), m[1]);
+        if (!existsExactCase(target)) {
+          brokenAgentLinks.push(`${path.relative(repoRoot, mdFile).replace(/\\/g, '/')} -> ${m[1]}`);
+        }
+      }
+    }
+
+    assert.deepEqual(skillSizeViolations, [], `SKILL.md line cap violations: ${skillSizeViolations.join(', ')}`);
+    assert.deepEqual(brokenAgentLinks, [], `Broken or case-mismatched relative Markdown links inside .agents/: ${brokenAgentLinks.join(', ')}`);
+
+    // 3. Exact case-sensitive disk check for relative imports across extension/src/**/*.ts & scripts/*.mjs
+    const importScanFiles = [
+      ...walkFiles(path.join(extDir, 'src'), (f) => f.endsWith('.ts')),
+      ...walkFiles(path.join(repoRoot, 'scripts'), (f) => f.endsWith('.mjs')),
+    ];
+    const importPatterns = [
+      /(?:^|;)\s*(?:import|export)\b[^;'"]*?\bfrom\s*['"](\.[^'"]+)['"]/gm,
+      /(?:^|;)\s*import\s+['"](\.[^'"]+)['"]/gm,
+      /\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g,
+      /\brequire\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g,
+    ];
+    const caseImportViolations = [];
+
+    for (const file of importScanFiles) {
+      const stripped = fs
+        .readFileSync(file, 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+      const seenSpecs = new Set();
+      for (const re of importPatterns) {
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(stripped)) !== null) {
+          const spec = m[1];
+          if (seenSpecs.has(spec)) continue;
+          seenSpecs.add(spec);
+
+          const base = path.resolve(path.dirname(file), spec);
+          const candidates = spec.endsWith('.js')
+            ? [base, base.replace(/\.js$/, '.ts'), base.replace(/\.js$/, '.tsx')]
+            : [
+                base,
+                `${base}.ts`,
+                `${base}.tsx`,
+                `${base}.mts`,
+                `${base}.js`,
+                `${base}.mjs`,
+                `${base}.json`,
+                path.join(base, 'index.ts'),
+                path.join(base, 'index.js'),
+              ];
+          if (!candidates.some((cand) => existsExactCase(cand))) {
+            caseImportViolations.push(`${path.relative(repoRoot, file).replace(/\\/g, '/')} -> '${spec}'`);
+          }
+        }
+      }
+    }
+    assert.deepEqual(
+      caseImportViolations,
+      [],
+      `Relative imports failing exact case-sensitive resolution on disk: ${caseImportViolations.join(' | ')}`,
+    );
+
+    // 4. CRLF-safe line splitting in scripts/*.mjs (forbid raw .split('\n'))
+    const scriptFiles = walkFiles(path.join(repoRoot, 'scripts'), (f) => f.endsWith('.mjs'));
+    const crlfSplitViolations = [];
+    for (const file of scriptFiles) {
+      const stripped = fs
+        .readFileSync(file, 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+      if (/\.split\(\s*['"]\\n['"]\s*\)/.test(stripped)) {
+        crlfSplitViolations.push(path.relative(repoRoot, file).replace(/\\/g, '/'));
+      }
+    }
+    assert.deepEqual(
+      crlfSplitViolations,
+      [],
+      `Raw .split('\\n') found in scripts/*.mjs (use .split(/\\r?\\n/) for Windows CRLF safety): ${crlfSplitViolations.join(', ')}`,
+    );
+
+    // 5. Dual-Changelog parity (CHANGELOG.md === extension/CHANGELOG.md) & ## [Unreleased] header
+    const rootChangelogPath = path.join(repoRoot, 'CHANGELOG.md');
+    const extChangelogPath = path.join(extDir, 'CHANGELOG.md');
+    assert.ok(existsExactCase(rootChangelogPath), 'Root CHANGELOG.md must exist');
+    assert.ok(existsExactCase(extChangelogPath), 'extension/CHANGELOG.md must exist');
+    const rootChangelog = fs.readFileSync(rootChangelogPath, 'utf8').replace(/\r\n/g, '\n');
+    const extChangelog = fs.readFileSync(extChangelogPath, 'utf8').replace(/\r\n/g, '\n');
+    assert.equal(
+      extChangelog,
+      rootChangelog,
+      'CHANGELOG.md and extension/CHANGELOG.md must remain identical (update both files together)',
+    );
+    assert.ok(
+      /^## \[Unreleased\]\s*$/m.test(rootChangelog),
+      'CHANGELOG.md must contain a "## [Unreleased]" section for upcoming develop changes',
+    );
+  });
+
+  return { cardBuilder, statusBarTooltip: ctx.mods.statusBarTooltip };
+}
+
+// ---------------------------------------------------------------------------
+// Suite B: Real Headless Chromium (CDP) Dirty Stress Matrix
+// ---------------------------------------------------------------------------
+function findBrowserBinary() {
+  const envCandidates = [process.env.CHROME_BIN, process.env.CHROME_PATH].filter(Boolean);
+  const candidates = [
+    ...envCandidates,
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ];
+  return candidates.find((p) => fs.existsSync(p));
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+    srv.on('error', reject);
+  });
+}
+
+function httpRequestJson(url, method = 'GET') {
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method }, (res) => {
+      let raw = '';
+      res.on('data', (c) => (raw += c));
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(raw));
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+class CdpSession {
+  constructor(wsUrl) {
+    this.wsUrl = wsUrl;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.errors = [];
+  }
+  async connect() {
+    this.ws = new WebSocket(this.wsUrl);
+    await new Promise((resolve, reject) => {
+      this.ws.addEventListener('open', resolve, { once: true });
+      this.ws.addEventListener('error', reject, { once: true });
+    });
+    this.ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
+        else resolve(msg.result);
+      } else if (msg.method === 'Runtime.exceptionThrown') {
+        const d = msg.params?.exceptionDetails;
+        this.errors.push(`PageException: ${d?.exception?.description || d?.text || 'unknown'}`);
+      } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
+        const text = (msg.params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
+        this.errors.push(`ConsoleError: ${text}`);
+      }
+    });
+  }
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async evalJson(expression) {
+    const res = await this.send('Runtime.evaluate', {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(
+        `Page exception: ${res.exceptionDetails.exception?.description || res.exceptionDetails.text}`,
+      );
+    }
+    return res.result?.value;
+  }
+  close() {
+    this.ws?.close();
+  }
+}
+
+// Inject --vscode-* tokens onto :root (matching VS Code's real <html style="--vscode-*">)
+// with distinct contrastActiveBorder vs focusBorder in HC themes so computed outlineColor proves :focus-visible wins!
+const VSCODE_THEME_TOKENS = {
+  'vscode-dark': {
+    '--vscode-sideBar-background': '#252526',
+    '--vscode-input-background': '#1e1e1e',
+    '--vscode-editor-background': '#1e1e1e',
+    '--vscode-editorWidget-background': '#2d2d30',
+    '--vscode-foreground': '#cccccc',
+    '--vscode-descriptionForeground': '#9d9d9d',
+    '--vscode-widget-border': '#3c3c3c',
+    '--vscode-panel-border': '#3c3c3c',
+    '--vscode-focusBorder': '#007fd4',
+    '--vscode-button-background': '#0e639c',
+    '--vscode-button-foreground': '#ffffff',
+    '--vscode-button-hoverBackground': '#1177bb',
+    '--vscode-dropdown-background': '#3c3c3c',
+    '--vscode-dropdown-foreground': '#f0f0f0',
+    '--vscode-list-hoverBackground': '#2a2d2e',
+    '--vscode-textLink-foreground': '#3794ff',
+    '--vscode-testing-iconPassed': '#89d185',
+    '--vscode-editorWarning-foreground': '#cca700',
+    '--vscode-errorForeground': '#f14c4c',
+    '--vscode-charts-blue': '#3794ff',
+    '--vscode-charts-orange': '#d18616',
+    '--vscode-charts-purple': '#b180d7',
+    '--vscode-charts-green': '#89d185',
+    '--vscode-charts-yellow': '#cca700',
+    '--vscode-charts-red': '#f14c4c',
+    '--vscode-inputValidation-errorBackground': '#5a1d1d',
+    '--vscode-inputValidation-errorBorder': '#be1100',
+    '--vscode-font-family': '"Segoe UI", system-ui, sans-serif',
+    '--vscode-editor-font-family': 'Consolas, monospace',
+    '--vscode-font-size': '13px',
+  },
+  'vscode-light': {
+    '--vscode-sideBar-background': '#f3f3f3',
+    '--vscode-input-background': '#ffffff',
+    '--vscode-editor-background': '#ffffff',
+    '--vscode-editorWidget-background': '#ffffff',
+    '--vscode-foreground': '#333333',
+    '--vscode-descriptionForeground': '#616161',
+    '--vscode-widget-border': '#d4d4d4',
+    '--vscode-panel-border': '#d4d4d4',
+    '--vscode-focusBorder': '#0090f1',
+    '--vscode-button-background': '#007acc',
+    '--vscode-button-foreground': '#ffffff',
+    '--vscode-button-hoverBackground': '#0062a3',
+    '--vscode-dropdown-background': '#ffffff',
+    '--vscode-dropdown-foreground': '#333333',
+    '--vscode-list-hoverBackground': '#e8e8e8',
+    '--vscode-textLink-foreground': '#006ab1',
+    '--vscode-testing-iconPassed': '#388a34',
+    '--vscode-editorWarning-foreground': '#bf8803',
+    '--vscode-errorForeground': '#e51400',
+    '--vscode-charts-blue': '#1a85ff',
+    '--vscode-charts-orange': '#d18616',
+    '--vscode-charts-purple': '#652d90',
+    '--vscode-charts-green': '#388a34',
+    '--vscode-charts-yellow': '#bf8803',
+    '--vscode-charts-red': '#e51400',
+    '--vscode-inputValidation-errorBackground': '#f2dede',
+    '--vscode-inputValidation-errorBorder': '#be1100',
+    '--vscode-font-family': '"Segoe UI", system-ui, sans-serif',
+    '--vscode-editor-font-family': 'Consolas, monospace',
+    '--vscode-font-size': '13px',
+  },
+  'vscode-high-contrast': {
+    '--vscode-sideBar-background': '#000000',
+    '--vscode-input-background': '#000000',
+    '--vscode-editor-background': '#000000',
+    '--vscode-editorWidget-background': '#000000',
+    '--vscode-foreground': '#ffffff',
+    '--vscode-descriptionForeground': '#e7e7e7',
+    '--vscode-widget-border': '#6fc3df',
+    '--vscode-panel-border': '#6fc3df',
+    '--vscode-contrastBorder': '#6fc3df',
+    '--vscode-contrastActiveBorder': '#00e5ff',
+    '--vscode-focusBorder': '#f38518',
+    '--vscode-button-background': '#000000',
+    '--vscode-button-foreground': '#ffffff',
+    '--vscode-button-hoverBackground': '#000000',
+    '--vscode-dropdown-background': '#000000',
+    '--vscode-dropdown-foreground': '#ffffff',
+    '--vscode-list-hoverBackground': '#000000',
+    '--vscode-textLink-foreground': '#3794ff',
+    '--vscode-testing-iconPassed': '#89d185',
+    '--vscode-editorWarning-foreground': '#ffd33d',
+    '--vscode-errorForeground': '#f48771',
+    '--vscode-charts-blue': '#75beff',
+    '--vscode-charts-orange': '#f5a66e',
+    '--vscode-charts-purple': '#c9a7f5',
+    '--vscode-charts-green': '#89d185',
+    '--vscode-charts-yellow': '#ffd33d',
+    '--vscode-charts-red': '#f48771',
+    '--vscode-inputValidation-errorBackground': '#000000',
+    '--vscode-inputValidation-errorBorder': '#f48771',
+    '--vscode-font-family': '"Segoe UI", system-ui, sans-serif',
+    '--vscode-editor-font-family': 'Consolas, monospace',
+    '--vscode-font-size': '13px',
+  },
+  'vscode-high-contrast-light': {
+    '--vscode-sideBar-background': '#ffffff',
+    '--vscode-input-background': '#ffffff',
+    '--vscode-editor-background': '#ffffff',
+    '--vscode-editorWidget-background': '#ffffff',
+    '--vscode-foreground': '#292929',
+    '--vscode-descriptionForeground': '#292929',
+    '--vscode-widget-border': '#0f4a85',
+    '--vscode-panel-border': '#0f4a85',
+    '--vscode-contrastBorder': '#0f4a85',
+    '--vscode-contrastActiveBorder': '#004a80',
+    '--vscode-focusBorder': '#006bbd',
+    '--vscode-button-background': '#0f4a85',
+    '--vscode-button-foreground': '#ffffff',
+    '--vscode-button-hoverBackground': '#0f4a85',
+    '--vscode-dropdown-background': '#ffffff',
+    '--vscode-dropdown-foreground': '#292929',
+    '--vscode-list-hoverBackground': '#ffffff',
+    '--vscode-textLink-foreground': '#0f4a85',
+    '--vscode-testing-iconPassed': '#374e06',
+    '--vscode-editorWarning-foreground': '#895503',
+    '--vscode-errorForeground': '#b5200d',
+    '--vscode-charts-blue': '#0f4a85',
+    '--vscode-charts-orange': '#9a4712',
+    '--vscode-charts-purple': '#5a2ea6',
+    '--vscode-charts-green': '#374e06',
+    '--vscode-charts-yellow': '#895503',
+    '--vscode-charts-red': '#b5200d',
+    '--vscode-inputValidation-errorBackground': '#ffffff',
+    '--vscode-inputValidation-errorBorder': '#b5200d',
+    '--vscode-font-family': '"Segoe UI", system-ui, sans-serif',
+    '--vscode-editor-font-family': 'Consolas, monospace',
+    '--vscode-font-size': '13px',
+  },
+};
+
+const ALL_VSCODE_TOKEN_NAMES = [
+  ...new Set(Object.values(VSCODE_THEME_TOKENS).flatMap((vars) => Object.keys(vars))),
+];
+
+const VSCODE_THEME_CSS = Object.entries(VSCODE_THEME_TOKENS)
+  .map(
+    ([cls, vars]) =>
+      `  html.${cls} {\n${Object.entries(vars)
+        .map(([k, v]) => `    ${k}: ${v};`)
+        .join('\n')}\n  }`,
+  )
+  .join('\n');
+
+function buildHarnessHtml({ surface, sidebarCss, explorerCss, jsText, preSeededState = null, theme = 'vscode-dark' }) {
+  const seedJson = JSON.stringify(preSeededState);
+  const extraLink = surface === 'explorer' ? `<link rel="stylesheet" href="/media/explorer.css" />` : '';
+  return `<!DOCTYPE html>
+<html lang="en" class="${theme}">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>${VSCODE_THEME_CSS}</style>
+  <link rel="stylesheet" href="/media/sidebar.css" />
+  ${extraLink}
+  <script>
+    window.__postedMessages = [];
+    window.__savedState = ${seedJson};
+    window.acquireVsCodeApi = function () {
+      return {
+        postMessage(msg) { window.__postedMessages.push(msg); },
+        getState() { return window.__savedState ?? undefined; },
+        setState(state) { window.__savedState = state; },
+      };
+    };
+  </script>
+</head>
+<body class="${theme}" data-surface="${surface}">
+  <div id="app" class="ag-root"></div>
+  <div id="srStatus" class="sr-only" role="status" aria-live="polite"></div>
+  <script src="/dist/webview.js"></script>
+</body>
+</html>`;
+}
+
+async function runSuiteB(cardBuilder, statusBarTooltip) {
+  console.log('\n=== Suite B: Real Headless Chromium (CDP) Dirty Stress Matrix (2-Tab + Explorer) ===');
+  const browserPath = findBrowserBinary();
+  if (!browserPath) {
+    console.log('  SKIP  needs: infrastructure — no local Chrome/Edge binary found');
+    return;
+  }
+
+  const sidebarCss = fs.readFileSync(path.join(extDir, 'media', 'sidebar.css'), 'utf8');
+  const explorerCss = fs.readFileSync(path.join(extDir, 'media', 'explorer.css'), 'utf8');
+  const jsText = fs.readFileSync(path.join(extDir, 'dist', 'webview.js'), 'utf8');
+
+  let currentHtml = buildHarnessHtml({ surface: 'sidebar', sidebarCss, explorerCss, jsText });
+  const server = http.createServer((req, res) => {
+    if (req.url === '/media/sidebar.css') {
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
+      res.end(sidebarCss);
+      return;
+    }
+    if (req.url === '/media/explorer.css') {
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
+      res.end(explorerCss);
+      return;
+    }
+    if (req.url === '/dist/webview.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(jsText);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(currentHtml);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port: httpPort } = server.address();
+  const baseUrl = `http://127.0.0.1:${httpPort}/`;
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-switcher-qa-v2-'));
+  const debugPort = await getFreePort();
+  let browserStderr = '';
+  const proc = spawn(
+    browserPath,
+    [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--disable-extensions',
+      '--disable-background-networking',
+      '--disable-sync',
+      '--mute-audio',
+      '--force-color-profile=srgb',
+      '--no-first-run',
+      '--no-default-browser-check',
+      `--remote-debugging-port=${debugPort}`,
+      `--user-data-dir=${userDataDir}`,
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'ignore', 'pipe'] },
+  );
+  proc.stderr?.on('data', (chunk) => {
+    if (browserStderr.length < 4096) {
+      browserStderr += String(chunk);
+    }
+  });
+
+  let cdp;
+  try {
+    let target;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try {
+        const list = await httpRequestJson(`http://127.0.0.1:${debugPort}/json/list`);
+        target = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+        if (!target && Array.isArray(list)) {
+          const created = await httpRequestJson(
+            `http://127.0.0.1:${debugPort}/json/new?about:blank`,
+            'PUT',
+          ).catch(() => null);
+          if (created?.webSocketDebuggerUrl) {
+            target = created;
+          }
+        }
+        if (target) break;
+      } catch {
+        // Still booting
+      }
+      if (proc.exitCode !== null) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.ok(
+      target,
+      `Headless browser DevTools target failed to start (bin=${browserPath}, exit=${proc.exitCode}): ${browserStderr.slice(0, 600)}`,
+    );
+
+    cdp = new CdpSession(target.webSocketDebuggerUrl);
+    await cdp.connect();
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'forced-colors', value: 'none' }],
+    });
+
+    const waitFrames = async () => {
+      await cdp.evalJson(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    };
+
+    const setViewport = async (width, height = 900) => {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await waitFrames();
+    };
+
+    const navigateAndWait = async (width, height = 900) => {
+      await setViewport(width, height);
+      await cdp.send('Page.navigate', { url: `${baseUrl}?t=${Date.now()}-${Math.random()}` });
+      for (let i = 0; i < 60; i++) {
+        const ready = await cdp.evalJson(
+          `document.readyState === 'complete' && Array.isArray(window.__postedMessages) && window.__postedMessages.some(m => m.type === 'ready')`,
+        );
+        if (ready) {
+          await waitFrames();
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error('Webview did not emit ready message in time');
+    };
+
+    const postToWebview = async (msg) => {
+      await cdp.evalJson(`
+        window.dispatchEvent(new MessageEvent('message', { data: ${JSON.stringify(msg)} }));
+        new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      `);
+    };
+
+    const pressKey = async (key, code, windowsVirtualKeyCode) => {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode });
+      await waitFrames();
+    };
+
+    const applyThemeInPage = async (themeCls) => {
+      const tokens = VSCODE_THEME_TOKENS[themeCls];
+      await cdp.evalJson(`(() => {
+        const rootStyle = document.documentElement.style;
+        const bodyStyle = document.body.style;
+        for (const key of ${JSON.stringify(ALL_VSCODE_TOKEN_NAMES)}) {
+          rootStyle.removeProperty(key);
+          bodyStyle.removeProperty(key);
+        }
+        for (const [key, val] of Object.entries(${JSON.stringify(tokens)})) {
+          rootStyle.setProperty(key, val);
+        }
+        document.documentElement.className = ${JSON.stringify(themeCls)};
+        document.body.className = ${JSON.stringify(themeCls)};
+        void getComputedStyle(document.documentElement).backgroundColor;
+        void getComputedStyle(document.body).backgroundColor;
+        void document.documentElement.offsetHeight;
+        void document.body.offsetHeight;
+        const appRoot = document.getElementById('app');
+        if (appRoot) void appRoot.offsetHeight;
+        const heroEl = document.querySelector('.hero-card');
+        if (heroEl) void heroEl.offsetHeight;
+      })()`);
+      await waitFrames();
+    };
+
+    // Build full dirty stress SidebarSnapshot
+    const fixtureList = createDirtyStressList(30);
+    const localData = createSampleLocalData(fixtureList.accounts[0].email);
+    const accountCards = cardBuilder.buildAccountCardsFromRust({
+      list: fixtureList,
+      localData,
+      localDataAt: Date.now(),
+      activeEmailRaw: fixtureList.accounts[0].email,
+    });
+    // Inject an extra hostile XSS errorMessage into one blocked card to verify error-line sanitization
+    const blockedCard = accountCards.find((c) => c.id === 'acc-blocked-02');
+    if (blockedCard) {
+      blockedCard.errorMessage = `Validation blocked ${XSS_IMG_PAYLOAD}`;
+    }
+
+    const dirtySnapshot = {
+      accountCards,
+      autoSwitch: { enabled: true, threshold: 10, pool: 'gemini' },
+      activity: createDirtyActivitySummary('7d', 24),
+      pollIntervalMs: 60_000,
+      lastUpdatedMs: Date.now() - 25_000,
+      errorBanner: null,
+    };
+
+    await navigateAndWait(320);
+    await postToWebview({ type: 'snapshot', snapshot: dirtySnapshot });
+
+    await test('320px Sidebar: 2-Tab Segmented Control (Accounts | Activity), zero Token Budget, ArrowRight/ArrowLeft switching & minimalist Footer', async () => {
+      const m = await cdp.evalJson(`(() => {
+        const tablist = document.querySelector('.seg-tabs[role="tablist"]');
+        const tabs = [...document.querySelectorAll('.seg-tab[role="tab"]')];
+        const footerText = document.querySelector('.ag-footer')?.textContent || '';
+        const updatedText = document.getElementById('lastUpdatedText')?.textContent?.trim() || '';
+        const cards = [...document.querySelectorAll('[data-vscode-context]')];
+        const ctxs = cards.map(c => JSON.parse(c.dataset.vscodeContext));
+        return {
+          docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          tabCount: tabs.length,
+          tabLabels: tabs.map(t => t.textContent?.trim()),
+          tablistOverflowX: getComputedStyle(tablist).overflowX,
+          hasTokenBudgetText: /token\s+budget/i.test(document.body.textContent || ''),
+          updatedText,
+          hasWslInFooter: /wsl/i.test(footerText),
+          hasZeroInterruptInFooter: /zero-?interrupt/i.test(footerText),
+          cardCount: cards.length,
+          uniqueIds: new Set(ctxs.map(c => c.accountId)).size,
+          allCardCtxValid: ctxs.every(c => c.webviewSection === 'accountCard' && c.preventDefaultContextMenuItems === true),
+          claudeFullVisible: getComputedStyle(document.querySelector('.claude-full')).display !== 'none',
+          claudeFoldHidden: getComputedStyle(document.querySelector('.claude-compact-fold')).display === 'none',
+          xssTriggered: window.__xss !== undefined,
+          injectedImgs: document.querySelectorAll('#app img').length,
+          injectedScripts: document.querySelectorAll('#app script').length,
+        };
+      })()`);
+
+      assert.equal(m.docOverflow, false, '0 horizontal overflow at 320px');
+      assert.equal(m.tabCount, 2, 'Must have strictly 2 tabs');
+      assert.deepEqual(m.tabLabels, ['Accounts', 'Activity']);
+      assert.notEqual(m.tablistOverflowX, 'auto', 'Tablist must NEVER use overflow-x: auto');
+      assert.notEqual(m.tablistOverflowX, 'scroll', 'Tablist must NEVER use overflow-x: scroll');
+      assert.equal(m.hasTokenBudgetText, false, 'Zero legacy "Token Budget" text');
+      assert.match(m.updatedText, /^Updated /, 'Footer must display "Updated ..."');
+      assert.equal(m.hasWslInFooter, false, 'Footer must contain ZERO "WSL" text');
+      assert.equal(m.hasZeroInterruptInFooter, false, 'Footer must contain ZERO "Zero-Interrupt" text');
+      assert.equal(m.cardCount, 33, '33 total account cards (1 hero + 32 standby incl. 30 dupes)');
+      assert.equal(m.uniqueIds, 33, 'All 33 cards must carry unique accountId');
+      assert.equal(m.allCardCtxValid, true);
+      assert.equal(m.claudeFullVisible, true, 'At 320px full Claude pool should be visible');
+      assert.equal(m.claudeFoldHidden, true, 'At 320px compact Claude fold should be hidden');
+      assert.equal(m.xssTriggered, false, 'XSS payload must NEVER execute');
+      assert.equal(m.injectedImgs, 0, 'XSS must NOT inject <img> tags');
+      assert.equal(m.injectedScripts, 0);
+
+      // Keyboard ArrowRight / ArrowLeft switching
+      await cdp.evalJson(`document.getElementById('tab-btn-accounts').focus();`);
+      await pressKey('ArrowRight', 'ArrowRight', 39);
+      const afterRight = await cdp.evalJson(`({
+        accountsSel: document.getElementById('tab-btn-accounts').getAttribute('aria-selected'),
+        activitySel: document.getElementById('tab-btn-activity').getAttribute('aria-selected'),
+        panelExists: Boolean(document.getElementById('panel-activity')),
+        activeId: document.activeElement?.id,
+      })`);
+      assert.equal(afterRight.accountsSel, 'false');
+      assert.equal(afterRight.activitySel, 'true');
+      assert.equal(afterRight.panelExists, true);
+      assert.equal(afterRight.activeId, 'tab-btn-activity');
+
+      await pressKey('ArrowLeft', 'ArrowLeft', 37);
+      const afterLeft = await cdp.evalJson(`({
+        accountsSel: document.getElementById('tab-btn-accounts').getAttribute('aria-selected'),
+        activitySel: document.getElementById('tab-btn-activity').getAttribute('aria-selected'),
+        panelExists: Boolean(document.getElementById('panel-accounts')),
+        activeId: document.activeElement?.id,
+      })`);
+      assert.equal(afterLeft.accountsSel, 'true');
+      assert.equal(afterLeft.activitySel, 'false');
+      assert.equal(afterLeft.panelExists, true);
+      assert.equal(afterLeft.activeId, 'tab-btn-accounts');
+    });
+
+    await test('v2.1 UI Polish: separated centered Auto-Switch chips, 5h/7d clock + individual reset timers, collapsible Standby + [🔑] Copy Token', async () => {
+      await setViewport(320);
+      const v21 = await cdp.evalJson(`(() => {
+        const chips = [...document.querySelectorAll('.pod-as-chips .as-chip')];
+        const chipRects = chips.map(c => c.getBoundingClientRect());
+        const chipsSeparated =
+          chipRects.length === 2 &&
+          chipRects[1].left > chipRects[0].right + 1;
+        const hasLegacyModeChip = Boolean(document.querySelector('.as-chip-mode, [data-action="toggle-thread-mode"]'));
+        const hasLegacyQueuedNotice = Boolean(document.querySelector('.notice-queued, [data-action="force-deferred-switch"]'));
+
+        const faceDeltas = chips.map(chip => {
+          const face = chip.querySelector('.as-chip-face');
+          const cr = chip.getBoundingClientRect();
+          const fr = face.getBoundingClientRect();
+          return {
+            dx: Math.abs((fr.left + fr.width / 2) - (cr.left + cr.width / 2)),
+            dy: Math.abs((fr.top + fr.height / 2) - (cr.top + cr.height / 2)),
+          };
+        });
+
+        const allHeroRows = [...document.querySelectorAll('.hero-card .meter-row')];
+        const heroRows = allHeroRows.filter(r => r.getBoundingClientRect().height > 0);
+        const heroClocks = allHeroRows.every(r => Boolean(r.querySelector('.meter-win .meter-clock')));
+        const heroResets = heroRows.map(r => r.querySelector('.meter-reset')?.textContent?.trim() || '');
+        const hasPoolReset = Boolean(document.querySelector('.pool-reset'));
+        const heroCreditsEl = document.querySelector('.hero-card .hero-credits');
+        const heroKeyBtn = document.querySelector('.hero-card .key-copy-btn');
+        const heroCreditsR = heroCreditsEl?.getBoundingClientRect();
+        const heroKeyR = heroKeyBtn?.getBoundingClientRect();
+        window.__postedMessages = [];
+        heroKeyBtn?.click();
+        const heroKeyClickMsgs = [...window.__postedMessages];
+
+        const standbyHdrText = document.querySelector('.standby-section .section-hdr')?.textContent || '';
+        const card1 = document.querySelector('.standby-card[data-account-id="dup-01"]');
+        const card2 = document.querySelector('.standby-card[data-account-id="dup-02"]');
+        const tierR = card1.querySelector('.tier-pill').getBoundingClientRect();
+        const keyR = card1.querySelector('.key-copy-btn').getBoundingClientRect();
+        const swapR = card1.querySelector('.swap-btn').getBoundingClientRect();
+        const card1RowsCollapsed = [...card1.querySelectorAll('.meter-row')];
+        const card2Resets = [...card2.querySelectorAll('.meter-reset')].map(n => n.textContent?.trim());
+
+        window.__postedMessages = [];
+        card1.querySelector('.key-copy-btn').click();
+        const keyClickMsgs = [...window.__postedMessages];
+        const expandedAfterKeyClick = card1.querySelector('.standby-toggle-btn').getAttribute('aria-expanded');
+
+        return {
+          chipCount: chips.length,
+          chipsSeparated,
+          hasLegacyModeChip,
+          hasLegacyQueuedNotice,
+          faceDeltas,
+          heroRowCount: heroRows.length,
+          heroClocks,
+          heroResets,
+          hasPoolReset,
+          heroKeyRightOfCredits: Boolean(heroCreditsR && heroKeyR && heroCreditsR.right <= heroKeyR.left + 0.5),
+          heroKeyClickMsgs,
+          has5hRemainingHint: /5h\s+remaining/i.test(standbyHdrText),
+          keyBetweenTierAndSwap: tierR.right <= keyR.left + 0.5 && keyR.right <= swapR.left + 0.5,
+          card1CollapsedRows: card1RowsCollapsed.length,
+          card1CollapsedClocks: card1RowsCollapsed.every(r => Boolean(r.querySelector('.meter-clock'))),
+          card1CollapsedWins: card1RowsCollapsed.map(r => r.querySelector('.meter-win')?.textContent?.trim()),
+          card2EmptyResetFallback: card2Resets[1],
+          keyClickMsgs,
+          expandedAfterKeyClick,
+        };
+      })()`);
+
+      assert.equal(v21.chipCount, 2, 'Must render strictly 2 separated Auto-Switch micro-chips (threshold + pool, zero Safe/Instant clutter)');
+      assert.equal(v21.chipsSeparated, true, 'Auto-Switch chips must be visually separated with gaps');
+      assert.equal(v21.hasLegacyModeChip, false, 'Safe/Instant .as-chip-mode must NOT exist');
+      assert.equal(v21.hasLegacyQueuedNotice, false, 'Queued deferred notice strip must NOT exist');
+      for (const d of v21.faceDeltas) {
+        assert.ok(d.dx <= 1.5 && d.dy <= 1.5, `Chip face must be centered inside chip box (dx=${d.dx}, dy=${d.dy})`);
+      }
+      assert.equal(v21.heroRowCount, 4, 'Active Hero must render 4 visible rows (Gemini 5h/7d + Claude 5h/7d)');
+      assert.equal(v21.heroClocks, true, 'Every quota row must render a clock icon before 5h/7d');
+      assert.ok(v21.heroResets.every((r) => r.length > 0 && r !== '—'), `All 4 Active Hero rows should show reset countdowns, got ${JSON.stringify(v21.heroResets)}`);
+      assert.equal(v21.hasPoolReset, false, 'Old single pool-header reset must be removed');
+      assert.equal(v21.heroKeyRightOfCredits, true, 'Active Hero [🔑] Copy Token button must sit immediately to the right of credits');
+      assert.deepEqual(v21.heroKeyClickMsgs, [{ type: 'copyAccountToken', accountId: 'acc-long-01' }]);
+      assert.equal(v21.has5hRemainingHint, false, 'STANDBY header must NOT show "5h remaining"');
+      assert.equal(v21.keyBetweenTierAndSwap, true, '[🔑] Copy Token button must sit strictly between Tier Pill and [⇄] Switch');
+      assert.equal(v21.card1CollapsedRows, 2, 'Collapsed Standby card must display Gemini 5h + 7d rows');
+      assert.equal(v21.card1CollapsedClocks, true, 'Standby rows must include clock icons');
+      assert.deepEqual(v21.card1CollapsedWins, ['5h', '7d']);
+      assert.equal(v21.card2EmptyResetFallback, '—', 'Missing resetTime must fall back cleanly to "—"');
+      assert.deepEqual(v21.keyClickMsgs, [{ type: 'copyAccountToken', accountId: 'dup-01' }]);
+      assert.equal(v21.expandedAfterKeyClick, 'false', 'Clicking [🔑] must NOT toggle Standby expansion');
+
+      // Test custom VS Code-styled Auto-Switch dropdown menus (width, padding, viewport bounds, Escape, selection)
+      await cdp.evalJson(`document.getElementById('asThresholdBtn').click();`);
+      await waitFrames();
+      const thMenuState = await cdp.evalJson(`(() => {
+        const btn = document.getElementById('asThresholdBtn');
+        const menu = document.getElementById('asThresholdMenu');
+        const opt = menu?.querySelector('.as-menu-opt');
+        const mr = menu.getBoundingClientRect();
+        const cs = getComputedStyle(opt);
+        return {
+          expanded: btn.getAttribute('aria-expanded'),
+          hidden: menu.classList.contains('hidden'),
+          width: mr.width,
+          left: mr.left,
+          right: mr.right,
+          innerWidth: window.innerWidth,
+          padLeft: parseFloat(cs.paddingLeft),
+          padRight: parseFloat(cs.paddingRight),
+          docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        };
+      })()`);
+      assert.equal(thMenuState.expanded, 'true', 'Threshold menu should open on trigger click');
+      assert.equal(thMenuState.hidden, false);
+      assert.ok(thMenuState.width >= 100, `Threshold dropdown must have spacious width >= 100px, got ${thMenuState.width}`);
+      assert.ok(thMenuState.padLeft >= 8 && thMenuState.padRight >= 8, `Dropdown options must have comfortable horizontal padding (got L=${thMenuState.padLeft}, R=${thMenuState.padRight})`);
+      assert.ok(thMenuState.left >= 0 && thMenuState.right <= thMenuState.innerWidth + 0.5, 'Threshold dropdown must stay inside viewport bounds');
+      assert.equal(thMenuState.docOverflow, false);
+
+      // Escape closes dropdown & restores focus to trigger
+      await pressKey('Escape', 'Escape', 27);
+      const afterEsc = await cdp.evalJson(`({
+        hidden: document.getElementById('asThresholdMenu').classList.contains('hidden'),
+        expanded: document.getElementById('asThresholdBtn').getAttribute('aria-expanded'),
+        activeId: document.activeElement?.id,
+      })`);
+      assert.equal(afterEsc.hidden, true, 'Escape must close Auto-Switch dropdown');
+      assert.equal(afterEsc.expanded, 'false');
+      assert.equal(afterEsc.activeId, 'asThresholdBtn', 'Escape must return focus to trigger button');
+
+      // Open threshold & pool menus, select <= 15% and Claude, verify zero width jump across selections!
+      const widthsBefore = await cdp.evalJson(`(() => {
+        const th = document.getElementById('asThresholdBtn').getBoundingClientRect();
+        const pl = document.getElementById('asPoolBtn').getBoundingClientRect();
+        return { thW: th.width, plW: pl.width, thLeft: th.left };
+      })()`);
+
+      await cdp.evalJson(`(() => {
+        window.__postedMessages = [];
+        document.getElementById('asThresholdBtn').click();
+        document.querySelector('#asThresholdMenu .as-menu-opt[data-value="15"]').click();
+        document.getElementById('asPoolBtn').click();
+        document.querySelector('#asPoolMenu .as-menu-opt[data-value="claude"]').click();
+      })()`);
+      await waitFrames();
+
+      const afterSelect = await cdp.evalJson(`(() => {
+        const th = document.getElementById('asThresholdBtn').getBoundingClientRect();
+        const pl = document.getElementById('asPoolBtn').getBoundingClientRect();
+        return {
+          faces: [...document.querySelectorAll('.as-chip-face')].map(el => el.textContent?.trim()),
+          thW: th.width,
+          plW: pl.width,
+          thLeft: th.left,
+          msgs: window.__postedMessages,
+        };
+      })()`);
+      assert.deepEqual(afterSelect.faces, ['≤ 15%', 'Claude']);
+      assert.ok(Math.abs(afterSelect.thW - widthsBefore.thW) < 0.5, `Threshold chip must keep fixed width (before=${widthsBefore.thW}, after=${afterSelect.thW})`);
+      assert.ok(Math.abs(afterSelect.plW - widthsBefore.plW) < 0.5, `Pool chip must keep fixed width (before=${widthsBefore.plW}, after=${afterSelect.plW})`);
+      assert.ok(Math.abs(afterSelect.thLeft - widthsBefore.thLeft) < 0.5, `Changing dropdown values must not shift sibling chips (before=${widthsBefore.thLeft}, after=${afterSelect.thLeft})`);
+      assert.deepEqual(afterSelect.msgs, [
+        { type: 'updateAutoSwitch', patch: { threshold: 15 } },
+        { type: 'updateAutoSwitch', patch: { pool: 'claude' } },
+      ]);
+
+      // Test clicking Standby card toggle expands Gemini + Claude 5h/7d rows & collapses back
+      await cdp.evalJson(`document.querySelector('.standby-card[data-account-id="dup-01"] .standby-toggle-btn').click();`);
+      await waitFrames();
+      const expanded = await cdp.evalJson(`(() => {
+        const card = document.querySelector('.standby-card[data-account-id="dup-01"]');
+        const poolTitles = [...card.querySelectorAll('.pool-name')].map(n => n.textContent?.trim());
+        const rows = [...card.querySelectorAll('.meter-row')];
+        return {
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          ariaExpanded: card.querySelector('.standby-toggle-btn').getAttribute('aria-expanded'),
+          hasClass: card.classList.contains('is-expanded'),
+          poolTitles,
+          rowCount: rows.length,
+          resetsNonEmpty: rows.every(r => (r.querySelector('.meter-reset')?.textContent?.trim() || '').length > 0),
+        };
+      })()`);
+      assert.equal(expanded.overflow, false, 'Expanded Standby card at 320px must have 0 overflow');
+      assert.equal(expanded.ariaExpanded, 'true');
+      assert.equal(expanded.hasClass, true);
+      assert.deepEqual(expanded.poolTitles, ['Gemini', 'Claude']);
+      assert.equal(expanded.rowCount, 4, 'Expanded Standby card must show Gemini 5h/7d + Claude 5h/7d');
+      assert.equal(expanded.resetsNonEmpty, true);
+
+      // Collapse dup-01 back and restore snapshot state
+      await cdp.evalJson(`document.querySelector('.standby-card[data-account-id="dup-01"] .standby-toggle-btn').click();`);
+      await postToWebview({ type: 'snapshot', snapshot: dirtySnapshot });
+    });
+
+    await test('v2.3 Soft Semantic Colors: Gemini Blue vs Claude Warm Orange bars, pastel Tier Pills, HC flat fallback & Activity chart accents', async () => {
+      await setViewport(320);
+      await applyThemeInPage('vscode-dark');
+      const colorCheck = await cdp.evalJson(`(() => {
+        // Expand dup-02 first so every queried element below belongs to the live DOM tree
+        document.querySelector('.standby-card[data-account-id="dup-02"] .standby-toggle-btn').click();
+        const gem5 = document.querySelector('.hero-card .pool-gemini .bar-5h');
+        const claude5 = document.querySelector('.hero-card .claude-full .pool-claude .bar-5h');
+        const gem7 = document.querySelector('.hero-card .pool-gemini .bar-7d');
+        const claude7 = document.querySelector('.hero-card .claude-full .pool-claude .bar-7d');
+        const lowBar = document.querySelector('.standby-card[data-account-id="dup-01"] .bar-fill.is-low');
+        const ultraPill = document.querySelector('.hero-card .tier-pill.tier-ultra');
+        const proPill = document.querySelector('.standby-card .tier-pill.tier-pro');
+        const plusPill = document.querySelector('.standby-card .tier-pill.tier-plus');
+        const freePill = document.querySelector('.standby-card .tier-pill.tier-free');
+        const dup02Gem5 = document.querySelector('.standby-card[data-account-id="dup-02"] .pool-gemini .bar-5h');
+        const dup02Claude5 = document.querySelector('.standby-card[data-account-id="dup-02"] .pool-claude .bar-5h');
+        const res = {
+          gem5Bg: getComputedStyle(gem5).backgroundColor,
+          claude5Bg: getComputedStyle(claude5).backgroundColor,
+          gem7Bg: getComputedStyle(gem7).backgroundColor,
+          claude7Bg: getComputedStyle(claude7).backgroundColor,
+          dup02Gem5Bg: getComputedStyle(dup02Gem5).backgroundColor,
+          dup02Claude5Bg: getComputedStyle(dup02Claude5).backgroundColor,
+          lowBarBg: getComputedStyle(lowBar).backgroundColor,
+          ultraExists: Boolean(ultraPill),
+          proExists: Boolean(proPill),
+          plusExists: Boolean(plusPill),
+          freeExists: Boolean(freePill),
+          ultraFg: getComputedStyle(ultraPill).color,
+          proFg: getComputedStyle(proPill).color,
+          plusFg: getComputedStyle(plusPill).color,
+          freeFg: getComputedStyle(freePill).color,
+        };
+        document.querySelector('.standby-card[data-account-id="dup-02"] .standby-toggle-btn').click();
+        return res;
+      })()`);
+
+      assert.equal(colorCheck.ultraExists && colorCheck.proExists && colorCheck.plusExists && colorCheck.freeExists, true, 'All semantic tier pill classes must render');
+      assert.notEqual(colorCheck.dup02Gem5Bg, colorCheck.dup02Claude5Bg, 'Healthy Gemini 5h and Claude 5h bars must have distinct semantic colors');
+      assert.notEqual(colorCheck.gem7Bg, colorCheck.claude7Bg, 'Gemini 7d and Claude 7d bars must have distinct semantic colors');
+      assert.equal(colorCheck.lowBarBg, 'rgb(204, 167, 0)', 'Low-quota bar must still override to --vscode-editorWarning-foreground');
+      assert.notEqual(colorCheck.ultraFg, colorCheck.proFg, 'Ultra and Pro tier pills must use distinct semantic colors');
+      assert.notEqual(colorCheck.proFg, colorCheck.plusFg, 'Pro and Plus tier pills must use distinct semantic colors');
+      assert.notEqual(colorCheck.plusFg, colorCheck.freeFg, 'Plus and Free tier pills must use distinct semantic colors');
+
+      // Check Activity tab semantic colors (Gemini vs Claude model bars + positive green cache saved & optimal reuse)
+      await cdp.evalJson(`document.getElementById('tab-btn-activity').click();`);
+      await waitFrames();
+      const actColors = await cdp.evalJson(`(() => {
+        const gemBar = document.querySelector('.models-list .bar-gemini');
+        const claudeBar = document.querySelector('.models-list .bar-claude');
+        const posSubs = [...document.querySelectorAll('.kpi-sub.is-positive')];
+        const volPast = document.querySelector('.vol-fill:not(.is-current)');
+        const volCur = document.querySelector('.vol-fill.is-current');
+        return {
+          gemBarBg: getComputedStyle(gemBar).backgroundColor,
+          claudeBarBg: getComputedStyle(claudeBar).backgroundColor,
+          posCount: posSubs.length,
+          posColor: posSubs[0] ? getComputedStyle(posSubs[0]).color : '',
+          volPastBg: getComputedStyle(volPast).backgroundColor,
+          volCurBg: getComputedStyle(volCur).backgroundColor,
+        };
+      })()`);
+      assert.notEqual(actColors.gemBarBg, actColors.claudeBarBg, 'Activity Model Families must distinguish Gemini vs Claude');
+      assert.equal(actColors.posCount, 2, 'Est. Cost cache saved and Optimal reuse must both carry .is-positive');
+      assert.equal(actColors.posColor, 'rgb(137, 209, 133)', 'Positive KPI subtext must resolve to --vscode-charts-green');
+      assert.notEqual(actColors.volPastBg, actColors.volCurBg, 'Current volume bar must stand out from past bars');
+
+      // Verify High Contrast drops translucent tint backgrounds on Tier Pills & uses contrastBorder on Hero Card
+      await cdp.evalJson(`document.getElementById('tab-btn-accounts').click();`);
+      await waitFrames();
+      await applyThemeInPage('vscode-high-contrast');
+      const hcColors = await cdp.evalJson(`({
+        ultraBg: getComputedStyle(document.querySelector('.hero-card .tier-pill.tier-ultra')).backgroundColor,
+        ultraBorder: getComputedStyle(document.querySelector('.hero-card .tier-pill.tier-ultra')).borderTopColor,
+        heroBg: getComputedStyle(document.querySelector('.hero-card')).backgroundColor,
+        heroBorder: getComputedStyle(document.querySelector('.hero-card')).borderTopColor,
+      })`);
+      assert.equal(hcColors.ultraBg, 'rgba(0, 0, 0, 0)', 'HC tier pill must have transparent background (no translucent tint)');
+      assert.equal(hcColors.ultraBorder, 'rgb(111, 195, 223)', 'HC tier pill must use --vscode-contrastBorder');
+      assert.equal(hcColors.heroBg, 'rgb(0, 0, 0)', 'HC hero card must use solid --vscode-editor-background');
+      assert.equal(hcColors.heroBorder, 'rgb(111, 195, 223)', 'HC hero card must use --vscode-contrastBorder');
+
+      await applyThemeInPage('vscode-dark');
+    });
+
+    await test('v2 UX: Single-Row Auto-Switch Control Pod (0 Restart IDE clutter) & Dropdown Interaction across 240px / 320px / 600px', async () => {
+      for (const width of [240, 320, 600]) {
+        await setViewport(width);
+        const podCheck = await cdp.evalJson(`(() => {
+          const pod = document.querySelector('section.control-pod');
+          const rows = pod ? [...pod.querySelectorAll('.pod-row')] : [];
+          const podText = pod?.textContent || '';
+          return {
+            ariaLabel: pod?.getAttribute('aria-label'),
+            rowCount: rows.length,
+            hasDivider: Boolean(document.querySelector('.pod-divider')),
+            hasRestartBtn: Boolean(document.getElementById('restartInfoBtn')),
+            hasRestartPopover: Boolean(document.getElementById('restartInfoPopover')),
+            hasToggleCleanRestart: Boolean(document.querySelector('[data-action="toggle-clean-restart"]')),
+            hasRestartIdeText: /restart\\s+ide/i.test(podText),
+            thresholdExpandedBefore: document.getElementById('asThresholdBtn')?.getAttribute('aria-expanded'),
+            thresholdHiddenBefore: document.getElementById('asThresholdMenu')?.classList.contains('hidden'),
+          };
+        })()`);
+        assert.equal(podCheck.ariaLabel, 'Auto-Switch Settings', `width=${width}: control-pod aria-label`);
+        assert.equal(podCheck.rowCount, 1, `width=${width}: .control-pod must contain strictly 1 .pod-row`);
+        assert.equal(podCheck.hasDivider, false, `width=${width}: 0 .pod-divider`);
+        assert.equal(podCheck.hasRestartBtn, false, `width=${width}: 0 #restartInfoBtn`);
+        assert.equal(podCheck.hasRestartPopover, false, `width=${width}: 0 #restartInfoPopover`);
+        assert.equal(podCheck.hasToggleCleanRestart, false, `width=${width}: 0 toggle-clean-restart button`);
+        assert.equal(podCheck.hasRestartIdeText, false, `width=${width}: 0 "Restart IDE" text`);
+        assert.equal(podCheck.thresholdExpandedBefore, 'false');
+        assert.equal(podCheck.thresholdHiddenBefore, true);
+
+        // Open threshold dropdown via click & verify viewport bounds + 0 horizontal overflow
+        await cdp.evalJson(`document.getElementById('asThresholdBtn').click();`);
+        await waitFrames();
+        const opened = await cdp.evalJson(`(() => {
+          const btn = document.getElementById('asThresholdBtn');
+          const menu = document.getElementById('asThresholdMenu');
+          const r = menu.getBoundingClientRect();
+          return {
+            expanded: btn.getAttribute('aria-expanded'),
+            hidden: menu.classList.contains('hidden'),
+            left: r.left,
+            right: r.right,
+            height: r.height,
+            innerWidth: window.innerWidth,
+            docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          };
+        })()`);
+        assert.equal(opened.expanded, 'true', `width=${width}: threshold aria-expanded must become true`);
+        assert.equal(opened.hidden, false, `width=${width}: #asThresholdMenu must become visible`);
+        assert.ok(opened.height > 20, `width=${width}: dropdown must have visible height`);
+        assert.ok(
+          opened.left >= 0 && opened.right <= opened.innerWidth + 0.5,
+          `width=${width}: dropdown must stay inside viewport bounds (left=${opened.left}, right=${opened.right}, vw=${opened.innerWidth})`,
+        );
+        assert.equal(opened.docOverflow, false, `width=${width}: open dropdown must not cause horizontal overflow`);
+
+        // Press real CDP Escape key -> closes dropdown and restores focus to #asThresholdBtn
+        await pressKey('Escape', 'Escape', 27);
+        const closed = await cdp.evalJson(`({
+          expanded: document.getElementById('asThresholdBtn').getAttribute('aria-expanded'),
+          hidden: document.getElementById('asThresholdMenu').classList.contains('hidden'),
+          activeId: document.activeElement?.id,
+        })`);
+        assert.equal(closed.expanded, 'false', `width=${width}: Escape must set aria-expanded="false"`);
+        assert.equal(closed.hidden, true, `width=${width}: Escape must hide #asThresholdMenu`);
+        assert.equal(closed.activeId, 'asThresholdBtn', `width=${width}: Escape must restore focus to #asThresholdBtn`);
+      }
+
+      // Verify Auto-Switch toggle switch flips aria-checked and posts updateAutoSwitch
+      const toggled = await cdp.evalJson(`(() => {
+        window.__postedMessages = [];
+        const sw = document.querySelector('button[data-action="toggle-autoswitch"]');
+        const beforeChecked = sw?.getAttribute('aria-checked');
+        sw?.click();
+        const afterOff = document.querySelector('button[data-action="toggle-autoswitch"]')?.getAttribute('aria-checked');
+        document.querySelector('button[data-action="toggle-autoswitch"]')?.click();
+        const afterOn = document.querySelector('button[data-action="toggle-autoswitch"]')?.getAttribute('aria-checked');
+        return { beforeChecked, afterOff, afterOn, msgs: window.__postedMessages };
+      })()`);
+      assert.equal(toggled.beforeChecked, 'true');
+      assert.equal(toggled.afterOff, 'false');
+      assert.equal(toggled.afterOn, 'true');
+      assert.deepEqual(toggled.msgs, [
+        { type: 'updateAutoSwitch', patch: { enabled: false } },
+        { type: 'updateAutoSwitch', patch: { enabled: true } },
+      ]);
+    });
+
+    await test('240px Narrow Floor: .claude-compact-fold visible, 150-char email ellipsis without pushing actions out & 0 overflow on Accounts + Activity (24h/7d/30d)', async () => {
+      await setViewport(240);
+      const acctCheck = await cdp.evalJson(`(() => {
+        const claudeFull = document.querySelector('.claude-full');
+        const claudeFold = document.querySelector('details.claude-compact-fold');
+        const heroEmail = document.querySelector('.hero-email');
+        const heroCard = document.querySelector('.hero-card');
+        const longStandbyCard = document.querySelector('.standby-card[data-account-id="dup-02"]');
+        const longStandbyEmail = longStandbyCard?.querySelector('.acct-email');
+        const longStandbyKey = longStandbyCard?.querySelector('.key-copy-btn');
+        const longStandbySwap = longStandbyCard?.querySelector('.swap-btn');
+        const blockedCard = document.querySelector('.standby-card[data-account-id="acc-blocked-02"]');
+        const blockedBtn = blockedCard?.querySelector('.pill-btn');
+
+        const heroCs = getComputedStyle(heroEmail);
+        const standbyCs = getComputedStyle(longStandbyEmail);
+
+        return {
+          docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          claudeFullDisplay: getComputedStyle(claudeFull).display,
+          claudeFoldDisplay: getComputedStyle(claudeFold).display,
+          heroTruncated: heroEmail.scrollWidth > heroEmail.clientWidth,
+          heroOverflow: heroCs.overflow,
+          heroEllipsis: heroCs.textOverflow,
+          standbyTruncated: longStandbyEmail.scrollWidth > longStandbyEmail.clientWidth,
+          standbyOverflow: standbyCs.overflow,
+          standbyEllipsis: standbyCs.textOverflow,
+          keyInsideCard: longStandbyKey.getBoundingClientRect().right <= longStandbyCard.getBoundingClientRect().right + 0.5,
+          swapInsideCard: longStandbySwap.getBoundingClientRect().right <= longStandbyCard.getBoundingClientRect().right + 0.5,
+          swapInsideViewport: longStandbySwap.getBoundingClientRect().right <= window.innerWidth + 0.5,
+          verifyInsideCard: blockedBtn.getBoundingClientRect().right <= blockedCard.getBoundingClientRect().right + 0.5,
+          heroInsideViewport: heroCard.getBoundingClientRect().right <= window.innerWidth + 0.5,
+        };
+      })()`);
+
+      assert.equal(acctCheck.docOverflow, false, 'Accounts tab at 240px must have 0 horizontal overflow');
+      assert.equal(acctCheck.claudeFullDisplay, 'none', 'At 240px full Claude rows must hide');
+      assert.notEqual(acctCheck.claudeFoldDisplay, 'none', 'At 240px .claude-compact-fold must be visible');
+      assert.equal(acctCheck.heroTruncated, true, '150-char hero email must truncate via ellipsis');
+      assert.equal(acctCheck.heroOverflow, 'hidden');
+      assert.equal(acctCheck.heroEllipsis, 'ellipsis');
+      assert.equal(acctCheck.standbyTruncated, true, '150-char standby email must truncate via ellipsis');
+      assert.equal(acctCheck.standbyOverflow, 'hidden');
+      assert.equal(acctCheck.standbyEllipsis, 'ellipsis');
+      assert.equal(acctCheck.keyInsideCard, true, 'Copy token key button must remain inside standby card at 240px');
+      assert.equal(acctCheck.swapInsideCard, true, 'Swap action button must remain inside standby card');
+      assert.equal(acctCheck.swapInsideViewport, true, 'Swap action button must remain inside 240px viewport');
+      assert.equal(acctCheck.verifyInsideCard, true, 'Verify action button must remain inside blocked card');
+      assert.equal(acctCheck.heroInsideViewport, true);
+
+      // Expand a Standby card at 240px and confirm 0 horizontal overflow
+      await cdp.evalJson(`document.querySelector('.standby-card[data-account-id="dup-02"] .standby-toggle-btn').click();`);
+      await waitFrames();
+      const narrowStandbyExp = await cdp.evalJson(`({
+        expanded: document.querySelector('.standby-card[data-account-id="dup-02"] .standby-toggle-btn').getAttribute('aria-expanded'),
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      })`);
+      assert.equal(narrowStandbyExp.expanded, 'true', 'Standby expand must work at 240px');
+      assert.equal(narrowStandbyExp.overflow, false, 'Expanded Standby card at 240px must have 0 overflow');
+      await cdp.evalJson(`document.querySelector('.standby-card[data-account-id="dup-02"] .standby-toggle-btn').click();`);
+      await waitFrames();
+
+      // Interactively expand <details class="claude-compact-fold"> at 240px and verify 0 overflow
+      await cdp.evalJson(`document.querySelector('details.claude-compact-fold > summary').click();`);
+      await waitFrames();
+      const foldExpanded = await cdp.evalJson(`({
+        open: Boolean(document.querySelector('details.claude-compact-fold')?.open),
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      })`);
+      assert.equal(foldExpanded.open, true, 'Clicking compact Claude summary must expand <details>');
+      assert.equal(foldExpanded.overflow, false, 'Expanded compact Claude fold at 240px must have 0 overflow');
+      await cdp.evalJson(`document.querySelector('details.claude-compact-fold > summary').click();`);
+      await waitFrames();
+
+      // Switch to Activity tab at 240px and stress 7d, 24h (24 bars), and 30d (30 bars)
+      await cdp.evalJson(`document.getElementById('tab-btn-activity').click();`);
+      await waitFrames();
+
+      for (const range of ['7d', '24h', '30d']) {
+        await postToWebview({
+          type: 'snapshot',
+          snapshot: { ...dirtySnapshot, activity: createDirtyActivitySummary(range, 24) },
+        });
+        const actCheck = await cdp.evalJson(`(() => {
+          const modelRows = document.querySelectorAll('.model-row');
+          const threadRows = document.querySelectorAll('.thread-row');
+          const overflowBtns = [...document.querySelectorAll('.overflow-link-btn')].map(b => b.textContent?.trim());
+          return {
+            docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            modelCount: modelRows.length,
+            threadCount: threadRows.length,
+            overflowBtns,
+            xssTriggered: window.__xss !== undefined,
+            injectedImgs: document.querySelectorAll('#app img').length,
+          };
+        })()`);
+        assert.equal(actCheck.docOverflow, false, `Activity tab (${range}) at 240px must have 0 horizontal overflow`);
+        assert.ok(actCheck.modelCount <= 4, `Sidebar models must cap at <= 4, got ${actCheck.modelCount}`);
+        assert.equal(actCheck.modelCount, 4, '7 unique models should render 4 visible rows in Sidebar');
+        assert.ok(actCheck.overflowBtns.some((t) => /^\+3 more/.test(t)), `Expected +3 model overflow button, got ${JSON.stringify(actCheck.overflowBtns)}`);
+        assert.ok(actCheck.threadCount <= 3, `Sidebar recent threads must cap at <= 3, got ${actCheck.threadCount}`);
+        assert.equal(actCheck.threadCount, 3);
+        assert.ok(actCheck.overflowBtns.some((t) => /^\+21 more/.test(t)), `Expected +21 thread overflow button, got ${JSON.stringify(actCheck.overflowBtns)}`);
+        assert.equal(actCheck.xssTriggered, false);
+        assert.equal(actCheck.injectedImgs, 0);
+      }
+
+      // Restore 7d & switch back to Accounts
+      await postToWebview({ type: 'snapshot', snapshot: dirtySnapshot });
+      await cdp.evalJson(`document.getElementById('tab-btn-accounts').click();`);
+      await waitFrames();
+    });
+
+    await test('Width Matrix (600px Wide Sidebar + 240 -> 600 -> 240 Resize Roundtrip) across both tabs', async () => {
+      await setViewport(600);
+      for (const tab of ['accounts', 'activity']) {
+        await cdp.evalJson(`document.getElementById('tab-btn-${tab}').click();`);
+        await waitFrames();
+        const wide = await cdp.evalJson(`(() => ({
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          kpiCols: document.querySelector('.kpi-grid') ? getComputedStyle(document.querySelector('.kpi-grid')).gridTemplateColumns.split(' ').length : 0,
+        }))()`);
+        assert.equal(wide.overflow, false, `Tab "${tab}" at 600px must have 0 overflow`);
+        if (tab === 'activity') {
+          assert.equal(wide.kpiCols, 4, 'Activity KPI grid should expand to 4 columns at 600px');
+        }
+      }
+
+      // Roundtrip back to 240px
+      await setViewport(240);
+      for (const tab of ['activity', 'accounts']) {
+        await cdp.evalJson(`document.getElementById('tab-btn-${tab}').click();`);
+        await waitFrames();
+        const back = await cdp.evalJson(`document.documentElement.scrollWidth > document.documentElement.clientWidth`);
+        assert.equal(back, false, `Roundtrip 240->600->240 on tab "${tab}" must have 0 overflow`);
+      }
+    });
+
+    await test('All 4 VS Code Themes (Dark / Light / HC Dark / HC Light): 0 overflow, 0 boxShadow in HC & keyboard Tab :focus-visible beats pointer :hover', async () => {
+      await setViewport(320);
+      const themes = [
+        { cls: 'vscode-dark', isHc: false, expectedBodyBg: 'rgb(37, 37, 38)' },
+        { cls: 'vscode-light', isHc: false, expectedBodyBg: 'rgb(243, 243, 243)' },
+        {
+          cls: 'vscode-high-contrast',
+          isHc: true,
+          expectedBodyBg: 'rgb(0, 0, 0)',
+          expectedFocusRgb: 'rgb(243, 133, 24)',
+          expectedContrastBorderRgb: 'rgb(111, 195, 223)',
+        },
+        {
+          cls: 'vscode-high-contrast-light',
+          isHc: true,
+          expectedBodyBg: 'rgb(255, 255, 255)',
+          expectedFocusRgb: 'rgb(0, 107, 189)',
+          expectedContrastBorderRgb: 'rgb(15, 74, 133)',
+        },
+      ];
+
+      for (const t of themes) {
+        await applyThemeInPage(t.cls);
+
+        // Check Accounts tab
+        const acctMetrics = await cdp.evalJson(`(() => {
+          const hero = document.querySelector('.hero-card');
+          const standby = document.querySelector('.standby-card');
+          const pod = document.querySelector('.control-pod');
+          const appRoot = document.getElementById('app');
+          const bodyCs = getComputedStyle(document.body);
+          const rootCs = appRoot ? getComputedStyle(appRoot) : bodyCs;
+          const heroCs = getComputedStyle(hero);
+          return {
+            overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            htmlClass: document.documentElement.className,
+            bodyClass: document.body.className,
+            bodyBg: bodyCs.backgroundColor,
+            bodyFg: bodyCs.color,
+            contrastBorderVar: bodyCs.getPropertyValue('--vscode-contrastBorder').trim(),
+            rootBorderStrongVar: rootCs.getPropertyValue('--ag-border-strong').trim(),
+            heroShadow: heroCs.boxShadow,
+            standbyShadow: getComputedStyle(standby).boxShadow,
+            podShadow: getComputedStyle(pod).boxShadow,
+            heroBorderW: heroCs.borderTopWidth,
+            heroBorderColor: heroCs.borderTopColor,
+          };
+        })()`);
+        assert.equal(acctMetrics.overflow, false, `${t.cls} (Accounts): 0 horizontal overflow`);
+        assert.equal(acctMetrics.bodyBg, t.expectedBodyBg, `${t.cls}: body background must match theme token`);
+        assert.notEqual(acctMetrics.bodyBg, acctMetrics.bodyFg, `${t.cls}: bg and fg must contrast`);
+
+        // Check Activity tab overflow + card shadows too
+        await cdp.evalJson(`document.getElementById('tab-btn-activity').click();`);
+        await waitFrames();
+        const actMetrics = await cdp.evalJson(`(() => {
+          const kpi = document.querySelector('.kpi-card');
+          const panel = document.querySelector('.panel-card');
+          return {
+            overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            kpiShadow: getComputedStyle(kpi).boxShadow,
+            panelShadow: getComputedStyle(panel).boxShadow,
+          };
+        })()`);
+        assert.equal(actMetrics.overflow, false, `${t.cls} (Activity): 0 horizontal overflow`);
+
+        await cdp.evalJson(`document.getElementById('tab-btn-accounts').click();`);
+        await waitFrames();
+
+        if (t.isHc) {
+          assert.equal(acctMetrics.heroShadow, 'none', `${t.cls}: hero card boxShadow must be none`);
+          assert.equal(acctMetrics.standbyShadow, 'none', `${t.cls}: standby card boxShadow must be none`);
+          assert.equal(acctMetrics.podShadow, 'none', `${t.cls}: control pod boxShadow must be none`);
+          assert.equal(actMetrics.kpiShadow, 'none', `${t.cls}: kpi card boxShadow must be none`);
+          assert.equal(actMetrics.panelShadow, 'none', `${t.cls}: panel card boxShadow must be none`);
+          assert.equal(acctMetrics.heroBorderW, '1px', `${t.cls}: hero card must have 1px contrastBorder`);
+          assert.equal(
+            acctMetrics.heroBorderColor,
+            t.expectedContrastBorderRgb,
+            `${t.cls}: hero card border must use --vscode-contrastBorder (html=${acctMetrics.htmlClass}, body=${acctMetrics.bodyClass}, bg=${acctMetrics.bodyBg}, contrastVar=${acctMetrics.contrastBorderVar}, rootBorderStrong=${acctMetrics.rootBorderStrongVar})`,
+          );
+
+          // Test REAL CDP keyboard Tab -> :focus-visible outline using --vscode-focusBorder beating pointer :hover!
+          // Tab twice to land on an unselected control (Auto-Switch toggle) so hover would try to draw dashed contrastActiveBorder
+          await cdp.evalJson(`document.activeElement?.blur?.(); document.body.focus?.();`);
+          await pressKey('Tab', 'Tab', 9);
+          await pressKey('Tab', 'Tab', 9);
+
+          const focused = await cdp.evalJson(`(() => {
+            const el = document.activeElement;
+            if (!el || el === document.body) return null;
+            const r = el.getBoundingClientRect();
+            return {
+              tag: el.tagName,
+              action: el.dataset?.action || '',
+              x: r.left + r.width / 2,
+              y: r.top + r.height / 2,
+              matchesFocusVisible: el.matches(':focus-visible'),
+            };
+          })()`);
+          assert.ok(focused && focused.matchesFocusVisible, `${t.cls}: real CDP Tab must trigger :focus-visible`);
+
+          // Move real mouse pointer directly over the focused element to trigger :hover simultaneously
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: focused.x, y: focused.y });
+          await waitFrames();
+
+          const focusVsHover = await cdp.evalJson(`(() => {
+            const el = document.activeElement;
+            const cs = getComputedStyle(el);
+            return {
+              matchesHover: el.matches(':hover'),
+              matchesFocusVisible: el.matches(':focus-visible'),
+              outlineStyle: cs.outlineStyle,
+              outlineWidth: cs.outlineWidth,
+              outlineColor: cs.outlineColor,
+            };
+          })()`);
+          assert.equal(focusVsHover.matchesHover, true, `${t.cls}: pointer must actually hover focused control`);
+          assert.equal(focusVsHover.matchesFocusVisible, true);
+          assert.equal(focusVsHover.outlineStyle, 'solid', `${t.cls}: :focus-visible solid must override hover dashed`);
+          assert.equal(focusVsHover.outlineWidth, '1px');
+          assert.equal(
+            focusVsHover.outlineColor,
+            t.expectedFocusRgb,
+            `${t.cls}: :focus-visible must use --vscode-focusBorder (${t.expectedFocusRgb}), got ${focusVsHover.outlineColor}`,
+          );
+        }
+      }
+
+      // Reset to Dark theme and move mouse away
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
+      await applyThemeInPage('vscode-dark');
+    });
+
+    await test('Empty States (0 accounts & 0 activity) + Hostile XSS Error Banner render & dismiss cleanly at 240px', async () => {
+      await setViewport(240);
+      await postToWebview({
+        type: 'snapshot',
+        snapshot: {
+          accountCards: [],
+          autoSwitch: { enabled: false, threshold: 5, pool: 'any' },
+          activity: {
+            range: '7d',
+            dateLabel: 'Last 7 days',
+            totalTokens: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheTokens: 0,
+            reasoningTokens: 0,
+            estimatedCostUsd: 0,
+            cacheSavedUsd: 0,
+            cacheHitPct: 0,
+            apiTurns: 0,
+            activeThreads: 0,
+            buckets: [],
+            models: [],
+            recentThreads: [],
+            scanning: false,
+            error: null,
+          },
+          pollIntervalMs: 60_000,
+          lastUpdatedMs: null,
+          errorBanner: `Core binary missing ${XSS_IMG_PAYLOAD}`,
+        },
+      });
+
+      const emptyAcct = await cdp.evalJson(`(() => {
+        window.__postedMessages = [];
+        document.querySelector('button[data-action="capture-current"]').click();
+        document.querySelector('button[data-action="add-account"]').click();
+        document.querySelector('button[data-action="add-account-by-token"]').click();
+        const errBanner = document.querySelector('.error-banner');
+        const errText = errBanner?.querySelector('.error-banner-text')?.textContent || '';
+        const errImgs = errBanner?.querySelectorAll('img').length ?? -1;
+        return {
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          title: document.querySelector('.em-title')?.textContent?.trim(),
+          errText,
+          errImgs,
+          xssTriggered: window.__xss !== undefined,
+          msgs: window.__postedMessages,
+        };
+      })()`);
+
+      assert.equal(emptyAcct.overflow, false, 'Empty Accounts state at 240px must have 0 overflow');
+      assert.equal(emptyAcct.title, 'No Accounts Configured');
+      assert.ok(emptyAcct.errText.includes('Core binary missing'));
+      assert.equal(emptyAcct.errImgs, 0, 'XSS in error banner must not inject <img>');
+      assert.equal(emptyAcct.xssTriggered, false);
+      assert.deepEqual(emptyAcct.msgs, [
+        { type: 'captureCurrent' },
+        { type: 'addAccount' },
+        { type: 'addAccountByToken' },
+      ]);
+
+      // Dismiss error banner
+      await cdp.evalJson(`document.querySelector('button[data-action="dismiss-error"]').click();`);
+      await waitFrames();
+      const afterDismiss = await cdp.evalJson(`Boolean(document.querySelector('.error-banner'))`);
+      assert.equal(afterDismiss, false, 'Dismiss button must remove error banner');
+
+      // Check empty Activity state at 240px
+      await cdp.evalJson(`document.getElementById('tab-btn-activity').click();`);
+      await waitFrames();
+      const emptyAct = await cdp.evalJson(`({
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        title: document.querySelector('.placeholder-title')?.textContent?.trim(),
+      })`);
+      assert.equal(emptyAct.overflow, false, 'Empty Activity state at 240px must have 0 overflow');
+      assert.equal(emptyAct.title, 'No activity in this window');
+    });
+
+    await test('10x Rapid Snapshot Re-renders: preserves focus bookmark, open <details> fold, 0 duplicate listeners & 0 console errors', async () => {
+      await setViewport(240);
+      await cdp.evalJson(`document.getElementById('tab-btn-accounts').click();`);
+      await postToWebview({ type: 'snapshot', snapshot: dirtySnapshot });
+
+      // Open the narrow <details class="claude-compact-fold">, expand Standby dup-03, and focus a standby swap button
+      await cdp.evalJson(`
+        const d = document.querySelector('details.claude-compact-fold');
+        d.open = true;
+        d.dispatchEvent(new Event('toggle'));
+        document.querySelector('.standby-card[data-account-id="dup-03"] .standby-toggle-btn').click();
+        document.querySelector('button[data-action="switch-account"][data-id="dup-17"]').focus();
+      `);
+      await waitFrames();
+
+      for (let i = 0; i < 10; i++) {
+        await postToWebview({
+          type: 'snapshot',
+          snapshot: { ...dirtySnapshot, lastUpdatedMs: Date.now() - i * 1000 },
+        });
+      }
+
+      const stress = await cdp.evalJson(`(() => {
+        const active = document.activeElement;
+        const detailsOpen = Boolean(document.querySelector('details.claude-compact-fold')?.open);
+        const standbyExpanded = document.querySelector('.standby-card[data-account-id="dup-03"] .standby-toggle-btn')?.getAttribute('aria-expanded');
+        window.__postedMessages = [];
+        document.querySelector('button[data-action="copy-account-token"][data-id="dup-17"]').click();
+        document.querySelector('button[data-action="switch-account"][data-id="dup-17"]').click();
+        document.querySelector('button[data-action="reauth-account"][data-id="acc-blocked-02"]').click();
+        return {
+          focusAction: active?.dataset?.action,
+          focusId: active?.dataset?.id,
+          detailsOpen,
+          standbyExpanded,
+          msgs: window.__postedMessages,
+        };
+      })()`);
+
+      assert.equal(stress.focusAction, 'switch-account', 'Focus action must survive 10x rapid snapshot re-renders');
+      assert.equal(stress.focusId, 'dup-17', 'Focus account ID must survive 10x rapid snapshot re-renders');
+      assert.equal(stress.detailsOpen, true, 'Open .claude-compact-fold state must survive 10x rapid re-renders');
+      assert.equal(stress.standbyExpanded, 'true', 'Expanded Standby card must survive 10x rapid re-renders');
+      assert.deepEqual(stress.msgs, [
+        { type: 'copyAccountToken', accountId: 'dup-17' },
+        { type: 'switchAccount', accountId: 'dup-17' },
+        { type: 'reauthAccount', accountId: 'acc-blocked-02' },
+      ]);
+    });
+
+    await test('vscode.getState() Frame-1 Rehydration (retainContextWhenHidden=false): renders immediately with ZERO host messages', async () => {
+      const savedState = {
+        activeTab: 'accounts',
+        snapshot: dirtySnapshot,
+      };
+      currentHtml = buildHarnessHtml({
+        surface: 'sidebar',
+        sidebarCss,
+        explorerCss,
+        jsText,
+        preSeededState: savedState,
+      });
+      await navigateAndWait(320);
+
+      // Send ZERO snapshot messages from host — Frame 1 must paint straight from getState()!
+      const rehydrated = await cdp.evalJson(`({
+        hasLoadingSkeleton: Boolean(document.querySelector('.loading-card')),
+        heroEmail: document.querySelector('.hero-email')?.textContent?.trim(),
+        cardCount: document.querySelectorAll('[data-vscode-context]').length,
+        emittedReady: window.__postedMessages.some(m => m.type === 'ready'),
+      })`);
+      assert.equal(rehydrated.hasLoadingSkeleton, false, 'Frame-1 rehydration must skip loading skeleton');
+      assert.equal(rehydrated.heroEmail, fixtureList.accounts[0].email);
+      assert.equal(rehydrated.cardCount, 33);
+      assert.equal(rehydrated.emittedReady, true);
+    });
+
+    await test('960px data-surface="explorer" Full Panel: 2-col split, 4-col KPI, <=20 threads, 7 deduplicated models, 0 XSS & 0 overflow', async () => {
+      currentHtml = buildHarnessHtml({
+        surface: 'explorer',
+        sidebarCss,
+        explorerCss,
+        jsText,
+        preSeededState: null,
+      });
+      await navigateAndWait(960, 900);
+      await postToWebview({ type: 'snapshot', snapshot: dirtySnapshot });
+
+      const exp = await cdp.evalJson(`(() => {
+        const split = document.querySelector('.explorer-split');
+        const kpi = document.querySelector('.kpi-grid');
+        const layout = {
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          title: document.querySelector('.explorer-title')?.textContent?.trim(),
+          hasSegTabs: Boolean(document.querySelector('.seg-tabs')),
+          hasExplorerCta: Boolean(document.querySelector('.explorer-cta')),
+          kpiCols: getComputedStyle(kpi).gridTemplateColumns.split(' ').length,
+          splitCols: getComputedStyle(split).gridTemplateColumns.split(' ').length,
+          modelCount: document.querySelectorAll('.model-row').length,
+          threadCount: document.querySelectorAll('.thread-row').length,
+          xssTriggered: window.__xss !== undefined,
+          injectedImgs: document.querySelectorAll('#app img').length,
+        };
+        window.__postedMessages = [];
+        document.querySelector('button[data-action="set-activity-range"][data-range="30d"]').click();
+        document.querySelector('button[data-action="refresh"]').click();
+        return { ...layout, msgs: window.__postedMessages };
+      })()`);
+
+      assert.equal(exp.overflow, false, 'Explorer panel at 960px must have 0 horizontal overflow');
+      assert.equal(exp.title, 'Activity & Cost Explorer');
+      assert.equal(exp.hasSegTabs, false, 'Explorer panel must NOT render sidebar segmented tabs');
+      assert.equal(exp.hasExplorerCta, false, 'Explorer panel must NOT render self-linking CTA button');
+      assert.equal(exp.kpiCols, 4, 'Explorer KPI grid must have 4 columns at 960px');
+      assert.equal(exp.splitCols, 2, 'Explorer split must show Models & Recent Threads side-by-side at 960px');
+      assert.equal(exp.modelCount, 7, 'Explorer must show all 7 deduplicated models');
+      assert.equal(exp.threadCount, 20, 'Explorer must cap 24 threads at <= 20');
+      assert.equal(exp.xssTriggered, false, 'Explorer XSS payload must not execute');
+      assert.equal(exp.injectedImgs, 0, 'Explorer XSS must not inject <img>');
+      assert.deepEqual(exp.msgs, [
+        { type: 'setActivityRange', range: '30d' },
+        { type: 'refresh' },
+      ]);
+    });
+
+    await test('Chromium OTS & Visual Verification: ag-icons.woff loads via @font-face (U+EA01 renders filled glyph) & StatusBar Hover SVG decodes cleanly', async () => {
+      const woffB64 = fs.readFileSync(path.join(extDir, 'media', 'ag-icons.woff')).toString('base64');
+      const sampleFixture = createDirtyStressList(1);
+      const md = statusBarTooltip.buildStreamlinedTooltip(sampleFixture.accounts[0], sampleFixture, 5, {
+        autoSwitch: { enabled: true, threshold: 5, pool: 'any' },
+        themeKind: 2,
+      });
+      const svgMatch = md.value.match(/src="(data:image\/svg\+xml;base64,[A-Za-z0-9+/=]+)"/);
+      assert.ok(svgMatch, 'Tooltip must contain data:image/svg+xml base64 image');
+
+      const probe = await cdp.evalJson(`(async () => {
+        const face = new FontFace('ag-switcher-ots-test', 'url(data:font/woff;base64,${woffB64}) format("woff")');
+        const loaded = await face.load();
+        document.fonts.add(loaded);
+
+        const canvas = document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 64;
+        const ctx2d = canvas.getContext('2d');
+        ctx2d.clearRect(0, 0, 64, 64);
+        ctx2d.fillStyle = '#ffffff';
+        ctx2d.font = '48px "ag-switcher-ots-test"';
+        ctx2d.textBaseline = 'middle';
+        ctx2d.textAlign = 'center';
+        ctx2d.fillText('\\uEA01', 32, 32);
+        const data = ctx2d.getImageData(0, 0, 64, 64).data;
+        let inkedPixels = 0;
+        for (let i = 3; i < data.length; i += 4) {
+          if (data[i] > 32) inkedPixels++;
+        }
+
+        const img = new Image();
+        const imgLoaded = await new Promise((resolve) => {
+          img.onload = () => resolve({ ok: true, w: img.naturalWidth, h: img.naturalHeight });
+          img.onerror = () => resolve({ ok: false, w: 0, h: 0 });
+          img.src = ${JSON.stringify(svgMatch[1])};
+        });
+
+        return { fontStatus: loaded.status, inkedPixels, imgLoaded };
+      })()`);
+
+      assert.equal(probe.fontStatus, 'loaded', 'Chromium OTS must accept ag-icons.woff cleanly');
+      assert.ok(
+        probe.inkedPixels > 180 && probe.inkedPixels < 3200,
+        `U+EA01 glyph must render a crisp filled icon (got ${probe.inkedPixels} inked pixels in 64x64)`,
+      );
+      assert.equal(probe.imgLoaded.ok, true, 'StatusBar hover SVG data URI must decode cleanly in Chromium');
+      assert.equal(probe.imgLoaded.w, 304, 'Unified hover SVG naturalWidth must be 304px');
+      assert.ok(probe.imgLoaded.h >= 220, `Unified hover SVG naturalHeight must cover header, both pools & footer (got ${probe.imgLoaded.h})`);
+    });
+
+    await test('Zero Console Errors & Zero Uncaught Page Exceptions across entire Chromium Suite B', () => {
+      assert.deepEqual(cdp.errors, [], `Browser reported console/page errors: ${cdp.errors.join(' | ')}`);
+    });
+  } finally {
+    try {
+      await cdp?.send('Browser.close');
+    } catch {
+      // Ignore if already closed
+    }
+    cdp?.close();
+    if (proc.exitCode === null) {
+      proc.kill();
+      await Promise.race([
+        new Promise((r) => proc.once('exit', r)),
+        new Promise((r) => setTimeout(r, 2000)),
+      ]);
+    }
+    server.close();
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Best-effort temp profile cleanup on Windows
+    }
+  }
+}
+
+const { cardBuilder, statusBarTooltip } = await runSuiteA();
+await runSuiteB(cardBuilder, statusBarTooltip);
+
+console.log(`\nSummary: ${passed} passed, ${failed} failed.`);
+if (failed > 0) {
+  process.exit(1);
+}

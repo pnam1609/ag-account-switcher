@@ -1,0 +1,104 @@
+# Black-Box Interoperability & Sidecar Protocol Specification
+
+This document defines the purely factual external protocols, storage formats, and JSON IPC contracts that `ag-switcher-core` implements to interoperate with official Google Antigravity clients (`agy` CLI/Hub, Antigravity Desktop, Antigravity IDE, and the `google.google-antigravity` VS Code extension) and the `ag-account-switcher` TypeScript Extension Host.
+
+---
+
+## 1. Google OAuth2 & Cloud Code Upstream Endpoints
+
+### 1.1 OAuth2 Endpoints & Public Client Tracks
+- Authorization endpoint: `https://accounts.google.com/o/oauth2/v2/auth` (with `code_challenge_method=S256` PKCE, `access_type=offline`, `prompt=consent`, loopback redirect `http://127.0.0.1:<ephemeral_port>/oauth-callback`).
+- Token exchange / refresh endpoint: `https://oauth2.googleapis.com/token`.
+- User profile endpoint: `https://www.googleapis.com/oauth2/v2/userinfo`.
+- Supported official Antigravity OAuth tracks:
+  1. **`standard`**: Public Antigravity IDE/CLI consumer OAuth client (`1071006060591-...`), standard Google Cloud + userinfo + `aicode` consumer scopes, `is_gcp_tos = false`.
+  2. **`unified`**: Antigravity 2.40+ / `agy` 1.6.5+ unified personal client (`884354919052-...`), consumer scopes (including `https://www.googleapis.com/auth/aicode`), `is_gcp_tos = false`.
+  3. **`gcp`**: Enterprise / Vertex AI client (`884354919052-...`), `https://www.googleapis.com/auth/flexible-api` + cloud-platform scopes, `is_gcp_tos = true`.
+
+### 1.2 Quota & Project Discovery Endpoints
+- Project / subscription tier lookup (`POST`):
+  - `https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist`
+  - `https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist`
+  - `https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist`
+  - Payload: `{"metadata": {"ideType": "ANTIGRAVITY"}}` -> returns `cloudaicompanionProject`, `paidTier.name` / `currentTier.name`.
+- Grouped 5h & weekly quota summary (`POST`):
+  - `https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
+  - `https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary`
+  - Payload: `{"project": "<project_id | aicode-consumers>"}`, optional header `X-Aicode-Account-Track: consumer`.
+- Per-model quota fallback (`POST`):
+  - `https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
+  - `https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels`
+
+---
+
+## 2. Local Client Credential & Onboarding Storage Contracts
+
+### 2.1 OS Credential Store (`go-keyring` Compatibility)
+Official `agy` (1.6.5+) and Antigravity Desktop (2.40+) use `compositeTokenStorage` backed by OS Keyring entries under service `"gemini"`:
+1. **Unified slot** (`service = "gemini"`, `user = "antigravity-unified"`; Windows Generic Credential target `"gemini:antigravity-unified"`):
+   - JSON structure:
+     ```json
+     {
+       "token": {
+         "access_token": "<string>",
+         "refresh_token": "<string>",
+         "token_type": "Bearer",
+         "expiry": "<RFC3339 timestamp>",
+         "expires_in": 3599
+       },
+       "auth_method": "consumer",
+       "unified": true,
+       "aicode_scope_sign_out_attempted_at": 1735000000,
+       "id_token_email": "user@example.com",
+       "id_token": "<optional_jwt>"
+     }
+     ```
+   - **Slot isolation rule:** `agy` strictly refreshes `gemini:antigravity-unified` against the `884354919052-...` client whenever `"token"` is non-null. When activating a `standard`-only profile, `"token"` MUST be set to `null` (preserving `aicode_scope_sign_out_attempted_at`) and `~/.gemini/antigravity-unified-session` removed so `compositeTokenStorage` falls through cleanly to the Standard slot.
+2. **Standard slot** (`service = "gemini"`, `user = "antigravity"`; Windows Generic Credential target `"gemini:antigravity"`):
+   - Stores the `standard` or `gcp` grant JSON (or `{"token": null}` when activating a `unified`-only profile).
+   - On macOS Keychain, `go-keyring` prefixes stored payloads with `go-keyring-base64:<STANDARD_BASE64>`.
+3. **Filesystem fallback & CLI files (`~/.gemini/` on Host, Headless Linux & WSL):**
+   - **Unified file-fallback slots (`884354919052-...`):** `jetski-standalone-oauth-token-unified`, `antigravity-cli/antigravity-oauth-token-unified`, `antigravity/antigravity-oauth-token-unified`, and session marker `antigravity-unified-session` (`"1\n"` when a Unified grant is active; deleted alongside `{"token": null, "aicode_scope_sign_out_attempted_at": ...}` when switching to a Standard-only profile).
+   - **Standard file-fallback slots (`1071006060591-...`):** `jetski-standalone-oauth-token`, `antigravity-cli/antigravity-oauth-token`, `antigravity/antigravity-oauth-token`, `oauth_creds.json` (removed when switching to a Unified-only profile so stale Standard tokens cannot leak), and `google_accounts.json` (`{"active": "<email>", "old": []}`). All written atomically (`0600` permissions on Unix/WSL).
+
+### 2.2 SQLite `state.vscdb` (`ItemTable`) & Protobuf State Sync
+VS Code, Antigravity IDE (`Antigravity IDE/User/globalStorage/state.vscdb`), and Antigravity Desktop (`Antigravity/User/globalStorage/state.vscdb`) store key-value pairs inside `CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)`:
+- Before modifying any `state.vscdb`, create a sibling `.vscdb.backup` copy and configure `busy_timeout = 2000ms`.
+- Keys updated for Antigravity IDE / Desktop targets:
+  - `antigravityAuthStatus`: JSON `{ "name", "email", "apiKey": "<access_token>" }`.
+  - `antigravityUnifiedStateSync.oauthToken`: Base64-encoded Protobuf map-list message where entry key `"oauthTokenInfoSentinelKey"` wraps a base64-encoded `OAuthTokenPayload` message:
+    - tag `1` (`string`): `access_token`
+    - tag `2` (`string`): `token_type` (`"Bearer"`)
+    - tag `3` (`string`): `refresh_token`
+    - tag `4` (`message`): `ProtobufTimestamp { tag 1 (int64): expiry_unix_seconds }`
+    - tag `5` (`bool`): `is_gcp_tos` (forced `false` for personal consumer domains `@gmail.com`, `@googlemail.com`, `@outlook.com`, `@hotmail.com`, `@icloud.com`, `@yahoo.com`)
+    - tag `6` (`string`, optional): `id_token`
+  - `antigravityOnboarding`: `"true"`.
+  - `jetskiStateSync.agentManagerInitState`: Deleted so stale in-memory session pointers do not collide across account switches.
+- Onboarding synchronization keys (written both to `%APPDATA%/Antigravity/app_storage.json` and `ItemTable["google.google-antigravity"]["antigravity-storage"]` across installed VS Code / fork / Antigravity IDE profiles):
+  - `agy.onboarding.lastLoginUsername` = `<email>`
+  - `jetski.onboarding.lastLoginUsername` = `<email>`
+  - `agy.onboarding.lastLoginIsGcpTos` = `"true"` | `"false"`
+  - `jetski.onboarding.lastLoginIsGcpTos` = `"true"` | `"false"`
+  - `agy.onboarding.lastLoginStrategy` / `jetski.onboarding.lastLoginStrategy` = `"gcp"` (present iff `is_gcp_tos == true`)
+  - `ide-install-wizard-shown` = `"true"`
+  - `onboardingPersonaId` = `"engineering"` (if absent)
+
+---
+
+## 3. Encrypted Vault v2 Specification (`~/.antigravity-switcher/`)
+
+- **Cross-Process Concurrency:** Guarded by RAII advisory lockfile `.vault.lock` (`create_new(true)`, bounded 3s acquisition timeout, 15s stale lock recovery) and atomic temp-file-then-rename writes (`0600` permissions on Unix).
+- **Authenticated Encryption (`agsv3:` Envelope):**
+  - Master key derived via **HKDF-SHA256 (RFC 5869)** over machine hardware identifier with explicit salt `"ag-account-switcher.vault.salt.v3"` and info `"ag-account-switcher.vault.aead.v3"`.
+  - Encrypted with **AES-256-GCM** using a fresh CSPRNG 96-bit nonce per encryption and **Associated Data (AAD)** binding the account profile context, serialized as `agsv3:<URL_SAFE_NO_PAD_BASE64(nonce_12 || ciphertext_and_tag)>`.
+- **Anti-Resurrection Fingerprints:** SHA-256 token fingerprints of explicitly deleted accounts are persisted in `index.json` (`suppressed_fingerprints`, capped at 200) and checked inside the vault lock so background polling or auto-capture never resurrects a deleted account.
+
+---
+
+## 4. Sidecar JSON CLI Contract (`ag-switcher-core --json <cmd>`)
+
+All commands emit a single `ResponseEnvelope<T>` JSON line on `stdout` (`{"ok": true, "data": ...}` or `{"ok": false, "error": {"code": "...", "message": "..."}}` with secret redaction), except `oauth-login --json` which emits an NDJSON `{"event": "auth_url", ...}` line first followed by the final `ResponseEnvelope`. All diagnostics write exclusively to `stderr`.
+
+Supported commands:
+- `ping`, `status`, `hub-status [--workspace <dir>]`, `recommend-fallback`, `conv-catalog`, `list`, `remove --id <id>`, `copy-token --id <id>`, `oauth-login [--channel <standard|unified|gcp>] [--account-id <id>]`, `add-token` (secret via `stdin`), `capture [--auto]`, `switch --id <id> [--targets <all|ide|classic|agy>] [--sync-wsl] [--auto] [--host-pid <pid>]`, `quota [--id <id>]`, `export-backup --out <path>`, `import-backup --in <path>`.

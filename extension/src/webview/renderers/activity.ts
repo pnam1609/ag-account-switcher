@@ -1,0 +1,374 @@
+/**
+ * Activity & Cost Renderer — shared cleanly by both `data-surface="sidebar"` (Tab 2)
+ * and `data-surface="explorer"` (full Editor panel).
+ * Strict CSP compliance: zero inline style attributes, zero raw hex literals.
+ * Bar heights use `.bh-0`..`.bh-100`; horizontal share meters use `.w-0`..`.w-100`.
+ */
+
+import type {
+  ActivityBucketPoint,
+  ActivityModelShare,
+  ActivityRange,
+  ActivitySummaryView,
+  ActivityThreadItem,
+} from '../../core/types';
+import {
+  clampPct,
+  escHtml,
+  fmtCompactNum,
+  fmtInt,
+  fmtUsd,
+  formatRelativeUpdated,
+} from '../format';
+import { ICON_EXTERNAL, ICON_REFRESH } from '../icons';
+import type { WebviewSurface } from '../state';
+
+const RANGES: ReadonlyArray<{ value: ActivityRange; label: string }> = [
+  { value: '24h', label: '24h' },
+  { value: '7d', label: '7d' },
+  { value: '30d', label: '30d' },
+  { value: 'all', label: 'All' },
+];
+
+const SIDEBAR_MAX_MODELS = 4;
+const EXPLORER_MAX_MODELS = 20;
+const SIDEBAR_MAX_THREADS = 3;
+const EXPLORER_MAX_THREADS = 20;
+
+function renderRangeBar(activeRange: ActivityRange, dateLabel: string): string {
+  const chips = RANGES.map(
+    (r) =>
+      `<button type="button" class="range-chip${activeRange === r.value ? ' is-active' : ''}" ` +
+      `data-action="set-activity-range" data-range="${r.value}" ` +
+      `aria-pressed="${activeRange === r.value ? 'true' : 'false'}">${r.label}</button>`,
+  ).join('');
+
+  return (
+    `<div class="activity-range-bar" role="group" aria-label="Activity time range">` +
+    `<div class="range-chips">${chips}</div>` +
+    (dateLabel ? `<span class="range-date tabular-nums">${escHtml(dateLabel)}</span>` : '') +
+    `</div>`
+  );
+}
+
+function renderKpiGrid(activity: ActivitySummaryView): string {
+  const ioTokens = Math.max(0, (activity.inputTokens || 0) + (activity.outputTokens || 0));
+  const hitPct = Math.max(0, Math.min(100, Number(activity.cacheHitPct) || 0));
+  const hitNote =
+    hitPct >= 75 ? 'Optimal reuse' : hitPct >= 40 ? 'Steady reuse' : activity.totalTokens > 0 ? 'Warming cache' : 'No cache hits';
+  const threadSub = `${fmtInt(activity.activeThreads)} active thread${activity.activeThreads !== 1 ? 's' : ''}`;
+
+  const hasSavings = (activity.cacheSavedUsd || 0) > 0;
+  const hitPositive = hitPct >= 75;
+
+  return (
+    `<div class="kpi-grid">` +
+    `<div class="kpi-card">` +
+    `<div class="kpi-label">Total Tokens</div>` +
+    `<div class="kpi-val tabular-nums">${escHtml(fmtCompactNum(activity.totalTokens))}</div>` +
+    `<div class="kpi-sub tabular-nums">${escHtml(fmtCompactNum(activity.cacheTokens))} cache · ${escHtml(fmtCompactNum(ioTokens))} io</div>` +
+    `</div>` +
+    `<div class="kpi-card">` +
+    `<div class="kpi-label">Est. Cost</div>` +
+    `<div class="kpi-val tabular-nums">${escHtml(fmtUsd(activity.estimatedCostUsd))}</div>` +
+    `<div class="kpi-sub tabular-nums${hasSavings ? ' is-positive' : ''}">${escHtml(fmtUsd(activity.cacheSavedUsd))} cache saved</div>` +
+    `</div>` +
+    `<div class="kpi-card">` +
+    `<div class="kpi-label">Cache Hit</div>` +
+    `<div class="kpi-val tabular-nums">${hitPct.toFixed(1)}%</div>` +
+    `<div class="kpi-sub${hitPositive ? ' is-positive' : ''}">${escHtml(hitNote)}</div>` +
+    `</div>` +
+    `<div class="kpi-card">` +
+    `<div class="kpi-label">API Turns</div>` +
+    `<div class="kpi-val tabular-nums">${escHtml(fmtInt(activity.apiTurns))}</div>` +
+    `<div class="kpi-sub tabular-nums">${escHtml(threadSub)}</div>` +
+    `</div>` +
+    `</div>`
+  );
+}
+
+function shouldShowAxisLabel(index: number, total: number, surface: WebviewSurface): boolean {
+  if (total <= 8) return true;
+  const maxTicks = surface === 'explorer' ? 12 : 6;
+  const step = Math.max(1, Math.ceil(total / maxTicks));
+  return index === 0 || index === total - 1 || index % step === 0;
+}
+
+function renderVolumeChart(
+  range: ActivityRange,
+  buckets: readonly ActivityBucketPoint[],
+  surface: WebviewSurface,
+): string {
+  const title = range === '24h' ? 'Hourly Volume' : 'Daily Volume';
+  if (!Array.isArray(buckets) || buckets.length === 0) {
+    return (
+      `<section class="panel-card chart-card" aria-label="${title}">` +
+      `<div class="card-hdr"><span class="card-title">${title}</span></div>` +
+      `<div class="muted-empty">No timeline samples in this range.</div>` +
+      `</section>`
+    );
+  }
+
+  let peak = 0;
+  for (const b of buckets) {
+    if (b.tokens > peak) peak = b.tokens;
+  }
+
+  const cols = buckets
+    .map((b, idx) => {
+      const ratio = peak > 0 ? Math.round((b.tokens / peak) * 100) : 0;
+      const bh = b.tokens > 0 ? Math.max(6, Math.min(100, ratio)) : 0;
+      const tooltip = `${b.fullLabel || b.label}: ${fmtCompactNum(b.tokens)} tokens · ${fmtUsd(b.costUsd)} · ${fmtInt(b.turns)} turns`;
+      const showLbl = shouldShowAxisLabel(idx, buckets.length, surface);
+      const currentCls = b.isCurrent ? ' is-current' : '';
+
+      return (
+        `<div class="vol-col" title="${escHtml(tooltip)}">` +
+        `<div class="vol-well"><div class="vol-fill bh-${bh}${currentCls}"></div></div>` +
+        `<span class="vol-lbl tabular-nums${currentCls}">${showLbl ? escHtml(b.label) : ''}</span>` +
+        `</div>`
+      );
+    })
+    .join('');
+
+  return (
+    `<section class="panel-card chart-card" aria-label="${title}">` +
+    `<div class="card-hdr">` +
+    `<span class="card-title">${title}</span>` +
+    `<span class="card-meta tabular-nums">Peak ${escHtml(fmtCompactNum(peak))}</span>` +
+    `</div>` +
+    `<div class="vol-bars${buckets.length > 14 ? ' is-dense' : ''}">${cols}</div>` +
+    `</section>`
+  );
+}
+
+function dedupeModels(models: readonly ActivityModelShare[]): ActivityModelShare[] {
+  const byKey = new Map<string, ActivityModelShare>();
+  for (const m of models) {
+    const rawName = (m.displayName || 'Other').trim();
+    const key = rawName.toLowerCase();
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, { ...m, displayName: rawName });
+    } else {
+      byKey.set(key, {
+        ...prev,
+        tokens: prev.tokens + m.tokens,
+        inputTokens: prev.inputTokens + m.inputTokens,
+        outputTokens: prev.outputTokens + m.outputTokens,
+        cacheTokens: prev.cacheTokens + m.cacheTokens,
+        percentage: Math.min(100, prev.percentage + m.percentage),
+        costUsd: prev.costUsd + m.costUsd,
+        turns: prev.turns + m.turns,
+      });
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => b.tokens - a.tokens);
+}
+
+function renderModelFamilies(
+  rawModels: readonly ActivityModelShare[],
+  surface: WebviewSurface,
+): string {
+  const models = Array.isArray(rawModels) ? dedupeModels(rawModels) : [];
+  if (models.length === 0) {
+    return (
+      `<section class="panel-card models-card" aria-label="Model Families">` +
+      `<div class="card-hdr"><span class="card-title">Model Families</span></div>` +
+      `<div class="muted-empty">No model usage recorded yet.</div>` +
+      `</section>`
+    );
+  }
+
+  const maxVisible = surface === 'explorer' ? EXPLORER_MAX_MODELS : SIDEBAR_MAX_MODELS;
+  const visible = models.slice(0, maxVisible);
+  const overflow = Math.max(0, models.length - visible.length);
+
+  const rows = visible
+    .map((m) => {
+      const pct = clampPct(m.percentage);
+      const barCls =
+        m.family === 'gemini'
+          ? 'bar-gemini'
+          : m.family === 'claude'
+            ? 'bar-claude'
+            : 'bar-7d';
+      const meta =
+        surface === 'explorer'
+          ? `${fmtCompactNum(m.tokens)} · ${fmtUsd(m.costUsd)} · ${pct}%`
+          : `${fmtCompactNum(m.tokens)} · ${pct}%`;
+      const tooltip = `${m.displayName}: ${fmtCompactNum(m.tokens)} tokens (${pct}%) · ${fmtUsd(m.costUsd)} · ${fmtInt(m.turns)} turns`;
+
+      return (
+        `<div class="model-row" title="${escHtml(tooltip)}">` +
+        `<div class="model-row-top">` +
+        `<span class="model-name" translate="no">${escHtml(m.displayName)}</span>` +
+        `<span class="model-meta tabular-nums">${escHtml(meta)}</span>` +
+        `</div>` +
+        `<div class="model-track" role="progressbar" aria-label="${escHtml(m.displayName)} share" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">` +
+        `<div class="bar-fill ${barCls} w-${pct}"></div>` +
+        `</div>` +
+        `</div>`
+      );
+    })
+    .join('');
+
+  const overflowHtml =
+    overflow > 0
+      ? surface === 'sidebar'
+        ? `<button type="button" class="overflow-link-btn" data-action="open-activity-explorer">+${overflow} more in Explorer</button>`
+        : `<div class="overflow-note tabular-nums">+${overflow} more models</div>`
+      : '';
+
+  return (
+    `<section class="panel-card models-card" aria-label="Model Families">` +
+    `<div class="card-hdr">` +
+    `<span class="card-title">Model Families</span>` +
+    (surface === 'explorer' ? `<span class="card-meta tabular-nums">${models.length} total</span>` : '') +
+    `</div>` +
+    `<div class="models-list">${rows}</div>` +
+    overflowHtml +
+    `</section>`
+  );
+}
+
+function dedupeThreads(threads: readonly ActivityThreadItem[]): ActivityThreadItem[] {
+  const seen = new Set<string>();
+  const out: ActivityThreadItem[] = [];
+  for (const t of threads) {
+    const key = t.id || `${t.title}:${t.updatedAtMs}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(t);
+  }
+  return out;
+}
+
+function renderRecentThreads(
+  rawThreads: readonly ActivityThreadItem[],
+  surface: WebviewSurface,
+): string {
+  const threads = Array.isArray(rawThreads) ? dedupeThreads(rawThreads) : [];
+  if (threads.length === 0) {
+    return '';
+  }
+
+  const maxVisible = surface === 'explorer' ? EXPLORER_MAX_THREADS : SIDEBAR_MAX_THREADS;
+  const visible = threads.slice(0, maxVisible);
+  const overflow = Math.max(0, threads.length - visible.length);
+
+  const rows = visible
+    .map((t) => {
+      const title = (t.title || 'Untitled thread').trim();
+      const tooltip = `${title} · ${t.primaryModel} · ${fmtCompactNum(t.tokens)} tokens · ${fmtUsd(t.costUsd)} · ${fmtInt(t.turns)} turns`;
+      if (surface === 'explorer') {
+        return (
+          `<div class="thread-row is-explorer" title="${escHtml(tooltip)}">` +
+          `<div class="thread-main">` +
+          `<span class="thread-title">${escHtml(title)}</span>` +
+          `<span class="thread-sub tabular-nums">${escHtml(t.primaryModel)} · ${fmtInt(t.turns)} turn${t.turns !== 1 ? 's' : ''} · ${escHtml(formatRelativeUpdated(t.updatedAtMs))}</span>` +
+          `</div>` +
+          `<div class="thread-metrics tabular-nums">` +
+          `<span class="thread-tok">${escHtml(fmtCompactNum(t.tokens))}</span>` +
+          `<span class="thread-cost">${escHtml(fmtUsd(t.costUsd))}</span>` +
+          `</div>` +
+          `</div>`
+        );
+      }
+
+      return (
+        `<div class="thread-row" title="${escHtml(tooltip)}">` +
+        `<span class="thread-title">${escHtml(title)}</span>` +
+        `<span class="thread-meta tabular-nums">${escHtml(fmtCompactNum(t.tokens))}</span>` +
+        `</div>`
+      );
+    })
+    .join('');
+
+  const overflowHtml =
+    overflow > 0 && surface === 'sidebar'
+      ? `<button type="button" class="overflow-link-btn" data-action="open-activity-explorer">+${overflow} more threads</button>`
+      : '';
+
+  return (
+    `<section class="panel-card threads-card" aria-label="Recent Threads">` +
+    `<div class="card-hdr">` +
+    `<span class="card-title">Recent Threads</span>` +
+    `<span class="card-meta tabular-nums">${threads.length}</span>` +
+    `</div>` +
+    `<div class="threads-list">${rows}</div>` +
+    overflowHtml +
+    `</section>`
+  );
+}
+
+export function renderActivityView(
+  activity: ActivitySummaryView | null,
+  surface: WebviewSurface,
+  lastUpdatedMs: number | null,
+): string {
+  const parts: string[] = [];
+
+  if (surface === 'explorer') {
+    parts.push(
+      `<header class="explorer-hdr">` +
+      `<div class="explorer-title-group">` +
+      `<h1 class="explorer-title">Activity &amp; Cost Explorer</h1>` +
+      `<span class="explorer-sub tabular-nums">${escHtml(formatRelativeUpdated(lastUpdatedMs))}</span>` +
+      `</div>` +
+      `<button type="button" class="pill-btn explorer-refresh-btn" data-action="refresh" aria-label="Refresh activity data">${ICON_REFRESH}<span>Refresh</span></button>` +
+      `</header>`,
+    );
+  }
+
+  const activeRange: ActivityRange = activity?.range ?? '7d';
+  const dateLabel = activity?.dateLabel ?? '';
+  parts.push(renderRangeBar(activeRange, dateLabel));
+
+  if (!activity || (activity.scanning && activity.totalTokens === 0 && activity.apiTurns === 0)) {
+    parts.push(
+      `<section class="panel-card activity-placeholder" role="status" aria-live="polite">` +
+      `<div class="placeholder-title">Scanning local activity…</div>` +
+      `<p class="placeholder-desc">Reading local conversation logs for token volume and cost estimates.</p>` +
+      `</section>`,
+    );
+  } else if (activity.error) {
+    parts.push(
+      `<section class="panel-card activity-placeholder" role="alert">` +
+      `<div class="placeholder-title is-error">Unable to load activity</div>` +
+      `<p class="placeholder-desc">${escHtml(activity.error)}</p>` +
+      `<button type="button" class="pill-btn" data-action="refresh">Retry</button>` +
+      `</section>`,
+    );
+  } else if (activity.totalTokens === 0 && activity.apiTurns === 0 && activity.buckets.length === 0) {
+    parts.push(
+      `<section class="panel-card activity-placeholder">` +
+      `<div class="placeholder-title">No activity in this window</div>` +
+      `<p class="placeholder-desc">Run a prompt in Antigravity or widen the time range to inspect token usage and cache savings.</p>` +
+      `</section>`,
+    );
+  } else {
+    parts.push(renderKpiGrid(activity));
+    parts.push(renderVolumeChart(activeRange, activity.buckets, surface));
+
+    const modelsHtml = renderModelFamilies(activity.models, surface);
+    const threadsHtml = renderRecentThreads(activity.recentThreads, surface);
+    if (surface === 'explorer') {
+      parts.push(`<div class="explorer-split">${modelsHtml}${threadsHtml}</div>`);
+    } else {
+      parts.push(modelsHtml);
+      if (threadsHtml) parts.push(threadsHtml);
+    }
+  }
+
+  if (surface === 'sidebar') {
+    parts.push(
+      `<button type="button" class="explorer-cta" data-action="open-activity-explorer">` +
+      `<span>Open Activity &amp; Cost Explorer</span>` +
+      ICON_EXTERNAL +
+      `</button>`,
+    );
+  }
+
+  return parts.join('');
+}

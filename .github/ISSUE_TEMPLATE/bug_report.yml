@@ -36,7 +36,7 @@ body:
       options:
         - Sidebar UI (Accounts / Activity Tab)
         - Activity & Cost Explorer
-        - Zero-Interrupt Switching / Clean IDE Restart
+        - Zero-Interrupt Per-Window Switching / Auto-Resume
         - Auto-Switch on Low Quota
         - OAuth Login / Token Import / Vault
         - SQLite / Credential Sync

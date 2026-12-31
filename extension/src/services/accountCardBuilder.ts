@@ -1,0 +1,367 @@
+/**
+ * Translates vault snapshots from the Rust core together with live Hub telemetry
+ * into normalized `AccountCard` view models organized by Gemini and Claude / 3P pools.
+ */
+
+import type {
+  AccountCard,
+  AccountView,
+  HubUserStatusPayload,
+  ListResponse,
+  LocalQuotaData,
+  QuotaGroup,
+  QuotaSummaryGroup,
+  QuotaWindowBucket,
+} from '../core/types';
+import { parsePlanStatus, parseUserTier } from '../utils/lsTypes';
+
+const THIRD_PARTY_RE = /3p|gpt|claude/i;
+const GEMINI_FAMILY_RE = /gemini|orchestrator|neon|carbon|helium|hydrogen/i;
+const INTERNAL_MODEL_RE = /tab_|chat_\d+/i;
+const WEEKLY_WINDOW_RE = /7d|week/i;
+const GOOGLE_ONE_CREDIT_KIND = 'GOOGLE_ONE_AI';
+
+interface LiveCreditBalances {
+  tierName: string | null;
+  tierId: string | null;
+  aiCredits: number | null;
+  promptCredits: number | null;
+  promptCreditsMax: number | null;
+  flowCredits: number | null;
+  flowCreditsMax: number | null;
+}
+
+const EMPTY_CREDITS: LiveCreditBalances = {
+  tierName: null,
+  tierId: null,
+  aiCredits: null,
+  promptCredits: null,
+  promptCreditsMax: null,
+  flowCredits: null,
+  flowCreditsMax: null,
+};
+
+interface AccountAlertState {
+  isError: boolean;
+  errorMessage?: string;
+}
+
+export interface BuildCardsOptions {
+  activeEmailRaw: string;
+  localData: LocalQuotaData | null;
+  pendingEmailRaw?: string;
+  list: ListResponse | null;
+  switchingAccountId?: string | null;
+  localDataAt: number;
+}
+
+function normalizeEmail(raw?: string | null): string {
+  return (raw ?? '').trim().toLowerCase();
+}
+
+function toClampedPercent(remainingFraction: number): number {
+  const scaled = remainingFraction * 100 + 1e-6;
+  return Math.floor(Math.min(100, Math.max(0, scaled)));
+}
+
+function classifyBucketFamily(
+  groupLabel: string,
+  bucketIds: readonly string[],
+): 'Claude / 3P' | 'Gemini' {
+  const isThirdParty =
+    THIRD_PARTY_RE.test(groupLabel) || bucketIds.some((id) => THIRD_PARTY_RE.test(id));
+  return isThirdParty ? 'Claude / 3P' : 'Gemini';
+}
+
+function retainLowestBucket(
+  existing: QuotaWindowBucket | undefined,
+  candidate: QuotaWindowBucket,
+): QuotaWindowBucket {
+  if (!existing || candidate.percentage < existing.percentage) {
+    return candidate;
+  }
+  return existing;
+}
+
+function earliestResetIso(groups: readonly QuotaSummaryGroup[] | undefined): string {
+  if (!groups || groups.length === 0) {
+    return '';
+  }
+
+  const nowMs = Date.now();
+  let earliestDepletedMs = Number.POSITIVE_INFINITY;
+  let earliestDepletedIso = '';
+  let earliestAnyMs = Number.POSITIVE_INFINITY;
+  let earliestAnyIso = '';
+
+  for (const group of groups) {
+    const windows = [group.fiveHour, group.weekly];
+    for (const bucket of windows) {
+      if (!bucket || !bucket.resetTime) {
+        continue;
+      }
+
+      const resetMs = Date.parse(bucket.resetTime);
+      if (Number.isNaN(resetMs) || resetMs <= nowMs) {
+        continue;
+      }
+
+      if (resetMs < earliestAnyMs) {
+        earliestAnyMs = resetMs;
+        earliestAnyIso = bucket.resetTime;
+      }
+
+      if (bucket.percentage < 100 && resetMs < earliestDepletedMs) {
+        earliestDepletedMs = resetMs;
+        earliestDepletedIso = bucket.resetTime;
+      }
+    }
+  }
+
+  return earliestDepletedIso || earliestAnyIso;
+}
+
+function extractCreditBalances(hubUser: HubUserStatusPayload | undefined): LiveCreditBalances {
+  const tier = parseUserTier(hubUser?.userTier);
+  const plan = parsePlanStatus(hubUser?.planStatus);
+
+  const googleOneCredit = tier.availableCredits.find(
+    (entry) => entry.creditType === GOOGLE_ONE_CREDIT_KIND,
+  );
+  const parsedAmount =
+    googleOneCredit && googleOneCredit.creditAmount
+      ? Number.parseInt(googleOneCredit.creditAmount, 10)
+      : Number.NaN;
+
+  return {
+    tierName: tier.name,
+    tierId: tier.id,
+    aiCredits: Number.isNaN(parsedAmount) ? null : parsedAmount,
+    promptCredits: plan.availablePromptCredits,
+    promptCreditsMax: plan.planInfo.monthlyPromptCredits,
+    flowCredits: plan.availableFlowCredits,
+    flowCreditsMax: plan.planInfo.monthlyFlowCredits,
+  };
+}
+
+function extractLiveHubFallbackPools(localData: LocalQuotaData | null): QuotaSummaryGroup[] {
+  const modelConfigs = localData?.userStatus?.cascadeModelConfigData?.clientModelConfigs ?? [];
+  let geminiFiveHour: QuotaWindowBucket | undefined;
+  let thirdPartyFiveHour: QuotaWindowBucket | undefined;
+
+  for (const cfg of modelConfigs) {
+    const fraction = cfg.quotaInfo?.remainingFraction;
+    if (fraction === undefined) {
+      continue;
+    }
+
+    const signature = [cfg.label, cfg.modelId, cfg.modelOrAlias?.model].filter(Boolean).join(' ');
+    if (INTERNAL_MODEL_RE.test(signature)) {
+      continue;
+    }
+
+    const percentage = toClampedPercent(fraction);
+    const resetTime = cfg.quotaInfo?.resetTime ?? '';
+
+    if (/claude|gpt/i.test(signature)) {
+      thirdPartyFiveHour = retainLowestBucket(thirdPartyFiveHour, {
+        bucketId: '3p-5h',
+        window: '5h',
+        percentage,
+        resetTime,
+      });
+    } else if (GEMINI_FAMILY_RE.test(signature)) {
+      geminiFiveHour = retainLowestBucket(geminiFiveHour, {
+        bucketId: 'gemini-5h',
+        window: '5h',
+        percentage,
+        resetTime,
+      });
+    }
+  }
+
+  const pools: QuotaSummaryGroup[] = [];
+  if (geminiFiveHour) {
+    pools.push({
+      shortName: 'Gemini',
+      name: 'Gemini Models',
+      fiveHour: geminiFiveHour,
+    });
+  }
+  if (thirdPartyFiveHour) {
+    pools.push({
+      shortName: 'Claude / 3P',
+      name: 'Claude and GPT models',
+      fiveHour: thirdPartyFiveHour,
+    });
+  }
+  return pools;
+}
+
+function resolveAccountAlert(account: AccountView): AccountAlertState {
+  if (account.banned) {
+    return { isError: true, errorMessage: 'Account Suspended' };
+  }
+  if (account.validation_blocked) {
+    return { isError: true, errorMessage: 'Validation Required · Re-auth needed' };
+  }
+  if (account.quota?.is_forbidden) {
+    return { isError: true, errorMessage: 'Access forbidden' };
+  }
+  return { isError: false };
+}
+
+function compareAccountCards(left: AccountCard, right: AccountCard): number {
+  if (left.isActive !== right.isActive) {
+    return left.isActive ? -1 : 1;
+  }
+
+  return left.email.localeCompare(right.email);
+}
+
+function resolveCardTimestamp(
+  isHubMatch: boolean,
+  hubFetchedAtMs: number,
+  vaultQuotaEpochSecs?: number,
+): number {
+  if (isHubMatch && hubFetchedAtMs > 0) {
+    return hubFetchedAtMs;
+  }
+  return vaultQuotaEpochSecs ? vaultQuotaEpochSecs * 1_000 : 0;
+}
+
+/** Collapse raw sidecar quota groups into sorted Gemini-first 5h/weekly summaries. */
+export function convertRustGroupsToSummary(rawGroups?: QuotaGroup[]): QuotaSummaryGroup[] {
+  if (!rawGroups || rawGroups.length === 0) {
+    return [];
+  }
+
+  const summaries: QuotaSummaryGroup[] = [];
+
+  for (const group of rawGroups) {
+    const shortName = classifyBucketFamily(
+      group.display_name,
+      group.buckets.map((bucket) => bucket.bucket_id),
+    );
+
+    let fiveHour: QuotaWindowBucket | undefined;
+    let weekly: QuotaWindowBucket | undefined;
+
+    for (const raw of group.buckets) {
+      const mapped: QuotaWindowBucket = {
+        description: raw.display_name,
+        resetTime: raw.reset_time || '',
+        percentage: toClampedPercent(raw.remaining_fraction),
+        window: raw.window,
+        bucketId: raw.bucket_id,
+      };
+
+      if (WEEKLY_WINDOW_RE.test(raw.window) || WEEKLY_WINDOW_RE.test(raw.bucket_id)) {
+        weekly = retainLowestBucket(weekly, mapped);
+      } else {
+        fiveHour = retainLowestBucket(fiveHour, mapped);
+      }
+    }
+
+    if (fiveHour || weekly) {
+      summaries.push({
+        weekly,
+        fiveHour,
+        shortName,
+        name: group.display_name,
+      });
+    }
+  }
+
+  summaries.sort((left, right) => {
+    const leftWeight = THIRD_PARTY_RE.test(left.shortName) ? 1 : 0;
+    const rightWeight = THIRD_PARTY_RE.test(right.shortName) ? 1 : 0;
+    return leftWeight - rightWeight;
+  });
+
+  return summaries;
+}
+
+/** Build the ordered sidebar `AccountCard` list from vault records and live Hub telemetry. */
+export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard[] {
+  const vaultAccounts = input.list?.accounts ?? [];
+  const hubUser = input.localData?.userStatus;
+  const hubEmail = normalizeEmail(hubUser?.email);
+  const resolvedActiveEmail = normalizeEmail(input.activeEmailRaw) || hubEmail;
+  const pendingEmail = normalizeEmail(input.pendingEmailRaw);
+
+  const liveCredits = extractCreditBalances(hubUser);
+  const fallbackPools = extractLiveHubFallbackPools(input.localData);
+
+  const builtCards: AccountCard[] = [];
+  let hubAccountMatchedInVault = false;
+
+  for (const account of vaultAccounts) {
+    const emailNorm = normalizeEmail(account.email);
+    const isHubMatch = Boolean(hubEmail && emailNorm === hubEmail);
+    if (isHubMatch) {
+      hubAccountMatchedInVault = true;
+    }
+
+    const isActive = resolvedActiveEmail
+      ? emailNorm === resolvedActiveEmail
+      : account.active_on.length > 0;
+
+    const storedPools = convertRustGroupsToSummary(account.quota?.groups);
+    const quotaGroups =
+      storedPools.length > 0 ? storedPools : isHubMatch ? fallbackPools : [];
+
+    const alert = resolveAccountAlert(account);
+    const isTransitioning = isActive && pendingEmail.length > 0 && pendingEmail !== emailNorm;
+    const isPendingTarget =
+      account.id === input.switchingAccountId ||
+      (!isActive && pendingEmail.length > 0 && emailNorm === pendingEmail);
+
+    const credits = isHubMatch ? liveCredits : EMPTY_CREDITS;
+
+    builtCards.push({
+      ...credits,
+      tierName: credits.tierName || account.quota?.subscription_tier || null,
+      id: account.id,
+      email: account.email,
+      name: account.name,
+      trackingId: account.id,
+      isActive,
+      isLocal: isHubMatch,
+      isUntracked: false,
+      isError: alert.isError,
+      errorMessage: alert.errorMessage,
+      banned: account.banned,
+      validationBlocked: account.validation_blocked,
+      isTransitioning,
+      pendingEmail: isTransitioning ? input.pendingEmailRaw : undefined,
+      isPendingTarget,
+      quotaGroups,
+      resetTime: earliestResetIso(quotaGroups),
+      dataTimestamp: resolveCardTimestamp(
+        isHubMatch,
+        input.localDataAt,
+        account.quota?.last_updated,
+      ),
+    });
+  }
+
+  if (hubUser && hubEmail && !hubAccountMatchedInVault) {
+    builtCards.push({
+      ...liveCredits,
+      id: `local:${hubEmail}`,
+      email: hubUser.email || hubEmail,
+      name: hubUser.name,
+      isActive: true,
+      isLocal: true,
+      isUntracked: true,
+      isError: false,
+      quotaGroups: fallbackPools,
+      resetTime: earliestResetIso(fallbackPools),
+      dataTimestamp: input.localDataAt,
+    });
+  }
+
+  builtCards.sort(compareAccountCards);
+  return builtCards;
+}

@@ -1,26 +1,370 @@
 {
   "name": "ag-account-switcher",
   "displayName": "AG Account Switcher — Auto-Switch for Antigravity",
-  "description": "Minimalist multi-account switcher, active-thread auto-switch, clean IDE restart, and token activity explorer for VS Code & Antigravity IDE — powered by a Rust core sidecar.",
+  "description": "Minimalist multi-account switcher, active-thread auto-switch, in-place hub hot-reconnect, and token activity explorer for VS Code & Antigravity IDE — powered by a Rust core sidecar.",
   "version": "1.0.0",
   "publisher": "pnam1609",
+  "icon": "media/icon.png",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/pnam1609/ag-account-switcher.git"
   },
+  "homepage": "https://github.com/pnam1609/ag-account-switcher#readme",
+  "bugs": {
+    "url": "https://github.com/pnam1609/ag-account-switcher/issues"
+  },
+  "galleryBanner": {
+    "color": "#16171B",
+    "theme": "dark"
+  },
+  "keywords": [
+    "antigravity",
+    "antigravity ide",
+    "agy",
+    "account switcher",
+    "auto-switch",
+    "multi-account",
+    "quota",
+    "gemini",
+    "claude",
+    "google ai"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
   "engines": {
     "vscode": "^1.90.0"
   },
+  "categories": [
+    "Other",
+    "Visualization"
+  ],
   "activationEvents": [
     "onStartupFinished"
   ],
   "main": "./dist/extension.js",
+  "contributes": {
+    "icons": {
+      "ag-switcher-logo": {
+        "description": "AG Account Switcher Logo",
+        "default": {
+          "fontPath": "./media/ag-icons.woff",
+          "fontCharacter": "\\ea01"
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "antigravitySwitcher",
+          "title": "AG Account Switcher",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "antigravitySwitcher": [
+        {
+          "id": "antigravitySwitcher.accountsView",
+          "name": "AG Account Switcher",
+          "type": "webview",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "antigravitySwitcher.openQuickPick",
+        "category": "Antigravity",
+        "title": "Switch Account…",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "antigravitySwitcher.switchAccount",
+        "category": "Antigravity",
+        "title": "Switch Account (Zero-Interrupt)",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "antigravitySwitcher.switchAccountTarget",
+        "category": "Antigravity",
+        "title": "Switch for Specific Client…"
+      },
+      {
+        "command": "antigravitySwitcher.addAccountOAuth",
+        "category": "Antigravity",
+        "title": "Add Account (Google OAuth)",
+        "icon": "$(add)"
+      },
+      {
+        "command": "antigravitySwitcher.addAccountByToken",
+        "category": "Antigravity",
+        "title": "Add Account by Token…",
+        "icon": "$(key)"
+      },
+      {
+        "command": "antigravitySwitcher.copyAccountToken",
+        "category": "Antigravity",
+        "title": "Copy Account Refresh Token",
+        "icon": "$(key)"
+      },
+      {
+        "command": "antigravitySwitcher.addAccountChannel",
+        "category": "Antigravity",
+        "title": "Add Unified 2.40+ / Enterprise OAuth Channel…"
+      },
+      {
+        "command": "antigravitySwitcher.captureCurrent",
+        "category": "Antigravity",
+        "title": "Capture Current Active Account",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "antigravitySwitcher.refreshAll",
+        "category": "Antigravity",
+        "title": "Refresh Quotas & Status",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "antigravitySwitcher.removeAccount",
+        "category": "Antigravity",
+        "title": "Remove Account",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "antigravitySwitcher.openActivityExplorer",
+        "category": "Antigravity",
+        "title": "Open Activity & Cost Explorer",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "antigravitySwitcher.exportBackup",
+        "category": "Antigravity",
+        "title": "Export Account Backup…"
+      },
+      {
+        "command": "antigravitySwitcher.importBackup",
+        "category": "Antigravity",
+        "title": "Import Account Backup…"
+      },
+      {
+        "command": "antigravitySwitcher.openSettings",
+        "category": "Antigravity",
+        "title": "Open Switcher Settings"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "antigravitySwitcher.switchAccountTarget",
+          "when": "false"
+        },
+        {
+          "command": "antigravitySwitcher.addAccountChannel",
+          "when": "false"
+        },
+        {
+          "command": "antigravitySwitcher.removeAccount",
+          "when": "false"
+        },
+        {
+          "command": "antigravitySwitcher.copyAccountToken",
+          "when": "false"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "antigravitySwitcher.addAccountOAuth",
+          "when": "view == antigravitySwitcher.accountsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "antigravitySwitcher.addAccountByToken",
+          "when": "view == antigravitySwitcher.accountsView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "antigravitySwitcher.captureCurrent",
+          "when": "view == antigravitySwitcher.accountsView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "antigravitySwitcher.refreshAll",
+          "when": "view == antigravitySwitcher.accountsView",
+          "group": "navigation@4"
+        },
+        {
+          "command": "antigravitySwitcher.openActivityExplorer",
+          "when": "view == antigravitySwitcher.accountsView",
+          "group": "3_panels@1"
+        },
+        {
+          "command": "antigravitySwitcher.exportBackup",
+          "when": "view == antigravitySwitcher.accountsView",
+          "group": "5_backup@1"
+        },
+        {
+          "command": "antigravitySwitcher.importBackup",
+          "when": "view == antigravitySwitcher.accountsView",
+          "group": "5_backup@2"
+        },
+        {
+          "command": "antigravitySwitcher.openSettings",
+          "when": "view == antigravitySwitcher.accountsView",
+          "group": "6_settings@1"
+        }
+      ],
+      "webview/context": [
+        {
+          "command": "antigravitySwitcher.switchAccount",
+          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "group": "1_switch@1"
+        },
+        {
+          "command": "antigravitySwitcher.switchAccountTarget",
+          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "group": "1_switch@2"
+        },
+        {
+          "command": "antigravitySwitcher.copyAccountToken",
+          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "group": "2_manage@0"
+        },
+        {
+          "command": "antigravitySwitcher.addAccountChannel",
+          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "group": "2_manage@1"
+        },
+        {
+          "command": "antigravitySwitcher.addAccountByToken",
+          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "group": "2_manage@2"
+        },
+        {
+          "command": "antigravitySwitcher.removeAccount",
+          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "group": "3_danger@1"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AG Account Switcher",
+      "properties": {
+        "antigravitySwitcher.quotaAlertThreshold": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "maximum": 50,
+          "description": "Low-quota threshold (%) used for notifications and Auto-Switch triggers."
+        },
+        "antigravitySwitcher.autoSwitchEnabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically switch to the highest-quota healthy account when remaining quota falls to or below the threshold."
+        },
+        "antigravitySwitcher.autoSwitchPool": {
+          "type": "string",
+          "enum": [
+            "any",
+            "gemini",
+            "claude"
+          ],
+          "default": "any",
+          "description": "Quota pool monitored by Auto-Switch (any = lowest of Gemini & Claude 5h, gemini = Gemini 5h, claude = Claude/3P 5h)."
+        },
+        "antigravitySwitcher.pollIntervalSeconds": {
+          "type": "number",
+          "default": 60,
+          "minimum": 30,
+          "maximum": 3600,
+          "description": "Background quota & hub refresh interval in seconds."
+        },
+        "antigravitySwitcher.syncWsl": {
+          "type": "boolean",
+          "default": true,
+          "description": "On Windows, automatically synchronize credentials into running WSL distributions during switch."
+        },
+        "antigravitySwitcher.autoCaptureOnStartup": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically capture currently signed-in local Antigravity credentials into ~/.antigravity-switcher/ on startup."
+        },
+        "antigravitySwitcher.liveExternalSync": {
+          "type": "boolean",
+          "default": true,
+          "description": "Immediately detect and sync account changes performed by external switchers or another editor window."
+        },
+        "antigravitySwitcher.modelPricing": {
+          "type": "object",
+          "description": "Model pricing per 1M tokens for Activity & Cost Explorer estimation. Values: { input, output, cache }.",
+          "default": {
+            "opus": {
+              "input": 5,
+              "output": 25,
+              "cache": 0.5
+            },
+            "sonnet": {
+              "input": 3,
+              "output": 15,
+              "cache": 0.3
+            },
+            "haiku": {
+              "input": 0.8,
+              "output": 4,
+              "cache": 0.08
+            },
+            "gemini-3-pro": {
+              "input": 2,
+              "output": 12,
+              "cache": 0.2
+            },
+            "gemini-3-flash": {
+              "input": 0.5,
+              "output": 3,
+              "cache": 0.05
+            },
+            "gemini-2-pro": {
+              "input": 1.25,
+              "output": 10,
+              "cache": 0.125
+            },
+            "gemini-2-flash": {
+              "input": 0.3,
+              "output": 2.5,
+              "cache": 0.03
+            },
+            "flash-lite": {
+              "input": 0.1,
+              "output": 0.4,
+              "cache": 0.01
+            },
+            "gpt-oss": {
+              "input": 2.5,
+              "output": 10,
+              "cache": 0.25
+            }
+          }
+        },
+        "antigravitySwitcher.diagnosticMode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable verbose diagnostic logging in the AG Account Switcher Output Channel."
+        }
+      }
+    }
+  },
   "scripts": {
-    "typecheck": "tsc --noEmit",
     "compile": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
-    "vscode:prepublish": "npm run typecheck && node esbuild.mjs --production"
+    "typecheck": "tsc --noEmit",
+    "test": "node test/run-qa.mjs",
+    "package": "vsce package --no-dependencies"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to **AG Account Switcher** (`ag-account-switcher`) will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-31
+
+### Added
+
+- **Initial Open-Source MIT Release** of **AG Account Switcher — Auto-Switch for Antigravity** for VS Code, VS Code forks, and Antigravity IDE.
+- **Minimalist 2-Tab UI (`Accounts` & `Activity`) & Soft Semantic Color System (v2.3):**
+  - *Quiet Operate Minimalism* (`92%` architectural neutrals) paired with eye-friendly native VS Code chart tokens (`--vscode-charts-blue` for Gemini `5h`/`7d`, `--vscode-charts-orange` for Claude `5h`/`7d`, pastel `Ultra`/`Pro`/`Plus` tier pills, emerald Active Hero lift, and blue/green `Activity` charts).
+  - Full 4-theme parity (`Dark Modern`, `Light Modern`, `High Contrast Dark`, `High Contrast Light`) using 100% `var(--vscode-*)` semantic tokens and verified down to a `240px` narrow sidebar floor with `@container` `<details>` folding and zero horizontal scrolling.
+  - Single-row accessible Auto-Switch Control Pod (`≤ 5%`, `Any`), individual `5h` and `7d` reset countdowns, collapsible Standby cards, and one-click `[🔑]` Copy Refresh Token actions on both Active Hero and Standby cards.
+- **Glanceable Status Bar, Streamlined Hover Tooltip & QuickPick Switcher:**
+  - Compact email-free Status Bar item using the custom app logo (`$(ag-switcher-logo) 5h: xx% · 7d: xx%`) paired with a read-only 4-theme vector SVG Hover Tooltip (`Auto-Switch · Clients`) and quota-ranked QuickPick switcher (`Active` pinned first, `Standby` sorted by highest Gemini `5h`/`7d` quota).
+- **Per-Window Adaptive Hub Switch, Active-Chat Auto-Resume & Non-Closing Desktop Hot-Switch:**
+  - Partitions open VS Code, VS Code forks, and Antigravity IDE project windows independently by `window_host_pid` with **zero editor window closes** (keeping integrated terminals, tasks, debug sessions, and unsaved files untouched).
+  - **Case 2 (Idle Windows):** Switches accounts silently in-place via `GetAuthStatus` (`< 300ms`, `0` hub kills, `0` Antigravity extension restarts).
+  - **Case 1 (Active-Thread Windows):** Performs a `1–2s` child `agy --hub` hot-reconnect (`WaitForSingleObject` zero-crash exit + `exports.port` drain + `antigravity.reconnect` at `0ms` backoff + scoped zero-secret `.reconnect-peers.json` signals) and guards staggered `RUNNING` resume checkpoints across both `agyhub_summaries_proto.pb` and `conversation_summaries.db` (`35ms` healing + PID-aware `hub_<port>.json` boot detection) so open conversations (`/c/<id>`) and in-progress AI turns resume automatically across multiple simultaneous workspaces.
+  - **Standalone Antigravity Desktop (`AG App`) & Stopped Apps:** Hot-switches open `Antigravity Desktop` windows in-place by recycling child `language_server` processes without closing the window, while keeping stopped desktop/IDE apps closed via offline-only `state.vscdb` transactional staging (`busy_timeout(2000ms)` + `.vscdb.backup`).
+- **Proactive Auto-Switch on Low Quota & Host/WSL Credential Parity:**
+  - Automatically rotates to the healthiest standby account when remaining `5h` quota drops to or below threshold (`0–50%`, monitoring `any`, `gemini`, or `claude`), protected by a fail-closed host/WSL standalone `agy` CLI `/proc` safety probe (ignoring IDE-embedded Remote-WSL `agy --hub` daemons) and 60-second cooldown.
+  - Synchronizes `Unified 2.40+` and `Standard` OS Keyring slots (`token: null` cross-slot isolation + `aicode_scope_sign_out_attempted_at` guard preventing forced `agy v1.6.5+` sign-outs) alongside `~/.gemini/*` and running WSL distributions over an atomic `stdin` bridge.
+- **Activity & Cost Explorer (`conv-catalog`):**
+  - Bundled `rusqlite` conversation indexer powering `24h` / `7d` / `30d` / `All` token volume, cache savings, daily rhythm charts, model-family breakdown, and configurable per-1M-token pricing in both the `Activity` tab and full-width Editor Explorer.
+- **HKDF-AEAD Encrypted Vault, PKCE OAuth2 & Cross-Platform 6-Target Sidecar:**
+  - HKDF-SHA256 + AES-256-GCM (with profile-bound AAD, `agsv3:`) encrypted vault at `~/.antigravity-switcher/` under cross-process `.vault.lock` with anti-resurrection tombstone digests, seamless legacy `v1` (`ags_enc_v2_`) auto-migration, and portable archive export/import.
+  - Interactive Google OAuth2 Authorization Code + PKCE (`S256`) login across `Standard`, `Unified 2.40+`, and `Enterprise GCP` tracks, `stdin`-only token import, zero-leak OS clipboard piping (`copy-token`), and prebuilt binaries for `win32-{x64,arm64}`, `darwin-{arm64,x64}`, `linux-{x64,arm64}`, plus Universal `.vsix`.
