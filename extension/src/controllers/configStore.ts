@@ -3,7 +3,6 @@ import { MUTED_LOW_QUOTA_STATE_KEY } from '../constants';
 import type {
   AutoSwitchConfigView,
   AutoSwitchPoolMode,
-  ThreadProtectionMode,
 } from '../core/types';
 import type { LowQuotaMuteMap } from '../ui/alerts';
 
@@ -36,7 +35,6 @@ export class ConfigStore {
       enabled: c.get<boolean>('autoSwitchEnabled', false),
       threshold: c.get<number>('quotaAlertThreshold', 5),
       pool: c.get<AutoSwitchPoolMode>('autoSwitchPool', 'any'),
-      threadMode: c.get<ThreadProtectionMode>('threadProtectionMode', 'safe'),
     };
   }
 
@@ -51,9 +49,6 @@ export class ConfigStore {
     if (patch.pool) {
       await c.update('autoSwitchPool', patch.pool, vscode.ConfigurationTarget.Global);
     }
-    if (patch.threadMode) {
-      await c.update('threadProtectionMode', patch.threadMode, vscode.ConfigurationTarget.Global);
-    }
   }
 
   public getPollIntervalMs(): number {
@@ -64,10 +59,6 @@ export class ConfigStore {
     const secs = Math.max(30, Math.round(ms / 1000));
     await this.cfg().update('pollIntervalSeconds', secs, vscode.ConfigurationTarget.Global);
     return secs * 1000;
-  }
-
-  public getThreadProtectionMode(): ThreadProtectionMode {
-    return this.cfg().get<ThreadProtectionMode>('threadProtectionMode', 'safe');
   }
 
   public getSyncWsl(): boolean {

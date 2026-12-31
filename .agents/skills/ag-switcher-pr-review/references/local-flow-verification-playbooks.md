@@ -94,7 +94,7 @@ Distilled from `trailofbits/post-patch-validation` Evidence Contract (comparing 
 
 #### Playbook C — Rust Core / Vault / Offline SQLite / Per-Window Adaptive Hub Switch Feature PR
 1. Build `$wtDir/core` (`cargo build`).
-2. Seed `$env:AG_SWITCHER_VAULT_DIR`, create a temp offline `state.vscdb` (`ItemTable`), and (when Hub Adaptive Switch is touched) boot a loopback mock Hub HTTP server (`127.0.0.1:0`) + temp `hub_<port>.json` simulating `/GetAllCascadeTrajectories` (`CASCADE_RUN_STATUS_RUNNING` vs idle) — verifying `Safe` mode returns `deferred = true` (`0` credential mutations) while running, whereas manual/`Force` switch partitions windows per `window_host_pid` into `Case 2` (idle -> `GetAuthStatus` in-place `<= 1.5s`, `0` hub kills, `initiator_reconnect_required = false`) vs `Case 1` (active -> never calls `/GetAuthStatus` or `/Restart`, recycles child hub, stamps staggered resume checkpoints in temp `.pb` / `conversation_summaries.db`, `initiator_reconnect_required = true`), and never mutates a running client's `state.vscdb`.
+2. Seed `$env:AG_SWITCHER_VAULT_DIR`, create a temp offline `state.vscdb` (`ItemTable`), and (when Hub Adaptive Switch is touched) boot a loopback mock Hub HTTP server (`127.0.0.1:0`) + temp `hub_<port>.json` simulating `/GetAllCascadeTrajectories` (`CASCADE_RUN_STATUS_RUNNING` vs idle) — verifying `switch` partitions windows per `window_host_pid` into `Case 2` (idle -> `GetAuthStatus` in-place `<= 1.5s`, `0` hub kills, `initiator_reconnect_required = false`) vs `Case 1` (active -> never calls `/GetAuthStatus` or `/Restart`, recycles child hub, guards staggered resume checkpoints across temp `.pb` & `conversation_summaries.db`, `initiator_reconnect_required = true`), and never mutates a running client's `state.vscdb`.
 3. Execute `ag-switcher-core --json <subcommand>` via `execFile` (argv array, never shell string) and verify `ResponseEnvelope` JSON, offline `.vscdb.backup` creation, and zero raw secrets in `stdout`/`stderr`.
 
 #### Playbook D — Multi-Window Peer Reconnect (`.reconnect-peers.json`), Loopback PKCE OAuth & Fail-Closed WSL Guard PR
@@ -194,7 +194,7 @@ cd ../extension && npm run typecheck && npm run compile -- --production && npm t
 | `CHK-002` | Differential git-blame check clear (no silent removal of prior `fix`/`security` guards)? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-003` | Zero direct or `Holder+Sink` generated secret serialization leaks (`Debug`/`Serialize`/JSON)? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-004` | Safe IPC & Webview boundaries (`execFile`/`spawn`, nonce CSP, `isTrusted=false`, type guards)? | ✅/⚠️/❌/N/A | {notes} |
-| `CHK-005` | IDE & Desktop windows never closed on switch, stopped apps stay closed (`credentials_only`), & `Safe` pre-mutation defer preserved? | ✅/⚠️/❌/N/A | {notes} |
+| `CHK-005` | IDE & Desktop windows never closed on switch, and stopped apps stay closed (`credentials_only`)? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-006` | Per-window switch isolates `Case 2` idle (`GetAuthStatus` in-place, `0` kills/reconnects) from `Case 1` active (child hub recycle + staggered checkpoints + scoped `antigravity.reconnect`, never calling `GetAuthStatus` on active hub)? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-007` | Auto-Switch & WSL `/proc` probe fail closed (`Unverifiable` & 60s cooldown), and detached child helpers use `bInheritHandles=FALSE`? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-008` | Async Rust free of Tokio thread blocking, `MutexGuard` across `.await`, non-loopback OAuth bind, & `0`/empty config cliffs? | ✅/⚠️/❌/N/A | {notes} |

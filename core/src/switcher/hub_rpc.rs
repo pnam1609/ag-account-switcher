@@ -58,26 +58,6 @@ pub fn write_peer_reconnect_signal(
     Ok(signal)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SwitchStrategy {
-    /// Probe `GetAllCascadeTrajectories` BEFORE mutating OS Keyring or terminating hubs; if any
-    /// chat cascade is `CASCADE_RUN_STATUS_RUNNING` (or probing fails), defer with zero mutations.
-    Safe,
-    /// Snapshot running cascades per IDE host, write credentials, directly recycle child
-    /// `agy --hub` subprocesses (never calling `GetAuthStatus` or `/Restart` RPC on account-changing
-    /// hubs), and stamp `cascade_resume` checkpoints for `0ms`-backoff auto-resume.
-    Force,
-}
-
-impl SwitchStrategy {
-    pub fn parse(raw: Option<&str>) -> Self {
-        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("force") | Some("instant") => Self::Force,
-            _ => Self::Safe,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DiscoveredHub {
     pub pid: u32,
@@ -579,9 +559,7 @@ pub async fn probe_hub_status(workspace_hint: Option<&str>) -> Result<HubStatusR
 
 pub struct HubAdoptionReport {
     pub outcome: ClientSwitchOutcome,
-    pub deferred: bool,
     pub initiator_reconnect_required: bool,
-    pub active_cascades: Vec<RunningCascadeInfo>,
 }
 
 /// Side-effect boundary for In-Place Hub Hot-Reconnect so unit tests can inject deterministic
@@ -676,71 +654,6 @@ impl HubReconnectOps for ProductionHubReconnectOps {
     }
 }
 
-/// Fail-closed active-thread check for `SwitchStrategy::Safe`:
-/// Probes every live hub that is not already on `target_email`. If ANY cascade is `RUNNING`,
-/// or if `GetAllCascadeTrajectories` fails on a live hub, returns non-empty `RunningCascadeInfo`
-/// so `execute_account_switch` defers BEFORE mutating OS Keyring or `~/.gemini/*`.
-pub async fn probe_pending_hubs_for_running_cascades(
-    hubs: &[DiscoveredHub],
-    target_email: &str,
-) -> Result<Vec<RunningCascadeInfo>, String> {
-    if hubs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let client = build_rpc_client()?;
-    collect_running_cascades_fail_closed(&client, hubs, target_email).await
-}
-
-async fn collect_running_cascades_fail_closed(
-    client: &Client,
-    hubs: &[DiscoveredHub],
-    target_email: &str,
-) -> Result<Vec<RunningCascadeInfo>, String> {
-    let target_lower = target_email.trim().to_ascii_lowercase();
-    let mut running_cascades = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-
-    for hub in hubs {
-        let cur = get_hub_user_status(client, hub)
-            .await
-            .ok()
-            .and_then(|d| extract_email_from_user_status(&d))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if cur == target_lower && !cur.is_empty() {
-            continue;
-        }
-
-        match get_hub_running_cascades(client, hub).await {
-            Ok(list) => {
-                for item in list {
-                    if seen_ids.insert(item.cascade_id.clone()) {
-                        running_cascades.push(item);
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    pid = hub.pid,
-                    error = %err,
-                    "[HubSwitch] Safe-mode cascade probe failed; deferring fail-closed"
-                );
-                let synth_id = format!("unverified-hub-{}", hub.pid);
-                if seen_ids.insert(synth_id.clone()) {
-                    running_cascades.push(RunningCascadeInfo {
-                        cascade_id: synth_id,
-                        summary: "Active hub session (unverified state)".to_string(),
-                        status: "CASCADE_RUN_STATUS_RUNNING".to_string(),
-                        hub_pid: hub.pid,
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(running_cascades)
-}
-
 /// Execute Per-Window Adaptive Account Switch across discovered live hubs:
 /// - **Same-Email Refresh (`pending_hubs.is_empty()`):** Writes OS Keyring + `~/.gemini/*` and calls
 ///   `GetAuthStatus` on `already_on_target` hubs with `0` restarts (`mode: "hot_switch_in_place"`).
@@ -759,7 +672,6 @@ pub async fn hot_reconnect_hubs(
     vault: &Vault,
     profile: &AccountProfile,
     live_hubs: &[DiscoveredHub],
-    strategy: SwitchStrategy,
     initiator_host_pid: Option<u32>,
 ) -> Result<HubAdoptionReport, String> {
     let ops: Arc<dyn HubReconnectOps> = Arc::new(ProductionHubReconnectOps {
@@ -769,7 +681,6 @@ pub async fn hot_reconnect_hubs(
     hot_reconnect_hub_list_with_timeout(
         live_hubs,
         &profile.email,
-        strategy,
         initiator_host_pid,
         Duration::from_millis(CASE2_IN_PLACE_ADOPT_WAIT_MS),
         ops,
@@ -780,14 +691,12 @@ pub async fn hot_reconnect_hubs(
 pub async fn hot_reconnect_hub_list(
     initial_hubs: &[DiscoveredHub],
     target_email: &str,
-    strategy: SwitchStrategy,
     initiator_host_pid: Option<u32>,
     ops: Arc<dyn HubReconnectOps>,
 ) -> Result<HubAdoptionReport, String> {
     hot_reconnect_hub_list_with_timeout(
         initial_hubs,
         target_email,
-        strategy,
         initiator_host_pid,
         Duration::from_millis(CASE2_IN_PLACE_ADOPT_WAIT_MS),
         ops,
@@ -798,7 +707,6 @@ pub async fn hot_reconnect_hub_list(
 pub async fn hot_reconnect_hub_list_with_timeout(
     initial_hubs: &[DiscoveredHub],
     target_email: &str,
-    strategy: SwitchStrategy,
     initiator_host_pid: Option<u32>,
     case2_adopt_timeout: Duration,
     ops: Arc<dyn HubReconnectOps>,
@@ -810,9 +718,7 @@ pub async fn hot_reconnect_hub_list_with_timeout(
                 mode: "credentials_only".to_string(),
                 detail: "No running agy hub detected; credentials synced silently.".to_string(),
             },
-            deferred: false,
             initiator_reconnect_required: false,
-            active_cascades: Vec::new(),
         });
     }
 
@@ -856,33 +762,8 @@ pub async fn hot_reconnect_hub_list_with_timeout(
                     target_email
                 ),
             },
-            deferred: false,
             initiator_reconnect_required: false,
-            active_cascades: Vec::new(),
         });
-    }
-
-    // Pre-Mutation Safe Guard: under `Safe` mode, NEVER mutate Keyring or terminate hubs while
-    // any chat cascade on `pending_hubs` is `CASCADE_RUN_STATUS_RUNNING` (or unverified).
-    if strategy == SwitchStrategy::Safe {
-        let running_cascades =
-            collect_running_cascades_fail_closed(&client, &pending_hubs, target_email).await?;
-        if !running_cascades.is_empty() {
-            return Ok(HubAdoptionReport {
-                outcome: ClientSwitchOutcome {
-                    target: "hub".to_string(),
-                    mode: "deferred_active_thread".to_string(),
-                    detail: format!(
-                        "Active chat thread(s) running ({}); switch to {} deferred until idle.",
-                        running_cascades.len(),
-                        target_email
-                    ),
-                },
-                deferred: true,
-                initiator_reconnect_required: false,
-                active_cascades: running_cascades,
-            });
-        }
     }
 
     // Step 1: Snapshot active cascades per individual IDE window BEFORE mutating Keyring
@@ -999,9 +880,7 @@ pub async fn hot_reconnect_hub_list_with_timeout(
                     in_place_switched_hubs, target_email
                 ),
             },
-            deferred: false,
             initiator_reconnect_required: false,
-            active_cascades: Vec::new(),
         });
     }
 
@@ -1102,9 +981,7 @@ pub async fn hot_reconnect_hub_list_with_timeout(
             mode: "hub_reconnected".to_string(),
             detail,
         },
-        deferred: false,
         initiator_reconnect_required,
-        active_cascades: Vec::new(),
     })
 }
 
@@ -1274,44 +1151,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn safe_mode_defers_before_mutating_or_killing_when_cascade_is_running() {
-        let (port, counters) = spawn_mock_hub(
-            "old@gmail.com",
-            Some("e19dfda0-68da-4498-8e9e-4b38646440cf"),
-        )
-        .await;
-        let hub = DiscoveredHub {
-            pid: 2002,
-            ppid: Some(100),
-            http_port: port,
-            https_port: 0,
-            csrf_token: "csrf-test".into(),
-            ls_version: Some("2.43.0".into()),
-            workspace_dir: None,
-        };
-        let ops = Arc::new(RecordingReconnectOps::default());
-
-        let report = hot_reconnect_hub_list(
-            &[hub],
-            "new@gmail.com",
-            SwitchStrategy::Safe,
-            Some(100),
-            ops.clone(),
-        )
-        .await
-        .unwrap();
-
-        assert!(report.deferred);
-        assert_eq!(report.outcome.mode, "deferred_active_thread");
-        assert_eq!(report.active_cascades.len(), 1);
-        assert_eq!(report.active_cascades[0].summary, "Long coding agent");
-        assert_eq!(ops.credential_writes.load(Ordering::SeqCst), 0);
-        assert!(ops.terminated_pids.lock().unwrap().is_empty());
-        assert_eq!(counters.auth_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(counters.restart_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
     async fn same_email_refresh_calls_get_auth_status_with_zero_process_kills() {
         let (port, counters) = spawn_mock_hub("same@gmail.com", Some("cid-running")).await;
         let hub = DiscoveredHub {
@@ -1325,17 +1164,10 @@ mod tests {
         };
         let ops = Arc::new(RecordingReconnectOps::default());
 
-        let report = hot_reconnect_hub_list(
-            &[hub],
-            "SAME@gmail.com",
-            SwitchStrategy::Force,
-            Some(100),
-            ops.clone(),
-        )
-        .await
-        .unwrap();
+        let report = hot_reconnect_hub_list(&[hub], "SAME@gmail.com", Some(100), ops.clone())
+            .await
+            .unwrap();
 
-        assert!(!report.deferred);
         assert_eq!(report.outcome.mode, "hot_switch_in_place");
         assert_eq!(ops.credential_writes.load(Ordering::SeqCst), 1);
         assert_eq!(counters.auth_calls.load(Ordering::SeqCst), 1);
@@ -1385,17 +1217,10 @@ mod tests {
             ..Default::default()
         });
 
-        let report = hot_reconnect_hub_list(
-            &[hub],
-            "new@gmail.com",
-            SwitchStrategy::Force,
-            Some(1050),
-            ops.clone(),
-        )
-        .await
-        .unwrap();
+        let report = hot_reconnect_hub_list(&[hub], "new@gmail.com", Some(1050), ops.clone())
+            .await
+            .unwrap();
 
-        assert!(!report.deferred);
         assert_eq!(report.outcome.mode, "hub_reconnected");
         assert_eq!(counters.auth_calls.load(Ordering::SeqCst), 0);
         assert_eq!(counters.restart_calls.load(Ordering::SeqCst), 0);
@@ -1498,14 +1323,12 @@ mod tests {
         let report = hot_reconnect_hub_list(
             &[peer_hub, init_hub],
             "new@gmail.com",
-            SwitchStrategy::Force,
             Some(2050),
             ops.clone(),
         )
         .await
         .unwrap();
 
-        assert!(!report.deferred);
         assert_eq!(report.outcome.mode, "hub_reconnected");
         assert_eq!(peer_counters.auth_calls.load(Ordering::SeqCst), 0);
         assert_eq!(peer_counters.restart_calls.load(Ordering::SeqCst), 0);
@@ -1637,17 +1460,10 @@ mod tests {
             ..Default::default()
         });
 
-        let report = hot_reconnect_hub_list(
-            &[hub],
-            "new@gmail.com",
-            SwitchStrategy::Force,
-            Some(1050),
-            ops.clone(),
-        )
-        .await
-        .unwrap();
+        let report = hot_reconnect_hub_list(&[hub], "new@gmail.com", Some(1050), ops.clone())
+            .await
+            .unwrap();
 
-        assert!(!report.deferred);
         assert!(!report.initiator_reconnect_required);
         assert_eq!(report.outcome.mode, "hot_switch_in_place");
         assert_eq!(ops.credential_writes.load(Ordering::SeqCst), 1);
@@ -1745,7 +1561,6 @@ mod tests {
         let rep_a = hot_reconnect_hub_list(
             &[vsc_hub, ag_hub],
             "new@gmail.com",
-            SwitchStrategy::Force,
             Some(2050),
             ops_a.clone(),
         )
@@ -1802,7 +1617,6 @@ mod tests {
         let rep_b = hot_reconnect_hub_list(
             &[vsc_hub_b, ag_hub_b],
             "new@gmail.com",
-            SwitchStrategy::Force,
             Some(2050),
             ops_b.clone(),
         )
@@ -1926,15 +1740,9 @@ mod tests {
             ..Default::default()
         });
 
-        let report = hot_reconnect_hub_list(
-            &hubs,
-            "new@gmail.com",
-            SwitchStrategy::Force,
-            Some(1050),
-            ops.clone(),
-        )
-        .await
-        .unwrap();
+        let report = hot_reconnect_hub_list(&hubs, "new@gmail.com", Some(1050), ops.clone())
+            .await
+            .unwrap();
 
         assert!(report.initiator_reconnect_required);
         assert_eq!(report.outcome.mode, "hub_reconnected");

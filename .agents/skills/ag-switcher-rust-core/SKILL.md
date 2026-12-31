@@ -2,9 +2,8 @@
 name: ag-switcher-rust-core
 description: >-
   Use when designing, implementing, refactoring, or auditing the Rust sidecar
-  (core/ -> ag-switcher-core): In-Place Hub Hot-Reconnect & staggered active-cascade
-  auto-resume, Pre-Mutation Safe trajectory guard, standalone Desktop 2.40+ detached
-  relaunch, HKDF + AES-256-GCM AAD Vault & cross-process locking, bundled Rusqlite/prost/Keyring
+  (core/ -> ag-switcher-core): Per-Window Adaptive Hub Switch & staggered active-cascade
+  auto-resume, non-closing Desktop hot-switch, HKDF + AES-256-GCM AAD Vault & cross-process locking, bundled Rusqlite/prost/Keyring
   offline credential injection, PKCE S256 OAuth2, async WSL /proc probes, and zero-panic/zero-secret Rust safety.
 ---
 
@@ -16,8 +15,7 @@ Distilled from `microsoft/rust-guidelines` (Pragmatic Rust Guidelines), `trailof
 
 1. **Per-Window Adaptive Switch & Active-Cascade Auto-Resume (`switcher/hub_rpc.rs`, `switcher/cascade_resume.rs`, `targets/mod.rs`, `targets/runtime_probe.rs`):**
    - **Never Close Application Windows & Never Auto-Launch Stopped Apps:** VS Code, VS Code forks, Antigravity IDE, and Antigravity Desktop windows NEVER close on switch (integrated terminals, tasks, debug sessions, and unsaved files stay untouched). Stopped apps (`ide`, `classic`, `agy`) receive silent offline credential writes (`mode: "credentials_only"`) and are never auto-launched.
-   - **Pre-Mutation `Safe` Guard:** Under `Safe` mode (`Auto-Switch` with `threadProtectionMode = "safe"`), discover `~/.gemini/antigravity/daemon/hub_*.json` + single `sysinfo` snapshot (zero PowerShell / `netstat`) and probe `GetAllCascadeTrajectories` *before* mutating OS Keyring or `~/.gemini/*`; if any cascade is `CASCADE_RUN_STATUS_RUNNING` (or probing fails), return `deferred = true` with zero credential mutations.
-   - **Per-Window Case 1 (Active) vs Case 2 (Idle) Isolation:** Partition open IDE project windows independently by `window_host_pid` (`resolve_ide_window_host_from_entries`), snapshot `running_cascade_ids` per window, and write OS Keyring (`Unified` + `Standard` with `aicode_scope_sign_out_attempted_at`) + `~/.gemini/*`. Idle windows (`Case 2`) switch in-place via `GetAuthStatus` (`<= 1.5s`, `0` hub kills, `0` AG restarts). Active-thread windows (`Case 1`) never call `GetAuthStatus`; instead they directly terminate only that window's child `agy --hub` (`WaitForSingleObject`), re-assert Keyring, stamp staggered `RUNNING` checkpoints in `agyhub_summaries_proto.pb` & `conversation_summaries.db`, and reconnect only Case 1 windows (`initiator_reconnect_required` + per-window `.reconnect-peers.json`).
+   - **Per-Window Case 1 (Active) vs Case 2 (Idle) Isolation:** Discover `~/.gemini/antigravity/daemon/hub_*.json` + single `sysinfo` snapshot (zero PowerShell / `netstat`), partition open IDE project windows independently by `window_host_pid` (`resolve_ide_window_host_from_entries`), snapshot `running_cascade_ids` per window, and write OS Keyring (`Unified` + `Standard` with `aicode_scope_sign_out_attempted_at`) + `~/.gemini/*`. Idle windows (`Case 2`) switch in-place via `GetAuthStatus` (`<= 1.5s`, `0` hub kills, `0` AG restarts). Active-thread windows (`Case 1`) never call `GetAuthStatus`; instead they directly terminate only that window's child `agy --hub` (`WaitForSingleObject`), re-assert Keyring, guard staggered `RUNNING` checkpoints across `agyhub_summaries_proto.pb` & `conversation_summaries.db`, and reconnect only Case 1 windows (`initiator_reconnect_required` + per-window `.reconnect-peers.json`).
 2. **Cancellation-Safe RAII & Poison-Safe Concurrency:** Guard filesystem locks (`AdvisoryLock`) and shared state with Drop-based RAII and recover poisoned `std::sync::Mutex` locks (`unwrap_or_else(|e| e.into_inner())`).
 3. **Non-Closing Desktop (`classic`) Hot-Switch & Fail-Closed Auto-Switch (`targets/`, `targets/wsl_bridge.rs`):**
    - **Standalone `Antigravity Desktop` (`classic`):** When running, write OS Keyring (`Unified` + `Standard`) + `~/.gemini/*` and recycle child `language_server` subprocesses in-place (`mode: "hot_switch"`) without closing the Desktop window.
@@ -54,5 +52,5 @@ cd core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && car
 
 | Task | Load Reference |
 | :--- | :--- |
-| In-Place Hub Hot-Reconnect (`hub_rpc`, `cascade_resume`), Pre-Mutation `Safe` guard, Desktop `2.40+` detached relaunch, `trait ClientTarget`, async WSL guard | [references/async-proxy-and-hub-rpc.md](./references/async-proxy-and-hub-rpc.md) |
+| Per-Window Adaptive Hub Switch (`hub_rpc`, `cascade_resume`), non-closing Desktop hot-switch, `trait ClientTarget`, async WSL guard | [references/async-proxy-and-hub-rpc.md](./references/async-proxy-and-hub-rpc.md) |
 | HKDF-AEAD Vault, `.vault.lock`, `rusqlite` + `prost` safety, OS Keyring Unified/Standard rules, redaction | [references/vault-sqlite-and-systems-security.md](./references/vault-sqlite-and-systems-security.md) |

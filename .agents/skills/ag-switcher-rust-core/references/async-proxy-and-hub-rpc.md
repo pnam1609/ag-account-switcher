@@ -4,15 +4,14 @@ Distilled from `microsoft/rust-guidelines` (async/concurrency), `trailofbits/ski
 
 ---
 
-## 1. Pre-Mutation `Safe` Guard & In-Place Hub Hot-Reconnect (`targets/mod.rs`, `switcher/hub_rpc.rs`, `switcher/cascade_resume.rs`)
+## 1. Per-Window Adaptive Hub Switch & Active-Cascade Auto-Resume (`targets/mod.rs`, `switcher/hub_rpc.rs`, `switcher/cascade_resume.rs`)
 
 1. **Zero-Shell Discovery:** Parse `~/.gemini/antigravity/daemon/hub_*.json` (`pid`, `httpPort`, `httpsPort`, `csrfToken`, `lsVersion`) and validate PIDs against **one** `sysinfo::System` process refresh (never spawn `powershell`, `ps`, `lsof`, or `netstat`).
-2. **Pre-Mutation `Safe` Guard (`probe_pending_hubs_for_running_cascades`):** In `SwitchStrategy::Safe` (`Auto-Switch` with `threadProtectionMode = "safe"`), query `GetAllCascadeTrajectories` *before* writing OS Keyring or `~/.gemini/*`. If any cascade reports `CASCADE_RUN_STATUS_RUNNING` (or if probing fails), immediately return `deferred = true` with `RunningCascadeInfo` and `0` credential mutations so active streaming turns never hit mid-turn auth swaps.
-3. **Per-Window Adaptive Case 1 (Active) vs Case 2 (Idle) Execution (Manual / `Force` / Idle `Auto-Switch`):**
+2. **Per-Window Adaptive Case 1 (Active) vs Case 2 (Idle) Execution (Manual & `Auto-Switch`):**
    - Partition open IDE project windows independently by `window_host_pid` (`resolve_ide_window_host_from_entries`) and snapshot `running_cascade_ids` per window while never closing any VS Code, VS Code fork, Antigravity IDE, or Antigravity Desktop window.
    - Write OS Keyring (`Unified` + `Standard` with `aicode_scope_sign_out_attempted_at`) + `~/.gemini/*` credential files.
    - **Case 2 (Idle Window — `0` running cascades):** Call `GetAuthStatus` RPC in-place (`<= 1.5s` `GetUserStatus` email confirmation) with `0` hub kills and `0` `antigravity.reconnect` calls (promoting only an unresponsive window to Case 1).
-   - **Case 1 (Active-Thread Window — `>= 1` running cascade):** Never call `GetAuthStatus` on that window's hub; directly terminate only that window's child `agy --hub` (`WaitForSingleObject`), re-assert Keyring, stamp staggered `CASCADE_RUN_STATUS_RUNNING` checkpoints in `agyhub_summaries_proto.pb` & `conversation_summaries.db`, and reconnect only Case 1 windows (`initiator_reconnect_required` + per-window `.reconnect-peers.json` at `0ms` backoff).
+   - **Case 1 (Active-Thread Window — `>= 1` running cascade):** Never call `GetAuthStatus` on that window's hub; directly terminate only that window's child `agy --hub` (`WaitForSingleObject`), re-assert Keyring, guard staggered `CASCADE_RUN_STATUS_RUNNING` checkpoints across both `agyhub_summaries_proto.pb` & `conversation_summaries.db`, and reconnect only Case 1 windows (`initiator_reconnect_required` + per-window `.reconnect-peers.json` at `0ms` backoff).
 
 ---
 

@@ -24,10 +24,10 @@ Tailored to **AG Account Switcher (`ag-account-switcher`)** from official `micro
   - Warning (`Gemini 5h <= quotaAlertThreshold`): `new vscode.ThemeColor('statusBarItem.warningBackground')`.
   - Error (`banned`, `validation_blocked` -> `Verify`, or `Gemini 5h <= 0%`): `new vscode.ThemeColor('statusBarItem.errorBackground')`.
   - Never inject custom hex colors.
-- **Discreet Progress:** Use `$(sync~spin) Switching…` (omitting email) in the Status Bar for short background switches/refreshes instead of blocking modals or global progress toasts, and `$(clock) 5h: 4% · 7d: 62% · ⏳` when a Safe-mode switch is deferred.
+- **Discreet Progress:** Use `$(sync~spin) Switching…` (omitting email) in the Status Bar for short background switches/refreshes instead of blocking modals or global progress toasts.
 - **Hover Tooltip Contract (`MarkdownString` — Streamlined Option A):**
-  - Keep `md.isTrusted = false` (`supportThemeIcons = true`, `supportHtml = true`) to prevent `command:` URI injection; escape all dynamic strings (`email`, `tier`, `deferredSwitch.email`) via `escapeMarkdownText` and NEVER interpolate user strings into embedded SVG XML.
-  - Anchor calm read-only telemetry in the hover (zero Sidebar toggle duplication): active status dot + email + monochrome Plan Tier badge, theme-synced vector SVG `5h`/`7d` progress bars for **Gemini** and **Claude / 3P** with reset timers (re-rendered via `onDidChangeActiveColorTheme` across all 4 VS Code themes), optional queued-switch notice, 1-line runtime footer (`Auto-Switch · Clients`), and discreet click hint (`*Click status bar to switch account*`).
+  - Keep `md.isTrusted = false` (`supportThemeIcons = true`, `supportHtml = true`) to prevent `command:` URI injection; XML-escape all dynamic strings (`email`, `tier`) via `escHtml` inside the script-disabled Base64 SVG image.
+  - Anchor calm read-only telemetry in the hover (zero Sidebar toggle duplication): active status dot + email + pastel Plan Tier badge, theme-synced vector SVG `5h`/`7d` progress bars for **Gemini** and **Claude / 3P** with reset timers (re-rendered via `onDidChangeActiveColorTheme` across all 4 VS Code themes), 1-line runtime footer (`Auto-Switch · Clients`), and discreet click hint (`Click status bar to switch account`).
   - **VS Code Hover Policy:** First hover waits for `workbench.hover.delay`; never invent zero-delay timers. In Webviews, avoid native `title="..."` attributes where custom/consistent tooltips exist. Element-anchored hovers (buttons/actions/rich rows) carry a pointer; mouse-anchored simple text hovers carry no pointer.
 
 ---

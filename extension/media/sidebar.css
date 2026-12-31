@@ -421,10 +421,6 @@ select:disabled {
   width: 60px;
 }
 
-.as-chip-mode {
-  width: 48px;
-}
-
 .as-chip:hover,
 .as-chip[aria-expanded='true'] {
   color: var(--ag-fg-primary);
@@ -518,10 +514,6 @@ select:disabled {
   flex-shrink: 0;
 }
 
-.as-chip-mode[aria-pressed='true'] {
-  color: var(--ag-warn);
-}
-
 .icon-dismiss-btn {
   appearance: none;
   display: inline-flex;
@@ -541,75 +533,6 @@ select:disabled {
 .icon-dismiss-btn:not(:disabled):hover {
   color: var(--ag-fg-primary);
   background: var(--ag-hover);
-}
-
-/* ─── Contextual Notice Strips ─── */
-
-.notice-strip {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 9px;
-  border-radius: 7px;
-  background: var(--ag-bg-card);
-  border: 1px solid var(--ag-border-subtle);
-  font-size: 11px;
-  min-height: 30px;
-}
-
-.notice-text {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--ag-fg-primary);
-}
-
-.notice-strong {
-  font-weight: 500;
-}
-
-.notice-muted {
-  color: var(--ag-fg-muted);
-}
-
-.notice-actions {
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-  gap: 4px;
-}
-
-.notice-link-btn {
-  appearance: none;
-  border: 1px solid transparent;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--vscode-textLink-foreground, var(--ag-fg-primary));
-  font-size: 10.5px;
-  font-weight: 500;
-  padding: 2px 5px;
-  white-space: nowrap;
-}
-
-.notice-link-btn.is-muted {
-  color: var(--ag-fg-muted);
-}
-
-.notice-link-btn:not(:disabled):hover {
-  background: var(--ag-hover);
-}
-
-.dot-sm {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.dot-warn {
-  background: var(--ag-warn);
 }
 
 /* ─── Active Account Hero Card ─── */
@@ -1619,12 +1542,8 @@ select:disabled {
     width: 42px;
   }
 
-  .as-chip-mode {
+  .as-chip-pool {
     width: 48px;
-  }
-
-  .as-dropdown-pool {
-    display: none;
   }
 
   .chip-caret {
@@ -1728,7 +1647,6 @@ body.vscode-high-contrast
     .seg-tabs,
     .control-pod,
     .as-menu,
-    .notice-strip,
     .hero-card,
     .standby-card,
     .empty-state,
@@ -1753,7 +1671,6 @@ body.vscode-high-contrast-light
     .seg-tabs,
     .control-pod,
     .as-menu,
-    .notice-strip,
     .hero-card,
     .standby-card,
     .empty-state,
@@ -1784,7 +1701,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light)
     .as-chip,
     .as-menu-opt,
     .icon-dismiss-btn,
-    .notice-link-btn,
     .standby-toggle-btn,
     .card-icon-btn,
     .swap-btn,
@@ -1805,7 +1721,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light)
   :is(
     .seg-tab,
     .as-chip,
-    .as-chip-mode,
     .standby-toggle-btn,
     .range-chip
   ):not(:disabled, [aria-disabled='true'], :focus-visible):is([aria-expanded='true'], [aria-pressed='true'], [aria-selected='true']) {

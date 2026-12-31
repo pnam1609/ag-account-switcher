@@ -5,7 +5,7 @@
  *
  * Runs TWO comprehensive suites:
  *   Suite A: Host Modules, License & Manifest Hygiene, and Security Audit
- *     - Dead-File Absence Gate (all 34 deleted legacy files/dirs absent)
+ *     - Dead-File Absence Gate (all 35 deleted legacy files/dirs absent)
  *     - Secret Redaction (`utils/redact.ts`)
  *     - Pure Services (`helpers`, `accountCardBuilder`, `activityAggregator`, `alerts`, `externalSyncWatcher`)
  *     - Native Surfaces (`SwitcherStatusBar`, `showAccountQuickPick`)
@@ -782,7 +782,7 @@ async function runSuiteA() {
     switcherController,
   } = ctx.mods;
 
-  await test('Dead-File Absence Gate: all 34 deleted legacy & proxy files/directories do NOT exist', () => {
+  await test('Dead-File Absence Gate: all 35 deleted legacy & proxy files/directories do NOT exist', () => {
     const legacyPaths = [
       path.join(repoRoot, 'core', 'src', 'guard'),
       path.join(repoRoot, 'core', 'src', 'proxy'),
@@ -797,6 +797,7 @@ async function runSuiteA() {
       path.join(repoRoot, 'core', 'src', 'switcher', 'process.rs'),
       path.join(repoRoot, 'core', 'src', 'switcher', 'recommend.rs'),
       path.join(repoRoot, 'core', 'src', 'switcher', 'relaunch.rs'),
+      path.join(extDir, 'src', 'controllers', 'deferredSwitchController.ts'),
       path.join(extDir, 'src', 'controllers', 'relaunchInterruptGuard.ts'),
       path.join(extDir, 'src', 'core', 'proxyManager.ts'),
       path.join(extDir, 'src', 'services', 'tokenBase.ts'),
@@ -921,7 +922,7 @@ async function runSuiteA() {
     assert.ok(!mdEsc.includes('\n'));
   });
 
-  await test('Pure Services (accountCardBuilder.ts): empty/null quotas, Gemini-first sort, credits, deferred, UNSAVED fallback', () => {
+  await test('Pure Services (accountCardBuilder.ts): empty/null quotas, Gemini-first sort, credits & UNSAVED fallback', () => {
     assert.deepEqual(
       cardBuilder.buildAccountCardsFromRust({
         list: null,
@@ -939,7 +940,6 @@ async function runSuiteA() {
       localData,
       localDataAt: Date.now(),
       activeEmailRaw: fixture.accounts[0].email,
-      deferredAccountId: 'dup-01',
     });
 
     assert.equal(cards.length, 6);
@@ -950,9 +950,7 @@ async function runSuiteA() {
     assert.equal(cards[0].quotaGroups[0].shortName, 'Gemini', 'Gemini always sorts before Claude / 3P');
     assert.equal(cards[0].quotaGroups[1].shortName, 'Claude / 3P');
     assert.equal('models' in cards[0], false, 'AccountCard must not carry per-model bloat');
-
-    assert.equal(cards[1].id, 'dup-01', 'Deferred target sorts immediately after active card');
-    assert.equal(cards[1].isDeferredTarget, true);
+    assert.equal('isDeferredTarget' in cards[0], false, 'AccountCard must not carry removed isDeferredTarget field');
 
     const blocked = cards.find((c) => c.id === 'acc-blocked-02');
     assert.equal(blocked?.validationBlocked, true);
@@ -1175,18 +1173,12 @@ async function runSuiteA() {
     assert.equal(item.text, '$(sync~spin) Switching…');
 
     // Feed autoSwitch context for compact footer
-    sb.setAutoSwitchConfig({ enabled: true, threshold: 5, pool: 'any', threadMode: 'safe' });
+    sb.setAutoSwitchConfig({ enabled: true, threshold: 5, pool: 'any' });
 
     // Fixture account[0]: Gemini 5h=94%, 7d=88%, Claude 5h=4%, 7d=62%
     // Status Bar MUST default to Gemini 5h · 7d (NOT switch to Claude, NO email!)
-    sb.setDeferredSwitch({
-      accountId: 'dup-01',
-      email: 'team@corp.example',
-      activeCascades: [{ cascade_id: 'c1', status: 'CASCADE_RUN_STATUS_RUNNING', summary: 'Chat', hub_pid: 1 }],
-      queuedAtMs: Date.now(),
-    });
     sb.update(fixture, 5);
-    assert.equal(item.text, '$(clock) 5h: 94% · 7d: 88% · ⏳');
+    assert.equal(item.text, '$(ag-switcher-logo) 5h: 94% · 7d: 88%');
     assert.ok(!item.text.includes('@'), `StatusBar must omit email, got: ${item.text}`);
     assert.ok(!/%\s*ctx\b/i.test(item.text), `StatusBar must have ZERO "% ctx" clutter, got: ${item.text}`);
     assert.equal(item.backgroundColor, undefined, 'Healthy Gemini (94%) must not trigger warningBackground');
@@ -1206,17 +1198,17 @@ async function runSuiteA() {
       darkSvg.includes('fill="#2A223A" stroke="#4A3A6A"') && darkSvg.includes('fill="#C4A5F7"'),
       'Dark Ultra tier pill must use v2.3 pastel violet palette',
     );
-    assert.ok(darkSvg.includes('Queued → team@corp.example (1 thread)'), 'Deferred queued strip must appear inside SVG');
+    assert.ok(!darkSvg.includes('Queued →'), 'Removed deferred queued strip must never appear inside SVG');
     assert.ok(
       darkSvg.includes('Auto-Switch: On (≤ 5%) · IDE, agy') && !darkSvg.includes('Restart:'),
       'Compact footer summary must render Auto-Switch: On (≤ 5%) · IDE, agy with zero Restart segment',
     );
-    sb.setAutoSwitchConfig({ enabled: false, threshold: 5, pool: 'any', threadMode: 'safe' });
+    sb.setAutoSwitchConfig({ enabled: false, threshold: 5, pool: 'any' });
     assert.ok(
       decodeTooltipSvg(item.tooltip.value).includes('Auto-Switch: Off · IDE, agy'),
       'Disabling Auto-Switch must update Status Bar SVG footer to Auto-Switch: Off · IDE, agy',
     );
-    sb.setAutoSwitchConfig({ enabled: true, threshold: 5, pool: 'any', threadMode: 'safe' });
+    sb.setAutoSwitchConfig({ enabled: true, threshold: 5, pool: 'any' });
     assert.ok(darkSvg.includes('>Click status bar to switch account<'), 'Upright footer hint must appear inside SVG');
     assert.ok(!item.tooltip.value.includes('mailto:'), 'Hover markdown must never auto-link email as mailto:');
     const gIdx = darkSvg.indexOf('>Gemini<');
@@ -1228,7 +1220,7 @@ async function runSuiteA() {
     assert.ok(darkSvg.includes('#D49B35'), 'Low Claude 4% must highlight in Dark amber exception color');
     assert.ok(darkSvg.includes('#966240'), 'Healthy Claude 7d (62%) must use v2.3 muted warm orange color');
     // Verify exact Figma 60:493 inner width (284px with 10px X padding) & fixed-column 7d track (188px)
-    assert.ok(darkSvg.includes('x="10" y="141" width="284" height="5"'), 'Queued card Gemini 5h track must match Figma 284px inner width & 10px padding');
+    assert.ok(darkSvg.includes('x="10" y="103" width="284" height="5"'), 'Healthy card Gemini 5h track must match Figma 284px inner width, 10px padding & y=103');
     assert.equal(
       (darkSvg.match(/width="188" height="3"/g) || []).length,
       2,
@@ -1249,8 +1241,7 @@ async function runSuiteA() {
     assert.ok(hcLightSvg.includes('#0F4A85') && hcLightSvg.includes('fill="#FFFFFF" stroke="#0F4A85"'), 'HC Light theme must use HC Light contrast tokens');
     ctx.setMockColorThemeKind(2); // Restore Dark
 
-    // Healthy account (no deferred) -> $(ag-switcher-logo) 5h: 94% · 7d: 88%
-    sb.setDeferredSwitch(null);
+    // Healthy account -> $(ag-switcher-logo) 5h: 94% · 7d: 88%
     sb.update(fixture, 5);
     assert.equal(item.text, '$(ag-switcher-logo) 5h: 94% · 7d: 88%');
     assert.equal(item.backgroundColor, undefined);
@@ -1409,7 +1400,7 @@ async function runSuiteA() {
     );
   });
 
-  await test('Strict Webview Security (isValidWebviewMessage & resolveAccountIdFromCommandArg): accepts all 16 valid variants, rejects hostile & removed payloads', () => {
+  await test('Strict Webview Security (isValidWebviewMessage & resolveAccountIdFromCommandArg): accepts all 14 valid variants, rejects hostile & removed payloads', () => {
     const validMessages = [
       { type: 'ready' },
       { type: 'refresh' },
@@ -1421,10 +1412,8 @@ async function runSuiteA() {
       { type: 'reauthAccount', accountId: 'acc-blocked-02' },
       { type: 'attachToken', accountId: 'dup-03' },
       { type: 'removeAccount', accountId: 'dup-04' },
-      { type: 'updateAutoSwitch', patch: { enabled: true, threshold: 10, pool: 'gemini', threadMode: 'safe' } },
-      { type: 'updateAutoSwitch', patch: { pool: 'claude', threadMode: 'force', threshold: 0 } },
-      { type: 'forceDeferredSwitch' },
-      { type: 'cancelDeferredSwitch' },
+      { type: 'updateAutoSwitch', patch: { enabled: true, threshold: 10, pool: 'gemini' } },
+      { type: 'updateAutoSwitch', patch: { pool: 'claude', threshold: 0 } },
       { type: 'setActivityRange', range: '24h' },
       { type: 'setActivityRange', range: '7d' },
       { type: 'setActivityRange', range: '30d' },
@@ -1451,6 +1440,8 @@ async function runSuiteA() {
       { type: 'copyProxyKey' },
       { type: 'toggleCleanRestart' },
       { type: 'toggle-clean-restart' },
+      { type: 'forceDeferredSwitch' },
+      { type: 'cancelDeferredSwitch' },
       { type: 'switchAccount', accountId: '' },
       { type: 'switchAccount', accountId: '   ' },
       { type: 'switchAccount', accountId: 'x'.repeat(161) },
@@ -1467,6 +1458,7 @@ async function runSuiteA() {
       { type: 'updateAutoSwitch', patch: { threshold: -1 } },
       { type: 'updateAutoSwitch', patch: { threshold: 51 } },
       { type: 'updateAutoSwitch', patch: { pool: 'evil' } },
+      { type: 'updateAutoSwitch', patch: { threadMode: 'safe' } },
       { type: 'updateAutoSwitch', patch: { threadMode: 'yolo' } },
     ];
     for (const msg of invalidMessages) {
@@ -1497,8 +1489,6 @@ async function runSuiteA() {
       onAttachToken: async (id) => calls.push(['attachToken', id]),
       onRemoveAccount: async (id) => calls.push(['removeAccount', id]),
       onUpdateAutoSwitch: async (p) => calls.push(['updateAutoSwitch', p]),
-      onForceDeferredSwitch: async () => calls.push(['forceDeferredSwitch']),
-      onCancelDeferredSwitch: async () => calls.push(['cancelDeferredSwitch']),
       onSetActivityRange: async (r) => calls.push(['setActivityRange', r]),
       onOpenActivityExplorer: async () => calls.push(['openActivityExplorer']),
       onSetPollInterval: async (ms) => calls.push(['setPollInterval', ms]),
@@ -1619,8 +1609,7 @@ async function runSuiteA() {
     const nonces = new Set();
     const baseSnapshot = {
       accountCards: [],
-      autoSwitch: { enabled: false, threshold: 5, pool: 'any', threadMode: 'safe' },
-      deferredSwitch: null,
+      autoSwitch: { enabled: false, threshold: 5, pool: 'any' },
       activity: createDirtyActivitySummary('7d', 5),
       pollIntervalMs: 60_000,
       lastUpdatedMs: Date.now(),
@@ -1698,15 +1687,15 @@ async function runSuiteA() {
       capturedExecArgs.push({ args, timeoutMs });
       return { account_id: 'acc-1', email: 'a@b.com', outcomes: [] };
     };
-    await probeClient.switchAccount('acc-1', 'ide', true, false, 'force', 4242);
-    await probeClient.switchAccount('acc-2', 'all', false, true, 'safe', 9001);
+    await probeClient.switchAccount('acc-1', 'ide', true, false, 4242);
+    await probeClient.switchAccount('acc-2', 'all', false, true, 9001);
     assert.deepEqual(capturedExecArgs, [
       {
-        args: ['switch', '--id', 'acc-1', '--targets', 'ide', '--strategy', 'force', '--host-pid', '4242', '--sync-wsl'],
+        args: ['switch', '--id', 'acc-1', '--targets', 'ide', '--host-pid', '4242', '--sync-wsl'],
         timeoutMs: 45_000,
       },
       {
-        args: ['switch', '--id', 'acc-2', '--targets', 'all', '--strategy', 'safe', '--host-pid', '9001', '--auto'],
+        args: ['switch', '--id', 'acc-2', '--targets', 'all', '--host-pid', '9001', '--auto'],
         timeoutMs: 45_000,
       },
     ]);
@@ -1714,21 +1703,16 @@ async function runSuiteA() {
     const fixture = createDirtyStressList(2);
     const targetAcc = fixture.accounts[3];
     const coreCalls = [];
-    let nextSwitchDeferred = false;
     let nextInitiatorReconnectRequired = undefined;
     let nextSwitchOutcomes = [{ target: 'ide', mode: 'hub_reconnected', detail: 'ok' }];
 
     const fakeCore = {
-      switchAccount: async (accountId, targets, syncWsl, isAuto, strategy, hostPid) => {
-        coreCalls.push(['switchAccount', accountId, targets, syncWsl, isAuto, strategy, hostPid]);
+      switchAccount: async (accountId, targets, syncWsl, isAuto, hostPid) => {
+        coreCalls.push(['switchAccount', accountId, targets, syncWsl, isAuto, hostPid]);
         return {
           account_id: accountId,
           email: targetAcc.email,
-          deferred: nextSwitchDeferred,
           initiator_reconnect_required: nextInitiatorReconnectRequired,
-          active_cascades: nextSwitchDeferred
-            ? [{ cascade_id: 'c1', status: 'CASCADE_RUN_STATUS_RUNNING', summary: 'Chat', hub_pid: 123 }]
-            : undefined,
           outcomes: nextSwitchOutcomes,
         };
       },
@@ -1762,8 +1746,6 @@ async function runSuiteA() {
       onCopyAccountToken: async () => {},
       onRemoveAccount: async () => {},
       onUpdateAutoSwitch: async () => {},
-      onForceDeferredSwitch: async () => {},
-      onCancelDeferredSwitch: async () => {},
       onSetActivityRange: async () => {},
       onOpenActivityExplorer: async () => {},
       onSetPollInterval: async () => {},
@@ -1789,16 +1771,37 @@ async function runSuiteA() {
       expPanel,
       out,
     );
+    const builtSnap = ctrl.buildSnapshot();
     assert.equal(
-      'cleanRestartOnSwitch' in ctrl.buildSnapshot(),
+      'cleanRestartOnSwitch' in builtSnap,
       false,
       'SidebarSnapshot must NOT contain legacy cleanRestartOnSwitch field',
     );
+    assert.equal(
+      'deferredSwitch' in builtSnap,
+      false,
+      'SidebarSnapshot must NOT contain removed deferredSwitch field',
+    );
+    assert.equal(
+      'threadMode' in builtSnap.autoSwitch,
+      false,
+      'AutoSwitchConfigView must NOT contain removed threadMode field',
+    );
+    assert.equal(
+      'forceDeferredSwitch' in switcherController.SwitcherController.prototype,
+      false,
+      'forceDeferredSwitch must be removed from SwitcherController',
+    );
+    assert.equal(
+      'cancelDeferredSwitch' in switcherController.SwitcherController.prototype,
+      false,
+      'cancelDeferredSwitch must be removed from SwitcherController',
+    );
 
-    // 1. Manual switch (isAuto=false, target='all') -> calls switchAccount('force', process.pid), triggers antigravity.reconnect, NEVER calls workbench.action.quit
+    // 1. Manual switch (isAuto=false, target='all') -> calls switchAccount(process.pid), triggers antigravity.reconnect, NEVER calls workbench.action.quit
     await ctrl.runSwitch(targetAcc, 'all', false);
     assert.deepEqual(coreCalls, [
-      ['switchAccount', targetAcc.id, 'all', true, false, 'force', process.pid],
+      ['switchAccount', targetAcc.id, 'all', true, false, process.pid],
     ]);
     assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
     assert.equal(
@@ -1814,7 +1817,7 @@ async function runSuiteA() {
     nextSwitchOutcomes = [{ target: 'agy', mode: 'synced', detail: 'ok' }];
     await ctrl.runSwitch(targetAcc, 'agy', false);
     assert.deepEqual(coreCalls, [
-      ['switchAccount', targetAcc.id, 'agy', true, false, 'force', process.pid],
+      ['switchAccount', targetAcc.id, 'agy', true, false, process.pid],
     ]);
     assert.deepEqual(ctx.executedCommands, [], 'agy-only switch must not trigger antigravity.reconnect');
 
@@ -1825,7 +1828,7 @@ async function runSuiteA() {
     nextSwitchOutcomes = [{ target: 'hub', mode: 'hot_switch_in_place', detail: 'GetAuthStatus in-place' }];
     await ctrl.runSwitch(targetAcc, 'all', false);
     assert.deepEqual(coreCalls, [
-      ['switchAccount', targetAcc.id, 'all', true, false, 'force', process.pid],
+      ['switchAccount', targetAcc.id, 'all', true, false, process.pid],
     ]);
     assert.deepEqual(
       ctx.executedCommands,
@@ -1834,28 +1837,13 @@ async function runSuiteA() {
     );
     nextInitiatorReconnectRequired = undefined;
 
-    // 3. Auto-Switch with threadProtectionMode='safe' & active cascade (deferred=true) -> queues switch, does NOT reconnect yet, NEVER quits
+    // 3. Auto-Switch (isAuto=true) -> uses unified Per-Window Adaptive Switch (no Safe/Instant queue), triggers antigravity.reconnect on Case 1, NEVER quits
     coreCalls.length = 0;
     ctx.executedCommands.length = 0;
-    nextSwitchDeferred = true;
-    nextSwitchOutcomes = [{ target: 'ide', mode: 'deferred_active_thread', detail: 'running' }];
-    await ctrl.runSwitch(targetAcc, 'all', true);
-    assert.deepEqual(coreCalls, [
-      ['switchAccount', targetAcc.id, 'all', true, true, 'safe', process.pid],
-    ]);
-    assert.deepEqual(ctx.executedCommands, [], 'Deferred Safe Auto-Switch must not call antigravity.reconnect while stream runs');
-    assert.equal(ctrl.buildSnapshot().deferredSwitch?.accountId, targetAcc.id);
-    ctrl.cancelDeferredSwitch();
-
-    // 4. Auto-Switch with threadProtectionMode='force' -> passes 'force', triggers antigravity.reconnect, NEVER quits
-    await ctrl.updateAutoSwitch({ threadMode: 'force' });
-    coreCalls.length = 0;
-    ctx.executedCommands.length = 0;
-    nextSwitchDeferred = false;
     nextSwitchOutcomes = [{ target: 'ide', mode: 'hub_reconnected', detail: 'ok' }];
     await ctrl.runSwitch(targetAcc, 'all', true);
     assert.deepEqual(coreCalls, [
-      ['switchAccount', targetAcc.id, 'all', true, true, 'force', process.pid],
+      ['switchAccount', targetAcc.id, 'all', true, true, process.pid],
     ]);
     assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
 
@@ -3005,7 +2993,6 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       localData,
       localDataAt: Date.now(),
       activeEmailRaw: fixtureList.accounts[0].email,
-      deferredAccountId: 'dup-01',
     });
     // Inject an extra hostile XSS errorMessage into one blocked card to verify error-line sanitization
     const blockedCard = accountCards.find((c) => c.id === 'acc-blocked-02');
@@ -3015,20 +3002,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
 
     const dirtySnapshot = {
       accountCards,
-      autoSwitch: { enabled: true, threshold: 10, pool: 'gemini', threadMode: 'safe' },
-      deferredSwitch: {
-        accountId: 'dup-01',
-        email: `team+${XSS_IMG_PAYLOAD}@corp.example`,
-        activeCascades: [
-          {
-            cascade_id: 'c1',
-            status: 'CASCADE_RUN_STATUS_RUNNING',
-            summary: `Active chat ${XSS_IMG_PAYLOAD}`,
-            hub_pid: 123,
-          },
-        ],
-        queuedAtMs: Date.now(),
-      },
+      autoSwitch: { enabled: true, threshold: 10, pool: 'gemini' },
       activity: createDirtyActivitySummary('7d', 24),
       pollIntervalMs: 60_000,
       lastUpdatedMs: Date.now() - 25_000,
@@ -3117,11 +3091,12 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         const chips = [...document.querySelectorAll('.pod-as-chips .as-chip')];
         const chipRects = chips.map(c => c.getBoundingClientRect());
         const chipsSeparated =
-          chipRects.length === 3 &&
-          chipRects[1].left > chipRects[0].right + 1 &&
-          chipRects[2].left > chipRects[1].right + 1;
+          chipRects.length === 2 &&
+          chipRects[1].left > chipRects[0].right + 1;
+        const hasLegacyModeChip = Boolean(document.querySelector('.as-chip-mode, [data-action="toggle-thread-mode"]'));
+        const hasLegacyQueuedNotice = Boolean(document.querySelector('.notice-queued, [data-action="force-deferred-switch"]'));
 
-        const faceDeltas = chips.slice(0, 2).map(chip => {
+        const faceDeltas = chips.map(chip => {
           const face = chip.querySelector('.as-chip-face');
           const cr = chip.getBoundingClientRect();
           const fr = face.getBoundingClientRect();
@@ -3161,6 +3136,8 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         return {
           chipCount: chips.length,
           chipsSeparated,
+          hasLegacyModeChip,
+          hasLegacyQueuedNotice,
           faceDeltas,
           heroRowCount: heroRows.length,
           heroClocks,
@@ -3179,8 +3156,10 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         };
       })()`);
 
-      assert.equal(v21.chipCount, 3, 'Must render 3 separated Auto-Switch micro-chips');
+      assert.equal(v21.chipCount, 2, 'Must render strictly 2 separated Auto-Switch micro-chips (threshold + pool, zero Safe/Instant clutter)');
       assert.equal(v21.chipsSeparated, true, 'Auto-Switch chips must be visually separated with gaps');
+      assert.equal(v21.hasLegacyModeChip, false, 'Safe/Instant .as-chip-mode must NOT exist');
+      assert.equal(v21.hasLegacyQueuedNotice, false, 'Queued deferred notice strip must NOT exist');
       for (const d of v21.faceDeltas) {
         assert.ok(d.dx <= 1.5 && d.dy <= 1.5, `Chip face must be centered inside chip box (dx=${d.dx}, dy=${d.dy})`);
       }
@@ -3238,12 +3217,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(afterEsc.expanded, 'false');
       assert.equal(afterEsc.activeId, 'asThresholdBtn', 'Escape must return focus to trigger button');
 
-      // Open threshold & pool menus, select <= 15% and Claude, verify zero width jump on Safe <-> Instant toggle!
+      // Open threshold & pool menus, select <= 15% and Claude, verify zero width jump across selections!
       const widthsBefore = await cdp.evalJson(`(() => {
         const th = document.getElementById('asThresholdBtn').getBoundingClientRect();
         const pl = document.getElementById('asPoolBtn').getBoundingClientRect();
-        const md = document.querySelector('.as-chip-mode').getBoundingClientRect();
-        return { thW: th.width, plW: pl.width, mdW: md.width, thLeft: th.left };
+        return { thW: th.width, plW: pl.width, thLeft: th.left };
       })()`);
 
       await cdp.evalJson(`(() => {
@@ -3252,32 +3230,27 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         document.querySelector('#asThresholdMenu .as-menu-opt[data-value="15"]').click();
         document.getElementById('asPoolBtn').click();
         document.querySelector('#asPoolMenu .as-menu-opt[data-value="claude"]').click();
-        document.querySelector('.as-chip-mode').click();
       })()`);
       await waitFrames();
 
       const afterSelect = await cdp.evalJson(`(() => {
         const th = document.getElementById('asThresholdBtn').getBoundingClientRect();
         const pl = document.getElementById('asPoolBtn').getBoundingClientRect();
-        const md = document.querySelector('.as-chip-mode').getBoundingClientRect();
         return {
           faces: [...document.querySelectorAll('.as-chip-face')].map(el => el.textContent?.trim()),
-          modeText: document.querySelector('.as-chip-mode').textContent?.trim(),
           thW: th.width,
           plW: pl.width,
-          mdW: md.width,
           thLeft: th.left,
           msgs: window.__postedMessages,
         };
       })()`);
       assert.deepEqual(afterSelect.faces, ['≤ 15%', 'Claude']);
-      assert.equal(afterSelect.modeText, 'Instant');
-      assert.ok(Math.abs(afterSelect.mdW - widthsBefore.mdW) < 0.5, `Safe vs Instant button must keep identical width (before=${widthsBefore.mdW}, after=${afterSelect.mdW})`);
-      assert.ok(Math.abs(afterSelect.thLeft - widthsBefore.thLeft) < 0.5, `Toggling Safe/Instant or changing values must not shift sibling chips (before=${widthsBefore.thLeft}, after=${afterSelect.thLeft})`);
+      assert.ok(Math.abs(afterSelect.thW - widthsBefore.thW) < 0.5, `Threshold chip must keep fixed width (before=${widthsBefore.thW}, after=${afterSelect.thW})`);
+      assert.ok(Math.abs(afterSelect.plW - widthsBefore.plW) < 0.5, `Pool chip must keep fixed width (before=${widthsBefore.plW}, after=${afterSelect.plW})`);
+      assert.ok(Math.abs(afterSelect.thLeft - widthsBefore.thLeft) < 0.5, `Changing dropdown values must not shift sibling chips (before=${widthsBefore.thLeft}, after=${afterSelect.thLeft})`);
       assert.deepEqual(afterSelect.msgs, [
         { type: 'updateAutoSwitch', patch: { threshold: 15 } },
         { type: 'updateAutoSwitch', patch: { pool: 'claude' } },
-        { type: 'updateAutoSwitch', patch: { threadMode: 'force' } },
       ]);
 
       // Test clicking Standby card toggle expands Gemini + Claude 5h/7d rows & collapses back
@@ -3760,8 +3733,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         type: 'snapshot',
         snapshot: {
           accountCards: [],
-          autoSwitch: { enabled: false, threshold: 5, pool: 'any', threadMode: 'safe' },
-          deferredSwitch: null,
+          autoSwitch: { enabled: false, threshold: 5, pool: 'any' },
           activity: {
             range: '7d',
             dateLabel: 'Last 7 days',
@@ -3863,8 +3835,6 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         document.querySelector('button[data-action="copy-account-token"][data-id="dup-17"]').click();
         document.querySelector('button[data-action="switch-account"][data-id="dup-17"]').click();
         document.querySelector('button[data-action="reauth-account"][data-id="acc-blocked-02"]').click();
-        document.querySelector('button[data-action="force-deferred-switch"]').click();
-        document.querySelector('button[data-action="cancel-deferred-switch"]').click();
         return {
           focusAction: active?.dataset?.action,
           focusId: active?.dataset?.id,
@@ -3882,8 +3852,6 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         { type: 'copyAccountToken', accountId: 'dup-17' },
         { type: 'switchAccount', accountId: 'dup-17' },
         { type: 'reauthAccount', accountId: 'acc-blocked-02' },
-        { type: 'forceDeferredSwitch' },
-        { type: 'cancelDeferredSwitch' },
       ]);
     });
 
@@ -3965,8 +3933,8 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
     await test('Chromium OTS & Visual Verification: ag-icons.woff loads via @font-face (U+EA01 renders filled glyph) & StatusBar Hover SVG decodes cleanly', async () => {
       const woffB64 = fs.readFileSync(path.join(extDir, 'media', 'ag-icons.woff')).toString('base64');
       const sampleFixture = createDirtyStressList(1);
-      const md = statusBarTooltip.buildStreamlinedTooltip(sampleFixture.accounts[0], sampleFixture, 5, null, {
-        autoSwitch: { enabled: true, threshold: 5, pool: 'any', threadMode: 'safe' },
+      const md = statusBarTooltip.buildStreamlinedTooltip(sampleFixture.accounts[0], sampleFixture, 5, {
+        autoSwitch: { enabled: true, threshold: 5, pool: 'any' },
         themeKind: 2,
       });
       const svgMatch = md.value.match(/src="(data:image\/svg\+xml;base64,[A-Za-z0-9+/=]+)"/);

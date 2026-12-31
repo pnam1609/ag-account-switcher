@@ -48,7 +48,6 @@ interface AccountAlertState {
 
 export interface BuildCardsOptions {
   activeEmailRaw: string;
-  deferredAccountId?: string | null;
   localData: LocalQuotaData | null;
   pendingEmailRaw?: string;
   list: ListResponse | null;
@@ -217,12 +216,6 @@ function compareAccountCards(left: AccountCard, right: AccountCard): number {
     return left.isActive ? -1 : 1;
   }
 
-  const leftDeferred = Boolean(left.isDeferredTarget);
-  const rightDeferred = Boolean(right.isDeferredTarget);
-  if (leftDeferred !== rightDeferred) {
-    return leftDeferred ? -1 : 1;
-  }
-
   return left.email.localeCompare(right.email);
 }
 
@@ -323,9 +316,6 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
     const isPendingTarget =
       account.id === input.switchingAccountId ||
       (!isActive && pendingEmail.length > 0 && emailNorm === pendingEmail);
-    const isDeferredTarget = Boolean(
-      input.deferredAccountId && account.id === input.deferredAccountId,
-    );
 
     const credits = isHubMatch ? liveCredits : EMPTY_CREDITS;
 
@@ -346,7 +336,6 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
       isTransitioning,
       pendingEmail: isTransitioning ? input.pendingEmailRaw : undefined,
       isPendingTarget,
-      isDeferredTarget,
       quotaGroups,
       resetTime: earliestResetIso(quotaGroups),
       dataTimestamp: resolveCardTimestamp(

@@ -9,8 +9,8 @@ use crate::auth::{ensure_fresh_grants, refresh_and_verify_token};
 use crate::domain::{
     token_digest_hex, AccountProfile, ActiveClientsStatus, ClientRuntimeStatus, OAuthGrant,
 };
-use crate::protocol::{ClientSwitchOutcome, RunningCascadeInfo, SwitchResponse};
-use crate::switcher::hub_rpc::{self, SwitchStrategy};
+use crate::protocol::{ClientSwitchOutcome, SwitchResponse};
+use crate::switcher::hub_rpc;
 use crate::targets::keyring_store::{
     read_standard_slot, read_unified_slot, write_gemini_fallback_files, write_standard_slot,
     write_unified_slot, DiscoveredExternalGrant, GeminiFileScope,
@@ -57,7 +57,6 @@ pub trait ClientTarget {
         &self,
         profile: &AccountProfile,
         hub_handled: bool,
-        defer_restart: bool,
     ) -> Result<ClientSwitchOutcome, String>;
 }
 
@@ -90,7 +89,6 @@ impl ClientTarget for IdeClientAdapter {
         &self,
         profile: &AccountProfile,
         hub_handled: bool,
-        _defer_restart: bool,
     ) -> Result<ClientSwitchOutcome, String> {
         let running = is_client_running(DetectedBinaryRole::AntigravityIde);
 
@@ -167,7 +165,6 @@ impl ClientTarget for DesktopClientAdapter {
         &self,
         profile: &AccountProfile,
         _hub_handled: bool,
-        defer_restart: bool,
     ) -> Result<ClientSwitchOutcome, String> {
         let running = is_client_running(DetectedBinaryRole::DesktopApp);
 
@@ -178,19 +175,6 @@ impl ClientTarget for DesktopClientAdapter {
                 mode: "credentials_only".to_string(),
                 detail: "Antigravity Desktop is closed; credentials staged without launching."
                     .to_string(),
-            });
-        }
-
-        if defer_restart {
-            write_unified_slot(profile, true)?;
-            write_standard_slot(profile)?;
-            write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub)?;
-            return Ok(ClientSwitchOutcome {
-                target: "classic".to_string(),
-                mode: "deferred_active_thread".to_string(),
-                detail:
-                    "Desktop credentials staged; reload deferred while an active thread is streaming."
-                        .to_string(),
             });
         }
 
@@ -243,7 +227,6 @@ impl ClientTarget for AgyCliAdapter {
         &self,
         profile: &AccountProfile,
         _hub_handled: bool,
-        _defer_restart: bool,
     ) -> Result<ClientSwitchOutcome, String> {
         self.stage_credentials(profile, false)?;
         let cli_busy = is_standalone_agy_cli_active();
@@ -411,15 +394,15 @@ pub async fn prepare_account_for_switch(
     Ok(profile)
 }
 
-/// Execute multi-target account switch respecting Safe-mode active cascade guards,
-/// In-Place Hub Hot-Reconnect & Active-Cascade Auto-Resume, and stopped-app invariants.
+/// Execute multi-target account switch using Per-Window Adaptive Hub Switch (`Case 1` active
+/// hot-reconnect + `cascade_resume` vs `Case 2` idle `GetAuthStatus` in-place), non-closing
+/// Desktop hot-switch, fail-closed Auto-Switch CLI guards, and stopped-app invariants.
 pub async fn execute_account_switch(
     vault: &Vault,
     account_id: &str,
     targets_spec: &str,
     sync_wsl: bool,
     is_auto_switch: bool,
-    strategy: SwitchStrategy,
     initiator_host_pid: Option<u32>,
 ) -> Result<SwitchResponse, String> {
     if is_auto_switch {
@@ -457,7 +440,7 @@ pub async fn execute_account_switch(
     let wants_classic = targets.contains(&"classic");
     let wants_agy = targets.contains(&"agy");
 
-    let live_hubs = if wants_ide || (strategy == SwitchStrategy::Safe && wants_classic) {
+    let live_hubs = if wants_ide {
         tokio::task::spawn_blocking(hub_rpc::discover_live_hubs)
             .await
             .map_err(|e| format!("Hub discovery worker join error: {}", e))?
@@ -465,45 +448,8 @@ pub async fn execute_account_switch(
         Vec::new()
     };
 
-    // Pre-mutation Safe-mode guard: check active cascades BEFORE mutating shared OS Keyring!
-    if strategy == SwitchStrategy::Safe && (wants_ide || wants_classic) && !live_hubs.is_empty() {
-        let running_list = match hub_rpc::probe_pending_hubs_for_running_cascades(
-            &live_hubs,
-            &profile.email,
-        )
-        .await
-        {
-            Ok(list) => list,
-            Err(err) => {
-                tracing::warn!(error = %err, "[HubSwitch] Safe-mode probe client error; deferring fail-closed");
-                vec![RunningCascadeInfo {
-                    cascade_id: "unverified-hub-client".to_string(),
-                    summary: "Active hub session (unverified state)".to_string(),
-                    status: "CASCADE_RUN_STATUS_RUNNING".to_string(),
-                    hub_pid: live_hubs.first().map(|h| h.pid).unwrap_or(0),
-                }]
-            }
-        };
-        if !running_list.is_empty() {
-            return Ok(SwitchResponse {
-                account_id: profile.id,
-                email: profile.email,
-                deferred: true,
-                initiator_reconnect_required: false,
-                active_cascades: running_list,
-                outcomes: vec![ClientSwitchOutcome {
-                    target: "hub".to_string(),
-                    mode: "deferred_active_thread".to_string(),
-                    detail: "Active chat thread detected; switch queued until idle.".to_string(),
-                }],
-            });
-        }
-    }
-
     let mut outcomes = Vec::new();
-    let deferred = false;
     let mut initiator_reconnect_required = false;
-    let active_cascades = Vec::new();
 
     // When `wants_ide` is true:
     // - Case A (`live_hubs.is_empty()`): write OS Keyring + `~/.gemini/*` and delegate to `IdeClientAdapter`.
@@ -523,24 +469,9 @@ pub async fn execute_account_switch(
             .map_err(|e| format!("Credential write worker join error: {}", e))??;
             false
         } else {
-            let report = hub_rpc::hot_reconnect_hubs(
-                vault,
-                &profile,
-                &live_hubs,
-                strategy,
-                initiator_host_pid,
-            )
-            .await?;
-            if report.deferred {
-                return Ok(SwitchResponse {
-                    account_id: profile.id,
-                    email: profile.email,
-                    deferred: true,
-                    initiator_reconnect_required: false,
-                    active_cascades: report.active_cascades,
-                    outcomes: vec![report.outcome],
-                });
-            }
+            let report =
+                hub_rpc::hot_reconnect_hubs(vault, &profile, &live_hubs, initiator_host_pid)
+                    .await?;
             initiator_reconnect_required = report.initiator_reconnect_required;
             outcomes.push(report.outcome);
             true
@@ -552,7 +483,7 @@ pub async fn execute_account_switch(
     if wants_ide {
         let profile_clone = profile.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            IdeClientAdapter.apply_switch(&profile_clone, hub_handled, deferred)
+            IdeClientAdapter.apply_switch(&profile_clone, hub_handled)
         })
         .await
         .map_err(|e| format!("IDE worker join error: {}", e))??;
@@ -562,7 +493,7 @@ pub async fn execute_account_switch(
     if wants_classic {
         let profile_clone = profile.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            DesktopClientAdapter.apply_switch(&profile_clone, false, deferred)
+            DesktopClientAdapter.apply_switch(&profile_clone, false)
         })
         .await
         .map_err(|e| format!("Desktop worker join error: {}", e))??;
@@ -571,15 +502,14 @@ pub async fn execute_account_switch(
 
     if wants_agy {
         let profile_clone = profile.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            AgyCliAdapter.apply_switch(&profile_clone, false, deferred)
-        })
-        .await
-        .map_err(|e| format!("agy worker join error: {}", e))??;
+        let outcome =
+            tokio::task::spawn_blocking(move || AgyCliAdapter.apply_switch(&profile_clone, false))
+                .await
+                .map_err(|e| format!("agy worker join error: {}", e))??;
         outcomes.push(outcome);
     }
 
-    if sync_wsl && !deferred {
+    if sync_wsl {
         if let Ok(count) = sync_credentials_to_wsl_async(&profile).await {
             if count > 0 {
                 outcomes.push(ClientSwitchOutcome {
@@ -596,9 +526,7 @@ pub async fn execute_account_switch(
     Ok(SwitchResponse {
         account_id: profile.id,
         email: profile.email,
-        deferred,
         initiator_reconnect_required,
-        active_cascades,
         outcomes,
     })
 }

@@ -19,7 +19,7 @@ import type {
   QuotaRefreshReport,
   ResponseEnvelope,
   SwitchResponse,
-  ThreadProtectionMode,
+  SwitchTarget,
 } from './types';
 import { redactSecrets } from '../utils/redact';
 
@@ -200,10 +200,9 @@ export class CoreClient {
 
   public switchAccount(
     accountId: string,
-    targets: 'all' | 'ide' | 'classic' | 'agy' = 'all',
+    targets: SwitchTarget = 'all',
     syncWsl = true,
     isAuto = false,
-    strategy: ThreadProtectionMode = 'safe',
     hostPid: number = process.pid,
   ): Promise<SwitchResponse> {
     const args = [
@@ -212,8 +211,6 @@ export class CoreClient {
       accountId,
       '--targets',
       targets,
-      '--strategy',
-      strategy,
       '--host-pid',
       String(hostPid),
     ];

@@ -5,7 +5,7 @@ use ag_switcher_core::policy::{select_failover_candidate, MonitoredQuotaPool};
 use ag_switcher_core::protocol::{
     AccountView, CopyTokenResponse, ListResponse, PingResponse, ResponseEnvelope,
 };
-use ag_switcher_core::switcher::{self, hub_rpc::SwitchStrategy};
+use ag_switcher_core::switcher;
 use ag_switcher_core::targets;
 use ag_switcher_core::telemetry;
 use ag_switcher_core::utils::clipboard::{copy_account_token_with_sink, copy_text_to_clipboard};
@@ -486,7 +486,6 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
     let targets_arg = find_flag_value(args, "--targets").unwrap_or("all");
     let sync_wsl = args.contains(&"--sync-wsl");
     let is_auto = args.contains(&"--auto");
-    let strategy = SwitchStrategy::parse(find_flag_value(args, "--strategy"));
     let initiator_host_pid = match find_flag_value(args, "--host-pid") {
         Some(raw) => match raw.parse::<u32>() {
             Ok(pid) if pid > 0 => Some(pid),
@@ -512,7 +511,6 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
         targets_arg,
         sync_wsl,
         is_auto,
-        strategy,
         initiator_host_pid,
     )
     .await
@@ -524,16 +522,7 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
                 .map(|o| format!("{}: {} ({})", o.target, o.mode, o.detail))
                 .collect::<Vec<_>>()
                 .join("\n  ");
-            format!(
-                "{} {}:\n  {}",
-                if r.deferred {
-                    "Deferred switch to"
-                } else {
-                    "Switched to"
-                },
-                r.email,
-                summary
-            )
+            format!("Switched to {}:\n  {}", r.email, summary)
         }),
         Err(e) => emit_error(json_mode, "SWITCH_FAILED", &e),
     }

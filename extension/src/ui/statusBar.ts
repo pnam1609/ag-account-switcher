@@ -4,7 +4,6 @@ import type {
   AccountView,
   ActiveClientsStatus,
   AutoSwitchConfigView,
-  DeferredSwitchView,
   ListResponse,
   LocalQuotaData,
 } from '../core/types';
@@ -28,7 +27,7 @@ const MIDDLE_DOT = '·';
 /**
  * Single right-aligned native `StatusBarItem`:
  * - Custom app logo `$(ag-switcher-logo)` with compact Gemini `5h: xx% · 7d: xx%` telemetry (zero email clutter)
- * - Uses `$(clock)` + `· ⏳` when a Safe-mode deferred switch is queued, and `$(sync~spin)` while switching
+ * - Uses `$(sync~spin)` while switching
  * - Streamlined Option A read-only Markdown Hover Tooltip (`isTrusted = false`) with active email, Tier pill,
  *   theme-synced Gemini & Claude 5h/7d progress bars, and compact 1-line status footer.
  */
@@ -39,7 +38,6 @@ export class SwitcherStatusBar implements vscode.Disposable {
   private lastThreshold = 5;
   private lastPreferredTarget?: ClientTargetKey;
   private lastLocalData: LocalQuotaData | null = null;
-  private deferredSwitch: DeferredSwitchView | null = null;
   private autoSwitchConfig: AutoSwitchConfigView | null = null;
 
   constructor() {
@@ -65,11 +63,6 @@ export class SwitcherStatusBar implements vscode.Disposable {
 
   public setLocalData(localData: LocalQuotaData | null): void {
     this.lastLocalData = localData;
-    this.render();
-  }
-
-  public setDeferredSwitch(deferred: DeferredSwitchView | null): void {
-    this.deferredSwitch = deferred;
     this.render();
   }
 
@@ -144,7 +137,6 @@ export class SwitcherStatusBar implements vscode.Disposable {
         active,
         state,
         alertThreshold,
-        this.deferredSwitch,
         this.getTooltipContext(),
       );
       return;
@@ -164,9 +156,7 @@ export class SwitcherStatusBar implements vscode.Disposable {
         ? metricSegments.join(` ${MIDDLE_DOT} `)
         : `5h: — ${MIDDLE_DOT} 7d: —`;
 
-    const prefixIcon = this.deferredSwitch ? '$(clock)' : LOGO_ICON;
-    const deferredSuffix = this.deferredSwitch ? ` ${MIDDLE_DOT} ⏳` : '';
-    this.item.text = `${prefixIcon} ${metricText}${deferredSuffix}`;
+    this.item.text = `${LOGO_ICON} ${metricText}`;
 
     if (gemini5h != null && gemini5h <= 0) {
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
@@ -180,7 +170,6 @@ export class SwitcherStatusBar implements vscode.Disposable {
       active,
       state,
       alertThreshold,
-      this.deferredSwitch,
       this.getTooltipContext(),
     );
   }
@@ -273,9 +262,8 @@ export function pickPrimaryActiveAccount(
 export function buildMarkdownTooltip(
   account: AccountView,
   state: ListResponse,
-  deferredSwitch: DeferredSwitchView | null = null,
   alertThreshold = 5,
   ctx?: StatusBarTooltipContext,
 ): vscode.MarkdownString {
-  return buildStreamlinedTooltip(account, state, alertThreshold, deferredSwitch, ctx);
+  return buildStreamlinedTooltip(account, state, alertThreshold, ctx);
 }

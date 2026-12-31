@@ -283,17 +283,6 @@ function handleClick(event: MouseEvent): void {
       announceStatus(nextEnabled ? 'Auto-Switch enabled' : 'Auto-Switch disabled');
       break;
     }
-    case 'toggle-thread-mode': {
-      const nextMode = store.snapshot.autoSwitch.threadMode === 'safe' ? 'force' : 'safe';
-      store.snapshot = {
-        ...store.snapshot,
-        autoSwitch: { ...store.snapshot.autoSwitch, threadMode: nextMode },
-      };
-      renderApp();
-      postToHost({ type: 'updateAutoSwitch', patch: { threadMode: nextMode } });
-      announceStatus(nextMode === 'safe' ? 'Thread mode set to Safe' : 'Thread mode set to Instant');
-      break;
-    }
     case 'toggle-standby-expand': {
       const accountId = actionEl.dataset.id;
       if (accountId) {
@@ -354,16 +343,6 @@ function handleClick(event: MouseEvent): void {
     }
     case 'add-account-by-token': {
       postToHost({ type: 'addAccountByToken' });
-      break;
-    }
-    case 'force-deferred-switch': {
-      postToHost({ type: 'forceDeferredSwitch' });
-      announceStatus('Forcing queued account switch…');
-      break;
-    }
-    case 'cancel-deferred-switch': {
-      postToHost({ type: 'cancelDeferredSwitch' });
-      announceStatus('Cancelled queued account switch');
       break;
     }
     case 'set-activity-range': {

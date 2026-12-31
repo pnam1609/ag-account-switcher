@@ -3,7 +3,6 @@ import type {
   AccountView,
   ActiveClientsStatus,
   AutoSwitchConfigView,
-  DeferredSwitchView,
   ListResponse,
   QuotaSummaryGroup,
 } from '../core/types';
@@ -278,7 +277,6 @@ interface UnifiedCardOptions {
   tierLabel: string;
   tierVariant?: TierVariant;
   dotColor: string;
-  queuedNotice?: string | null;
   statusMessage?: { text: string; color: string } | null;
   pools?: readonly PoolMeterData[];
   alertThreshold: number;
@@ -345,22 +343,7 @@ export function buildUnifiedHoverCardSvg(opts: UnifiedCardOptions): {
   );
   y += 1 + 12;
 
-  // 2. Optional Deferred Queued Switch strip (Safe mode, h: 26 + 12px gap)
-  if (opts.queuedNotice) {
-    const qText = sanitizeSvgText(opts.queuedNotice, 40);
-    const qStrokeOpacity = palette.hcBorder ? '1' : '0.55';
-    svgParts.push(
-      `<rect x="${leftX}" y="${y}" width="${innerW}" height="26" rx="6" fill="${palette.warnSurface}" stroke="${palette.warn}" stroke-opacity="${qStrokeOpacity}" stroke-width="1"/>`,
-    );
-    svgParts.push(`<circle cx="${leftX + 12}" cy="${y + 13}" r="3" fill="${palette.warn}"/>`);
-    svgParts.push(
-      `<text x="${leftX + 21}" y="${y + 16.5}" fill="${palette.warn}" font-family="${UI_FONT}" font-size="10.5" font-weight="500">${escHtml(qText)}</text>`,
-    );
-    altParts.push(qText);
-    y += 26 + 12;
-  }
-
-  // 3. Body: Status message OR Gemini & Claude / 3P quota blocks
+  // 2. Body: Status message OR Gemini & Claude / 3P quota blocks
   if (opts.statusMessage) {
     const msg = sanitizeSvgText(opts.statusMessage.text, 48);
     svgParts.push(
@@ -568,7 +551,6 @@ export function buildStreamlinedTooltip(
   account: AccountView,
   state: ListResponse,
   alertThreshold: number,
-  deferredSwitch: DeferredSwitchView | null = null,
   ctx?: StatusBarTooltipContext,
 ): vscode.MarkdownString {
   const palette = resolveTooltipPalette(ctx?.themeKind);
@@ -576,14 +558,6 @@ export function buildStreamlinedTooltip(
   const tierLabel = tierBadge?.label || 'Free';
   const tierVariant = tierBadge?.variant ?? 'free';
   const isBlocked = Boolean(account.banned || account.validation_blocked);
-
-  let queuedNotice: string | null = null;
-  if (deferredSwitch) {
-    const count = deferredSwitch.activeCascades?.length ?? 1;
-    const threadLabel = `${count} thread${count !== 1 ? 's' : ''}`;
-    const shortTarget = sanitizeSvgText(deferredSwitch.email, 22);
-    queuedNotice = `Queued → ${shortTarget} (${threadLabel})`;
-  }
 
   let statusMessage: { text: string; color: string } | null = null;
   let pools: PoolMeterData[] | undefined;
@@ -604,7 +578,6 @@ export function buildStreamlinedTooltip(
     tierLabel,
     tierVariant,
     dotColor: isBlocked ? palette.err : palette.activeDot,
-    queuedNotice,
     statusMessage,
     pools,
     alertThreshold,

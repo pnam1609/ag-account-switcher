@@ -190,7 +190,7 @@ pub struct FallbackRecommendation {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ClientSwitchOutcome {
     pub target: String,
-    pub mode: String, // "hot_switch_in_place" | "hub_reconnected" | "deferred_active_thread" | "hot_switch" | "restarted" | "credentials_only" | "skipped" | "synced"
+    pub mode: String, // "hot_switch_in_place" | "hub_reconnected" | "hot_switch" | "restarted" | "credentials_only" | "skipped" | "synced"
     pub detail: String,
 }
 
@@ -222,11 +222,7 @@ pub struct SwitchResponse {
     pub account_id: String,
     pub email: String,
     #[serde(default)]
-    pub deferred: bool,
-    #[serde(default)]
     pub initiator_reconnect_required: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub active_cascades: Vec<RunningCascadeInfo>,
     pub outcomes: Vec<ClientSwitchOutcome>,
 }
 

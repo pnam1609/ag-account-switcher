@@ -10,7 +10,7 @@
 export type TransportProtocol = 'http' | 'https';
 export type ActivityRange = 'all' | '30d' | '7d' | '24h';
 export type AutoSwitchPoolMode = 'claude' | 'gemini' | 'any';
-export type ThreadProtectionMode = 'force' | 'safe';
+export type SwitchTarget = 'all' | 'ide' | 'classic' | 'agy';
 export type ModelFamily = 'other' | 'claude' | 'gemini';
 export type SidebarTabId = 'activity' | 'accounts';
 export type QuotaWindowKind = 'weekly' | '5h' | string;
@@ -24,7 +24,6 @@ export type SwitchOutcomeMode =
   | 'suppressed'
   | 'hub_reconnected'
   | 'hub_restarted'
-  | 'deferred_active_thread'
   | 'hot_switch_in_place'
   | string;
 
@@ -40,17 +39,9 @@ export interface TokenVolumeBreakdown {
 // ---------------------------------------------------------------------------
 
 export interface AutoSwitchConfigView {
-  threadMode: ThreadProtectionMode;
   pool: AutoSwitchPoolMode;
   threshold: number;
   enabled: boolean;
-}
-
-export interface DeferredSwitchView {
-  queuedAtMs: number;
-  activeCascades: Array<RunningCascadeInfo>;
-  email: string;
-  accountId: string;
 }
 
 export interface SidebarSnapshot {
@@ -58,7 +49,6 @@ export interface SidebarSnapshot {
   lastUpdatedMs: number | null;
   pollIntervalMs: number;
   activity: ActivitySummaryView | null;
-  deferredSwitch: DeferredSwitchView | null;
   autoSwitch: AutoSwitchConfigView;
   accountCards: Array<AccountCard>;
   activeTab?: SidebarTabId;
@@ -78,9 +68,7 @@ export type WebviewToExtensionMessage =
   | { accountId: string; type: 'copyAccountToken' }
   | { patch: Partial<AutoSwitchConfigView>; type: 'updateAutoSwitch' }
   | { accountId: string; type: 'reauthAccount' }
-  | { type: 'cancelDeferredSwitch' }
   | { accountId: string; type: 'switchAccount' }
-  | { type: 'forceDeferredSwitch' }
   | { type: 'addAccountByToken' }
   | { type: 'addAccount' }
   | { type: 'captureCurrent' }
@@ -246,7 +234,6 @@ export interface AccountCreditMetrics {
 }
 
 export interface AccountLifecycleFlags {
-  isDeferredTarget?: boolean;
   isPendingTarget?: boolean;
   isTransitioning?: boolean;
   isUntracked?: boolean;
@@ -391,9 +378,7 @@ export interface ClientSwitchOutcome {
 
 export interface SwitchResponse {
   outcomes: Array<ClientSwitchOutcome>;
-  active_cascades?: Array<RunningCascadeInfo>;
   initiator_reconnect_required?: boolean;
-  deferred?: boolean;
   email: string;
   account_id: string;
 }

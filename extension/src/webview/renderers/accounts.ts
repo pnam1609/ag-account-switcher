@@ -7,7 +7,6 @@
 import type {
   AccountCard,
   AutoSwitchConfigView,
-  DeferredSwitchView,
   QuotaSummaryGroup,
   QuotaWindowBucket,
   SidebarSnapshot,
@@ -53,12 +52,6 @@ function renderControlPod(
   autoSwitch: AutoSwitchConfigView,
   openAsMenu: AutoSwitchMenuKind | null,
 ): string {
-  const threadSafe = autoSwitch.threadMode !== 'force';
-  const modeLabel = threadSafe ? 'Safe' : 'Instant';
-  const modeTitle = threadSafe
-    ? 'Safe mode: waits for active chat threads before reconnecting hub'
-    : 'Instant mode: hot-reconnects immediately even if a chat thread is active';
-
   const activePoolLabel =
     POOL_OPTIONS.find((p) => p.value === autoSwitch.pool)?.label ?? 'Any';
 
@@ -107,31 +100,9 @@ function renderControlPod(
     `</button>` +
     `<div id="asPoolMenu" class="as-menu${poolOpen ? '' : ' hidden'}" role="listbox" aria-label="Monitored quota pool">${poolOptsHtml}</div>` +
     `</div>` +
-    `<button type="button" class="as-chip as-chip-mode" data-action="toggle-thread-mode" aria-pressed="${threadSafe ? 'false' : 'true'}" title="${escHtml(modeTitle)}">${modeLabel}</button>` +
     `</div>` +
     `</div>` +
     `</section>`
-  );
-}
-
-function renderDeferredNotice(deferred: DeferredSwitchView | null): string {
-  if (!deferred) return '';
-  const count = deferred.activeCascades?.length ?? 1;
-  const threadLabel = `${count} active thread${count !== 1 ? 's' : ''}`;
-  const fullText = `Queued → ${deferred.email} (waiting for ${threadLabel})`;
-
-  return (
-    `<div class="notice-strip notice-queued" role="status" aria-live="polite">` +
-    `<span class="dot-sm dot-warn" aria-hidden="true"></span>` +
-    `<span class="notice-text" title="${escHtml(fullText)}">` +
-    `Queued → <span class="notice-strong" translate="no">${escHtml(deferred.email)}</span> ` +
-    `<span class="notice-muted">(waiting for ${escHtml(threadLabel)})</span>` +
-    `</span>` +
-    `<div class="notice-actions">` +
-    `<button type="button" class="notice-link-btn" data-action="force-deferred-switch" title="Switch now (may interrupt active chat)">Now</button>` +
-    `<button type="button" class="notice-link-btn is-muted" data-action="cancel-deferred-switch" title="Cancel queued switch">Cancel</button>` +
-    `</div>` +
-    `</div>`
   );
 }
 
@@ -345,9 +316,7 @@ function renderStandbyCard(
 
   const stateTag = card.isPendingTarget
     ? `<span class="state-pill">Switching…</span>`
-    : card.isDeferredTarget
-      ? `<span class="state-pill">Queued</span>`
-      : '';
+    : '';
 
   const extraId = `standby-extra-${safeId}`;
   let poolsHtml = '';
@@ -413,9 +382,6 @@ export function renderAccountsTab(
 
   const parts: string[] = [];
   parts.push(renderControlPod(snapshot.autoSwitch, opts.openAsMenu));
-
-  const deferredHtml = renderDeferredNotice(snapshot.deferredSwitch);
-  if (deferredHtml) parts.push(deferredHtml);
 
   if (cards.length === 0) {
     parts.push(renderEmptyState());

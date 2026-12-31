@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Removed
 
-- **Removed `Restart IDE` Toggle & Full-IDE Relaunch Flow:** Removed the `Restart IDE ⓘ` sidebar control, `antigravitySwitcher.cleanRestartOnSwitch` setting, `antigravitySwitcher.toggleCleanRestart` command, and full-window IDE close/relaunch workers, simplifying the `Accounts` Control Pod to a single `Auto-Switch` row since in-place hub hot-reconnect now preserves both open conversation views and active AI turns without closing IDE windows.
+- **Removed `Restart IDE` Toggle, `Safe / Instant` Mode & Deferred Queue Clutter:** Removed the `Restart IDE ⓘ` sidebar control (`antigravitySwitcher.cleanRestartOnSwitch`, `antigravitySwitcher.toggleCleanRestart`), the redundant `Safe / Instant` Auto-Switch mode chip (`antigravitySwitcher.threadProtectionMode`, `--strategy`, `DeferredSwitchController`, and queued-switch notice strips), and full-window IDE close/relaunch workers — streamlining the `Accounts` Control Pod to a clean single `Auto-Switch` row (`[≤ 5% ▾]` `[Any ▾]`) now that Per-Window Adaptive Switch switches idle windows silently in-place and automatically resumes active AI turns without closing IDE windows.
 
 ### Fixed
 

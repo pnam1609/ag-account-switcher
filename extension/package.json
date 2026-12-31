@@ -278,15 +278,6 @@
           "default": "any",
           "description": "Quota pool monitored by Auto-Switch (any = lowest of Gemini & Claude 5h, gemini = Gemini 5h, claude = Claude/3P 5h)."
         },
-        "antigravitySwitcher.threadProtectionMode": {
-          "type": "string",
-          "enum": [
-            "safe",
-            "force"
-          ],
-          "default": "safe",
-          "description": "Auto-Switch thread protection: 'safe' checks active chat cascades before mutating credentials and queues the switch until running turns finish; 'force' hot-reconnects the hub immediately while preserving running chat turns."
-        },
         "antigravitySwitcher.pollIntervalSeconds": {
           "type": "number",
           "default": 60,

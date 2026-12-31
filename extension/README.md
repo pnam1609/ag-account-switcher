@@ -11,7 +11,7 @@ Lightweight **Zero-Interrupt** multi-account switcher, proactive **Auto-Switch**
 - **Minimalist 2-Tab Sidebar (`Accounts` & `Activity`)**: Distraction-free UI built exclusively with VS Code semantic & chart tokens (`Dark Modern`, `Light Modern`, `High Contrast Dark`, `High Contrast Light` — Gemini sky blue, Claude warm orange, pastel tier pills, one-click `[🔑]` Copy Refresh Token on Active & Standby cards) and responsive down to `240px`.
 - **Glanceable Status Bar & Hover Tooltip**: Compact email-free Status Bar showing the custom app logo and Gemini `5h · 7d` quota (`5h: 94% · 7d: 88%`), with a streamlined read-only hover card displaying active email, tier badge, 4-theme `5h`/`7d` progress bars for **Gemini** and **Claude / 3P**, reset countdowns, and live runtime summary.
 - **1–2s In-Place Reconnect & Active-Chat Auto-Resume**: Switches accounts inside open `VS Code` and `Antigravity IDE` windows without closing your editor or interrupting terminals, tasks, or debug sessions. The Antigravity chat panel reconnects in 1–2 seconds directly inside your open conversation (never kicking back to Home), and any in-progress AI task continues automatically on the new account while stopped desktop apps stay closed.
-- **Proactive Auto-Switch on Low Quota**: Rotates automatically to your healthiest standby account when remaining `5h` quota drops to or below your threshold (`0–50%`), with pre-mutation active-thread protection (`safe` mode) and fail-closed `agy` CLI safety checks.
+- **Proactive Auto-Switch on Low Quota**: Rotates automatically to your healthiest standby account when remaining `5h` quota drops to or below your threshold (`0–50%`), preserving active AI chat turns seamlessly and enforcing fail-closed `agy` CLI safety checks.
 - **Activity & Cost Explorer**: Track token consumption, cache hit ratio, daily rhythm charts, model-family breakdown, and estimated spend over `24h`, `7d`, `30d`, or `All`.
 
 ![Activity & Cost Explorer Panel](https://raw.githubusercontent.com/pnam1609/ag-account-switcher/main/docs/images/marketplace-activity-explorer.png)
@@ -27,7 +27,7 @@ Lightweight **Zero-Interrupt** multi-account switcher, proactive **Auto-Switch**
 
 ### 2. Switch in 1 Click or Enable Auto-Switch
 - Click the **`⇄`** switch button on any standby account card — or click the Status Bar item (`5h: 94% · 7d: 88%`, hover for full Gemini & Claude progress bars and active account email) to open the native QuickPick switcher. The Antigravity extension reconnects in 1–2 seconds while keeping your open chat thread, running AI task, and active editor terminals untouched.
-- Toggle **Auto-Switch** in the Automation Pod to rotate automatically when quota falls to `≤ 5%` (configurable in Settings). In `safe` mode, active chat threads finish cleanly before background switching runs.
+- Toggle **Auto-Switch** in the Automation Pod to rotate automatically when quota falls to `≤ 5%` (configurable in Settings), switching idle windows silently in-place and automatically resuming any active AI chat turns on the new account.
 
 ---
 
@@ -63,7 +63,6 @@ Configure behavior natively in VS Code Settings (`Settings` → search `antigrav
 | `antigravitySwitcher.quotaAlertThreshold` | `5` | Low-quota threshold (`0–50%`) for warning badges, toasts, and Auto-Switch triggers |
 | `antigravitySwitcher.autoSwitchEnabled` | `false` | Automatically rotate to the highest-quota healthy account when quota drops to or below threshold |
 | `antigravitySwitcher.autoSwitchPool` | `"any"` | Quota pool monitored by Auto-Switch: `"any"` (lowest of Gemini & Claude `5h`), `"gemini"`, or `"claude"` |
-| `antigravitySwitcher.threadProtectionMode` | `"safe"` | `"safe"` queues background Auto-Switch while any chat thread is streaming; `"force"` reconnects hubs immediately even while a thread is active |
 | `antigravitySwitcher.pollIntervalSeconds` | `60` | Background quota and hub status refresh interval (`30–3600` seconds) |
 | `antigravitySwitcher.syncWsl` | `true` | On Windows, automatically synchronize credentials into running WSL distributions during switch |
 | `antigravitySwitcher.autoCaptureOnStartup` | `true` | Automatically capture signed-in local Antigravity credentials into `~/.antigravity-switcher/` on startup |
