@@ -424,12 +424,21 @@ async function loadExtensionModules() {
   }
 
   const executedCommands = [];
+  const registeredCommands = new Map();
+  const registeredWebviewProviders = [];
+  const configChangeHandlers = new Set();
   const warningPrompts = [];
+  const infoMessages = [];
+  const errorMessages = [];
   let nextWarningResponse = undefined;
+  let nextInputBoxResponse = undefined;
+  let nextSaveDialogUri = undefined;
+  let nextOpenDialogUris = undefined;
   const configMap = new Map();
 
   const mockVscode = {
-    env: { appName: 'Antigravity' },
+    env: { appName: 'Antigravity', openExternal: async () => true },
+    ProgressLocation: { Notification: 15, Window: 10, SourceControl: 1 },
     ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
     StatusBarAlignment: { Left: 1, Right: 2 },
     ColorThemeKind: { Light: 1, Dark: 2, HighContrast: 3, HighContrastLight: 4 },
@@ -450,13 +459,26 @@ async function loadExtensionModules() {
       getExtension: () => undefined,
     },
     commands: {
+      registerCommand: (cmd, handler) => {
+        registeredCommands.set(cmd, handler);
+        return {
+          dispose() {
+            registeredCommands.delete(cmd);
+          },
+        };
+      },
       executeCommand: async (cmd, ...args) => {
         executedCommands.push([cmd, ...args]);
+        const handler = registeredCommands.get(cmd);
+        if (handler) {
+          return handler(...args);
+        }
         return undefined;
       },
     },
     Uri: {
       file: (p) => ({ fsPath: p, toString: () => `file://${p}` }),
+      parse: (u) => ({ fsPath: u, toString: () => String(u) }),
       joinPath: (base, ...segs) => {
         const joined = [base.fsPath.replace(/[\\/]+$/, ''), ...segs].join('/');
         return { fsPath: joined, toString: () => `vscode-webview://test/${segs.join('/')}` };
@@ -465,6 +487,20 @@ async function loadExtensionModules() {
     workspace: {
       workspaceFolders: [{ uri: { fsPath: extDir }, name: 'extension' }],
       textDocuments: [],
+      onDidChangeConfiguration: (cb) => {
+        configChangeHandlers.add(cb);
+        return {
+          dispose() {
+            configChangeHandlers.delete(cb);
+          },
+        };
+      },
+      createFileSystemWatcher: () => ({
+        onDidCreate: () => ({ dispose() {} }),
+        onDidChange: () => ({ dispose() {} }),
+        onDidDelete: () => ({ dispose() {} }),
+        dispose() {},
+      }),
       getConfiguration: () => ({
         get: (k, d) => (configMap.has(k) ? configMap.get(k) : d),
         update: async (k, v) => {
@@ -475,19 +511,57 @@ async function loadExtensionModules() {
     window: {
       state: { focused: true },
       activeColorTheme: { kind: 2 },
-      showInformationMessage: async () => undefined,
+      showInformationMessage: async (msg) => {
+        infoMessages.push(msg);
+        return undefined;
+      },
       showWarningMessage: async (message, optionsOrItem, ...items) => {
         warningPrompts.push({ message, optionsOrItem, items });
         const resp = nextWarningResponse;
         nextWarningResponse = undefined;
         return typeof resp === 'function' ? resp(message, optionsOrItem, items) : resp;
       },
-      showErrorMessage: async () => undefined,
-      createOutputChannel: () => ({
-        appendLine() {},
-        show() {},
-        dispose() {},
-      }),
+      showErrorMessage: async (msg) => {
+        errorMessages.push(msg);
+        return undefined;
+      },
+      showInputBox: async (options) => {
+        const resp = nextInputBoxResponse;
+        nextInputBoxResponse = undefined;
+        return typeof resp === 'function' ? resp(options) : resp;
+      },
+      showSaveDialog: async () => {
+        const resp = nextSaveDialogUri;
+        nextSaveDialogUri = undefined;
+        return resp;
+      },
+      showOpenDialog: async () => {
+        const resp = nextOpenDialogUris;
+        nextOpenDialogUris = undefined;
+        return resp;
+      },
+      withProgress: async (_opts, task) =>
+        task({ report() {} }, { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) }),
+      registerWebviewViewProvider: (viewType, provider, options) => {
+        const rec = { viewType, provider, options, disposed: false };
+        registeredWebviewProviders.push(rec);
+        return {
+          dispose() {
+            rec.disposed = true;
+          },
+        };
+      },
+      createOutputChannel: () => {
+        const lines = [];
+        return {
+          lines,
+          appendLine(l) {
+            lines.push(l);
+          },
+          show() {},
+          dispose() {},
+        };
+      },
       onDidChangeActiveColorTheme: (cb) => {
         activeThemeListeners++;
         themeChangeHandlers.add(cb);
@@ -688,6 +762,12 @@ async function loadExtensionModules() {
     export * as coreClient from './src/core/coreClient.ts';
     export * as configStore from './src/controllers/configStore.ts';
     export * as switcherController from './src/controllers/switcherController.ts';
+    export * as lsClient from './src/utils/lsClient.ts';
+    export * as litellmPricing from './src/services/litellmPricing.ts';
+    export * as activityService from './src/services/activityService.ts';
+    export * as logger from './src/utils/logger.ts';
+    export * as registerCommandsMod from './src/commands/registerCommands.ts';
+    export * as extensionEntry from './src/extension.ts';
   `;
 
   const result = await esbuild.build({
@@ -787,10 +867,24 @@ async function loadExtensionModules() {
     createdQuickPicks,
     quickPickInvocations,
     executedCommands,
+    registeredCommands,
+    registeredWebviewProviders,
+    configChangeHandlers,
     warningPrompts,
+    infoMessages,
+    errorMessages,
     configMap,
     setNextWarningResponse: (val) => {
       nextWarningResponse = val;
+    },
+    setNextInputBoxResponse: (val) => {
+      nextInputBoxResponse = val;
+    },
+    setNextSaveDialogUri: (val) => {
+      nextSaveDialogUri = val;
+    },
+    setNextOpenDialogUris: (val) => {
+      nextOpenDialogUris = val;
     },
     setNextQuickPickSelection: (val) => {
       nextQuickPickSelection = val;
@@ -846,6 +940,12 @@ async function runSuiteA() {
     coreClient,
     configStore,
     switcherController,
+    lsClient,
+    litellmPricing,
+    activityService,
+    logger,
+    registerCommandsMod,
+    extensionEntry,
   } = ctx.mods;
 
   await test('Dead-File Absence Gate: all 35 deleted legacy & proxy files/directories do NOT exist', () => {
@@ -2144,6 +2244,657 @@ async function runSuiteA() {
     sb.dispose();
   });
 
+  await test('Host Loopback & Pricing Services (lsClient.ts, litellmPricing.ts & activityService.ts): CSRF headers, timeout, redaction, alias pricing & mtime cache', async () => {
+    // 1. Loopback Language Server HTTP harness for lsClient.callLsJson & ActivityService
+    let lsMode = 'ok';
+    const seenRequests = [];
+    const lsServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk.toString('utf8');
+      });
+      req.on('end', () => {
+        seenRequests.push({
+          method: req.method,
+          url: req.url,
+          csrf: req.headers['x-codeium-csrf-token'],
+          connectVer: req.headers['connect-protocol-version'],
+          body,
+        });
+
+        if (lsMode === 'hang') {
+          return; // Intentionally stall socket past timeoutMs
+        }
+        if (lsMode === 'non-json') {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end('not-valid-json');
+          return;
+        }
+        if (lsMode === 'err-secret') {
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('upstream token failure ya29.a0SECRET_LS_LEAK_PROBE_9876543210');
+          return;
+        }
+
+        if (req.url?.endsWith('/GetUserTrajectoryDescriptions')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              trajectoryDescriptions: [{ cascadeId: 'conv-alpha', title: 'LS Fallback Title' }],
+            }),
+          );
+          return;
+        }
+        if (req.url?.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              generatorMetadata: [
+                {
+                  chatModel: {
+                    responseModel: 'MODEL_GOOGLE_GEMINI_3_1_PRO',
+                    chatStartMetadata: { createdAt: new Date().toISOString() },
+                    usage: {
+                      responseId: 'req-001',
+                      inputTokens: 1200,
+                      outputTokens: 400,
+                      cacheReadTokens: 3000,
+                    },
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url?.endsWith('/GetCascadeTrajectorySteps')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ steps: [] }));
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, echoed: JSON.parse(body || '{}') }));
+      });
+    });
+
+    const lsPort = await new Promise((resolve, reject) => {
+      lsServer.listen(0, '127.0.0.1', () => {
+        const addr = lsServer.address();
+        resolve(typeof addr === 'object' && addr ? addr.port : 0);
+      });
+      lsServer.on('error', reject);
+    });
+
+    const endpoint = { port: lsPort, csrfToken: 'csrf-test-token-123', protocol: 'http' };
+    const tempStorage = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-act-'));
+
+    try {
+      // 1a. Valid Connect/JSON call
+      const okResp = await lsClient.callLsJson(endpoint, 'GetUserStatus', { ping: 1 }, 2000);
+      assert.equal(okResp.ok, true);
+      assert.equal(okResp.echoed.ping, 1);
+      assert.equal(seenRequests[0].method, 'POST');
+      assert.equal(seenRequests[0].csrf, 'csrf-test-token-123');
+      assert.equal(seenRequests[0].connectVer, '1');
+      assert.ok(seenRequests[0].url.endsWith('/GetUserStatus'));
+
+      // 1b. Non-JSON 200 body safely resolves null
+      lsMode = 'non-json';
+      const nullResp = await lsClient.callLsJson(endpoint, 'GetUserStatus', {}, 2000);
+      assert.equal(nullResp, null);
+
+      // 1c. HTTP 500 error body redacts embedded OAuth access tokens
+      lsMode = 'err-secret';
+      await assert.rejects(
+        () => lsClient.callLsJson(endpoint, 'GetUserStatus', {}, 2000),
+        (err) => {
+          assert.ok(err instanceof Error);
+          assert.ok(!err.message.includes('ya29.a0SECRET_LS_LEAK_PROBE_9876543210'));
+          assert.ok(err.message.includes('[REDACTED]'));
+          return true;
+        },
+      );
+
+      // 1d. Socket stall aborts cleanly on timeoutMs
+      lsMode = 'hang';
+      await assert.rejects(
+        () => lsClient.callLsJson(endpoint, 'GetUserStatus', {}, 80),
+        /GetUserStatus timeout/,
+      );
+
+      // 2. LiteLLM remote rate catalog parsing, alias resolution & offline fallback
+      const origFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = async () => ({
+          ok: false,
+          status: 503,
+          json: async () => ({}),
+        });
+        await litellmPricing.initPricingCatalog(); // Must NOT throw on network outage
+
+        globalThis.fetch = async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sample_spec: { input_cost_per_token: 999 },
+            'vertex_ai/gemini-3.1-pro': {
+              mode: 'chat',
+              input_cost_per_token: 0.000002,
+              output_cost_per_token: 0.000012,
+              cache_read_input_token_cost: 0.0000002,
+            },
+            'anthropic/claude-sonnet-4.6': {
+              mode: 'chat',
+              input_cost_per_token: 0.000003,
+              output_cost_per_token: 0.000015,
+            },
+            'text-embedding-004': {
+              mode: 'embedding',
+              input_cost_per_token: 0.000001,
+            },
+          }),
+        });
+        await litellmPricing.initPricingCatalog();
+
+        const gemRate = litellmPricing.resolveLiteLlmPricing('models/gemini-3.1-pro-preview');
+        assert.ok(gemRate, 'Expected Gemini preview slug to match canonical gemini-3.1-pro');
+        assert.equal(gemRate.inputCostPerToken, 0.000002);
+
+        const claDotted = litellmPricing.resolveLiteLlmPricing('claude-sonnet-4-6');
+        assert.ok(claDotted, 'Expected hyphenated claude-sonnet-4-6 to match dotted claude-sonnet-4.6');
+        assert.equal(claDotted.outputCostPerToken, 0.000015);
+
+        const claThinking = litellmPricing.resolveLiteLlmPricing('claude-sonnet-4.6-thinking');
+        assert.ok(claThinking, 'Expected -thinking suffix to strip and match claude-sonnet-4.6');
+        assert.equal(claThinking.inputCostPerToken, 0.000003);
+
+        assert.equal(
+          litellmPricing.resolveLiteLlmPricing('text-embedding-004'),
+          null,
+          'Non-chat/completion modes must be ignored',
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+
+      // 3. ActivityService mtime cache persistence & deleted conversation pruning
+      lsMode = 'ok';
+      let catalogItems = [{ id: 'conv-alpha', title: '', mtime_ms: Date.now() }];
+      const fakeCoreForAct = {
+        convCatalog: async () => ({ items: catalogItems }),
+      };
+      const actSvc = new activityService.ActivityService(fakeCoreForAct, { fsPath: tempStorage });
+      actSvc.updateUserPricing({ 'gemini-3-pro': { input: 4, output: 20, cache: 0.4 } });
+
+      const sum1 = await actSvc.getSummary('7d', endpoint, false);
+      assert.ok(sum1.totalTokens >= 4600, `Expected aggregated tokens >= 4600, got ${sum1.totalTokens}`);
+      assert.ok(
+        fs.existsSync(path.join(tempStorage, 'activity-cache-v2.json')),
+        'activity-cache-v2.json must be persisted atomically',
+      );
+
+      const reqCountAfterFirst = seenRequests.length;
+      await actSvc.getSummary('7d', endpoint, false);
+      const generatorCallsSecondPass = seenRequests
+        .slice(reqCountAfterFirst)
+        .filter((r) => r.url?.endsWith('/GetCascadeTrajectoryGeneratorMetadata'));
+      assert.equal(
+        generatorCallsSecondPass.length,
+        0,
+        'Unchanged mtime_ms conversation must be served from cache without re-fetching trajectory metadata',
+      );
+    } finally {
+      lsServer.closeAllConnections?.();
+      lsServer.close();
+      fs.rmSync(tempStorage, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  await test('Real Sidecar IPC E2E Contract (CoreClient.ts <-> compiled ag-switcher-core): isolated vault, backup roundtrip, redaction & PKCE OAuth loopback', async () => {
+    // 1. Missing binary guard when extensionPath has no staged or target binary
+    const isolatedEmptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-nobin-'));
+    const emptyExtDir = path.join(isolatedEmptyRoot, 'extension');
+    fs.mkdirSync(emptyExtDir, { recursive: true });
+    try {
+      const missingClient = new coreClient.CoreClient({
+        extensionPath: emptyExtDir,
+        asAbsolutePath: (rel) => path.join(emptyExtDir, rel),
+      });
+      await assert.rejects(
+        () => missingClient.ping(),
+        (err) => err instanceof coreClient.CoreError && err.code === 'CORE_BINARY_MISSING',
+      );
+    } finally {
+      fs.rmSync(isolatedEmptyRoot, { recursive: true, force: true, maxRetries: 3 });
+    }
+
+    // 2. Real binary discovery (staged extension/bin/ or core/target/{release,debug}/)
+    const realClient = new coreClient.CoreClient({
+      extensionPath: extDir,
+      asAbsolutePath: (rel) => path.join(extDir, rel),
+    });
+    const resolvedBin = realClient.getBinaryPath();
+    assert.ok(
+      fs.existsSync(resolvedBin),
+      `Compiled ag-switcher-core binary is required for E2E IPC test (checked ${resolvedBin}). Build core first via "cargo build" or "node scripts/verify-pre-push.mjs --full".`,
+    );
+
+    const prevVaultEnv = process.env.AG_SWITCHER_VAULT_DIR;
+    const tempBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-e2e-'));
+    const unicodeVaultDir = path.join(tempBase, 'Nguyễn Văn A — E2E Vault');
+    process.env.AG_SWITCHER_VAULT_DIR = unicodeVaultDir;
+
+    try {
+      const pingRes = await realClient.ping();
+      assert.equal(typeof pingRes.version, 'string');
+      assert.equal(pingRes.account_count, 0);
+      assert.ok(pingRes.vault_dir.includes('E2E Vault'));
+
+      const emptyList = await realClient.list();
+      assert.deepEqual(emptyList.accounts, []);
+
+      const fallback0 = await realClient.recommendFallback({
+        pool: 'gemini',
+        threshold: 5,
+        minGain: 10,
+      });
+      assert.equal(fallback0.should_switch, false);
+
+      // Idempotent remove on unknown ID + structured ACCOUNT_NOT_FOUND CoreError on copyAccountToken
+      const idempotentRem = await realClient.removeAccount('does-not-exist-99');
+      assert.equal(idempotentRem.removed, false);
+
+      await assert.rejects(
+        () => realClient.copyAccountToken('does-not-exist-99'),
+        (err) => err instanceof coreClient.CoreError && err.code === 'ACCOUNT_NOT_FOUND',
+      );
+
+      // stdin token validation & secret redaction across real child pipe
+      const secretAccessProbe = 'ya29.a0AfH6SMC_SENSITIVE_IPC_E2E_PROBE_9876543210abcdef';
+      await assert.rejects(
+        () => realClient.addAccountByToken(secretAccessProbe, { channel: 'unified' }),
+        (err) => {
+          assert.ok(err instanceof coreClient.CoreError);
+          assert.equal(err.code, 'INVALID_TOKEN');
+          assert.ok(
+            !err.message.includes(secretAccessProbe),
+            `Leaked stdin secret in CoreError: ${err.message}`,
+          );
+          return true;
+        },
+      );
+
+      // Portable archive import -> redacted list -> export -> remove roundtrip
+      const rawRefreshSecret = '1//0gE2E_PORTABLE_REFRESH_SECRET_DO_NOT_EXPOSE_12345';
+      const rawAccessSecret = 'ya29.a0E2E_PORTABLE_ACCESS_SECRET_DO_NOT_EXPOSE_12345';
+      const seedArchivePath = path.join(tempBase, 'seed-archive.json');
+      fs.writeFileSync(
+        seedArchivePath,
+        JSON.stringify({
+          magic: 'ag-account-switcher-archive-v2',
+          exported_at: Math.floor(Date.now() / 1000),
+          profiles: [
+            {
+              id: 'e2e-prof-01',
+              email: 'e2e.sandbox@example.com',
+              display_name: 'E2E Sandbox Account',
+              preferred_track: 'unified',
+              grants: {
+                unified: {
+                  access_token: rawAccessSecret,
+                  refresh_token: rawRefreshSecret,
+                  expires_in: 3600,
+                  expires_at: Math.floor(Date.now() / 1000) + 3600,
+                  token_type: 'Bearer',
+                },
+              },
+              disabled: false,
+              banned: false,
+              validation_blocked: false,
+              created_at: Math.floor(Date.now() / 1000),
+              last_used: Math.floor(Date.now() / 1000),
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      const imported = await realClient.importBackup(seedArchivePath);
+      assert.equal(imported.imported, 1);
+
+      const listed = await realClient.list();
+      assert.equal(listed.accounts.length, 1);
+      assert.equal(listed.accounts[0].email, 'e2e.sandbox@example.com');
+      const serializedList = JSON.stringify(listed);
+      assert.ok(
+        !serializedList.includes(rawRefreshSecret) && !serializedList.includes(rawAccessSecret),
+        'AccountView IPC response must never expose raw OAuth tokens',
+      );
+
+      const exportedPath = path.join(tempBase, 'out-backup.json');
+      const exported = await realClient.exportBackup(exportedPath);
+      assert.equal(exported.count, 1);
+      assert.ok(fs.existsSync(exportedPath));
+
+      const removed = await realClient.removeAccount('e2e-prof-01');
+      assert.equal(removed.removed, true);
+
+      // NDJSON streaming `startOAuthLogin`: immediate PKCE S256 127.0.0.1 auth_url + CSRF mismatch rejection
+      let resolveAuthEvt;
+      const authEvtPromise = new Promise((resolve) => {
+        resolveAuthEvt = resolve;
+      });
+      const loginHandle = realClient.startOAuthLogin('unified', undefined, (evt) => {
+        resolveAuthEvt(evt);
+      });
+
+      const authEvt = await authEvtPromise;
+      assert.equal(authEvt.event, 'auth_url');
+      assert.ok(authEvt.redirect_uri.startsWith('http://127.0.0.1:'));
+      assert.ok(authEvt.auth_url.includes('code_challenge_method=S256'));
+
+      await new Promise((resolve) => {
+        const parsedRedirect = new URL(`${authEvt.redirect_uri}?code=fake_code&state=forged_wrong_csrf_state`);
+        const req = http.get(
+          {
+            hostname: parsedRedirect.hostname,
+            port: parsedRedirect.port,
+            path: `${parsedRedirect.pathname}${parsedRedirect.search}`,
+            agent: false,
+          },
+          (res) => {
+            res.resume();
+            res.on('end', resolve);
+          },
+        );
+        req.on('error', resolve);
+      });
+
+      await assert.rejects(
+        () => loginHandle.promise,
+        (err) => err instanceof coreClient.CoreError && err.code === 'OAUTH_FAILED',
+      );
+      loginHandle.cancel();
+    } finally {
+      if (prevVaultEnv === undefined) {
+        delete process.env.AG_SWITCHER_VAULT_DIR;
+      } else {
+        process.env.AG_SWITCHER_VAULT_DIR = prevVaultEnv;
+      }
+      fs.rmSync(tempBase, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  await test('ConfigStore CON-005 Cliffs, Logger Secret Redaction, All 14 Commands & Full extension.ts Activation/Deactivation', async () => {
+    // 1. Logger floor filtering & OutputChannel secret redaction (`logger.ts`)
+    const outChan = ctx.mockVscode.window.createOutputChannel('TestLog');
+    logger.attachOutputChannel(outChan, logger.LogLevel.INFO);
+    const scoped = logger.createLogger('QAProbe');
+    scoped.debug('debug suppressed below INFO floor');
+    assert.equal(outChan.lines.length, 0);
+
+    scoped.error(
+      'Auth failed',
+      new Error('refresh_token=1//0gLOGGER_SECRET_PROBE_1234567890 bearer ya29.a0LOGGER_ACCESS_999999'),
+    );
+    logger.appendSafeLog(outChan, 'raw line sk-ant-secret-key-123456789');
+    assert.equal(outChan.lines.length, 2);
+    const joinedLogs = outChan.lines.join('\n');
+    assert.ok(!joinedLogs.includes('1//0gLOGGER_SECRET_PROBE_1234567890'));
+    assert.ok(!joinedLogs.includes('ya29.a0LOGGER_ACCESS_999999'));
+    assert.ok(!joinedLogs.includes('sk-ant-secret-key-123456789'));
+
+    // 2. ConfigStore CON-005 configuration cliff & NaN clamping (`configStore.ts`)
+    const fakeState = new Map();
+    const cfgStore = new configStore.ConfigStore({
+      globalState: {
+        get: (k, d) => (fakeState.has(k) ? fakeState.get(k) : d),
+        update: async (k, v) => {
+          fakeState.set(k, v);
+        },
+      },
+    });
+    ctx.configMap.set('pollIntervalSeconds', 'corrupt-nan-value');
+    assert.equal(
+      cfgStore.getPollIntervalMs(),
+      60_000,
+      'NaN pollIntervalSeconds must fall back to 60_000ms (preventing 1ms setInterval fork-bomb)',
+    );
+    ctx.configMap.set('pollIntervalSeconds', 3);
+    assert.equal(cfgStore.getPollIntervalMs(), 30_000, 'pollIntervalSeconds < 30 must clamp to 30_000ms');
+    ctx.configMap.set('quotaAlertThreshold', 999);
+    assert.equal(cfgStore.getQuotaAlertThreshold(), 50, 'quotaAlertThreshold > 50 must clamp to 50');
+    ctx.configMap.set('quotaAlertThreshold', -25);
+    assert.equal(cfgStore.getQuotaAlertThreshold(), 0, 'Negative quotaAlertThreshold must clamp to 0');
+    ctx.configMap.set('autoSwitchPool', 'corrupt-pool-name');
+    assert.equal(cfgStore.getAutoSwitchConfig().pool, 'any', 'Invalid autoSwitchPool must fall back to any');
+    ctx.configMap.clear();
+
+    // 3. All 14 Command Handlers (`registerCommands.ts`): validation, modal cancel vs confirm, EMAIL_REQUIRED retry
+    const sampleAcc = {
+      id: 'cmd-acc-01',
+      email: 'cmd.user@example.com',
+      channels: ['unified'],
+      active_on: [],
+    };
+    const calls = {
+      switched: [],
+      removed: [],
+      oauth: [],
+      addToken: [],
+      copied: [],
+      exported: [],
+      imported: [],
+      explorerOpened: 0,
+      errors: [],
+    };
+    let nextAddTokenBehavior = 'email_required_once';
+    const fakeCtrl = {
+      config: cfgStore,
+      statusBar: { setLoading() {} },
+      core: {
+        addAccountByToken: async (tok, opts) => {
+          calls.addToken.push({ tok, opts });
+          if (nextAddTokenBehavior === 'email_required_once' && !opts?.email) {
+            throw new coreClient.CoreError('EMAIL_REQUIRED', 'Email required for unified grant');
+          }
+          return {
+            created: true,
+            account: { id: 'new-01', email: opts?.email || 'added@example.com', channels: ['unified'] },
+          };
+        },
+        copyAccountToken: async (id) => {
+          calls.copied.push(id);
+          return { account_id: id, email: sampleAcc.email, copied: true, channel: 'unified' };
+        },
+        captureCurrent: async () => ({
+          captured: [{ account_id: 'cap-1', email: 'cap@example.com', channel: 'unified', source: 'keyring', created: true }],
+          warnings: [],
+        }),
+        status: async () => ({
+          ide: { running: false },
+          classic: { running: false },
+          agy: { running: false },
+        }),
+        exportBackup: async (p) => {
+          calls.exported.push(p);
+          return { path: p, count: 1 };
+        },
+        importBackup: async (p) => {
+          calls.imported.push(p);
+          return { imported: 1, merged: 0, skipped: 0, warnings: [] };
+        },
+      },
+      getLastList: () => ({ clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: [sampleAcc] }),
+      findAccount: (id) => (id === sampleAcc.id ? sampleAcc : undefined),
+      runSwitch: async (acc, target) => {
+        calls.switched.push({ id: acc.id, target });
+      },
+      runInteractiveOAuth: async (ch, accId) => {
+        calls.oauth.push({ ch, accId });
+      },
+      refreshState: async () => ({ clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: [sampleAcc] }),
+      refreshActivity: async () => undefined,
+      maybePromptWindowReloadAfterUpgrade: () => undefined,
+      removeAccount: async (acc) => {
+        calls.removed.push(acc.id);
+      },
+      openActivityExplorer: () => {
+        calls.explorerOpened++;
+      },
+      handleCommandError: (prefix, err) => {
+        calls.errors.push({ prefix, err });
+      },
+    };
+
+    const cmdDisposables = registerCommandsMod.registerCommands(fakeCtrl, 'pnam1609.ag-account-switcher');
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(extDir, 'package.json'), 'utf8'));
+      const manifestCmdIds = pkg.contributes.commands.map((c) => c.command);
+      assert.equal(cmdDisposables.length, manifestCmdIds.length, 'registerCommands must register all 14 manifest commands');
+      for (const id of manifestCmdIds) {
+        assert.ok(ctx.registeredCommands.has(id), `Missing registered command handler for ${id}`);
+      }
+
+      // 3a. `addAccountByToken`: verify validateInput rejects empty & ya29.* access tokens, and handles EMAIL_REQUIRED prompt
+      let tokenPrompts = 0;
+      ctx.setNextInputBoxResponse((opts) => {
+        tokenPrompts++;
+        if (tokenPrompts === 1) {
+          assert.ok(opts.validateInput('   '), 'Empty token must return validation error');
+          assert.ok(opts.validateInput('ya29.short_lived_access'), 'ya29. access token must be rejected by validateInput');
+          assert.equal(opts.validateInput('1//0gValidRefreshToken'), undefined);
+          return '1//0gValidRefreshToken';
+        }
+        assert.ok(opts.validateInput('invalid-email'), 'Email without @ must fail validateInput');
+        assert.equal(opts.validateInput('resolved@example.com'), undefined);
+        return 'resolved@example.com';
+      });
+      // Allow nested input box prompt on EMAIL_REQUIRED retry
+      const origShowInputBox = ctx.mockVscode.window.showInputBox;
+      let stepIdx = 0;
+      ctx.mockVscode.window.showInputBox = async (opts) => {
+        stepIdx++;
+        if (stepIdx === 1) {
+          assert.ok(opts.validateInput('ya29.short_lived'));
+          assert.equal(opts.validateInput('1//0gValidRefreshToken'), undefined);
+          return '1//0gValidRefreshToken';
+        }
+        assert.ok(opts.validateInput('no-at-symbol'));
+        return 'resolved@example.com';
+      };
+      try {
+        await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.addAccountByToken');
+      } finally {
+        ctx.mockVscode.window.showInputBox = origShowInputBox;
+      }
+      assert.equal(calls.addToken.length, 2, 'EMAIL_REQUIRED must retry addAccountByToken once email is supplied');
+      assert.equal(calls.addToken[1].opts.email, 'resolved@example.com');
+
+      // 3b. `removeAccount`: modal Cancel does NOT delete; modal 'Remove' deletes
+      ctx.setNextWarningResponse(undefined);
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount', sampleAcc.id);
+      assert.equal(calls.removed.length, 0, 'Canceling modal remove warning must not delete account');
+
+      ctx.setNextWarningResponse('Remove');
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount', { accountId: sampleAcc.id });
+      assert.deepEqual(calls.removed, ['cmd-acc-01']);
+
+      // 3c. `switchAccount`, `switchAccountTarget`, `copyAccountToken`, `addAccountChannel`, `captureCurrent`, `exportBackup`, `importBackup`, `openActivityExplorer`, `openSettings`
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.switchAccount', sampleAcc.id);
+      ctx.setNextQuickPickSelection((items) => items.find((i) => i.target === 'classic'));
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.switchAccountTarget', sampleAcc.id);
+      assert.deepEqual(calls.switched, [
+        { id: 'cmd-acc-01', target: 'all' },
+        { id: 'cmd-acc-01', target: 'classic' },
+      ]);
+
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.copyAccountToken', sampleAcc.id);
+      assert.deepEqual(calls.copied, ['cmd-acc-01']);
+
+      ctx.setNextQuickPickSelection((items) => items.find((i) => i.id === 'gcp'));
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.addAccountChannel', sampleAcc.id);
+      assert.deepEqual(calls.oauth, [{ ch: 'gcp', accId: 'cmd-acc-01' }]);
+
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.captureCurrent');
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.refreshAll');
+
+      ctx.setNextSaveDialogUri({ fsPath: path.join(os.tmpdir(), 'exp.json') });
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.exportBackup');
+      assert.equal(calls.exported.length, 1);
+
+      ctx.setNextOpenDialogUris([{ fsPath: path.join(os.tmpdir(), 'imp.json') }]);
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.importBackup');
+      assert.equal(calls.imported.length, 1);
+
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.openActivityExplorer');
+      assert.equal(calls.explorerOpened, 1);
+
+      ctx.executedCommands.length = 0;
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.openSettings');
+      assert.ok(
+        ctx.executedCommands.some(
+          (c) => c[0] === 'workbench.action.openSettings' && c[1] === '@ext:pnam1609.ag-account-switcher',
+        ),
+      );
+    } finally {
+      for (const d of cmdDisposables) d.dispose();
+    }
+    assert.equal(ctx.registeredCommands.size, 0, 'Disposing command registrations must clear all command handlers');
+
+    // 4. Full `extension.ts` `activate()` & `deactivate()` lifecycle smoke test on isolated temp vault
+    const prevVault = process.env.AG_SWITCHER_VAULT_DIR;
+    const actTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-activate-'));
+    process.env.AG_SWITCHER_VAULT_DIR = path.join(actTemp, 'vault');
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({ ok: false, status: 503, json: async () => ({}) });
+    ctx.configMap.set('autoCaptureOnStartup', false);
+    ctx.configMap.set('liveExternalSync', false);
+
+    const subscriptions = [];
+    const extCtx = {
+      subscriptions,
+      extensionUri: { fsPath: extDir, toString: () => `file://${extDir}` },
+      extensionPath: extDir,
+      globalStorageUri: { fsPath: path.join(actTemp, 'globalStorage') },
+      extension: { id: 'pnam1609.ag-account-switcher' },
+      asAbsolutePath: (rel) => path.join(extDir, rel),
+      globalState: {
+        get: (_k, d) => d,
+        update: async () => undefined,
+      },
+    };
+
+    try {
+      ctx.registeredWebviewProviders.length = 0;
+      extensionEntry.activate(extCtx);
+      assert.equal(ctx.registeredWebviewProviders.length, 1);
+      assert.equal(
+        ctx.registeredWebviewProviders[0].options?.webviewOptions?.retainContextWhenHidden,
+        false,
+        'activate() must register SidebarProvider with retainContextWhenHidden: false',
+      );
+      assert.equal(ctx.registeredCommands.size, 14, 'activate() must register all 14 commands');
+      assert.ok(subscriptions.length >= 20, 'activate() must push all core disposables & commands to context.subscriptions');
+    } finally {
+      for (const sub of subscriptions) {
+        sub.dispose?.();
+      }
+      extensionEntry.deactivate();
+      await new Promise((r) => setTimeout(r, 150));
+      ctx.configMap.clear();
+      globalThis.fetch = origFetch;
+      if (prevVault === undefined) {
+        delete process.env.AG_SWITCHER_VAULT_DIR;
+      } else {
+        process.env.AG_SWITCHER_VAULT_DIR = prevVault;
+      }
+      fs.rmSync(actTemp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+    assert.equal(ctx.registeredCommands.size, 0, 'Disposing context.subscriptions must unregister all 14 commands');
+  });
+
   await test('Manifest & Static Source Security Audit: package.json hygiene, 0 shell exec(), 0 raw colors & 0 inline style=', () => {
     const pkgRaw = fs.readFileSync(path.join(extDir, 'package.json'), 'utf8');
     const pkg = JSON.parse(pkgRaw);
@@ -2533,13 +3284,13 @@ async function runSuiteA() {
       .filter((d) => d.isDirectory())
       .map((d) => d.name);
     assert.ok(
-      skillDirs.length >= 1 && skillDirs.length <= 5,
-      `Expected 1..5 local skills, found ${skillDirs.length}: ${skillDirs.join(', ')}`,
+      skillDirs.length >= 1 && skillDirs.length <= 8,
+      `Expected 1..8 local skills, found ${skillDirs.length}: ${skillDirs.join(', ')}`,
     );
 
     const skillSizeViolations = [];
     const brokenAgentLinks = [];
-    const mdLinkRe = /\]\((\.[^)#\s]+\.md)(?:#[^)]+)?\)/g;
+    const mdLinkRe = /\]\((\.[^)#\s]+\.(?:md|yml|yaml|png|svg))(?:#[^)]+)?\)/g;
 
     for (const skillName of skillDirs) {
       const skillMd = path.join(skillsDir, skillName, 'SKILL.md');
@@ -2550,7 +3301,17 @@ async function runSuiteA() {
       }
     }
 
-    for (const mdFile of allAgentFiles) {
+    const markdownFilesToAudit = [
+      ...allAgentFiles,
+      ...walkFiles(path.join(repoRoot, 'docs'), (f) => f.endsWith('.md')),
+      path.join(repoRoot, 'README.md'),
+      path.join(repoRoot, 'CONTRIBUTING.md'),
+      path.join(repoRoot, 'SECURITY.md'),
+      path.join(repoRoot, 'AGENTS.md'),
+      path.join(repoRoot, '.github', 'PULL_REQUEST_TEMPLATE.md'),
+    ].filter((f) => fs.existsSync(f));
+
+    for (const mdFile of markdownFilesToAudit) {
       const content = fs.readFileSync(mdFile, 'utf8');
       mdLinkRe.lastIndex = 0;
       let m;
@@ -2563,7 +3324,11 @@ async function runSuiteA() {
     }
 
     assert.deepEqual(skillSizeViolations, [], `SKILL.md line cap violations: ${skillSizeViolations.join(', ')}`);
-    assert.deepEqual(brokenAgentLinks, [], `Broken or case-mismatched relative Markdown links inside .agents/: ${brokenAgentLinks.join(', ')}`);
+    assert.deepEqual(
+      brokenAgentLinks,
+      [],
+      `Broken or case-mismatched relative links inside .agents/ or docs/: ${brokenAgentLinks.join(', ')}`,
+    );
 
     // 3. Exact case-sensitive disk check for relative imports across extension/src/**/*.ts & scripts/*.mjs
     const importScanFiles = [
@@ -4258,7 +5023,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
 }
 
 const { cardBuilder, statusBarTooltip } = await runSuiteA();
-await runSuiteB(cardBuilder, statusBarTooltip);
+if (!process.argv.includes('--suite-a-only')) {
+  await runSuiteB(cardBuilder, statusBarTooltip);
+} else {
+  console.log('\n=== Suite B skipped (--suite-a-only) ===');
+}
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed.`);
 if (failed > 0) {

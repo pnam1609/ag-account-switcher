@@ -69,9 +69,35 @@ struct WireQuotaBucket {
     display_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CloudCodeEndpoints<'a> {
+    pub load: &'a [&'a str],
+    pub quota_summary: &'a [&'a str],
+    pub available_models: &'a [&'a str],
+}
+
+impl Default for CloudCodeEndpoints<'static> {
+    fn default() -> Self {
+        Self {
+            load: &CLOUDCODE_LOAD_ENDPOINTS,
+            quota_summary: &CLOUDCODE_QUOTA_SUMMARY_ENDPOINTS,
+            available_models: &CLOUDCODE_MODELS_ENDPOINTS,
+        }
+    }
+}
+
 pub async fn refresh_vault_quotas(
     vault: &Vault,
     only_account_id: Option<&str>,
+) -> Result<QuotaRefreshReport, String> {
+    refresh_vault_quotas_with_endpoints(vault, only_account_id, &CloudCodeEndpoints::default())
+        .await
+}
+
+pub async fn refresh_vault_quotas_with_endpoints(
+    vault: &Vault,
+    only_account_id: Option<&str>,
+    endpoints: &CloudCodeEndpoints<'_>,
 ) -> Result<QuotaRefreshReport, String> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(18))
@@ -85,7 +111,7 @@ pub async fn refresh_vault_quotas(
 
     let mut results = Vec::with_capacity(profiles.len());
     for mut profile in profiles {
-        let item = refresh_single_profile(&http, vault, &mut profile).await;
+        let item = refresh_single_profile(&http, vault, &mut profile, endpoints).await;
         results.push(item);
     }
 
@@ -96,6 +122,7 @@ async fn refresh_single_profile(
     http: &reqwest::Client,
     vault: &Vault,
     profile: &mut AccountProfile,
+    endpoints: &CloudCodeEndpoints<'_>,
 ) -> AccountQuotaRefreshResult {
     if let Err(refresh_err) = ensure_fresh_grants(profile, false).await {
         return AccountQuotaRefreshResult {
@@ -125,7 +152,8 @@ async fn refresh_single_profile(
     };
 
     let ua = build_hub_user_agent();
-    let (discovered_proj, tier) = probe_code_assist_tier(http, &grant.access_token, &ua).await;
+    let (discovered_proj, tier) =
+        probe_code_assist_tier(http, &grant.access_token, &ua, endpoints.load).await;
     if let Some(ref pid) = discovered_proj {
         profile.project_id = Some(pid.clone());
     }
@@ -136,10 +164,25 @@ async fn refresh_single_profile(
         .to_string();
 
     let now = chrono::Utc::now().timestamp();
-    match query_grouped_summary(http, &grant.access_token, &ua, &effective_project).await {
+    match query_grouped_summary(
+        http,
+        &grant.access_token,
+        &ua,
+        &effective_project,
+        endpoints.quota_summary,
+    )
+    .await
+    {
         Ok(groups) => {
             let models = if groups.is_empty() {
-                query_available_models(http, &grant.access_token, &ua, &effective_project).await
+                query_available_models(
+                    http,
+                    &grant.access_token,
+                    &ua,
+                    &effective_project,
+                    endpoints.available_models,
+                )
+                .await
             } else {
                 Vec::new()
             };
@@ -213,8 +256,14 @@ async fn refresh_single_profile(
             }
         }
         Err(QuotaQueryError::Unavailable) => {
-            let models =
-                query_available_models(http, &grant.access_token, &ua, &effective_project).await;
+            let models = query_available_models(
+                http,
+                &grant.access_token,
+                &ua,
+                &effective_project,
+                endpoints.available_models,
+            )
+            .await;
             if models.is_empty() {
                 return AccountQuotaRefreshResult {
                     account_id: profile.id.clone(),
@@ -255,9 +304,10 @@ async fn probe_code_assist_tier(
     http: &reqwest::Client,
     token: &str,
     ua: &str,
+    load_endpoints: &[&str],
 ) -> (Option<String>, Option<String>) {
     let req_body = json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
-    for url in CLOUDCODE_LOAD_ENDPOINTS {
+    for &url in load_endpoints {
         let Ok(resp) = http
             .post(url)
             .bearer_auth(token)
@@ -298,11 +348,12 @@ async fn query_grouped_summary(
     token: &str,
     ua: &str,
     project_id: &str,
+    summary_endpoints: &[&str],
 ) -> Result<Vec<QuotaGroup>, QuotaQueryError> {
     let body = json!({ "project": project_id });
     let mut attach_consumer_header = project_id == CONSUMER_DEFAULT_PROJECT;
 
-    for endpoint in CLOUDCODE_QUOTA_SUMMARY_ENDPOINTS {
+    for &endpoint in summary_endpoints {
         for pass in 0..2 {
             let mut builder = http
                 .post(endpoint)
@@ -392,9 +443,10 @@ async fn query_available_models(
     token: &str,
     ua: &str,
     project_id: &str,
+    models_endpoints: &[&str],
 ) -> Vec<ModelQuotaEntry> {
     let body = json!({ "project": project_id });
-    for endpoint in CLOUDCODE_MODELS_ENDPOINTS {
+    for &endpoint in models_endpoints {
         let Ok(resp) = http
             .post(endpoint)
             .bearer_auth(token)

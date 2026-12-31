@@ -1,4 +1,4 @@
-# AG Account Switcher — Distilled PR Review Knowledge Rule Catalog (50 Rules)
+# AG Account Switcher — Distilled PR Review Knowledge Rule Catalog (55 Rules)
 
 Every rule in this catalog is **distilled directly from verified first-party engineering & security repositories** (`trailofbits/skills`, `getsentry/skills`, `github/awesome-copilot`, `microsoft/rust-guidelines`, `microsoft/vscode`, `vercel-labs/agent-skills`) and adapted to `ag-account-switcher`. Every `[AI Review]` violation MUST cite an exact `[RULE_ID]` and its `Upstream Source` below. Never invent unlisted rule IDs.
 
@@ -238,12 +238,12 @@ Apply all 5 checks before reporting ANY rule violation:
 ## Category 7: 2-Tab UI/UX, `240px` Layout, 4-Theme & A11y (`UIX-001` to `UIX-006`)
 
 - **`UIX-001`** *(🟠 High)* — **Macro-UX Violation or `240px` Horizontal Overflow**
-  - *Source:* `microsoft/vscode:.github/skills/ux-css-layout` & `docs/UI_DESIGN.md`
+  - *Source:* `microsoft/vscode:.github/skills/ux-css-layout` & `docs/architecture/ui-design-system.md`
   - *Check:* Strictly `2` top-level sidebar tabs (`Accounts` & `Activity`), compact 1-row Auto-Switch control pod, `1` `StatusBarItem` (`Auto-Switch · Clients` hover footer), zero Webview Settings/wizards, and `scrollWidth <= clientWidth` at `240px` (never `overflow-x: auto` on tabs/cards).
   - *Anti-Pattern:* Adding a 3rd sidebar tab or fixed-width toolbar causing horizontal scroll at `240px`.
   - *Correct Pattern:* Keep 2 segmented tabs and collapse secondary details via `@container (max-width: 260px)` / `<details>`.
 - **`UIX-002`** *(🟠 High)* — **Hardcoded Color Literals, Inline `style=`, or Color-Noise Regression**
-  - *Source:* `microsoft/vscode:.github/skills/ux-theming` & `docs/UI_DESIGN.md`
+  - *Source:* `microsoft/vscode:.github/skills/ux-theming` & `docs/architecture/ui-design-system.md`
   - *Check:* Zero `#hex`, `rgb()`, `hsl()`, or `style="..."` in Webview TS/CSS; preserve *Quiet Operate Minimalism* (`92%` `--vscode-*` neutrals, monochrome tier pills & healthy meters, color-by-exception only).
   - *Anti-Pattern:* `color: #3fb950` or `<div class="bar" style="width:${pct}%">`.
   - *Correct Pattern:* Use `var(--vscode-*)` tokens and CSP-clean SVG/class-driven presentation without inline `style=`.
@@ -258,7 +258,7 @@ Apply all 5 checks before reporting ANY rule violation:
   - *Anti-Pattern:* Flex text label omitting `min-width: 0`, pushing the `[⇄]` switch button off-screen at `240px`.
   - *Correct Pattern:* Apply `flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;`.
 - **`UIX-005`** *(🟡 Medium)* — **Unbounded Dynamic Badge/Collection `.map()`**
-  - *Source:* `docs/UI_DESIGN.md` Dynamic Collection Hardening
+  - *Source:* `docs/architecture/ui-design-system.md` Dynamic Collection Hardening
   - *Check:* Deduplicate dynamic arrays case-insensitively and cap inline items at `<= 3–4` with `+N` folding.
   - *Anti-Pattern:* Rendering all 8 duplicate OAuth channel tags inline on an account card.
   - *Correct Pattern:* Deduplicate -> `.slice(0, 3)` -> `+${extra}` overflow badge.
@@ -305,3 +305,33 @@ Apply all 5 checks before reporting ANY rule violation:
     3. **Missing Entry on User-Facing `feat`/`fix`/`security` PR (`🔵 Low`):** If a user-facing PR omits `## [Unreleased]` in both files, deduct only `-1` pt (`🔵 Low`) and supply the exact ready-to-paste `Suggested Code` Markdown snippet for both files. Internal-only `refactor`/`test`/`ci` PRs require **no** changelog entry.
   - *Anti-Pattern:* Updating root `CHANGELOG.md` under `## [1.0.1]` with raw commit text `fix: update hub_rpc.rs` while leaving `extension/CHANGELOG.md` untouched.
   - *Correct Pattern:* Add identical end-user-focused bullets under `## [Unreleased]` -> `### Fixed` in **both** `CHANGELOG.md` and `extension/CHANGELOG.md`.
+
+---
+
+## Category 9: Unit Test Adequacy, Anti-Sabotage & Fake-Green Detection (`TST-001` to `TST-005`)
+
+- **`TST-001`** *(🟠 High)* — **Diff-to-UT Blind Spot (Untested Production Logic or Error Branches)**
+  - *Source:* `getsentry/skills:code-review`, `obra/superpowers:test-driven-development` & Repo Post-Code UT Policy
+  - *Check:* Every PR adding or modifying production logic, state transitions, CLI flags, parsers, or error branches in `core/src/**` or `extension/src/**` MUST include corresponding automated unit/integration tests covering both the nominal path and failure/error branches (`Result::Err`, HTTP `401/403/429/500`, `SQLITE_BUSY`, timeout, invalid input). Pure docs/comments/formatting PRs are exempt.
+  - *Anti-Pattern:* Adding a 60-line token fallback or quota parser branch in `core/src/` with `0` unit tests or only a single happy-path assertion.
+  - *Correct Pattern:* Pair every new/changed production branch with deterministic happy, error, and boundary unit tests in `core/` or `extension/test/run-qa.mjs`.
+- **`TST-002`** *(🔴 Critical)* — **Assertion Sabotage, Silent Test Deletion, or Invariant Weakening**
+  - *Source:* `trailofbits/skills:differential-review` & `obra/superpowers:verification-before-completion`
+  - *Check:* Inspect all removed (`-`) lines inside test files (`#[cfg(test)]`, `core/tests/**`, `extension/test/**`). Reject any PR that deletes failing tests, adds `#[ignore]` / `.skip`, downgrades exact assertions (`assert_eq!(actual, expected)`) to vacuous checks (`assert!(res.is_ok())`, `let _ = ...`), widens layout overflow tolerances, or removes security/redaction assertions to force a green build without an explicit, justified specification change.
+  - *Anti-Pattern:* Replacing `assert_eq!(report.mode, "hot_switch_in_place")` with `assert!(!report.mode.is_empty())` after breaking `Case 2` idle switching.
+  - *Correct Pattern:* Preserve or tighten existing assertion specificity when migrating tests for intentional contract updates, and fix production code when invariant tests fail.
+- **`TST-003`** *(🔴 Critical / 🟠 High)* — **Tautological / "Fake-Green" Unit Test Failing Cross-Branch Verification**
+  - *Source:* `trailofbits/skills:post-patch-validation` & `microsoft/rust-guidelines (M-TAUTOLOGICAL-TESTS)`
+  - *Check:* A PR's new unit or regression test MUST be falsifiable against the production change it claims to verify. Flag `🔴 Critical` when a bugfix UT still **PASSES** when executed against `$wtBase` (`origin/<baseRefName>`) or when the PR's production fix is reverted/inverted, or `🟠 High` when a test mocks the exact function under test and asserts the mock's hardcoded output.
+  - *Anti-Pattern:* Writing a "regression test" that exercises an unrelated helper or mocks `coreClient.switchAccount` and passes identically on `origin/develop` without the fix.
+  - *Correct Pattern:* Verify the new UT fails (`RED`) without the production change and passes (`GREEN`) with the production change.
+- **`TST-004`** *(🟠 High)* — **Host-Polluting, Live-Network, or Flaky Timing-Dependent Unit Test**
+  - *Source:* `trailofbits/skills:harness-writing` & `microsoft/vscode:.github/skills/validate-ui-scenario`
+  - *Check:* Unit and integration tests MUST NEVER read/write the developer's real `~/.antigravity-switcher/`, live client `state.vscdb`, real OS Keyring slots (outside isolated CI ephemeral keychains/mock backends), or live internet endpoints (`googleapis.com`), and must avoid brittle unguarded wall-clock `sleep()` races where deterministic signals/barriers exist.
+  - *Anti-Pattern:* Calling `Vault::open_default()` in a `#[test]` without isolating `AG_SWITCHER_VAULT_DIR` / `Vault::open_at(temp.path())`.
+  - *Correct Pattern:* Isolate every test inside `tempfile::tempdir()` / `os.tmpdir()` and bind mock HTTP servers strictly to `127.0.0.1:0`.
+- **`TST-005`** *(🟡 Medium)* — **Single-Input Happy-Path UT Missing Boundary, UTF-8, or Cross-OS Path Variants**
+  - *Source:* `trailofbits/skills:property-based-testing` & `qaskills:boundary-value-analysis`
+  - *Check:* Tests for numeric thresholds, caps, parsers, path builders, or string slicers should exercise exact boundaries (`0`, `threshold`, `max`, empty, multi-byte UTF-8 CJK/RTL/emoji, spaces/Windows paths) or `proptest` invariants rather than a single benign ASCII value.
+  - *Anti-Pattern:* Testing `quotaAlertThreshold = 5` only with `quota = 80%` and `quota = 0%`, missing exact `5%` and `6%` boundaries.
+  - *Correct Pattern:* Assert `4.9%`, `5.0%` (triggers), and `5.1%` (does not trigger) or cover invariants with `proptest`.

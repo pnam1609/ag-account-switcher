@@ -284,7 +284,15 @@ pub fn stage_profile_in_vscdb(
     let Some(db_path) = find_client_vscdb_file(kind) else {
         return Ok(false);
     };
+    stage_profile_in_vscdb_path(&db_path, kind, profile)
+}
 
+/// Offline-only transactional write targeting an explicit `state.vscdb` file path.
+pub fn stage_profile_in_vscdb_path(
+    db_path: &Path,
+    kind: StorageClientKind,
+    profile: &AccountProfile,
+) -> Result<bool, String> {
     let selected = match kind {
         StorageClientKind::DesktopApp => profile
             .unified_grant()
@@ -299,8 +307,8 @@ pub fn stage_profile_in_vscdb(
     let is_gcp = profile.uses_gcp_tos();
     let tos_text = if is_gcp { "true" } else { "false" };
 
-    create_backup_copy(&db_path)?;
-    let mut conn = open_vscdb_writable(&db_path)?;
+    create_backup_copy(db_path)?;
+    let mut conn = open_vscdb_writable(db_path)?;
     let existing_proto_b64 = decode_blob_or_text(&conn, VSCDB_KEY_UNIFIED_OAUTH)?;
 
     let updated_proto_b64 = encode_unified_oauth_state_b64(
