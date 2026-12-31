@@ -2,7 +2,7 @@
  * Browser-safe display formatters and quota pool helpers for the Minimal Webview.
  */
 
-import type { AccountCard, QuotaSummaryGroup, QuotaWindowBucket } from '../core/types';
+import type { QuotaSummaryGroup, QuotaWindowBucket } from '../core/types';
 import { escHtml, formatTierBadge, isGeminiQuotaGroup, type TierVariant } from '../shared/helpers';
 
 export { escHtml };
@@ -179,13 +179,6 @@ export function pickQuotaPools(
 
 export function isBucketLow(bucket: QuotaWindowBucket | undefined, threshold: number): boolean {
   return bucket !== undefined && clampPct(bucket.percentage) <= threshold;
-}
-
-export function formatCardCredits(card: AccountCard): string | null {
-  const creditAmount = [card.aiCredits, card.promptCredits].find(
-    (entry): entry is number => typeof entry === 'number' && Number.isFinite(entry),
-  );
-  return creditAmount === undefined ? null : `${fmtInt(creditAmount)} credits`;
 }
 
 export function buildCardContextAttr(trackingId: string | undefined): string {

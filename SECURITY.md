@@ -30,13 +30,13 @@ We aim to acknowledge reports within **48 hours** and provide a coordinated reme
 ### 1. Encrypted Local Account Vault (`~/.antigravity-switcher/`)
 - **Cipher & Profile-Bound AAD (`agsv3:`):** Every OAuth `access_token`, `refresh_token`, and `id_token` (across `Standard`, `Unified 2.40+`, and `Enterprise GCP` tracks) is encrypted at rest using **AES-256-GCM** (`core/src/vault/cipher.rs`) with a fresh 96-bit CSPRNG nonce (`OsRng`) per write and Authenticated Associated Data (**AAD**) binding each ciphertext to its owning `profile_id`.
 - **Key Derivation (RFC 5869 HKDF-SHA256):** The 256-bit AEAD key is derived via **HKDF-SHA256** (`salt = "ag-account-switcher.vault.salt.v3"`, `info = "ag-account-switcher.vault.aead.v3"`) over the local hardware identifier.
-- **Atomic File Writes & Permissions:** Profile and manifest updates write to a unique temporary file with restricted `0600` permissions on Unix and atomically rename into place under a bounded cross-process advisory lockfile (`.vault.lock`).
-- **Deletion Hygiene:** Removing an account deletes its encrypted file immediately and records only an irreversible 16-hex-char SHA-256 **token digest** (`tombstone_digests`, never the raw token) in `index.json` so background auto-capture cannot resurrect deleted accounts.
+- **Atomic File Writes, Lock Integrity & Cross-Machine Import Guard:** Profile and manifest updates write to a unique temporary file with restricted `0600` permissions on Unix and atomically rename into place under a bounded cross-process advisory lockfile (`.vault.lock`, `3s` wait timeout that never deletes live locks `< 15s` old). `import-backup` pre-validates and decrypts all `agsv3:` ciphertexts under a single `.vault.lock` transaction before mutating disk state so foreign-machine archives fail fast without corrupting local profiles.
+- **Deletion Hygiene & Explicit Re-Import:** Removing an account deletes its encrypted file immediately and records only irreversible SHA-256 **token digests** (`tombstone_digests`, never raw tokens) in `index.json` so background auto-capture cannot resurrect deleted accounts; explicitly re-adding or importing that account clears its matching tombstone digest.
 
 ### 2. Native OS Keyring Drivers (`core/src/targets/keyring_store.rs`)
 - Credentials synchronized to Antigravity IDE, Desktop App `2.40+`, and `agy` CLI use native platform secret stores behind `trait SecretStoreBackend`:
   - **Windows:** Official `windows-sys` Win32 Credential Manager bindings (`CredReadW` / `CredWriteW`).
-  - **macOS:** Native `security-framework` Keychain APIs (`get_generic_password` / `set_generic_password`).
+  - **macOS:** Silent `SecKeychainSetUserInteractionAllowed(0)` FFI reads + `SecItemDelete` pre-purge + `/usr/bin/security -i` (`stdin`, zero secrets in `argv`) with `-A` (`apple-tool:` XARA partition compatibility with `agy --hub`) and `~/.gemini/*-unified` fallback.
   - **Linux:** `secret-tool` (`libsecret`) over `stdin` with restricted `0600` file-store fallback when headless.
 
 ### 3. Strict `execFile` `--json` IPC, PKCE OAuth2 & Automatic Secret Redaction

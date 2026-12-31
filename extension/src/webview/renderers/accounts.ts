@@ -15,7 +15,6 @@ import {
   buildCardContextAttr,
   clampPct,
   escHtml,
-  formatCardCredits,
   formatCountdown,
   isBucketLow,
   normalizeTier,
@@ -190,7 +189,6 @@ function renderHeroCard(
   const safeEmail = escHtml(card.email);
   const safeTrackingId = card.trackingId ? escHtml(card.trackingId) : '';
   const tier = normalizeTier(card.tierName, card.tierId);
-  const credits = formatCardCredits(card);
   const ctxAttr = buildCardContextAttr(card.trackingId);
   const isBlocked = Boolean(card.validationBlocked || card.banned);
 
@@ -205,14 +203,11 @@ function renderHeroCard(
       `<div class="hero-right">` +
       `<button type="button" class="pill-btn" data-action="capture-current" aria-label="Save ${safeEmail} to vault">Save</button>` +
       `</div>`;
-  } else if (credits || safeTrackingId) {
-    const creditsHtml = credits
-      ? `<span class="hero-credits tabular-nums">${escHtml(credits)}</span>`
-      : '';
-    const copyKeyHtml = safeTrackingId
-      ? `<button type="button" class="card-icon-btn key-copy-btn" data-action="copy-account-token" data-id="${safeTrackingId}" title="Copy refresh token for ${safeEmail}" aria-label="Copy refresh token for ${safeEmail}">${ICON_KEY}</button>`
-      : '';
-    rightMeta = `<div class="hero-right">${creditsHtml}${copyKeyHtml}</div>`;
+  } else if (safeTrackingId) {
+    rightMeta =
+      `<div class="hero-right">` +
+      `<button type="button" class="card-icon-btn key-copy-btn" data-action="copy-account-token" data-id="${safeTrackingId}" title="Copy refresh token for ${safeEmail}" aria-label="Copy refresh token for ${safeEmail}">${ICON_KEY}</button>` +
+      `</div>`;
   }
 
   let bodyHtml = '';

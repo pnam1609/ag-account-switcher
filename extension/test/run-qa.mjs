@@ -1088,7 +1088,7 @@ async function runSuiteA() {
     assert.ok(!mdEsc.includes('\n'));
   });
 
-  await test('Pure Services (accountCardBuilder.ts): empty/null quotas, Gemini-first sort, credits & UNSAVED fallback', () => {
+  await test('Pure Services (accountCardBuilder.ts): empty/null quotas, Gemini-first sort, tier resolution, zero legacy credits & UNSAVED fallback', () => {
     assert.deepEqual(
       cardBuilder.buildAccountCardsFromRust({
         list: null,
@@ -1111,8 +1111,11 @@ async function runSuiteA() {
     assert.equal(cards.length, 6);
     assert.equal(cards[0].id, 'acc-long-01', 'Active card sorts first');
     assert.equal(cards[0].isActive, true);
-    assert.equal(cards[0].aiCredits, 25000);
-    assert.equal(cards[0].promptCredits, 480);
+    assert.equal(cards[0].tierId, 'g1-ultra-tier');
+    assert.equal(cards[0].tierName, 'Google AI Ultra');
+    assert.equal('aiCredits' in cards[0], false, 'AccountCard must NOT expose deprecated aiCredits');
+    assert.equal('promptCredits' in cards[0], false, 'AccountCard must NOT expose deprecated promptCredits');
+    assert.equal('flowCredits' in cards[0], false, 'AccountCard must NOT expose deprecated flowCredits');
     assert.equal(cards[0].quotaGroups[0].shortName, 'Gemini', 'Gemini always sorts before Claude / 3P');
     assert.equal(cards[0].quotaGroups[1].shortName, 'Claude / 3P');
     assert.equal('models' in cards[0], false, 'AccountCard must not carry per-model bloat');
@@ -4086,8 +4089,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         const heroResets = heroRows.map(r => r.querySelector('.meter-reset')?.textContent?.trim() || '');
         const hasPoolReset = Boolean(document.querySelector('.pool-reset'));
         const heroCreditsEl = document.querySelector('.hero-card .hero-credits');
+        const heroHdrText = document.querySelector('.hero-card .hero-header')?.textContent || '';
+        const heroTierEl = document.querySelector('.hero-card .tier-pill');
         const heroKeyBtn = document.querySelector('.hero-card .key-copy-btn');
-        const heroCreditsR = heroCreditsEl?.getBoundingClientRect();
+        const heroCardR = document.querySelector('.hero-card')?.getBoundingClientRect();
+        const heroTierR = heroTierEl?.getBoundingClientRect();
         const heroKeyR = heroKeyBtn?.getBoundingClientRect();
         window.__postedMessages = [];
         heroKeyBtn?.click();
@@ -4117,7 +4123,15 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
           heroClocks,
           heroResets,
           hasPoolReset,
-          heroKeyRightOfCredits: Boolean(heroCreditsR && heroKeyR && heroCreditsR.right <= heroKeyR.left + 0.5),
+          hasHeroCreditsEl: Boolean(heroCreditsEl),
+          hasHeroCreditsText: /\bcredits\b/i.test(heroHdrText),
+          heroKeyRightOfTier: Boolean(
+            heroTierR &&
+              heroKeyR &&
+              heroCardR &&
+              heroTierR.right <= heroKeyR.left + 0.5 &&
+              heroKeyR.right <= heroCardR.right + 0.5,
+          ),
           heroKeyClickMsgs,
           has5hRemainingHint: /5h\s+remaining/i.test(standbyHdrText),
           keyBetweenTierAndSwap: tierR.right <= keyR.left + 0.5 && keyR.right <= swapR.left + 0.5,
@@ -4141,7 +4155,9 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(v21.heroClocks, true, 'Every quota row must render a clock icon before 5h/7d');
       assert.ok(v21.heroResets.every((r) => r.length > 0 && r !== '—'), `All 4 Active Hero rows should show reset countdowns, got ${JSON.stringify(v21.heroResets)}`);
       assert.equal(v21.hasPoolReset, false, 'Old single pool-header reset must be removed');
-      assert.equal(v21.heroKeyRightOfCredits, true, 'Active Hero [🔑] Copy Token button must sit immediately to the right of credits');
+      assert.equal(v21.hasHeroCreditsEl, false, 'Deprecated .hero-credits badge must NOT render');
+      assert.equal(v21.hasHeroCreditsText, false, 'Active Hero header must NOT show legacy credits text');
+      assert.equal(v21.heroKeyRightOfTier, true, 'Active Hero [🔑] Copy Token button must sit cleanly to the right of Tier Pill inside card bounds');
       assert.deepEqual(v21.heroKeyClickMsgs, [{ type: 'copyAccountToken', accountId: 'acc-long-01' }]);
       assert.equal(v21.has5hRemainingHint, false, 'STANDBY header must NOT show "5h remaining"');
       assert.equal(v21.keyBetweenTierAndSwap, true, '[🔑] Copy Token button must sit strictly between Tier Pill and [⇄] Switch');

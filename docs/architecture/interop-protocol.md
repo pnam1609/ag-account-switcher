@@ -88,17 +88,17 @@ VS Code, Antigravity IDE (`Antigravity IDE/User/globalStorage/state.vscdb`), and
 
 ## 3. Encrypted Vault v2 Specification (`~/.antigravity-switcher/`)
 
-- **Cross-Process Concurrency:** Guarded by RAII advisory lockfile `.vault.lock` (`create_new(true)`, bounded 3s acquisition timeout, 15s stale lock recovery) and atomic temp-file-then-rename writes (`0600` permissions on Unix).
+- **Cross-Process Concurrency:** Guarded by RAII advisory lockfile `.vault.lock` (`create_new(true)`, bounded `3s` acquisition timeout preserving live locks `< 15s` old, `15s` stale-orphan recovery) and atomic temp-file-then-rename writes (`0600` permissions on Unix). `import-backup` runs under a single `.vault.lock` transaction and pre-validates `agsv3:` ciphertexts before mutating existing profiles.
 - **Authenticated Encryption (`agsv3:` Envelope):**
   - Master key derived via **HKDF-SHA256 (RFC 5869)** over machine hardware identifier with explicit salt `"ag-account-switcher.vault.salt.v3"` and info `"ag-account-switcher.vault.aead.v3"`.
   - Encrypted with **AES-256-GCM** using a fresh CSPRNG 96-bit nonce per encryption and **Associated Data (AAD)** binding the account profile context, serialized as `agsv3:<URL_SAFE_NO_PAD_BASE64(nonce_12 || ciphertext_and_tag)>`.
-- **Anti-Resurrection Fingerprints:** SHA-256 token fingerprints of explicitly deleted accounts are persisted in `index.json` (`suppressed_fingerprints`, capped at 200) and checked inside the vault lock so background polling or auto-capture never resurrects a deleted account.
+- **Anti-Resurrection Fingerprints:** SHA-256 token digests of explicitly deleted accounts are persisted in `index.json` (`tombstone_digests` / `suppressed_fingerprints`, capped at 200), checked inside `.vault.lock` so background polling or auto-capture never resurrects a deleted account, and cleared when the user explicitly re-adds or imports that account.
 
 ---
 
 ## 4. Sidecar JSON CLI Contract (`ag-switcher-core --json <cmd>`)
 
-All commands emit a single `ResponseEnvelope<T>` JSON line on `stdout` (`{"ok": true, "data": ...}` or `{"ok": false, "error": {"code": "...", "message": "..."}}` with secret redaction), except `oauth-login --json` which emits an NDJSON `{"event": "auth_url", ...}` line first followed by the final `ResponseEnvelope`. All diagnostics write exclusively to `stderr`.
+All commands emit a single `ResponseEnvelope<T>` JSON line on `stdout` (`{"ok": true, "data": ...}` or `{"ok": false, "error": {"code": "...", "message": "..."}}` with secret redaction), except `oauth-login --json` which emits an NDJSON `{"event": "auth_url", ...}` line first, accepts optional Remote-SSH manual callback URLs via `stdin` (`{"manual_input": "<callback_url>"}` with strict CSRF `state` verification), and emits the final `ResponseEnvelope` before shutting down background `stdin` readers cleanly. All diagnostics write exclusively to `stderr`.
 
 Supported commands:
 - `ping`, `status [--passive]`, `hub-status [--workspace <dir>]`, `recommend-fallback`, `conv-catalog`, `list`, `remove --id <id>`, `copy-token --id <id>`, `oauth-login [--channel <standard|unified|gcp>] [--account-id <id>]`, `add-token` (secret via `stdin`), `capture [--auto]`, `switch --id <id> [--targets <all|ide|classic|agy>] [--sync-wsl] [--auto] [--host-pid <pid>]`, `quota [--id <id>]`, `export-backup --out <path>`, `import-backup --in <path>`.
