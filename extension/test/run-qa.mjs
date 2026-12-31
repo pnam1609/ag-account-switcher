@@ -2642,6 +2642,79 @@ async function runSuiteA() {
       /^## \[Unreleased\]\s*$/m.test(rootChangelog),
       'CHANGELOG.md must contain a "## [Unreleased]" section for upcoming develop changes',
     );
+
+    // 6. Windows Headless Chromium Live Theme-Switch Determinism Gate
+    //    Enforces all 4 layers in code so unrelated Rust/Extension PRs never regress Windows CI even when UX skills aren't loaded:
+    //    (a) FORBID `@property` in media/*.css (activating Blink PropertyRegistry triggers MatchedPropertiesCache stale non-inherited var() bug!)
+    //    (b) Distinct per-theme CSS rule blocks (`body.vscode-dark`, `body.vscode-light`, `body.vscode-high-contrast`, `body.vscode-high-contrast-light`)
+    //    (c) Anti-occlusion Chromium flags + single atomic `<style id="vscode-theme-tokens">:root` swap + microtask flush (zero `bodyStyle.setProperty`)
+    //    (d) Live theme `MutationObserver` re-render in `webview/main.ts` + explicit HC `.tier-pill.tier-*` transparent rules in `sidebar.css`
+    const runQaRaw = fs.readFileSync(__filename, 'utf8');
+    for (const requiredFlag of [
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-background-timer-throttling',
+      '--run-all-compositor-stages-before-draw',
+    ]) {
+      assert.ok(
+        runQaRaw.includes(`'${requiredFlag}'`),
+        `run-qa.mjs must pass '${requiredFlag}' to prevent Windows Server WindowOcclusionTrackerWin rAF throttling`,
+      );
+    }
+    assert.ok(
+      runQaRaw.includes('id="vscode-theme-tokens"') &&
+        runQaRaw.includes("getElementById('vscode-theme-tokens')"),
+      'run-qa.mjs must use a single atomic <style id="vscode-theme-tokens"> :root stylesheet for deterministic Blink RuleSet invalidation',
+    );
+    const suiteBMarker = '// Suite B: Real Headless Chromium (CDP) Dirty Stress Matrix';
+    const suiteBIdx = runQaRaw.lastIndexOf(suiteBMarker);
+    assert.ok(suiteBIdx > 0, 'run-qa.mjs must contain Suite B marker');
+    const runQaSuitesSection = runQaRaw.slice(suiteBIdx);
+    assert.equal(
+      new RegExp('\\bbodyStyle' + '\\.setProperty\\s*\\(').test(runQaSuitesSection),
+      false,
+      'run-qa.mjs Suite B must NEVER call bodyStyle.setProperty (shadows :root custom properties)',
+    );
+
+    const webviewMainRaw = fs.readFileSync(path.join(extDir, 'src', 'webview', 'main.ts'), 'utf8');
+    assert.ok(
+      webviewMainRaw.includes('MutationObserver') &&
+        webviewMainRaw.includes('data-vscode-theme-kind') &&
+        webviewMainRaw.includes('ag-theme-switching') &&
+        webviewMainRaw.includes('ag-theme-recalc') &&
+        /if\s*\(\s*allowLiveRerender\s*&&\s*changed/.test(webviewMainRaw),
+      'webview/main.ts must detach/reattach body.ag-theme-recalc and re-render #app on live theme MutationObserver changes',
+    );
+
+    const sidebarCssRaw = fs.readFileSync(path.join(extDir, 'media', 'sidebar.css'), 'utf8');
+    const sidebarCssNoComments = sidebarCssRaw.replace(/\/\*[\s\S]*?\*\//g, '');
+    const explorerCssNoComments = fs
+      .readFileSync(path.join(extDir, 'media', 'explorer.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.equal(
+      /@property\s+--/.test(sidebarCssNoComments) || /@property\s+--/.test(explorerCssNoComments),
+      false,
+      'media/*.css must NOT use @property custom-property registrations (triggers Chromium Blink PropertyRegistry + MatchedPropertiesCache stale backgroundColor bug across live theme switches)',
+    );
+    for (const distinctThemeRule of [
+      /html\.vscode-dark,\s*body\.vscode-dark\s*\{/,
+      /html\.vscode-light,\s*body\.vscode-light\s*\{/,
+      /html\.vscode-high-contrast,\s*body\.vscode-high-contrast\s*\{/,
+      /html\.vscode-high-contrast-light,\s*body\.vscode-high-contrast-light\s*\{/,
+    ]) {
+      assert.ok(
+        distinctThemeRule.test(sidebarCssNoComments),
+        `sidebar.css must keep distinct un-grouped rule block matching ${distinctThemeRule} so Blink MatchResult differs per theme`,
+      );
+    }
+    assert.ok(
+      sidebarCssNoComments.includes('body.ag-theme-recalc') &&
+        sidebarCssNoComments.includes('.tier-pill.tier-ultra') &&
+        /body:is\(\.vscode-high-contrast,\s*\.vscode-high-contrast-light\)[\s\S]*?\.tier-pill\.tier-ultra[\s\S]*?background:\s*transparent/.test(
+          sidebarCssNoComments,
+        ),
+      'sidebar.css must define body.ag-theme-recalc and explicitly zero out .tier-pill.tier-ultra background in High Contrast themes',
+    );
   });
 
   return { cardBuilder, statusBarTooltip: ctx.mods.statusBarTooltip };
@@ -2887,28 +2960,27 @@ const VSCODE_THEME_TOKENS = {
   },
 };
 
-const ALL_VSCODE_TOKEN_NAMES = [
-  ...new Set(Object.values(VSCODE_THEME_TOKENS).flatMap((vars) => Object.keys(vars))),
-];
-
-const VSCODE_THEME_CSS = Object.entries(VSCODE_THEME_TOKENS)
-  .map(
-    ([cls, vars]) =>
-      `  html.${cls} {\n${Object.entries(vars)
-        .map(([k, v]) => `    ${k}: ${v};`)
-        .join('\n')}\n  }`,
-  )
-  .join('\n');
+function buildThemeStylesheetText(themeCls) {
+  const vars = VSCODE_THEME_TOKENS[themeCls];
+  if (!vars) {
+    throw new Error(`Unknown VS Code theme class: ${themeCls}`);
+  }
+  const body = Object.entries(vars)
+    .map(([k, v]) => `    ${k}: ${v};`)
+    .join('\n');
+  return `  :root {\n${body}\n  }`;
+}
 
 function buildHarnessHtml({ surface, sidebarCss, explorerCss, jsText, preSeededState = null, theme = 'vscode-dark' }) {
   const seedJson = JSON.stringify(preSeededState);
   const extraLink = surface === 'explorer' ? `<link rel="stylesheet" href="/media/explorer.css" />` : '';
+  const initialThemeCss = buildThemeStylesheetText(theme);
   return `<!DOCTYPE html>
 <html lang="en" class="${theme}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <style>${VSCODE_THEME_CSS}</style>
+  <style id="vscode-theme-tokens">\n${initialThemeCss}\n  </style>
   <link rel="stylesheet" href="/media/sidebar.css" />
   ${extraLink}
   <script>
@@ -2923,7 +2995,7 @@ function buildHarnessHtml({ surface, sidebarCss, explorerCss, jsText, preSeededS
     };
   </script>
 </head>
-<body class="${theme}" data-surface="${surface}">
+<body class="${theme}" data-vscode-theme-kind="${theme}" data-surface="${surface}">
   <div id="app" class="ag-root"></div>
   <div id="srStatus" class="sr-only" role="status" aria-live="polite"></div>
   <script src="/dist/webview.js"></script>
@@ -2980,6 +3052,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       '--disable-gpu',
       '--disable-extensions',
       '--disable-background-networking',
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-background-timer-throttling',
+      '--disable-ipc-flooding-protection',
+      '--run-all-compositor-stages-before-draw',
       '--disable-sync',
       '--mute-audio',
       '--force-color-profile=srgb',
@@ -3077,20 +3154,22 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
     };
 
     const applyThemeInPage = async (themeCls) => {
-      const tokens = VSCODE_THEME_TOKENS[themeCls];
-      await cdp.evalJson(`(() => {
-        const rootStyle = document.documentElement.style;
-        const bodyStyle = document.body.style;
-        for (const key of ${JSON.stringify(ALL_VSCODE_TOKEN_NAMES)}) {
-          rootStyle.removeProperty(key);
-          bodyStyle.removeProperty(key);
+      const nextCssText = buildThemeStylesheetText(themeCls);
+      await cdp.evalJson(`(async () => {
+        let styleEl = document.getElementById('vscode-theme-tokens');
+        if (!styleEl) {
+          styleEl = document.createElement('style');
+          styleEl.id = 'vscode-theme-tokens';
+          document.head.prepend(styleEl);
         }
-        for (const [key, val] of Object.entries(${JSON.stringify(tokens)})) {
-          rootStyle.setProperty(key, val);
-          bodyStyle.setProperty(key, val);
-        }
+        document.documentElement.removeAttribute('style');
+        document.body.removeAttribute('style');
+        styleEl.textContent = ${JSON.stringify(nextCssText)};
         document.documentElement.className = ${JSON.stringify(themeCls)};
+        document.body.dataset.vscodeThemeKind = ${JSON.stringify(themeCls)};
         document.body.className = ${JSON.stringify(themeCls)};
+        // Yield one microtask so MutationObserver (syncRootThemeClass + live renderApp) runs BEFORE layout & rAF flush
+        await Promise.resolve();
         void getComputedStyle(document.documentElement).backgroundColor;
         void getComputedStyle(document.body).backgroundColor;
         void document.documentElement.offsetHeight;
@@ -3099,8 +3178,10 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         if (appRoot) void appRoot.offsetHeight;
         const heroEl = document.querySelector('.hero-card');
         if (heroEl) void heroEl.offsetHeight;
+        const ultraEl = document.querySelector('.hero-card .tier-pill.tier-ultra');
+        if (ultraEl) void getComputedStyle(ultraEl).backgroundColor;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       })()`);
-      await waitFrames();
     };
 
     // Build full dirty stress SidebarSnapshot
@@ -3840,8 +3921,49 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         }
       }
 
-      // Reset to Dark theme and move mouse away
+      // Rapid 20-transition 4-theme churn stress test (5 full cycles interleaved with tab switches)
+      // Guarantees 0% intermittent flake under rapid Windows Headless Blink theme invalidations
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
+      for (let cycle = 0; cycle < 5; cycle++) {
+        for (const t of themes) {
+          if (cycle % 2 === 1) {
+            await cdp.evalJson(`document.getElementById('tab-btn-activity').click();`);
+            await cdp.evalJson(`document.getElementById('tab-btn-accounts').click();`);
+          }
+          await applyThemeInPage(t.cls);
+          const churn = await cdp.evalJson(`(() => {
+            const ultra = document.querySelector('.hero-card .tier-pill.tier-ultra');
+            const hero = document.querySelector('.hero-card');
+            return {
+              bodyBg: getComputedStyle(document.body).backgroundColor,
+              ultraBg: ultra ? getComputedStyle(ultra).backgroundColor : null,
+              heroBorder: hero ? getComputedStyle(hero).borderTopColor : null,
+              appCls: document.getElementById('app')?.className || '',
+            };
+          })()`);
+          assert.equal(
+            churn.bodyBg,
+            t.expectedBodyBg,
+            `Rapid theme churn cycle=${cycle} ${t.cls}: bodyBg must equal ${t.expectedBodyBg}`,
+          );
+          assert.ok(
+            churn.appCls.includes(t.cls),
+            `Rapid theme churn cycle=${cycle} ${t.cls}: #app.ag-root must carry ${t.cls} (got '${churn.appCls}')`,
+          );
+          if (t.isHc) {
+            assert.equal(
+              churn.ultraBg,
+              'rgba(0, 0, 0, 0)',
+              `Rapid theme churn cycle=${cycle} ${t.cls}: HC tier pill must be transparent`,
+            );
+            assert.equal(
+              churn.heroBorder,
+              t.expectedContrastBorderRgb,
+              `Rapid theme churn cycle=${cycle} ${t.cls}: HC hero border must match contrastBorder`,
+            );
+          }
+        }
+      }
       await applyThemeInPage('vscode-dark');
     });
 

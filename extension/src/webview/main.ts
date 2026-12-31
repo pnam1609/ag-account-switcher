@@ -518,27 +518,72 @@ window.setInterval(() => {
   }
 }, 15_000);
 
-// Mirror VS Code's `body.vscode-*` theme class onto `#app.ag-root` (`container-type: inline-size`)
-// so Blink immediately invalidates the `@container` root and all descendant styles on live theme switches.
-function syncRootThemeClass(): void {
-  if (!appEl) return;
-  for (const cls of Array.from(appEl.classList)) {
-    if (cls.startsWith('vscode-')) {
-      appEl.classList.remove(cls);
+// Mirror VS Code's `body.vscode-*` theme class onto `<html>` and `#app.ag-root` (`container-type: inline-size`)
+// and re-render `#app` on live theme changes so Blink flushes `@container` & `MatchedPropertiesCache` deterministically.
+let activeThemeSignature = '';
+
+function readBodyThemeClasses(): string[] {
+  return Array.from(document.body.classList).filter((cls) => cls.startsWith('vscode-'));
+}
+
+function computeThemeSignature(themeClasses: readonly string[]): string {
+  const kind = document.body.dataset.vscodeThemeKind ?? '';
+  return `${[...themeClasses].sort().join(' ')}|${kind}`;
+}
+
+function syncTargetThemeClasses(target: Element, themeClasses: readonly string[]): void {
+  for (const cls of Array.from(target.classList)) {
+    if (cls.startsWith('vscode-') && !themeClasses.includes(cls)) {
+      target.classList.remove(cls);
     }
   }
-  for (const cls of Array.from(document.body.classList)) {
-    if (cls.startsWith('vscode-')) {
-      appEl.classList.add(cls);
+  for (const cls of themeClasses) {
+    if (!target.classList.contains(cls)) {
+      target.classList.add(cls);
     }
   }
 }
 
-syncRootThemeClass();
+function syncRootThemeClass(allowLiveRerender: boolean): void {
+  const themeClasses = readBodyThemeClasses();
+  const nextSignature = computeThemeSignature(themeClasses);
+  syncTargetThemeClasses(document.documentElement, themeClasses);
+  if (appEl) {
+    syncTargetThemeClasses(appEl, themeClasses);
+  }
+  const changed = activeThemeSignature !== '' && activeThemeSignature !== nextSignature;
+  activeThemeSignature = nextSignature;
+
+  if (allowLiveRerender && changed && appEl) {
+    const prevScrollTop = Math.max(
+      window.scrollY || 0,
+      document.documentElement.scrollTop || 0,
+      document.body.scrollTop || 0,
+    );
+    const focusBookmark = captureFocusBookmark();
+    document.documentElement.classList.add('ag-theme-switching');
+    // CSP-safe LayoutObject detach/reattach on `document.body` forces Chromium Blink to discard
+    // cached `MatchedPropertiesCache` / root-background propagation `ComputedStyle` across `body` and `@container` `#app`.
+    document.body.classList.add('ag-theme-recalc');
+    void document.documentElement.offsetHeight;
+    document.body.classList.remove('ag-theme-recalc');
+    renderApp();
+    void document.documentElement.offsetHeight;
+    void document.body.offsetHeight;
+    void appEl.offsetHeight;
+    document.documentElement.classList.remove('ag-theme-switching');
+    restoreFocusBookmark(focusBookmark);
+    if (prevScrollTop > 0) {
+      window.scrollTo(0, prevScrollTop);
+    }
+  }
+}
+
+syncRootThemeClass(false);
 if (typeof MutationObserver !== 'undefined') {
-  new MutationObserver(() => syncRootThemeClass()).observe(document.body, {
+  new MutationObserver(() => syncRootThemeClass(true)).observe(document.body, {
     attributes: true,
-    attributeFilter: ['class'],
+    attributeFilter: ['class', 'data-vscode-theme-kind'],
   });
 }
 

@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **OAuth Sidecar Process Exit on Windows & Remote-SSH Manual Callback Paste:**
   - Closed `child.stdin` and `readline` streams immediately on OAuth completion/cancellation in `CoreClient.startOAuthLogin` and added `Runtime::shutdown_background()` in `ag-switcher-core` so Windows browser OAuth logins never leave background `ag-switcher-core.exe` processes waiting on `stdin`.
   - Fixed Remote-SSH / WSL manual OAuth callback URL pasting by parsing `manual_input` JSON payloads in `auth/mod.rs` and strictly enforcing CSRF `state` verification on pasted callback URLs.
+- **Webview Live Color Theme Switching (Dark / Light / High Contrast):**
+  - Eliminated stale sidebar background and High Contrast tier-pill colors during live VS Code / Antigravity IDE theme changes by removing Blink `@property` cache triggers, isolating per-theme rule blocks, and performing a CSP-safe `body` layout & `@container` subtree flush on `MutationObserver` theme updates while preserving keyboard focus and scroll state.
 
 ## [1.0.0] - 2026-12-31
 
