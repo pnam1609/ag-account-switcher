@@ -1689,6 +1689,8 @@ async function runSuiteA() {
     };
     await probeClient.switchAccount('acc-1', 'ide', true, false, 4242);
     await probeClient.switchAccount('acc-2', 'all', false, true, 9001);
+    await probeClient.status();
+    await probeClient.status(true);
     assert.deepEqual(capturedExecArgs, [
       {
         args: ['switch', '--id', 'acc-1', '--targets', 'ide', '--host-pid', '4242', '--sync-wsl'],
@@ -1697,6 +1699,14 @@ async function runSuiteA() {
       {
         args: ['switch', '--id', 'acc-2', '--targets', 'all', '--host-pid', '9001', '--auto'],
         timeoutMs: 45_000,
+      },
+      {
+        args: ['status'],
+        timeoutMs: 10_000,
+      },
+      {
+        args: ['status', '--passive'],
+        timeoutMs: 10_000,
       },
     ]);
 

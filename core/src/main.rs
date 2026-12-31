@@ -45,7 +45,7 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "ping" => handle_ping(json_mode),
-        "status" => handle_status(json_mode),
+        "status" => handle_status(cmd_args, json_mode),
         "hub-status" => handle_hub_status(cmd_args, json_mode).await,
         "recommend-fallback" => handle_recommend_fallback(cmd_args, json_mode),
         "conv-catalog" => handle_conv_catalog(json_mode),
@@ -98,7 +98,16 @@ fn handle_ping(json_mode: bool) -> ExitCode {
     }
 }
 
-fn handle_status(json_mode: bool) -> ExitCode {
+fn handle_status(args: &[&str], json_mode: bool) -> ExitCode {
+    for &arg in args {
+        if arg != "--passive" {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                &format!("Unknown status option '{}'. Supported: --passive", arg),
+            );
+        }
+    }
     let status = targets::detect_clients_status();
     emit_ok(json_mode, &status, |s| {
         format!(
@@ -694,7 +703,7 @@ fn print_help() {
          \n\
          COMMANDS:\n\
            ping               Verify core health and vault path\n\
-           status             Detect active accounts & running clients (IDE / Desktop / agy CLI)\n\
+           status             Detect active accounts & running clients (--passive for silent watcher polls)\n\
            list               List accounts in ~/.antigravity-switcher/\n\
            capture            Capture active account(s) from local IDE / Desktop / Keyring\n\
            oauth-login        Authenticate via Google OAuth PKCE (Standard / Unified / GCP)\n\
