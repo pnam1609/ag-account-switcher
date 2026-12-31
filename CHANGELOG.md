@@ -13,6 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Instant Live-Quota Auto-Switch Evaluation & Settings Trigger Parity:**
+  - Fed real-time `agy --hub` model quota telemetry (`--active-pct`) into `recommend-fallback` whenever live Hub status is fresher than (or fills in for a missing) cached vault quota snapshot, eliminating the up-to-60s polling lag when quota drops to or below threshold mid-session.
+  - Triggered immediate Auto-Switch policy evaluation and stale-quota refresh when enabling `autoSwitchEnabled` or adjusting `quotaAlertThreshold` / `autoSwitchPool` from either the Sidebar Control Pod or native VS Code Settings, with re-entrancy and 60s cooldown guards preventing duplicate concurrent failover checks.
 - **Zero macOS Keychain Password Prompts on Startup, Background Sync & Account Switch:**
   - Eliminated repeated macOS Keychain password modals caused by `apple-tool:` vs ad-hoc `cdhash:` XARA partition mismatches by wrapping all Security.framework C API calls in `SecKeychainSetUserInteractionAllowed(0)`, silently deleting prior entries via `SecItemDelete`, and writing `gemini:antigravity` / `gemini:antigravity-unified` via `/usr/bin/security -i` (`stdin`, zero secrets in `argv`) with `-A` so both `agy --hub` and `ag-switcher-core` read credentials with zero prompts.
   - Added `~/.gemini/*-unified` fallback resolution on macOS, ACL metadata preflight before capture-time Keychain CLI fallback, passive background status polling (`status --passive`), and deduplicated OS Keyring writes across multi-target account switches (`ide`, `classic`, `agy`).

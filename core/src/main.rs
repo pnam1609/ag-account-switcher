@@ -1,7 +1,7 @@
 use ag_switcher_core::activity;
 use ag_switcher_core::auth;
 use ag_switcher_core::domain::GrantTrack;
-use ag_switcher_core::policy::{select_failover_candidate, MonitoredQuotaPool};
+use ag_switcher_core::policy::{select_failover_candidate_with_live_pct, MonitoredQuotaPool};
 use ag_switcher_core::protocol::{
     AccountView, CopyTokenResponse, ListResponse, PingResponse, ResponseEnvelope,
 };
@@ -459,6 +459,19 @@ fn handle_recommend_fallback(args: &[&str], json_mode: bool) -> ExitCode {
     let min_gain: i32 = find_flag_value(args, "--min-gain")
         .and_then(|v| v.parse().ok())
         .unwrap_or(10);
+    let live_active_pct: Option<i32> = match find_flag_value(args, "--active-pct") {
+        Some(raw) => match raw.parse::<i32>() {
+            Ok(pct) => Some(pct.clamp(0, 100)),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --active-pct (expected integer 0..100)",
+                );
+            }
+        },
+        None => None,
+    };
 
     let vault = match Vault::open_default() {
         Ok(v) => v,
@@ -469,7 +482,14 @@ fn handle_recommend_fallback(args: &[&str], json_mode: bool) -> ExitCode {
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
     };
 
-    let rec = select_failover_candidate(&profiles, exclude, &pool, threshold, min_gain);
+    let rec = select_failover_candidate_with_live_pct(
+        &profiles,
+        exclude,
+        &pool,
+        threshold,
+        min_gain,
+        live_active_pct,
+    );
     emit_ok(json_mode, &rec, |r| {
         if r.should_switch {
             format!(

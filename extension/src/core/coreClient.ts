@@ -161,6 +161,7 @@ export class CoreClient {
     pool?: AutoSwitchPoolMode | string;
     threshold?: number;
     minGain?: number;
+    activePct?: number;
   }): Promise<FallbackRecommendation> {
     const args = ['recommend-fallback'];
     if (options.excludeId) {
@@ -174,6 +175,9 @@ export class CoreClient {
     }
     if (options.minGain !== undefined) {
       args.push('--min-gain', String(options.minGain));
+    }
+    if (options.activePct !== undefined && Number.isFinite(options.activePct)) {
+      args.push('--active-pct', String(Math.max(0, Math.min(100, Math.round(options.activePct)))));
     }
     return this.execJson<FallbackRecommendation>(args, 10_000);
   }

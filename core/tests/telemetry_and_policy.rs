@@ -3,7 +3,9 @@
 use ag_switcher_core::domain::{
     AccountProfile, GrantTrack, ModelQuotaEntry, OAuthGrant, QuotaBucket, QuotaGroup, QuotaSnapshot,
 };
-use ag_switcher_core::policy::{select_failover_candidate, MonitoredQuotaPool};
+use ag_switcher_core::policy::{
+    select_failover_candidate, select_failover_candidate_with_live_pct, MonitoredQuotaPool,
+};
 use ag_switcher_core::telemetry::{refresh_vault_quotas_with_endpoints, CloudCodeEndpoints};
 use ag_switcher_core::vault::Vault;
 use std::collections::BTreeMap;
@@ -408,4 +410,87 @@ fn policy_boundaries_exact_threshold_hysteresis_7d_reserve_and_tier_tiebreak() {
         pool,
         MonitoredQuotaPool::NamedModel("claude-sonnet".to_string())
     );
+}
+
+#[test]
+fn policy_live_active_pct_override_handles_missing_and_stale_snapshots_and_boundaries() {
+    let mut no_quota_active = build_policy_profile("act-no-snap", 50, 80, 50, "Pro");
+    no_quota_active.quota = None;
+    let stale_high_active = build_policy_profile("act-stale-45", 45, 80, 80, "Pro");
+    let mut banned_active = build_policy_profile("act-banned", 95, 95, 95, "Pro");
+    banned_active.banned = true;
+    let standby = build_policy_profile("standby-88", 88, 92, 85, "Google AI Pro");
+
+    // 1. Missing disk quota snapshot + live 4% (<= 5% threshold) triggers immediate switch
+    let missing_low = select_failover_candidate_with_live_pct(
+        &[no_quota_active.clone(), standby.clone()],
+        Some("act-no-snap"),
+        &MonitoredQuotaPool::GeminiPool,
+        5,
+        10,
+        Some(4),
+    );
+    assert!(missing_low.should_switch);
+    assert_eq!(missing_low.active_pct, Some(4));
+    assert_eq!(missing_low.candidate_id.as_deref(), Some("standby-88"));
+
+    // 2. Missing disk quota snapshot + live 6% (> 5% threshold) stays on active
+    let missing_ok = select_failover_candidate_with_live_pct(
+        &[no_quota_active, standby.clone()],
+        Some("act-no-snap"),
+        &MonitoredQuotaPool::GeminiPool,
+        5,
+        10,
+        Some(6),
+    );
+    assert!(!missing_ok.should_switch);
+    assert_eq!(missing_ok.active_pct, Some(6));
+
+    // 3. Stale 45% disk snapshot overridden by live 5% (exact threshold boundary) triggers switch
+    let stale_override = select_failover_candidate_with_live_pct(
+        &[stale_high_active.clone(), standby.clone()],
+        Some("act-stale-45"),
+        &MonitoredQuotaPool::GeminiPool,
+        5,
+        10,
+        Some(5),
+    );
+    assert!(stale_override.should_switch);
+    assert_eq!(stale_override.active_pct, Some(5));
+    assert_eq!(stale_override.candidate_id.as_deref(), Some("standby-88"));
+
+    // 4. Out-of-range live percentages (-25 and 150) clamp safely to [0, 100]
+    let clamped_neg = select_failover_candidate_with_live_pct(
+        &[stale_high_active.clone(), standby.clone()],
+        Some("act-stale-45"),
+        &MonitoredQuotaPool::GeminiPool,
+        5,
+        10,
+        Some(-25),
+    );
+    assert!(clamped_neg.should_switch);
+    assert_eq!(clamped_neg.active_pct, Some(0));
+
+    let clamped_high = select_failover_candidate_with_live_pct(
+        &[stale_high_active, standby.clone()],
+        Some("act-stale-45"),
+        &MonitoredQuotaPool::GeminiPool,
+        5,
+        10,
+        Some(150),
+    );
+    assert!(!clamped_high.should_switch);
+    assert_eq!(clamped_high.active_pct, Some(100));
+
+    // 5. Unhealthy (banned) active profile still rotates away even if live_active_pct is 95%
+    let unhealthy_live = select_failover_candidate_with_live_pct(
+        &[banned_active, standby],
+        Some("act-banned"),
+        &MonitoredQuotaPool::GeminiPool,
+        5,
+        10,
+        Some(95),
+    );
+    assert!(unhealthy_live.should_switch);
+    assert_eq!(unhealthy_live.candidate_id.as_deref(), Some("standby-88"));
 }
