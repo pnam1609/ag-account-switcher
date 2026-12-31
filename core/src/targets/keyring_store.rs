@@ -198,15 +198,28 @@ pub fn build_unified_slot_wire(
 }
 
 pub fn build_standard_slot_wire(
+    existing_wire: Option<&str>,
     profile: &AccountProfile,
     encode_b64: bool,
 ) -> Result<String, String> {
+    let now_unix = chrono::Utc::now().timestamp();
+    let prev_record = existing_wire
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|w| unwrap_go_keyring_wire(w).ok())
+        .and_then(|j| serde_json::from_str::<GoKeyringRecord>(&j).ok());
+
+    let guard_ts = prev_record
+        .as_ref()
+        .and_then(|r| r.aicode_scope_sign_out_attempted_at)
+        .filter(|&ts| ts > 0)
+        .unwrap_or(now_unix);
+
     let Some((track, grant)) = profile.standard_slot_grant() else {
         let cleared = GoKeyringRecord {
             token: None,
             auth_method: None,
             unified: None,
-            aicode_scope_sign_out_attempted_at: None,
+            aicode_scope_sign_out_attempted_at: Some(guard_ts),
             id_token_email: None,
             id_token: None,
             passthrough: Map::new(),
@@ -216,6 +229,7 @@ pub fn build_standard_slot_wire(
         return Ok(wrap_go_keyring_wire(&json, encode_b64));
     };
 
+    let passthrough = prev_record.map(|r| r.passthrough).unwrap_or_default();
     let auth_method = if track == GrantTrack::EnterpriseGcp {
         "gcp"
     } else {
@@ -231,10 +245,10 @@ pub fn build_standard_slot_wire(
         }),
         auth_method: Some(auth_method.to_string()),
         unified: None,
-        aicode_scope_sign_out_attempted_at: None,
+        aicode_scope_sign_out_attempted_at: Some(guard_ts),
         id_token_email: Some(profile.email.clone()),
         id_token: grant.id_token.clone(),
-        passthrough: Map::new(),
+        passthrough,
     };
     let json = serde_json::to_string(&record)
         .map_err(|e| format!("Failed serializing standard record: {}", e))?;
@@ -372,7 +386,9 @@ pub fn read_standard_slot(
 }
 
 pub fn write_unified_slot(profile: &AccountProfile, force_write: bool) -> Result<bool, String> {
-    write_unified_slot_with(&NativeOsSecretStore, profile, force_write)
+    let has_uni = write_unified_slot_with(&NativeOsSecretStore, profile, force_write)?;
+    let _ = sync_unified_marker_file(has_uni);
+    Ok(has_uni)
 }
 
 pub fn write_unified_slot_with(
@@ -393,14 +409,26 @@ pub fn write_unified_slot_with(
         uses_go_keyring_base64_wrapper(),
     )?;
     backend.put_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED, &payload)?;
-    let _ = sync_unified_marker_file(has_uni);
     Ok(has_uni)
 }
 
-pub fn write_standard_slot(profile: &AccountProfile) -> Result<(), String> {
-    let payload = build_standard_slot_wire(profile, uses_go_keyring_base64_wrapper())?;
-    let _ = NativeOsSecretStore.put_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD, &payload);
-    Ok(())
+pub fn write_standard_slot(profile: &AccountProfile) -> Result<bool, String> {
+    write_standard_slot_with(&NativeOsSecretStore, profile)
+}
+
+pub fn write_standard_slot_with(
+    backend: &dyn SecretStoreBackend,
+    profile: &AccountProfile,
+) -> Result<bool, String> {
+    let existing = backend.get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD)?;
+    let has_std = profile.standard_slot_grant().is_some();
+    let payload = build_standard_slot_wire(
+        existing.as_deref(),
+        profile,
+        uses_go_keyring_base64_wrapper(),
+    )?;
+    backend.put_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD, &payload)?;
+    Ok(has_std)
 }
 
 pub fn write_gemini_fallback_files(
@@ -432,42 +460,52 @@ pub fn write_gemini_fallback_files_in_dir(
     .find_map(|p| fs::read_to_string(p).ok())
     .filter(|s| !s.trim().is_empty());
 
+    let existing_standard = [
+        gemini_root.join("jetski-standalone-oauth-token"),
+        cli_dir.join("antigravity-oauth-token"),
+        ag_dir.join("antigravity-oauth-token"),
+    ]
+    .into_iter()
+    .find_map(|p| fs::read_to_string(p).ok())
+    .filter(|s| !s.trim().is_empty());
+
     let unified_json = build_unified_slot_wire(existing_unified.as_deref(), profile, false)?;
-    let standard_json = build_standard_slot_wire(profile, false)?;
+    let standard_json = build_standard_slot_wire(existing_standard.as_deref(), profile, false)?;
     let has_uni = profile.unified_grant().is_some();
 
     if matches!(scope, GeminiFileScope::AllLocal | GeminiFileScope::CliOnly) {
-        let _ = fs::create_dir_all(&cli_dir);
-        let _ = write_atomic_private(
+        fs::create_dir_all(&cli_dir)
+            .map_err(|e| format!("Failed creating {:?}: {}", cli_dir, e))?;
+        write_atomic_private(
             &cli_dir.join("antigravity-oauth-token"),
             standard_json.as_bytes(),
-        );
-        let _ = write_atomic_private(
+        )?;
+        write_atomic_private(
             &cli_dir.join("antigravity-oauth-token-unified"),
             unified_json.as_bytes(),
-        );
+        )?;
     }
     if matches!(
         scope,
         GeminiFileScope::AllLocal | GeminiFileScope::DesktopAndHub
     ) {
-        let _ = fs::create_dir_all(&ag_dir);
-        let _ = write_atomic_private(
+        fs::create_dir_all(&ag_dir).map_err(|e| format!("Failed creating {:?}: {}", ag_dir, e))?;
+        write_atomic_private(
             &gemini_root.join("jetski-standalone-oauth-token"),
             standard_json.as_bytes(),
-        );
-        let _ = write_atomic_private(
+        )?;
+        write_atomic_private(
             &gemini_root.join("jetski-standalone-oauth-token-unified"),
             unified_json.as_bytes(),
-        );
-        let _ = write_atomic_private(
+        )?;
+        write_atomic_private(
             &ag_dir.join("antigravity-oauth-token"),
             standard_json.as_bytes(),
-        );
-        let _ = write_atomic_private(
+        )?;
+        write_atomic_private(
             &ag_dir.join("antigravity-oauth-token-unified"),
             unified_json.as_bytes(),
-        );
+        )?;
     }
 
     // Keep `~/.gemini/antigravity-unified-session` strictly aligned with Unified grant presence
@@ -850,12 +888,77 @@ mod tests {
         assert!(read_unified_slot_with(&store).unwrap().is_none());
 
         // Standard wire for Unified-only MUST also emit `token: null`
-        let std_wire_for_uni = build_standard_slot_wire(&uni_prof, true).unwrap();
+        let std_wire_for_uni = build_standard_slot_wire(None, &uni_prof, true).unwrap();
         assert!(std_wire_for_uni.starts_with("go-keyring-base64:"));
         assert!(
             parse_stored_grant_wire(&std_wire_for_uni, GrantTrack::Standard)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn standard_slot_stamps_and_preserves_aicode_scope_sign_out_guard_preventing_forced_logout() {
+        let store = MockSecretStore::default();
+        let std_prof = make_profile(GrantTrack::Standard, "1//0g_std_guard_rt");
+
+        // 1. Fresh write to `gemini:antigravity` MUST include `aicode_scope_sign_out_attempted_at > 0`
+        // so `agy 1.6.5+` `evaluateAICodeScopeSignOut` never triggers `authLogout()`.
+        assert!(write_standard_slot_with(&store, &std_prof).unwrap());
+        let first_wire = store
+            .get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD)
+            .unwrap()
+            .unwrap();
+        let first_json = unwrap_go_keyring_wire(&first_wire).unwrap();
+        let first_val: Value = serde_json::from_str(&first_json).unwrap();
+        let stamped_ts = first_val["aicode_scope_sign_out_attempted_at"]
+            .as_i64()
+            .expect("Standard slot record must stamp aicode_scope_sign_out_attempted_at");
+        assert!(stamped_ts > 0);
+
+        // 2. Subsequent write preserves existing `aicode_scope_sign_out_attempted_at` and passthrough metadata
+        store
+            .put_secret(
+                KEYRING_SERVICE_GEMINI,
+                KEYRING_USER_STANDARD,
+                &wrap_go_keyring_wire(
+                    r#"{"token":null,"aicode_scope_sign_out_attempted_at":1798000123,"writer_id":"agy-test"}"#,
+                    uses_go_keyring_base64_wrapper(),
+                ),
+            )
+            .unwrap();
+        assert!(write_standard_slot_with(&store, &std_prof).unwrap());
+        let second_wire = store
+            .get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD)
+            .unwrap()
+            .unwrap();
+        let second_json = unwrap_go_keyring_wire(&second_wire).unwrap();
+        let second_val: Value = serde_json::from_str(&second_json).unwrap();
+        assert_eq!(
+            second_val["aicode_scope_sign_out_attempted_at"].as_i64(),
+            Some(1_798_000_123)
+        );
+        assert_eq!(second_val["writer_id"].as_str(), Some("agy-test"));
+        assert_eq!(
+            second_val["token"]["refresh_token"].as_str(),
+            Some("1//0g_std_guard_rt")
+        );
+
+        // 3. Forced Unified clear (`force_write = true`) writes `token: null` even when previously empty
+        let empty_store = MockSecretStore::default();
+        assert!(!write_unified_slot_with(&empty_store, &std_prof, true).unwrap());
+        let cleared_uni_wire = empty_store
+            .get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED)
+            .unwrap()
+            .unwrap();
+        let cleared_uni_json = unwrap_go_keyring_wire(&cleared_uni_wire).unwrap();
+        let cleared_uni_val: Value = serde_json::from_str(&cleared_uni_json).unwrap();
+        assert!(cleared_uni_val["token"].is_null());
+        assert!(
+            cleared_uni_val["aicode_scope_sign_out_attempted_at"]
+                .as_i64()
+                .unwrap_or(0)
+                > 0
         );
     }
 

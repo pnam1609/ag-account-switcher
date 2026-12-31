@@ -354,13 +354,83 @@ pub struct ActiveClientsStatus {
     pub agy: ClientRuntimeStatus,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawVaultManifest")]
 pub struct VaultManifest {
     pub schema_version: u32,
+    pub version: u32,
     #[serde(default)]
     pub profile_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_active_id: Option<String>,
     #[serde(default)]
     pub tombstone_digests: Vec<String>,
+}
+
+impl Default for VaultManifest {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            version: 2,
+            profile_ids: Vec::new(),
+            last_active_id: None,
+            tombstone_digests: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawVaultManifest {
+    #[serde(default)]
+    schema_version: Option<u32>,
+    #[serde(default)]
+    version: Option<u32>,
+    #[serde(default)]
+    profile_ids: Vec<String>,
+    #[serde(default)]
+    account_ids: Vec<String>,
+    #[serde(default)]
+    last_active_id: Option<String>,
+    #[serde(default)]
+    last_active_account_id: Option<String>,
+    #[serde(default)]
+    tombstone_digests: Vec<String>,
+    #[serde(default)]
+    suppressed_fingerprints: Vec<String>,
+}
+
+impl From<RawVaultManifest> for VaultManifest {
+    fn from(raw: RawVaultManifest) -> Self {
+        let mut merged_ids = Vec::with_capacity(raw.profile_ids.len() + raw.account_ids.len());
+        for id in raw.profile_ids.into_iter().chain(raw.account_ids) {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !merged_ids.iter().any(|existing| existing == trimmed) {
+                merged_ids.push(trimmed.to_string());
+            }
+        }
+
+        let mut merged_tombstones =
+            Vec::with_capacity(raw.tombstone_digests.len() + raw.suppressed_fingerprints.len());
+        for fp in raw
+            .tombstone_digests
+            .into_iter()
+            .chain(raw.suppressed_fingerprints)
+        {
+            let trimmed = fp.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && !merged_tombstones.contains(&trimmed) {
+                merged_tombstones.push(trimmed);
+            }
+        }
+
+        let resolved_schema = raw.schema_version.or(raw.version).unwrap_or(2);
+        let resolved_version = raw.version.unwrap_or(0);
+
+        Self {
+            schema_version: resolved_schema,
+            version: resolved_version,
+            profile_ids: merged_ids,
+            last_active_id: raw.last_active_id.or(raw.last_active_account_id),
+            tombstone_digests: merged_tombstones,
+        }
+    }
 }

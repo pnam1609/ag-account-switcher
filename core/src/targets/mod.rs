@@ -76,16 +76,16 @@ impl ClientTarget for IdeClientAdapter {
     fn stage_credentials(
         &self,
         profile: &AccountProfile,
-        force_unified: bool,
+        _force_unified: bool,
     ) -> Result<(), String> {
         if let Some(ref ids) = profile.telemetry {
             let _ = sync_telemetry_storage_json(StorageClientKind::AntigravityIde, ids);
         }
         let _ = stage_profile_in_vscdb(StorageClientKind::AntigravityIde, profile);
         sync_offline_onboarding_stores(&profile.email, profile.uses_gcp_tos());
-        let _ = write_unified_slot(profile, force_unified);
-        let _ = write_standard_slot(profile);
-        let _ = write_gemini_fallback_files(profile, GeminiFileScope::AllLocal);
+        write_unified_slot(profile, true)?;
+        write_standard_slot(profile)?;
+        write_gemini_fallback_files(profile, GeminiFileScope::AllLocal)?;
         Ok(())
     }
 
@@ -98,7 +98,7 @@ impl ClientTarget for IdeClientAdapter {
         let running = is_client_running(DetectedBinaryRole::AntigravityIde);
 
         if !running {
-            self.stage_credentials(profile, false)?;
+            self.stage_credentials(profile, true)?;
             return Ok(ClientSwitchOutcome {
                 target: "ide".to_string(),
                 mode: "credentials_only".to_string(),
@@ -109,10 +109,6 @@ impl ClientTarget for IdeClientAdapter {
 
         // Offline-only state.vscdb invariant: NEVER touch `state.vscdb` while an IDE is running
         // and holding `BaseStorageMain` in RAM, and NEVER close any IDE window.
-        let _ = write_unified_slot(profile, false);
-        let _ = write_standard_slot(profile);
-        let _ = write_gemini_fallback_files(profile, GeminiFileScope::AllLocal);
-
         if hub_handled {
             return Ok(ClientSwitchOutcome {
                 target: "ide".to_string(),
@@ -122,6 +118,10 @@ impl ClientTarget for IdeClientAdapter {
                         .to_string(),
             });
         }
+
+        write_unified_slot(profile, true)?;
+        write_standard_slot(profile)?;
+        write_gemini_fallback_files(profile, GeminiFileScope::AllLocal)?;
 
         let terminated = terminate_client_language_servers(DetectedBinaryRole::AntigravityIde);
         if !terminated.is_empty()
@@ -153,16 +153,16 @@ impl ClientTarget for DesktopClientAdapter {
     fn stage_credentials(
         &self,
         profile: &AccountProfile,
-        force_unified: bool,
+        _force_unified: bool,
     ) -> Result<(), String> {
         if let Some(ref ids) = profile.telemetry {
             let _ = sync_telemetry_storage_json(StorageClientKind::DesktopApp, ids);
         }
         let _ = stage_profile_in_vscdb(StorageClientKind::DesktopApp, profile);
         sync_offline_onboarding_stores(&profile.email, profile.uses_gcp_tos());
-        let _ = write_unified_slot(profile, force_unified);
-        let _ = write_standard_slot(profile);
-        let _ = write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub);
+        write_unified_slot(profile, true)?;
+        write_standard_slot(profile)?;
+        write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub)?;
         Ok(())
     }
 
@@ -195,9 +195,9 @@ impl ClientTarget for DesktopClientAdapter {
         }
 
         if defer_restart {
-            let _ = write_unified_slot(profile, needs_full_restart);
-            let _ = write_standard_slot(profile);
-            let _ = write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub);
+            write_unified_slot(profile, true)?;
+            write_standard_slot(profile)?;
+            write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub)?;
             return Ok(ClientSwitchOutcome {
                 target: "classic".to_string(),
                 mode: "deferred_active_thread".to_string(),
@@ -208,9 +208,9 @@ impl ClientTarget for DesktopClientAdapter {
         }
 
         if !needs_full_restart {
-            let _ = write_unified_slot(profile, false);
-            let _ = write_standard_slot(profile);
-            let _ = write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub);
+            write_unified_slot(profile, true)?;
+            write_standard_slot(profile)?;
+            write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub)?;
             let terminated = terminate_client_language_servers(DetectedBinaryRole::DesktopApp);
             if !terminated.is_empty()
                 && await_language_server_respawn(DetectedBinaryRole::DesktopApp, 15, &terminated)
@@ -259,8 +259,8 @@ impl ClientTarget for AgyCliAdapter {
         profile: &AccountProfile,
         _force_unified: bool,
     ) -> Result<(), String> {
-        let _ = write_unified_slot(profile, false);
-        let _ = write_standard_slot(profile);
+        write_unified_slot(profile, true)?;
+        write_standard_slot(profile)?;
         write_gemini_fallback_files(profile, GeminiFileScope::CliOnly)
     }
 
@@ -535,13 +535,14 @@ pub async fn execute_account_switch(
     let hub_handled = if wants_ide {
         if live_hubs.is_empty() {
             let profile_creds = profile.clone();
-            tokio::task::spawn_blocking(move || {
-                let _ = write_unified_slot(&profile_creds, false);
-                let _ = write_standard_slot(&profile_creds);
-                let _ = write_gemini_fallback_files(&profile_creds, GeminiFileScope::AllLocal);
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                write_unified_slot(&profile_creds, true)?;
+                write_standard_slot(&profile_creds)?;
+                write_gemini_fallback_files(&profile_creds, GeminiFileScope::AllLocal)?;
+                Ok(())
             })
             .await
-            .map_err(|e| format!("Credential write worker join error: {}", e))?;
+            .map_err(|e| format!("Credential write worker join error: {}", e))??;
             false
         } else {
             let report = hub_rpc::hot_reconnect_hubs(

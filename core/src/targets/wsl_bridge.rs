@@ -81,7 +81,7 @@ pub struct WslSyncBundle {
 impl WslSyncBundle {
     pub fn from_profile(profile: &AccountProfile) -> Result<Self, String> {
         let unified_json = build_unified_slot_wire(None, profile, false)?;
-        let standard_json = build_standard_slot_wire(profile, false)?;
+        let standard_json = build_standard_slot_wire(None, profile, false)?;
         let has_unified = profile.unified_grant().is_some();
         let accounts_json = serde_json::to_string(&serde_json::json!({
             "active": profile.email,
@@ -348,6 +348,9 @@ mod tests {
         let b_std = WslSyncBundle::from_profile(&std_profile).unwrap();
         assert!(!b_std.has_unified);
         assert!(b_std.oauth_creds_json.is_some());
+        assert!(b_std
+            .standard_json
+            .contains("\"aicode_scope_sign_out_attempted_at\":"));
         assert!(
             parse_stored_grant_wire(&b_std.unified_json, GrantTrack::Unified)
                 .unwrap()

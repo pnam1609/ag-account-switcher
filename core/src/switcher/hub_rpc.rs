@@ -553,9 +553,9 @@ impl HubReconnectOps for ProductionHubReconnectOps {
     }
 
     fn write_credentials(&self) -> Result<(), String> {
-        let _ = write_unified_slot(&self.profile, false);
-        let _ = write_standard_slot(&self.profile);
-        let _ = write_gemini_fallback_files(&self.profile, GeminiFileScope::AllLocal);
+        write_unified_slot(&self.profile, true)?;
+        write_standard_slot(&self.profile)?;
+        write_gemini_fallback_files(&self.profile, GeminiFileScope::AllLocal)?;
         Ok(())
     }
 
