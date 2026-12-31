@@ -344,17 +344,34 @@ export class CoreClient {
 
     let settled = false;
     let stderrBuf = '';
+    let rl: readline.Interface | undefined;
+
+    const cleanupStreams = () => {
+      if (rl) {
+        rl.close();
+        rl = undefined;
+      }
+      if (child.stdin && !child.stdin.destroyed) {
+        try {
+          child.stdin.end();
+        } catch {
+          // Ignore broken pipe if child already exited
+        }
+      }
+    };
 
     const promise = new Promise<OAuthLoginResult>((resolve, reject) => {
       const finishResolve = (data: OAuthLoginResult) => {
         if (!settled) {
           settled = true;
+          cleanupStreams();
           resolve(data);
         }
       };
       const finishReject = (err: Error) => {
         if (!settled) {
           settled = true;
+          cleanupStreams();
           reject(err);
         }
       };
@@ -364,7 +381,7 @@ export class CoreClient {
       });
 
       if (child.stdout) {
-        const rl = readline.createInterface({ input: child.stdout });
+        rl = readline.createInterface({ input: child.stdout });
         rl.on('line', (line) => {
           const trimmed = line.trim();
           if (!trimmed) {
@@ -405,11 +422,12 @@ export class CoreClient {
     return {
       promise,
       submitManualInput(rawInput: string) {
-        if (child.stdin && !child.stdin.destroyed) {
+        if (!settled && child.stdin && !child.stdin.destroyed && child.stdin.writable) {
           child.stdin.write(`${JSON.stringify({ manual_input: rawInput })}\n`);
         }
       },
       cancel() {
+        cleanupStreams();
         if (!child.killed) {
           child.kill();
         }

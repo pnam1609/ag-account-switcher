@@ -321,20 +321,7 @@ async fn wait_for_authorization_code(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let extracted_text = if trimmed.starts_with('{') {
-                    serde_json::from_str::<Value>(trimmed)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("callback_url")
-                                .or_else(|| v.get("input"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .unwrap_or_else(|| trimmed.to_string())
-                } else {
-                    trimmed.to_string()
-                };
-                return extract_code_from_manual_paste(&extracted_text, &state_stdin);
+                return parse_manual_oauth_stdin_line(trimmed, &state_stdin);
             }
             std::future::pending::<Result<String, AuthError>>().await
         }
@@ -393,16 +380,68 @@ pub fn extract_code_from_callback_url(
     })
 }
 
+pub fn parse_manual_oauth_stdin_line(
+    raw_line: &str,
+    expected_state: &str,
+) -> Result<String, AuthError> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return Err(AuthError::CallbackValidation(
+            "Manual OAuth callback input is empty".to_string(),
+        ));
+    }
+
+    let extracted = if trimmed.starts_with('{') {
+        let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
+            AuthError::CallbackValidation(format!("Malformed manual OAuth JSON payload: {}", e))
+        })?;
+        parsed
+            .get("manual_input")
+            .or_else(|| parsed.get("callback_url"))
+            .or_else(|| parsed.get("input"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AuthError::CallbackValidation(
+                    "Missing 'manual_input' or 'callback_url' in manual OAuth JSON payload"
+                        .to_string(),
+                )
+            })?
+            .to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    extract_code_from_manual_paste(&extracted, expected_state)
+}
+
 fn extract_code_from_manual_paste(raw: &str, expected_state: &str) -> Result<String, AuthError> {
     let trimmed = raw.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return extract_code_from_callback_url(trimmed, expected_state);
     }
-    if trimmed.starts_with("4/") || trimmed.len() >= 16 {
+    if trimmed.starts_with("127.0.0.1:") || trimmed.starts_with("localhost:") {
+        let synthetic = format!("http://{}", trimmed);
+        return extract_code_from_callback_url(&synthetic, expected_state);
+    }
+    if trimmed.starts_with("/oauth-callback")
+        || trimmed.starts_with("/?")
+        || trimmed.starts_with('?')
+    {
+        let suffix = trimmed.trim_start_matches('/');
+        let synthetic = format!("http://127.0.0.1/{}", suffix);
+        return extract_code_from_callback_url(&synthetic, expected_state);
+    }
+    if expected_state.is_empty()
+        && !trimmed.starts_with('{')
+        && (trimmed.starts_with("4/") || trimmed.len() >= 16)
+    {
         return Ok(trimmed.to_string());
     }
     Err(AuthError::CallbackValidation(
-        "Expected full http://127.0.0.1 callback URL or authorization code".to_string(),
+        "Expected full http://127.0.0.1:<port>/oauth-callback?code=...&state=... URL so CSRF state can be verified"
+            .to_string(),
     ))
 }
 
@@ -767,6 +806,44 @@ mod tests {
             "csrf123",
         )
         .is_err());
+    }
+
+    #[test]
+    fn manual_oauth_stdin_parser_accepts_manual_input_key_and_enforces_csrf_state() {
+        // 1. Extension Host `submitManualInput` JSON (`{"manual_input": "<url>"}`)
+        let json_manual = r#"{"manual_input":"http://127.0.0.1:54321/oauth-callback?code=4/0AeanS_remote_ok&state=csrf-ssh-99"}"#;
+        assert_eq!(
+            parse_manual_oauth_stdin_line(json_manual, "csrf-ssh-99").unwrap(),
+            "4/0AeanS_remote_ok"
+        );
+
+        // 2. Alternate `callback_url` / `input` keys & scheme-less localhost address bar copies
+        let json_cb = r#"{"callback_url":"http://localhost:54321/oauth-callback?code=4/0AeanS_cb_ok&state=csrf-ssh-99"}"#;
+        assert_eq!(
+            parse_manual_oauth_stdin_line(json_cb, "csrf-ssh-99").unwrap(),
+            "4/0AeanS_cb_ok"
+        );
+        let json_schemeless =
+            r#"{"input":"127.0.0.1:54321/oauth-callback?code=4/0AeanS_host_ok&state=csrf-ssh-99"}"#;
+        assert_eq!(
+            parse_manual_oauth_stdin_line(json_schemeless, "csrf-ssh-99").unwrap(),
+            "4/0AeanS_host_ok"
+        );
+
+        // 3. Mismatched CSRF state inside manual_input MUST be rejected
+        let bad_state = r#"{"manual_input":"http://127.0.0.1:54321/oauth-callback?code=4/0AeanS_evil&state=wrong-state"}"#;
+        assert!(parse_manual_oauth_stdin_line(bad_state, "csrf-ssh-99").is_err());
+
+        // 4. Unknown JSON keys or malformed JSON MUST NEVER fall through as raw OAuth code
+        let unknown_key = r#"{"wrong_key":"http://127.0.0.1:54321/oauth-callback?code=4/0AeanS_x&state=csrf-ssh-99"}"#;
+        assert!(parse_manual_oauth_stdin_line(unknown_key, "csrf-ssh-99").is_err());
+        assert!(
+            parse_manual_oauth_stdin_line("{not-valid-json-over-16-chars", "csrf-ssh-99").is_err()
+        );
+
+        // 5. Bare authorization code lacking CSRF `state` MUST be rejected when `expected_state` is active
+        let bare_code = r#"{"manual_input":"4/0AeanS_bare_code_without_csrf_state"}"#;
+        assert!(parse_manual_oauth_stdin_line(bare_code, "csrf-ssh-99").is_err());
     }
 
     #[test]

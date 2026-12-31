@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Vault Cross-Process Lock Integrity & Atomic Backup Import Validation:**
   - Fixed a cross-process `.vault.lock` timeout race where waiting past the `3s` lock budget deleted active locks younger than the `15s` stale-orphan threshold.
   - Wrapped `import-backup` under a single transactional `.vault.lock`, rejected undecryptable cross-machine `agsv3:` ciphertexts before mutating existing profiles, and ensured re-imported or explicitly re-added accounts clear matching anti-resurrection tombstone digests.
+- **OAuth Sidecar Process Exit on Windows & Remote-SSH Manual Callback Paste:**
+  - Closed `child.stdin` and `readline` streams immediately on OAuth completion/cancellation in `CoreClient.startOAuthLogin` and added `Runtime::shutdown_background()` in `ag-switcher-core` so Windows browser OAuth logins never leave background `ag-switcher-core.exe` processes waiting on `stdin`.
+  - Fixed Remote-SSH / WSL manual OAuth callback URL pasting by parsing `manual_input` JSON payloads in `auth/mod.rs` and strictly enforcing CSRF `state` verification on pasted callback URLs.
 
 ## [1.0.0] - 2026-12-31
 

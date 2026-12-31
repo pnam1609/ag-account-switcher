@@ -435,9 +435,9 @@ export class SwitcherController implements vscode.Disposable {
                 void vscode.window.showInformationMessage('Authorization URL copied to clipboard.');
               } else if (choice === 'Paste Callback URL') {
                 const raw = await vscode.window.showInputBox({
-                  title: 'Paste OAuth Callback URL or Code',
+                  title: 'Paste OAuth Callback URL',
                   prompt:
-                    'Paste the full http://localhost:.../oauth-callback?code=... URL from your browser',
+                    'Paste the full http://127.0.0.1:.../oauth-callback?code=...&state=... URL from your browser',
                   ignoreFocusOut: true,
                 });
                 if (raw?.trim()) {

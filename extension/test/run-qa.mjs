@@ -707,8 +707,73 @@ async function loadExtensionModules() {
   const code = result.outputFiles[0].text;
   const mod = { exports: {} };
   const nodeRequire = createRequire(import.meta.url);
+  const realChildProcess = nodeRequire('node:child_process');
+  const spawnedMockChildren = [];
+  const wrappedChildProcess = {
+    ...realChildProcess,
+    spawn(cmd, args, opts) {
+      if (cmd === '__mock_oauth_sidecar_auto__' || cmd === '__mock_oauth_sidecar_manual__') {
+        const mode = cmd === '__mock_oauth_sidecar_manual__' ? 'manual' : 'auto';
+        const script = `
+          const mode = ${JSON.stringify(mode)};
+          process.stdin.setEncoding('utf8');
+          // Keep event loop alive until parent explicitly ends child.stdin (reproduces Windows ReadFile(stdin) hang!)
+          process.stdin.resume();
+          process.stdout.write(JSON.stringify({
+            event: 'auth_url',
+            auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=csrf-test-1',
+            redirect_uri: 'http://127.0.0.1:54321/oauth-callback',
+            state: 'csrf-test-1',
+            channel: 'unified'
+          }) + '\\n');
+          const okEnvelope = JSON.stringify({
+            ok: true,
+            data: {
+              created: true,
+              account: {
+                id: 'acc-oauth-1',
+                email: 'oauth@example.com',
+                channels: ['unified'],
+                has_device_profile: true,
+                disabled: false,
+                banned: false,
+                validation_blocked: false,
+                active_on: []
+              }
+            }
+          }) + '\\n';
+          if (mode === 'auto') {
+            setTimeout(() => { process.stdout.write(okEnvelope); }, 15);
+          } else {
+            let buf = '';
+            process.stdin.on('data', (chunk) => {
+              buf += chunk;
+              const nl = buf.indexOf('\\n');
+              if (nl !== -1) {
+                const line = buf.slice(0, nl).trim();
+                const parsed = JSON.parse(line);
+                if (typeof parsed.manual_input === 'string' && parsed.manual_input.includes('state=csrf-test-1')) {
+                  process.stdout.write(okEnvelope);
+                } else {
+                  process.stdout.write(JSON.stringify({
+                    ok: false,
+                    error: { code: 'OAUTH_FAILED', message: 'Invalid manual_input payload' }
+                  }) + '\\n');
+                }
+              }
+            });
+          }
+        `;
+        const child = realChildProcess.spawn(process.execPath, ['-e', script, '--', ...(args || [])], opts);
+        spawnedMockChildren.push(child);
+        return child;
+      }
+      return realChildProcess.spawn(cmd, args, opts);
+    },
+  };
   const customRequire = (spec) => {
     if (spec === 'vscode') return mockVscode;
+    if (spec === 'node:child_process' || spec === 'child_process') return wrappedChildProcess;
     return nodeRequire(spec);
   };
   const fn = new vm.Script(`(function(require, module, exports){ ${code}\n})`).runInThisContext();
@@ -740,6 +805,7 @@ async function loadExtensionModules() {
     getActiveThemeListeners: () => activeThemeListeners,
     getActivePanelListeners: () => activePanelListeners,
     getActiveQuickPickListeners: () => activeQuickPickListeners,
+    spawnedMockChildren,
   };
 }
 
@@ -1699,6 +1765,57 @@ async function runSuiteA() {
         timeoutMs: 45_000,
       },
     ]);
+
+    // 0b. Real OS Subprocess OAuth Lifecycle: browser loopback closes stdin/readline (0 zombie processes)
+    //     and Remote-SSH submitManualInput delivers {"manual_input": "<callback_url>"} cleanly
+    ctx.spawnedMockChildren.length = 0;
+    const autoOAuthClient = Object.create(coreClient.CoreClient.prototype);
+    autoOAuthClient.binaryPath = '__mock_oauth_sidecar_auto__';
+    autoOAuthClient.ensureBinaryExists = () => {};
+    let autoAuthEvents = 0;
+    const autoHandle = autoOAuthClient.startOAuthLogin('unified', undefined, (evt) => {
+      autoAuthEvents++;
+      assert.equal(evt.state, 'csrf-test-1');
+    });
+    const autoRes = await autoHandle.promise;
+    assert.equal(autoAuthEvents, 1);
+    assert.equal(autoRes.account.email, 'oauth@example.com');
+    const autoChild = ctx.spawnedMockChildren[0];
+    assert.ok(autoChild, 'Auto OAuth test must spawn a real OS subprocess');
+    await new Promise((resolve, reject) => {
+      if (autoChild.exitCode !== null) return resolve();
+      const t = setTimeout(() => {
+        autoChild.kill();
+        reject(new Error('Zombie sidecar leak: OAuth subprocess stayed alive because child.stdin was not closed!'));
+      }, 1500);
+      autoChild.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+
+    const manualOAuthClient = Object.create(coreClient.CoreClient.prototype);
+    manualOAuthClient.binaryPath = '__mock_oauth_sidecar_manual__';
+    manualOAuthClient.ensureBinaryExists = () => {};
+    const manualHandle = manualOAuthClient.startOAuthLogin('unified', undefined, () => {
+      manualHandle.submitManualInput(
+        'http://127.0.0.1:54321/oauth-callback?code=4/0AeanS_remote&state=csrf-test-1',
+      );
+    });
+    const manualRes = await manualHandle.promise;
+    assert.equal(manualRes.account.email, 'oauth@example.com');
+    const manualChild = ctx.spawnedMockChildren[1];
+    await new Promise((resolve, reject) => {
+      if (manualChild.exitCode !== null) return resolve();
+      const t = setTimeout(() => {
+        manualChild.kill();
+        reject(new Error('Zombie sidecar leak after manual OAuth paste: child.stdin was not closed!'));
+      }, 1500);
+      manualChild.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
 
     const fixture = createDirtyStressList(2);
     const targetAcc = fixture.accounts[3];
@@ -2970,6 +3087,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         }
         for (const [key, val] of Object.entries(${JSON.stringify(tokens)})) {
           rootStyle.setProperty(key, val);
+          bodyStyle.setProperty(key, val);
         }
         document.documentElement.className = ${JSON.stringify(themeCls)};
         document.body.className = ${JSON.stringify(themeCls)};
