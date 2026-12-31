@@ -66,7 +66,7 @@ Proactive 6-category cross-platform engineering rules for **Windows (`windows-la
 - **Exact SemVer section extraction (`scripts/extract-release-notes.mjs`):** Match exact Keep a Changelog headers (`## [<version>]` / `## <version>` followed by whitespace or EOL) so `1.0.0` never matches `1.0.0-beta.1`, emit `notes_path=` (empty when absent) so `softprops/action-gh-release` (`body_path` + `generate_release_notes: true`) falls back safely, and dry-run via `workflow_dispatch` after workflow edits before pushing a `v*` tag.
 - **Automated local enforcement (`npm test` -> Suite A):** `extension/test/run-qa.mjs` automatically enforces on every run:
   1. `.github/workflows/*.yml`: 40-char SHA pinning on all `uses:`, zero retired runners, mandatory `shell: bash` on Windows-capable jobs using POSIX syntax, and zero untrusted expression interpolation inside `run:`.
-  2. `.agents/`: 100% `.md` files, `<= 5` skills, every `SKILL.md <= 150` lines, and exact case-sensitive verification of every relative `.md` link.
+  2. `.agents/`: 100% `.md` files, `<= 8` skills, every `SKILL.md <= 150` lines, and exact case-sensitive verification of every relative `.md` link.
   3. `extension/src/**/*.ts` & `scripts/*.mjs`: exact case-sensitive on-disk resolution of all relative imports.
   4. `scripts/*.mjs`: zero raw `.split('\n')` (must use `/\r?\n/`).
   5. `CHANGELOG.md` === `extension/CHANGELOG.md` parity and presence of the `## [Unreleased]` header.

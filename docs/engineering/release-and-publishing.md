@@ -72,7 +72,7 @@ Compare each hash with the matching entry in `SHA256SUMS.txt`.
 
 ## 4. Automated CI/CD Release Pipeline
 
-The release pipeline is defined in [`.github/workflows/release-vsix.yml`](../.github/workflows/release-vsix.yml) and triggers on:
+The release pipeline is defined in [`.github/workflows/release-vsix.yml`](../../.github/workflows/release-vsix.yml) and triggers on:
 - Pushing a SemVer tag matching `v*` (e.g. `v1.0.0`, `v1.1.0`), or
 - Manual `workflow_dispatch` (builds all 7 VSIXs + `SHA256SUMS.txt` as downloadable artifacts without publishing).
 
@@ -118,7 +118,7 @@ This automatically updates `"publisher"`, `"repository"`, `"homepage"`, and `"bu
 
 ### Cutting a New Update (`v1.0.1`, `v1.1.0`, or Pre-Release `v1.1.0-beta.1`)
 
-1. Ensure `main` passes all checks in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+1. Ensure `main` passes all checks in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml).
 2. Add the new version notes to `CHANGELOG.md`, then run the atomic release helper:
    ```bash
    node scripts/release.mjs 1.0.1
@@ -130,7 +130,7 @@ This automatically updates `"publisher"`, `"repository"`, `"homepage"`, and `"bu
    git tag -a v1.0.1 -m "Release v1.0.1"
    git push origin main --follow-tags
    ```
-4. [`.github/workflows/release-vsix.yml`](../.github/workflows/release-vsix.yml) automatically validates that the tag matches `package.json` & `Cargo.toml`, builds all 6 platform targets + Universal `.vsix`, publishes the GitHub Release + `SHA256SUMS.txt`, and pushes the update to **both VS Code Marketplace and Open VSX (Antigravity IDE)** (automatically adding `--pre-release` when the version contains a `-beta`/`-rc` suffix). Users on both IDEs receive the auto-update automatically.
+4. [`.github/workflows/release-vsix.yml`](../../.github/workflows/release-vsix.yml) automatically validates that the tag matches `package.json` & `Cargo.toml`, builds all 6 platform targets + Universal `.vsix`, publishes the GitHub Release + `SHA256SUMS.txt`, and pushes the update to **both VS Code Marketplace and Open VSX (Antigravity IDE)** (automatically adding `--pre-release` when the version contains a `-beta`/`-rc` suffix). Users on both IDEs receive the auto-update automatically.
 
 ---
 

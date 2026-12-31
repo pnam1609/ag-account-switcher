@@ -6,7 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug! **Never paste raw OAuth tokens, refresh tokens, or unredacted `state.vscdb` contents.**
+        Thanks for reporting a bug! Before submitting, please check the [Troubleshooting & Multi-OS Setup Guide](https://github.com/pnam1609/ag-account-switcher/blob/main/docs/guides/troubleshooting-and-faq.md).
+        **Never paste raw OAuth tokens, refresh tokens, or unredacted `state.vscdb` contents.**
 
   - type: textarea
     id: summary
@@ -71,8 +72,8 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Redacted Output Channel Logs
-      description: Enable `antigravitySwitcher.diagnosticMode`, reproduce the issue, and paste relevant lines from the **Antigravity Switcher** Output Channel (confirm no secrets are included).
+      label: Redacted Output Channel Logs & Doctor Check
+      description: Enable `antigravitySwitcher.diagnosticMode`, reproduce the issue, and paste relevant lines from the **AG Account Switcher** Output Channel (or output of `node scripts/qa-manual-doctor.mjs` if running from source). Confirm no secrets are included.
       render: text
     validations:
       required: false

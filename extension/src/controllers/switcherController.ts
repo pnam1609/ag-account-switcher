@@ -59,6 +59,7 @@ export class SwitcherController implements vscode.Disposable {
   private switchingAccountId: string | null = null;
   private pendingSwitchEmail = '';
   private reconnectHandledDuringSwitch = false;
+  private disposed = false;
 
   constructor(
     public readonly core: CoreClient,
@@ -522,14 +523,17 @@ export class SwitcherController implements vscode.Disposable {
   }
 
   public async initializeRuntime(): Promise<void> {
+    if (this.disposed) return;
     try {
       const ping = await this.core.ping();
+      if (this.disposed) return;
       appendSafeLog(
         this.output,
         `[Core] Ready: v${ping.version} (${ping.os}/${ping.arch}) | vault: ${ping.vault_dir} | accounts: ${ping.account_count}`,
       );
 
       const cachedList = await this.refreshState(false);
+      if (this.disposed) return;
       this.externalWatcher.start(cachedList?.clients);
       this.schedulePolling();
 
@@ -537,6 +541,7 @@ export class SwitcherController implements vscode.Disposable {
         this.externalWatcher.suppressVaultEvents(2_000);
         try {
           const cap = await this.core.captureCurrent(true);
+          if (this.disposed) return;
           this.externalWatcher.suppressVaultEvents(1_500);
           if (cap.captured.length > 0) {
             appendSafeLog(
@@ -550,7 +555,9 @@ export class SwitcherController implements vscode.Disposable {
         }
       }
 
+      if (this.disposed) return;
       await this.refreshState(true);
+      if (this.disposed) return;
       void this.refreshActivity(this.currentActivityRange, false);
     } catch (err) {
       this.logError('Core binary health check failed', err);
@@ -577,8 +584,9 @@ export class SwitcherController implements vscode.Disposable {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
     }
+    if (this.disposed) return;
     this.pollTimer = setInterval(() => {
-      if (!this.isBusy) {
+      if (!this.isBusy && !this.disposed) {
         void this.refreshState(true);
       }
     }, this.config.getPollIntervalMs());
@@ -704,7 +712,11 @@ export class SwitcherController implements vscode.Disposable {
   }
 
   public dispose(): void {
-    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.disposed = true;
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
     if (this.reconnectVerifyTimer) {
       clearTimeout(this.reconnectVerifyTimer);
       this.reconnectVerifyTimer = undefined;
