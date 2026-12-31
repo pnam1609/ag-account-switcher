@@ -13,6 +13,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `~/.gemini/*-unified` fallback resolution on macOS, ACL metadata preflight before capture-time Keychain CLI fallback, passive background status polling (`status --passive`), and deduplicated OS Keyring writes across multi-target account switches (`ide`, `classic`, `agy`).
 - **Settings Bounds Hardening & Early-Deactivation Timer Cleanup:**
   - Clamped hand-edited `antigravitySwitcher.pollIntervalSeconds` (`30–3600s`), `quotaAlertThreshold` (`0–50%`), and `autoSwitchPool` (`any` | `gemini` | `claude`) values in `ConfigStore` so invalid or `NaN` settings never trigger tight background polling loops, and guarded post-`await` startup continuations in `SwitcherController` so early extension deactivation leaves zero active timers or file watchers.
+- **Vault Cross-Process Lock Integrity & Atomic Backup Import Validation:**
+  - Fixed a cross-process `.vault.lock` timeout race where waiting past the `3s` lock budget deleted active locks younger than the `15s` stale-orphan threshold.
+  - Wrapped `import-backup` under a single transactional `.vault.lock`, rejected undecryptable cross-machine `agsv3:` ciphertexts before mutating existing profiles, and ensured re-imported or explicitly re-added accounts clear matching anti-resurrection tombstone digests.
+- **OAuth Sidecar Process Exit on Windows & Remote-SSH Manual Callback Paste:**
+  - Closed `child.stdin` and `readline` streams immediately on OAuth completion/cancellation in `CoreClient.startOAuthLogin` and added `Runtime::shutdown_background()` in `ag-switcher-core` so Windows browser OAuth logins never leave background `ag-switcher-core.exe` processes waiting on `stdin`.
+  - Fixed Remote-SSH / WSL manual OAuth callback URL pasting by parsing `manual_input` JSON payloads in `auth/mod.rs` and strictly enforcing CSRF `state` verification on pasted callback URLs.
+- **Webview Live Color Theme Switching (Dark / Light / High Contrast):**
+  - Eliminated stale sidebar background and High Contrast tier-pill colors during live VS Code / Antigravity IDE theme changes by removing Blink `@property` cache triggers, isolating per-theme rule blocks, and performing a CSP-safe `body` layout & `@container` subtree flush on `MutationObserver` theme updates while preserving keyboard focus and scroll state.
 
 ## [1.0.0] - 2026-12-31
 

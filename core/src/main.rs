@@ -17,12 +17,36 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     init_logging();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let json_mode = raw_args.iter().any(|a| a == "--json");
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return emit_error(
+                json_mode,
+                "RUNTIME_INIT_FAILED",
+                &format!("Failed to initialize Tokio runtime: {}", e),
+            );
+        }
+    };
+
+    let code = rt.block_on(async_main(&raw_args, json_mode));
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // Prevent Windows Tokio runtime drop from blocking indefinitely on `tokio::io::stdin()`'s
+    // un-cancellable Win32 `ReadFile` thread after browser OAuth loopback completes.
+    rt.shutdown_background();
+    code
+}
+
+async fn async_main(raw_args: &[String], json_mode: bool) -> ExitCode {
     let positional: Vec<&str> = raw_args
         .iter()
         .map(String::as_str)

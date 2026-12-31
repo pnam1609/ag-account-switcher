@@ -2,151 +2,9 @@
  * Antigravity Account Switcher v2 — Quiet Operate Minimalism (Sidebar & Shared)
  * 100% VS Code Semantic Theme Tokens (Dark / Light / HC Dark / HC Light)
  * Zero hardcoded hex / rgb / rgba literals. Zero inline styles required.
+ * Zero @property registrations (avoids Chromium Blink PropertyRegistry +
+ * MatchedPropertiesCache stale non-inherited var() substitution bug).
  * ============================================================================ */
-
-@property --ag-bg-sidebar {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-bg-card {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-bg-card-active {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-fg-primary {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-fg-muted {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-border-subtle {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-border-strong {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-focus {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-hero-bg {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-hero-border {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-default-bg {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-ultra-bg {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-ultra-border {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-ultra-fg {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-pro-bg {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-pro-border {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-pro-fg {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-plus-bg {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-plus-border {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-plus-fg {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-team-bg {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-team-border {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-tier-team-fg {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --ag-menu-selected-bg {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: transparent;
-}
 
 :root {
   --ag-bg-sidebar: var(--vscode-sideBar-background);
@@ -239,12 +97,42 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background: var(--vscode-sideBar-background);
+  background-color: var(--vscode-sideBar-background);
   color: var(--vscode-foreground);
   font-family: var(--ag-font-ui);
   font-size: var(--vscode-font-size, 13px);
   line-height: 1.4;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Distinct per-theme rule blocks on html/body ensure Blink's MatchResult rule vector
+ * always differs across Dark, Light, HC Dark, and HC Light (preventing MatchedPropertiesCache hits). */
+html.vscode-dark,
+body.vscode-dark {
+  color-scheme: dark;
+  background-color: var(--vscode-sideBar-background);
+  color: var(--vscode-foreground);
+}
+
+html.vscode-light,
+body.vscode-light {
+  color-scheme: light;
+  background-color: var(--vscode-sideBar-background);
+  color: var(--vscode-foreground);
+}
+
+html.vscode-high-contrast,
+body.vscode-high-contrast {
+  color-scheme: dark;
+  background-color: var(--vscode-sideBar-background);
+  color: var(--vscode-foreground);
+}
+
+html.vscode-high-contrast-light,
+body.vscode-high-contrast-light {
+  color-scheme: light;
+  background-color: var(--vscode-sideBar-background);
+  color: var(--vscode-foreground);
 }
 
 button,
@@ -263,7 +151,8 @@ select:disabled {
   cursor: not-allowed;
 }
 
-.hidden {
+.hidden,
+body.ag-theme-recalc {
   display: none;
 }
 
@@ -1715,15 +1604,34 @@ select:disabled {
   outline-offset: -1px;
 }
 
-/* ─── High Contrast Contract (HC Dark & HC Light) ─── */
+/* ─── High Contrast Contract (HC Dark & HC Light — Split Rule Blocks for Distinct Blink MatchResult) ─── */
 
 html.vscode-high-contrast,
-html.vscode-high-contrast-light,
 body.vscode-high-contrast,
-body.vscode-high-contrast-light,
 .ag-root.vscode-high-contrast,
+body.vscode-high-contrast .ag-root {
+  --ag-border-subtle: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-border-strong: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-hero-bg: var(--vscode-editor-background);
+  --ag-hero-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-tier-default-bg: transparent;
+  --ag-tier-ultra-bg: transparent;
+  --ag-tier-pro-bg: transparent;
+  --ag-tier-plus-bg: transparent;
+  --ag-tier-team-bg: transparent;
+  --ag-tier-ultra-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-tier-pro-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-tier-plus-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-tier-team-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-menu-selected-bg: transparent;
+  --ag-menu-shadow: none;
+  --ag-focus: var(--vscode-focusBorder);
+  forced-color-adjust: none;
+}
+
+html.vscode-high-contrast-light,
+body.vscode-high-contrast-light,
 .ag-root.vscode-high-contrast-light,
-body.vscode-high-contrast .ag-root,
 body.vscode-high-contrast-light .ag-root {
   --ag-border-subtle: var(--vscode-contrastBorder, var(--vscode-widget-border));
   --ag-border-strong: var(--vscode-contrastBorder, var(--vscode-widget-border));
@@ -1744,11 +1652,20 @@ body.vscode-high-contrast-light .ag-root {
   forced-color-adjust: none;
 }
 
-body.vscode-high-contrast .tier-pill,
-body.vscode-high-contrast-light .tier-pill,
-body.vscode-high-contrast .as-menu-opt.is-selected,
-body.vscode-high-contrast-light .as-menu-opt.is-selected {
+body:is(.vscode-high-contrast, .vscode-high-contrast-light)
+  :is(
+    .tier-pill,
+    .tier-pill.tier-ultra,
+    .tier-pill.tier-pro,
+    .tier-pill.tier-plus,
+    .tier-pill.tier-team,
+    .tier-pill.tier-enterprise,
+    .tier-pill.tier-payg,
+    .tier-pill.tier-free,
+    .as-menu-opt.is-selected
+  ) {
   background: transparent;
+  background-color: transparent;
 }
 
 body.vscode-high-contrast .as-menu-opt.is-selected,
@@ -1872,7 +1789,10 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light)
 
 body.vscode-reduce-motion *,
 body.vscode-reduce-motion *::before,
-body.vscode-reduce-motion *::after {
+body.vscode-reduce-motion *::after,
+html.ag-theme-switching *,
+html.ag-theme-switching *::before,
+html.ag-theme-switching *::after {
   transition-duration: 0.01ms;
   animation-duration: 0.01ms;
   animation-iteration-count: 1;

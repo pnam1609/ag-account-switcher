@@ -77,6 +77,11 @@ pub fn is_sealed(raw: &str) -> bool {
     raw.starts_with(ENVELOPE_HEADER)
 }
 
+pub fn is_cipher_envelope(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with(ENVELOPE_HEADER) || trimmed.starts_with(LEGACY_V1_HEADER)
+}
+
 /// Seal a secret string using AES-256-GCM bound to `associated_context` (`profile_id`).
 pub fn seal_secret(plaintext: &str, associated_context: &str) -> Result<String, String> {
     if plaintext.is_empty() || is_sealed(plaintext) {
@@ -171,6 +176,33 @@ pub(crate) fn seal_legacy_v1_for_test(plaintext: &str) -> String {
         STANDARD_NO_PAD.encode(nonce_raw),
         STANDARD_NO_PAD.encode(ct)
     )
+}
+
+#[cfg(test)]
+pub(crate) fn seal_with_custom_hw_for_test(
+    plaintext: &str,
+    associated_context: &str,
+    custom_hw_id: &str,
+) -> String {
+    let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), custom_hw_id.as_bytes());
+    let mut okm = [0u8; 32];
+    hk.expand(HKDF_INFO, &mut okm).unwrap();
+    let aead = Aes256Gcm::new(&okm.into());
+    let mut nonce_raw = [0u8; NONCE_BYTES];
+    OsRng.fill_bytes(&mut nonce_raw);
+    let ct = aead
+        .encrypt(
+            Nonce::from_slice(&nonce_raw),
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: associated_context.as_bytes(),
+            },
+        )
+        .unwrap();
+    let mut combined = Vec::with_capacity(NONCE_BYTES + ct.len());
+    combined.extend_from_slice(&nonce_raw);
+    combined.extend_from_slice(&ct);
+    format!("{}{}", ENVELOPE_HEADER, URL_SAFE_NO_PAD.encode(&combined))
 }
 
 #[cfg(test)]

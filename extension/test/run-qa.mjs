@@ -787,8 +787,73 @@ async function loadExtensionModules() {
   const code = result.outputFiles[0].text;
   const mod = { exports: {} };
   const nodeRequire = createRequire(import.meta.url);
+  const realChildProcess = nodeRequire('node:child_process');
+  const spawnedMockChildren = [];
+  const wrappedChildProcess = {
+    ...realChildProcess,
+    spawn(cmd, args, opts) {
+      if (cmd === '__mock_oauth_sidecar_auto__' || cmd === '__mock_oauth_sidecar_manual__') {
+        const mode = cmd === '__mock_oauth_sidecar_manual__' ? 'manual' : 'auto';
+        const script = `
+          const mode = ${JSON.stringify(mode)};
+          process.stdin.setEncoding('utf8');
+          // Keep event loop alive until parent explicitly ends child.stdin (reproduces Windows ReadFile(stdin) hang!)
+          process.stdin.resume();
+          process.stdout.write(JSON.stringify({
+            event: 'auth_url',
+            auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=csrf-test-1',
+            redirect_uri: 'http://127.0.0.1:54321/oauth-callback',
+            state: 'csrf-test-1',
+            channel: 'unified'
+          }) + '\\n');
+          const okEnvelope = JSON.stringify({
+            ok: true,
+            data: {
+              created: true,
+              account: {
+                id: 'acc-oauth-1',
+                email: 'oauth@example.com',
+                channels: ['unified'],
+                has_device_profile: true,
+                disabled: false,
+                banned: false,
+                validation_blocked: false,
+                active_on: []
+              }
+            }
+          }) + '\\n';
+          if (mode === 'auto') {
+            setTimeout(() => { process.stdout.write(okEnvelope); }, 15);
+          } else {
+            let buf = '';
+            process.stdin.on('data', (chunk) => {
+              buf += chunk;
+              const nl = buf.indexOf('\\n');
+              if (nl !== -1) {
+                const line = buf.slice(0, nl).trim();
+                const parsed = JSON.parse(line);
+                if (typeof parsed.manual_input === 'string' && parsed.manual_input.includes('state=csrf-test-1')) {
+                  process.stdout.write(okEnvelope);
+                } else {
+                  process.stdout.write(JSON.stringify({
+                    ok: false,
+                    error: { code: 'OAUTH_FAILED', message: 'Invalid manual_input payload' }
+                  }) + '\\n');
+                }
+              }
+            });
+          }
+        `;
+        const child = realChildProcess.spawn(process.execPath, ['-e', script, '--', ...(args || [])], opts);
+        spawnedMockChildren.push(child);
+        return child;
+      }
+      return realChildProcess.spawn(cmd, args, opts);
+    },
+  };
   const customRequire = (spec) => {
     if (spec === 'vscode') return mockVscode;
+    if (spec === 'node:child_process' || spec === 'child_process') return wrappedChildProcess;
     return nodeRequire(spec);
   };
   const fn = new vm.Script(`(function(require, module, exports){ ${code}\n})`).runInThisContext();
@@ -834,6 +899,7 @@ async function loadExtensionModules() {
     getActiveThemeListeners: () => activeThemeListeners,
     getActivePanelListeners: () => activePanelListeners,
     getActiveQuickPickListeners: () => activeQuickPickListeners,
+    spawnedMockChildren,
   };
 }
 
@@ -1809,6 +1875,57 @@ async function runSuiteA() {
         timeoutMs: 10_000,
       },
     ]);
+
+    // 0b. Real OS Subprocess OAuth Lifecycle: browser loopback closes stdin/readline (0 zombie processes)
+    //     and Remote-SSH submitManualInput delivers {"manual_input": "<callback_url>"} cleanly
+    ctx.spawnedMockChildren.length = 0;
+    const autoOAuthClient = Object.create(coreClient.CoreClient.prototype);
+    autoOAuthClient.binaryPath = '__mock_oauth_sidecar_auto__';
+    autoOAuthClient.ensureBinaryExists = () => {};
+    let autoAuthEvents = 0;
+    const autoHandle = autoOAuthClient.startOAuthLogin('unified', undefined, (evt) => {
+      autoAuthEvents++;
+      assert.equal(evt.state, 'csrf-test-1');
+    });
+    const autoRes = await autoHandle.promise;
+    assert.equal(autoAuthEvents, 1);
+    assert.equal(autoRes.account.email, 'oauth@example.com');
+    const autoChild = ctx.spawnedMockChildren[0];
+    assert.ok(autoChild, 'Auto OAuth test must spawn a real OS subprocess');
+    await new Promise((resolve, reject) => {
+      if (autoChild.exitCode !== null) return resolve();
+      const t = setTimeout(() => {
+        autoChild.kill();
+        reject(new Error('Zombie sidecar leak: OAuth subprocess stayed alive because child.stdin was not closed!'));
+      }, 1500);
+      autoChild.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+
+    const manualOAuthClient = Object.create(coreClient.CoreClient.prototype);
+    manualOAuthClient.binaryPath = '__mock_oauth_sidecar_manual__';
+    manualOAuthClient.ensureBinaryExists = () => {};
+    const manualHandle = manualOAuthClient.startOAuthLogin('unified', undefined, () => {
+      manualHandle.submitManualInput(
+        'http://127.0.0.1:54321/oauth-callback?code=4/0AeanS_remote&state=csrf-test-1',
+      );
+    });
+    const manualRes = await manualHandle.promise;
+    assert.equal(manualRes.account.email, 'oauth@example.com');
+    const manualChild = ctx.spawnedMockChildren[1];
+    await new Promise((resolve, reject) => {
+      if (manualChild.exitCode !== null) return resolve();
+      const t = setTimeout(() => {
+        manualChild.kill();
+        reject(new Error('Zombie sidecar leak after manual OAuth paste: child.stdin was not closed!'));
+      }, 1500);
+      manualChild.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
 
     const fixture = createDirtyStressList(2);
     const targetAcc = fixture.accounts[3];
@@ -3300,6 +3417,79 @@ async function runSuiteA() {
       /^## \[Unreleased\]\s*$/m.test(rootChangelog),
       'CHANGELOG.md must contain a "## [Unreleased]" section for upcoming develop changes',
     );
+
+    // 6. Windows Headless Chromium Live Theme-Switch Determinism Gate
+    //    Enforces all 4 layers in code so unrelated Rust/Extension PRs never regress Windows CI even when UX skills aren't loaded:
+    //    (a) FORBID `@property` in media/*.css (activating Blink PropertyRegistry triggers MatchedPropertiesCache stale non-inherited var() bug!)
+    //    (b) Distinct per-theme CSS rule blocks (`body.vscode-dark`, `body.vscode-light`, `body.vscode-high-contrast`, `body.vscode-high-contrast-light`)
+    //    (c) Anti-occlusion Chromium flags + single atomic `<style id="vscode-theme-tokens">:root` swap + microtask flush (zero `bodyStyle.setProperty`)
+    //    (d) Live theme `MutationObserver` re-render in `webview/main.ts` + explicit HC `.tier-pill.tier-*` transparent rules in `sidebar.css`
+    const runQaRaw = fs.readFileSync(__filename, 'utf8');
+    for (const requiredFlag of [
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-background-timer-throttling',
+      '--run-all-compositor-stages-before-draw',
+    ]) {
+      assert.ok(
+        runQaRaw.includes(`'${requiredFlag}'`),
+        `run-qa.mjs must pass '${requiredFlag}' to prevent Windows Server WindowOcclusionTrackerWin rAF throttling`,
+      );
+    }
+    assert.ok(
+      runQaRaw.includes('id="vscode-theme-tokens"') &&
+        runQaRaw.includes("getElementById('vscode-theme-tokens')"),
+      'run-qa.mjs must use a single atomic <style id="vscode-theme-tokens"> :root stylesheet for deterministic Blink RuleSet invalidation',
+    );
+    const suiteBMarker = '// Suite B: Real Headless Chromium (CDP) Dirty Stress Matrix';
+    const suiteBIdx = runQaRaw.lastIndexOf(suiteBMarker);
+    assert.ok(suiteBIdx > 0, 'run-qa.mjs must contain Suite B marker');
+    const runQaSuitesSection = runQaRaw.slice(suiteBIdx);
+    assert.equal(
+      new RegExp('\\bbodyStyle' + '\\.setProperty\\s*\\(').test(runQaSuitesSection),
+      false,
+      'run-qa.mjs Suite B must NEVER call bodyStyle.setProperty (shadows :root custom properties)',
+    );
+
+    const webviewMainRaw = fs.readFileSync(path.join(extDir, 'src', 'webview', 'main.ts'), 'utf8');
+    assert.ok(
+      webviewMainRaw.includes('MutationObserver') &&
+        webviewMainRaw.includes('data-vscode-theme-kind') &&
+        webviewMainRaw.includes('ag-theme-switching') &&
+        webviewMainRaw.includes('ag-theme-recalc') &&
+        /if\s*\(\s*allowLiveRerender\s*&&\s*changed/.test(webviewMainRaw),
+      'webview/main.ts must detach/reattach body.ag-theme-recalc and re-render #app on live theme MutationObserver changes',
+    );
+
+    const sidebarCssRaw = fs.readFileSync(path.join(extDir, 'media', 'sidebar.css'), 'utf8');
+    const sidebarCssNoComments = sidebarCssRaw.replace(/\/\*[\s\S]*?\*\//g, '');
+    const explorerCssNoComments = fs
+      .readFileSync(path.join(extDir, 'media', 'explorer.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.equal(
+      /@property\s+--/.test(sidebarCssNoComments) || /@property\s+--/.test(explorerCssNoComments),
+      false,
+      'media/*.css must NOT use @property custom-property registrations (triggers Chromium Blink PropertyRegistry + MatchedPropertiesCache stale backgroundColor bug across live theme switches)',
+    );
+    for (const distinctThemeRule of [
+      /html\.vscode-dark,\s*body\.vscode-dark\s*\{/,
+      /html\.vscode-light,\s*body\.vscode-light\s*\{/,
+      /html\.vscode-high-contrast,\s*body\.vscode-high-contrast\s*\{/,
+      /html\.vscode-high-contrast-light,\s*body\.vscode-high-contrast-light\s*\{/,
+    ]) {
+      assert.ok(
+        distinctThemeRule.test(sidebarCssNoComments),
+        `sidebar.css must keep distinct un-grouped rule block matching ${distinctThemeRule} so Blink MatchResult differs per theme`,
+      );
+    }
+    assert.ok(
+      sidebarCssNoComments.includes('body.ag-theme-recalc') &&
+        sidebarCssNoComments.includes('.tier-pill.tier-ultra') &&
+        /body:is\(\.vscode-high-contrast,\s*\.vscode-high-contrast-light\)[\s\S]*?\.tier-pill\.tier-ultra[\s\S]*?background:\s*transparent/.test(
+          sidebarCssNoComments,
+        ),
+      'sidebar.css must define body.ag-theme-recalc and explicitly zero out .tier-pill.tier-ultra background in High Contrast themes',
+    );
   });
 
   return { cardBuilder, statusBarTooltip: ctx.mods.statusBarTooltip };
@@ -3545,28 +3735,27 @@ const VSCODE_THEME_TOKENS = {
   },
 };
 
-const ALL_VSCODE_TOKEN_NAMES = [
-  ...new Set(Object.values(VSCODE_THEME_TOKENS).flatMap((vars) => Object.keys(vars))),
-];
-
-const VSCODE_THEME_CSS = Object.entries(VSCODE_THEME_TOKENS)
-  .map(
-    ([cls, vars]) =>
-      `  html.${cls} {\n${Object.entries(vars)
-        .map(([k, v]) => `    ${k}: ${v};`)
-        .join('\n')}\n  }`,
-  )
-  .join('\n');
+function buildThemeStylesheetText(themeCls) {
+  const vars = VSCODE_THEME_TOKENS[themeCls];
+  if (!vars) {
+    throw new Error(`Unknown VS Code theme class: ${themeCls}`);
+  }
+  const body = Object.entries(vars)
+    .map(([k, v]) => `    ${k}: ${v};`)
+    .join('\n');
+  return `  :root {\n${body}\n  }`;
+}
 
 function buildHarnessHtml({ surface, sidebarCss, explorerCss, jsText, preSeededState = null, theme = 'vscode-dark' }) {
   const seedJson = JSON.stringify(preSeededState);
   const extraLink = surface === 'explorer' ? `<link rel="stylesheet" href="/media/explorer.css" />` : '';
+  const initialThemeCss = buildThemeStylesheetText(theme);
   return `<!DOCTYPE html>
 <html lang="en" class="${theme}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <style>${VSCODE_THEME_CSS}</style>
+  <style id="vscode-theme-tokens">\n${initialThemeCss}\n  </style>
   <link rel="stylesheet" href="/media/sidebar.css" />
   ${extraLink}
   <script>
@@ -3581,7 +3770,7 @@ function buildHarnessHtml({ surface, sidebarCss, explorerCss, jsText, preSeededS
     };
   </script>
 </head>
-<body class="${theme}" data-surface="${surface}">
+<body class="${theme}" data-vscode-theme-kind="${theme}" data-surface="${surface}">
   <div id="app" class="ag-root"></div>
   <div id="srStatus" class="sr-only" role="status" aria-live="polite"></div>
   <script src="/dist/webview.js"></script>
@@ -3638,6 +3827,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       '--disable-gpu',
       '--disable-extensions',
       '--disable-background-networking',
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-background-timer-throttling',
+      '--disable-ipc-flooding-protection',
+      '--run-all-compositor-stages-before-draw',
       '--disable-sync',
       '--mute-audio',
       '--force-color-profile=srgb',
@@ -3735,20 +3929,22 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
     };
 
     const applyThemeInPage = async (themeCls) => {
-      const tokens = VSCODE_THEME_TOKENS[themeCls];
-      await cdp.evalJson(`(() => {
-        const rootStyle = document.documentElement.style;
-        const bodyStyle = document.body.style;
-        for (const key of ${JSON.stringify(ALL_VSCODE_TOKEN_NAMES)}) {
-          rootStyle.removeProperty(key);
-          bodyStyle.removeProperty(key);
+      const nextCssText = buildThemeStylesheetText(themeCls);
+      await cdp.evalJson(`(async () => {
+        let styleEl = document.getElementById('vscode-theme-tokens');
+        if (!styleEl) {
+          styleEl = document.createElement('style');
+          styleEl.id = 'vscode-theme-tokens';
+          document.head.prepend(styleEl);
         }
-        for (const [key, val] of Object.entries(${JSON.stringify(tokens)})) {
-          rootStyle.setProperty(key, val);
-          bodyStyle.setProperty(key, val);
-        }
+        document.documentElement.removeAttribute('style');
+        document.body.removeAttribute('style');
+        styleEl.textContent = ${JSON.stringify(nextCssText)};
         document.documentElement.className = ${JSON.stringify(themeCls)};
+        document.body.dataset.vscodeThemeKind = ${JSON.stringify(themeCls)};
         document.body.className = ${JSON.stringify(themeCls)};
+        // Yield one microtask so MutationObserver (syncRootThemeClass + live renderApp) runs BEFORE layout & rAF flush
+        await Promise.resolve();
         void getComputedStyle(document.documentElement).backgroundColor;
         void getComputedStyle(document.body).backgroundColor;
         void document.documentElement.offsetHeight;
@@ -3757,8 +3953,10 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         if (appRoot) void appRoot.offsetHeight;
         const heroEl = document.querySelector('.hero-card');
         if (heroEl) void heroEl.offsetHeight;
+        const ultraEl = document.querySelector('.hero-card .tier-pill.tier-ultra');
+        if (ultraEl) void getComputedStyle(ultraEl).backgroundColor;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       })()`);
-      await waitFrames();
     };
 
     // Build full dirty stress SidebarSnapshot
@@ -4498,8 +4696,49 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         }
       }
 
-      // Reset to Dark theme and move mouse away
+      // Rapid 20-transition 4-theme churn stress test (5 full cycles interleaved with tab switches)
+      // Guarantees 0% intermittent flake under rapid Windows Headless Blink theme invalidations
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
+      for (let cycle = 0; cycle < 5; cycle++) {
+        for (const t of themes) {
+          if (cycle % 2 === 1) {
+            await cdp.evalJson(`document.getElementById('tab-btn-activity').click();`);
+            await cdp.evalJson(`document.getElementById('tab-btn-accounts').click();`);
+          }
+          await applyThemeInPage(t.cls);
+          const churn = await cdp.evalJson(`(() => {
+            const ultra = document.querySelector('.hero-card .tier-pill.tier-ultra');
+            const hero = document.querySelector('.hero-card');
+            return {
+              bodyBg: getComputedStyle(document.body).backgroundColor,
+              ultraBg: ultra ? getComputedStyle(ultra).backgroundColor : null,
+              heroBorder: hero ? getComputedStyle(hero).borderTopColor : null,
+              appCls: document.getElementById('app')?.className || '',
+            };
+          })()`);
+          assert.equal(
+            churn.bodyBg,
+            t.expectedBodyBg,
+            `Rapid theme churn cycle=${cycle} ${t.cls}: bodyBg must equal ${t.expectedBodyBg}`,
+          );
+          assert.ok(
+            churn.appCls.includes(t.cls),
+            `Rapid theme churn cycle=${cycle} ${t.cls}: #app.ag-root must carry ${t.cls} (got '${churn.appCls}')`,
+          );
+          if (t.isHc) {
+            assert.equal(
+              churn.ultraBg,
+              'rgba(0, 0, 0, 0)',
+              `Rapid theme churn cycle=${cycle} ${t.cls}: HC tier pill must be transparent`,
+            );
+            assert.equal(
+              churn.heroBorder,
+              t.expectedContrastBorderRgb,
+              `Rapid theme churn cycle=${cycle} ${t.cls}: HC hero border must match contrastBorder`,
+            );
+          }
+        }
+      }
       await applyThemeInPage('vscode-dark');
     });
 
