@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Vault Cross-Process Lock Integrity & Atomic Backup Import Validation:**
+  - Fixed a cross-process `.vault.lock` timeout race where waiting past the `3s` lock budget deleted active locks younger than the `15s` stale-orphan threshold.
+  - Wrapped `import-backup` under a single transactional `.vault.lock`, rejected undecryptable cross-machine `agsv3:` ciphertexts before mutating existing profiles, and ensured re-imported or explicitly re-added accounts clear matching anti-resurrection tombstone digests.
+
 ## [1.0.0] - 2026-12-31
 
 ### Added

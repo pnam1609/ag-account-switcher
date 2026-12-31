@@ -92,8 +92,16 @@ impl Vault {
     }
 
     fn acquire_advisory_lock(&self) -> Result<AdvisoryLock, String> {
+        self.acquire_advisory_lock_with_budget(LOCK_WAIT_BUDGET, STALE_LOCK_AGE)
+    }
+
+    fn acquire_advisory_lock_with_budget(
+        &self,
+        wait_budget: Duration,
+        stale_age: Duration,
+    ) -> Result<AdvisoryLock, String> {
         let lock_file = self.base_dir.join(ADVISORY_LOCK_FILENAME);
-        let deadline = Instant::now() + LOCK_WAIT_BUDGET;
+        let deadline = Instant::now() + wait_budget;
 
         loop {
             match OpenOptions::new()
@@ -107,23 +115,16 @@ impl Vault {
                         .ok()
                         .and_then(|m| m.modified().ok())
                         .and_then(|t| SystemTime::now().duration_since(t).ok())
-                        .is_some_and(|age| age >= STALE_LOCK_AGE);
+                        .is_some_and(|age| age >= stale_age);
                     if is_stale {
                         let _ = fs::remove_file(&lock_file);
                         continue;
                     }
                     if Instant::now() >= deadline {
-                        let _ = fs::remove_file(&lock_file);
-                        return OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&lock_file)
-                            .map(|_| AdvisoryLock {
-                                lock_file: lock_file.clone(),
-                            })
-                            .map_err(|err| {
-                                format!("Timed out waiting for vault lock {:?}: {}", lock_file, err)
-                            });
+                        return Err(format!(
+                            "Timed out waiting for active vault lock {:?}",
+                            lock_file
+                        ));
                     }
                     std::thread::sleep(Duration::from_millis(15));
                 }
@@ -621,23 +622,44 @@ impl Vault {
             warnings: Vec::new(),
         };
 
+        // Validate and unseal any ciphertext envelopes up front BEFORE taking `.vault.lock` or
+        // mutating disk state so foreign-machine `agsv3:` payloads fail fast and atomically.
+        let mut ready_profiles = Vec::with_capacity(parsed.profiles.len());
         for mut incoming in parsed.profiles {
             if !incoming.email.contains('@') || incoming.grants.is_empty() {
                 summary.skipped += 1;
                 continue;
             }
-            let _ = unseal_profile_grants(&mut incoming);
+            unseal_imported_profile_grants(&mut incoming)?;
+            if incoming.grants.is_empty() {
+                summary.skipped += 1;
+                continue;
+            }
+            ready_profiles.push(incoming);
+        }
 
-            let _guard = self.acquire_advisory_lock()?;
-            let current = self.list_or_reconcile_under_lock()?;
-            if let Some(existing) = current
+        if ready_profiles.is_empty() {
+            return Ok(summary);
+        }
+
+        let _guard = self.acquire_advisory_lock()?;
+        let mut current = self.list_or_reconcile_under_lock()?;
+        for mut incoming in ready_profiles {
+            if let Some(existing_idx) = current
                 .iter()
-                .find(|p| p.email.eq_ignore_ascii_case(&incoming.email))
+                .position(|p| p.email.eq_ignore_ascii_case(&incoming.email))
             {
-                let mut merged = existing.clone();
+                let mut merged = current[existing_idx].clone();
                 for (track, grant) in incoming.grants {
                     if !grant.refresh_token.trim().is_empty() {
                         merged.grants.insert(track, grant);
+                    }
+                }
+                if !merged.grants.contains_key(&merged.preferred_track) {
+                    if merged.grants.contains_key(&incoming.preferred_track) {
+                        merged.preferred_track = incoming.preferred_track;
+                    } else if let Some(&first_track) = merged.grants.keys().next() {
+                        merged.preferred_track = first_track;
                     }
                 }
                 if merged.display_name.is_none() {
@@ -646,13 +668,19 @@ impl Vault {
                 if merged.project_id.is_none() {
                     merged.project_id = incoming.project_id;
                 }
+                merged.validation_blocked = false;
+                merged.banned = false;
                 self.save_account_under_lock(&merged)?;
+                current[existing_idx] = merged;
                 summary.merged += 1;
             } else {
-                if ensure_safe_identifier(&incoming.id, "id").is_err() {
+                if ensure_safe_identifier(&incoming.id, "id").is_err()
+                    || current.iter().any(|p| p.id == incoming.id)
+                {
                     incoming.id = Uuid::new_v4().to_string();
                 }
                 self.save_account_under_lock(&incoming)?;
+                current.push(incoming);
                 summary.imported += 1;
             }
         }
@@ -879,7 +907,9 @@ fn parse_and_unseal_account_record(
 fn is_single_tombstone_match(digest: &str, tombstone: &str) -> bool {
     !digest.is_empty()
         && !tombstone.is_empty()
-        && (digest == tombstone || (tombstone.len() >= 12 && digest.starts_with(tombstone)))
+        && (digest == tombstone
+            || (tombstone.len() >= 12 && digest.starts_with(tombstone))
+            || (digest.len() >= 12 && tombstone.starts_with(digest)))
 }
 
 fn is_digest_tombstoned(digest: &str, tombstones: &[String]) -> bool {
@@ -1006,6 +1036,49 @@ fn unseal_profile_grants(profile: &mut AccountProfile) -> Result<(), String> {
             grant.id_token = Some(cipher::open_secret(id_tok, &ctx)?);
         }
     }
+    Ok(())
+}
+
+fn unseal_imported_profile_grants(profile: &mut AccountProfile) -> Result<(), String> {
+    let ctx = profile.id.clone();
+    for (track, grant) in &mut profile.grants {
+        if cipher::is_cipher_envelope(&grant.refresh_token) {
+            grant.refresh_token = cipher::open_secret(&grant.refresh_token, &ctx).map_err(|e| {
+                format!(
+                    "Cannot decrypt sealed {} refresh_token for '{}' (encrypted on another machine or corrupted): {}",
+                    track.as_label(),
+                    profile.email,
+                    e
+                )
+            })?;
+        }
+        if cipher::is_cipher_envelope(&grant.access_token) {
+            grant.access_token = cipher::open_secret(&grant.access_token, &ctx).map_err(|e| {
+                format!(
+                    "Cannot decrypt sealed {} access_token for '{}' (encrypted on another machine or corrupted): {}",
+                    track.as_label(),
+                    profile.email,
+                    e
+                )
+            })?;
+        }
+        if let Some(ref id_tok) = grant.id_token {
+            if cipher::is_cipher_envelope(id_tok) {
+                let unsealed_id = cipher::open_secret(id_tok, &ctx).map_err(|e| {
+                    format!(
+                        "Cannot decrypt sealed {} id_token for '{}' (encrypted on another machine or corrupted): {}",
+                        track.as_label(),
+                        profile.email,
+                        e
+                    )
+                })?;
+                grant.id_token = (!unsealed_id.trim().is_empty()).then_some(unsealed_id);
+            }
+        }
+    }
+    profile
+        .grants
+        .retain(|_, g| !g.refresh_token.trim().is_empty());
     Ok(())
 }
 
@@ -1334,5 +1407,173 @@ mod tests {
         let manifest_val: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
         assert_eq!(manifest_val["schema_version"].as_u64(), Some(2));
         assert_eq!(manifest_val["version"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn advisory_lock_never_steals_live_lock_on_timeout_but_recovers_stale_lock() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::open_at(dir.path().to_path_buf()).unwrap();
+        let lock_path = dir.path().join(ADVISORY_LOCK_FILENAME);
+
+        // 1. Live lock (< STALE_LOCK_AGE) MUST NOT be deleted or stolen when wait budget expires
+        let live_guard = vault.acquire_advisory_lock().unwrap();
+        assert!(lock_path.is_file());
+
+        let err = vault
+            .acquire_advisory_lock_with_budget(Duration::from_millis(45), STALE_LOCK_AGE)
+            .err()
+            .expect("Contended live lock must time out cleanly without stealing");
+        assert!(err.contains("Timed out waiting for active vault lock"));
+        assert!(
+            lock_path.is_file(),
+            "Active .vault.lock must remain untouched on timeout"
+        );
+
+        drop(live_guard);
+        assert!(!lock_path.is_file());
+
+        // 2. Orphaned lock (>= stale_age) is recovered cleanly
+        fs::write(&lock_path, b"").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let recovered = vault
+            .acquire_advisory_lock_with_budget(Duration::from_millis(60), Duration::from_millis(10))
+            .expect("Stale lock must be recovered");
+        assert!(lock_path.is_file());
+        drop(recovered);
+        assert!(!lock_path.is_file());
+    }
+
+    #[test]
+    fn import_archive_rejects_foreign_agsv3_atomically_and_clears_tombstones_on_reimport() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::open_at(dir.path().to_path_buf()).unwrap();
+
+        let (alice, _) = vault
+            .upsert_grant(
+                Some("alice@example.com"),
+                Some("Alice".into()),
+                None,
+                GrantTrack::Unified,
+                sample_grant("1//0g_alice_valid_rt"),
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let (bob_deleted, _) = vault
+            .upsert_grant(
+                Some("bob@example.com"),
+                Some("Bob".into()),
+                None,
+                GrantTrack::Standard,
+                sample_grant("1//0g_bob_deleted_rt"),
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+
+        let backup_path = dir.path().join("portable-backup.json");
+        let exported = vault.export_archive(&backup_path).unwrap();
+        assert_eq!(exported.count, 2);
+
+        // Delete Bob -> Bob's token digest is tombstoned against passive auto-capture
+        assert!(vault.remove_account(&bob_deleted.id).unwrap());
+        assert_eq!(vault.suppressed_fingerprints().len(), 1);
+        assert!(vault
+            .upsert_grant(
+                Some("bob@example.com"),
+                None,
+                None,
+                GrantTrack::Standard,
+                sample_grant("1//0g_bob_deleted_rt"),
+                None,
+                true,
+            )
+            .unwrap()
+            .is_none());
+
+        // 1. Archive containing a foreign-machine `agsv3:` ciphertext MUST fail with an explicit
+        // error and NEVER overwrite Alice's valid account with undecryptable ciphertext!
+        let foreign_ct = cipher::seal_with_custom_hw_for_test(
+            "1//0g_foreign_machine_rt",
+            &alice.id,
+            "different-workstation-hardware-uid",
+        );
+        let bad_archive_path = dir.path().join("foreign-sealed-backup.json");
+        let bad_archive = serde_json::json!({
+            "magic": ARCHIVE_MAGIC,
+            "exported_at": 1_798_000_000,
+            "profiles": [{
+                "id": alice.id,
+                "email": "alice@example.com",
+                "preferred_track": "unified",
+                "grants": {
+                    "unified": {
+                        "access_token": "ya29.ok",
+                        "refresh_token": foreign_ct,
+                        "expires_in": 3600,
+                        "expires_at": 1_950_000_000,
+                        "token_type": "Bearer"
+                    }
+                },
+                "created_at": 1_700_000_000,
+                "last_used": 1_700_000_000
+            }]
+        });
+        fs::write(
+            &bad_archive_path,
+            serde_json::to_vec_pretty(&bad_archive).unwrap(),
+        )
+        .unwrap();
+
+        let err = vault.import_archive(&bad_archive_path).unwrap_err();
+        assert!(err.contains("Cannot decrypt sealed unified refresh_token for 'alice@example.com'"));
+        assert_eq!(
+            vault
+                .load_account(&alice.id)
+                .unwrap()
+                .grant(GrantTrack::Unified)
+                .unwrap()
+                .refresh_token,
+            "1//0g_alice_valid_rt",
+            "Failed import must leave Alice's existing vault record completely intact"
+        );
+
+        // 2. Valid portable backup import succeeds under a single lock and clears Bob's tombstone!
+        let summary = vault.import_archive(&backup_path).unwrap();
+        assert_eq!(summary.imported, 1);
+        assert_eq!(summary.merged, 1);
+        assert_eq!(summary.skipped, 0);
+        assert!(
+            vault.suppressed_fingerprints().is_empty(),
+            "Explicit import-backup must remove restored account's tombstone digest"
+        );
+
+        // 3. Explicit re-addition (`honor_tombstones = false`, used by add-token / oauth-login)
+        // also removes tombstones even when stored as a full 64-char SHA-256 or 16-char digest!
+        let restored_bob = vault
+            .list_accounts()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.email == "bob@example.com")
+            .unwrap();
+        assert!(vault.remove_account(&restored_bob.id).unwrap());
+        assert_eq!(vault.suppressed_fingerprints().len(), 1);
+
+        let (_, created_again) = vault
+            .upsert_grant(
+                Some("bob@example.com"),
+                Some("Bob Re-Added".into()),
+                None,
+                GrantTrack::Standard,
+                sample_grant("1//0g_bob_deleted_rt"),
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(created_again);
+        assert!(vault.suppressed_fingerprints().is_empty());
     }
 }
