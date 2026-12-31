@@ -50,38 +50,40 @@ flowchart TD
 
 ---
 
-## 2. Pre-Mutation `Safe` Guard, Hub Hot-Reconnect & Active-Cascade Auto-Resume (`switcher/hub_rpc.rs`, `switcher/cascade_resume.rs` & `targets/mod.rs`)
+## 2. Pre-Mutation `Safe` Guard & Per-Window Adaptive Switch (`switcher/hub_rpc.rs`, `switcher/cascade_resume.rs` & `targets/mod.rs`)
 
-**AG Account Switcher** switches accounts inside open VS Code, VS Code forks, and Antigravity IDE windows **without closing editor windows or interrupting integrated terminals, tasks, or debug sessions**:
+**AG Account Switcher** switches accounts inside open VS Code, VS Code forks, Antigravity IDE, and Antigravity Desktop windows **without closing any application window or interrupting integrated terminals, tasks, or debug sessions**, evaluating each open IDE project window (`window_host_pid`) independently:
 
 ```mermaid
 flowchart TD
     PREP["1. Refresh OAuth Grants + Verify Account\n2. Discover Live Hubs (daemon/hub_*.json + sysinfo PID check)"]
     PREGUARD{"Strategy == Safe?\nPOST /GetAllCascadeTrajectories"}
     DEFER["Return deferred = true (0 credential writes)\nExtension queues switch until thread goes idle"]
-    SNAP["Snapshot running_cascade_ids per host_root_pid\n(Read-only GetAllCascadeTrajectories · <= 800ms)"]
-    WRITE["Write OS Keyring (Unified + Standard) + ~/.gemini/*\n(No state.vscdb writes while IDE is open in RAM)"]
-    KILL["Terminate Only Child agy --hub / language_server Subprocesses\n(Never call GetAuthStatus on old hub -> preserves lastConversationId)"]
-    CKPT["Re-assert Keyring + Stamp RUNNING Checkpoints\n(cascade_resume.rs · staggered per host when 2+ IDEs run active turns)"]
-    RECONN["Extension Invokes antigravity.reconnect (+ .reconnect-peers.json)\n0ms Backoff · Reopens Open Chat Thread · Auto-Resumes Active Turn"]
+    SNAP["Partition open IDE windows by window_host_pid & snapshot running_cascade_ids\n(Read-only GetAllCascadeTrajectories · <= 800ms)"]
+    WRITE["Write OS Keyring (Unified + Standard) + ~/.gemini/*\n(No state.vscdb writes while IDE/Desktop is open in RAM)"]
+    BRANCH{"Evaluate each IDE window independently"}
+    CASE2["Case 2 (Idle Window — 0 running cascades):\nPOST /GetAuthStatus in-place on same PID (<= 1.5s) · 0 hub kills · 0 AG restarts"]
+    CASE1["Case 1 (Active-Thread Window — >= 1 running cascade):\nRecycle only that window's agy --hub + Stamp staggered RUNNING checkpoints"]
+    RECONN["Reconnect ONLY Case 1 Windows\n(initiator_reconnect_required + per-window .reconnect-peers.json at 0ms backoff)"]
 
     PREP --> PREGUARD
     PREGUARD -- "Safe & cascade RUNNING" --> DEFER
-    PREGUARD -- "Safe & idle (or Force / Manual)" --> SNAP --> WRITE --> KILL --> CKPT --> RECONN
+    PREGUARD -- "Safe & idle (or Force / Manual)" --> SNAP --> WRITE --> BRANCH
+    BRANCH -- "0 running threads" --> CASE2
+    BRANCH -- ">= 1 running thread" --> CASE1 --> RECONN
 ```
 
-### Why Direct Subprocess Hot-Reconnect Preserves Both the Open Thread & Running Turns
+### Why Per-Window Adaptive Switch Combines Zero-Restart Idle Speed with Active-Turn Continuity
 1. **Zero-Shell Hub Discovery:** Reads `~/.gemini/antigravity/daemon/hub_*.json` and validates PIDs against a single `sysinfo` snapshot (zero PowerShell, zero `netstat`).
 2. **Pre-Mutation `Safe` Guard:** Under `SwitchStrategy::Safe` (background Auto-Switch when `threadProtectionMode == "safe"`), `probe_pending_hubs_for_running_cascades` inspects `GetAllCascadeTrajectories` *before* mutating OS Keyring or `~/.gemini/*`, queueing background switches until active turns go idle.
-3. **Never Calling `GetAuthStatus` on Account Changes:** Calling `GetAuthStatus` on a live `agy --hub` after changing OS Keyring triggers `replaceSessionLocked -> CancelAllModelAPISessions()` (marking running turns `IDLE` on disk) and increments `SessionGeneration` while the chat iframe is live (causing Google's router to rewrite `/c/<cascadeId>` to `"/"` and erase `workspaceState["lastConversationId"]`). Terminating the child `agy --hub` subprocess directly bypasses both destructive paths:
-   - `google.google-antigravity` transitions its iframe straight to `"Reconnecting..."` (`about:blank`), leaving `workspaceState["lastConversationId"]` intact so the recovered webview mounts directly back onto `/c/<lastConversationId>` (never kicking the user back to Home `/`).
-   - `cascade_resume.rs` stamps authoritative `CASCADE_RUN_STATUS_RUNNING` checkpoints into `agyhub_summaries_proto.pb` and `conversation_summaries.db` while the old hub is down (and staggers per `host_root_pid` when multiple open IDEs run active turns simultaneously so `jetbox_summaries_store.(*Store).Init()` never hijacks sibling threads), allowing `ResumeConversationsFromRestart()` on the newly spawned hub to continue in-progress AI turns automatically on the new account.
-   - *(Note: Because Electron caches `state.vscdb` in RAM while the IDE stays open, Antigravity's one-time Welcome prompt may appear on top of the thread when switching to a different email; dismissing it leaves the user directly inside the active conversation.)*
-4. **Instant `0ms`-Backoff Reconnect (`antigravity.reconnect` + `.reconnect-peers.json`):** Immediately after `ag-switcher-core` recycles the child hub, `SwitcherController` invokes `vscode.commands.executeCommand('antigravity.reconnect')` (and broadcasts an ephemeral zero-secret `.reconnect-peers.json` signal to any open peer IDE running `AG Account Switcher`), cancelling Google's `[1s, 3s, 9s]` crash backoff timer and bypassing its 3-crashes-per-10-minutes recovery limit.
-5. **Polymorphic `trait ClientTarget` & Running-Only Invariant (`targets/mod.rs`):**
+3. **Independent Per-Window Isolation (`window_host_pid` — Multi-Project VS Code & AG IDE):** Even when multiple VS Code or Antigravity IDE windows share a single top-level Electron `root_pid`, each project window owns a distinct Extension Host (`window_host_pid`) and child `agy --hub`. `group_pending_hubs_by_host_from_entries` evaluates every open window independently:
+   - **Case 2 — Idle Window (`running_cascade_ids.is_empty()`):** Calls `GetAuthStatus` RPC directly on the live `agy --hub` and verifies `GetUserStatus` adopts the target email within `<= 1.5s` on the **same PID** (`mode: "hot_switch_in_place"`). The Antigravity extension in that idle window is **not restarted** (`initiator_reconnect_required = false` and excluded from `.reconnect-peers.json`), avoiding any `"Reconnecting..."` reload or crash-counter increment (when the user later clicks into that idle chat pane, Google Antigravity's focus listener reloads its view onto Home `/` with the new account; if an unresponsive hub fails to adopt within `1.5s`, only that window promotes to Case 1).
+   - **Case 1 — Active-Thread Window (`!running_cascade_ids.is_empty()`):** Never calls `GetAuthStatus` on that window's hub (which would cancel streaming turns). Instead, terminates only that window's child `agy --hub` subprocess (`WaitForSingleObject` with zero-crash exit code `0`), re-asserts Keyring, stamps `CASCADE_RUN_STATUS_RUNNING` checkpoints via `cascade_resume.rs` (staggered per window when `>= 2` windows across VS Code / AG IDE run active turns simultaneously), and triggers `antigravity.reconnect` (plus `.reconnect-peers.json` scoped strictly to peer `window_host_pid` subtrees in Case 1) so the chat pane stays inside `/c/<lastConversationId>` and in-progress AI turns continue automatically on the new account.
+4. **Polymorphic `trait ClientTarget` & Non-Closing Desktop Hot-Switch (`targets/mod.rs`):**
    - `IdeClientAdapter`, `DesktopClientAdapter`, and `AgyCliAdapter` implement `ClientTarget`.
    - Stopped clients (`!running`) receive offline credential updates (`state.vscdb`, `app_storage.json`, Keyring) silently and return `mode: "credentials_only"` without launching any process.
-   - Running **Antigravity Desktop `>= 2.40.0`** (standalone desktop app, `classic`) pre-verifies Unified keyring alignment before clean shutdown → offline credential staging → zero-handle-inheritance relaunch (`CreateProcessW` `bInheritHandles = FALSE` with `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`).
+   - Running **Antigravity Desktop (`AG App`, `classic`)** never closes or relaunches the `Antigravity.exe` window: `DesktopClientAdapter` writes OS Keyring (`Unified` + `Standard`) + `~/.gemini/*` and recycles child `language_server` subprocesses in-place (`mode: "hot_switch"`), allowing the open Desktop window to respawn its language server on the new account (interrupting any in-progress chat threads inside AG App).
+   - **Future Enhancement Note (AG App Active-Thread Preservation):** Standalone Antigravity Desktop caches Unified OAuth state inside Electron Main Process RAM (`BaseStorageMain`). If preserving in-progress chat turns inside AG App without interruption is desired in a future release, an optional Clean AG App Restart mode (or active-thread confirmation prompt) can snapshot AG App's running `language_server` trajectories, perform a graceful shutdown → offline `state.vscdb` sync + `cascade_resume` checkpoint stamping → zero-handle-inheritance detached relaunch (`start_executable_detached`) so AG App resumes running turns automatically upon reopening.
 
 ---
 
@@ -89,7 +91,7 @@ flowchart TD
 
 While VS Code or Antigravity IDE is running, Electron's Main Process (`BaseStorageMain`) caches `globalStorage/state.vscdb` in RAM and flushes its in-memory map back to disk. **AG Account Switcher** enforces **offline-only `state.vscdb` mutation**:
 
-1. **Offline-Only Execution Window:** `sync_offline_onboarding_stores` and `stage_profile_in_vscdb` run **exclusively while the target client is closed** — when updating a stopped client (`!running` → `mode: "credentials_only"`) or during standalone `Antigravity Desktop >= 2.40.0` restart after Desktop exits.
+1. **Offline-Only Execution Window:** `sync_offline_onboarding_stores` and `stage_profile_in_vscdb` run **exclusively while the target client is closed** (`!running` → `mode: "credentials_only"`), never against a running IDE or running Antigravity Desktop process holding `state.vscdb` in RAM.
 2. **Pre-Write Backup & `IMMEDIATE` Transactions:** Before opening `state.vscdb` for writes, `vscdb_store` copies the database to `state.vscdb.backup`, sets `busy_timeout(2000ms)`, and commits inside a parameterized `TransactionBehavior::Immediate` transaction.
 3. **Declarative `prost` State Sync (`codec/mod.rs`):** Encodes `antigravityUnifiedStateSync.oauthToken` (`authStateWithContextSentinelKey` + `oauthTokenInfoSentinelKey`), `antigravityUnifiedStateSync.userStatus`, `cloudcode.userState`, and `antigravityUnifiedStateSync.enterprisePreferences` via declarative `#[derive(prost::Message)]` types, and deletes stale `jetskiStateSync.agentManagerInitState`.
 4. **Multi-Profile & Shared-Storage Onboarding Sync:** `sync_offline_onboarding_stores` updates `ItemTable["google.google-antigravity"]["antigravity-storage"]` across default profiles, custom `User/profiles/*/globalStorage/state.vscdb`, `~/.vscode-shared/sharedStorage/state.vscdb`, and existing `app_storage.json` files.

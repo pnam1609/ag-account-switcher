@@ -1113,6 +1113,47 @@ pub fn resolve_ide_host_for_descendant_from_entries(
     Some(resolved)
 }
 
+/// Resolve both the top-level Electron `root_pid` AND the per-window host process PID
+/// (`window_host_pid`, e.g. that project window's Extension Host utility process) for a descendant
+/// `agy --hub` or Extension Host PID so multiple open VS Code / Antigravity IDE windows are
+/// partitioned independently.
+pub fn resolve_ide_window_host_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    descendant_pid: u32,
+) -> Option<(u32, u32)> {
+    let lookup = |pid: u32| entries.iter().find(|e| e.pid == pid);
+    let mut curr = lookup(descendant_pid)?;
+    let mut visited = HashSet::new();
+    visited.insert(curr.pid);
+
+    let mut nearest_ide_pid = None;
+    if is_supported_ide_host_executable(&curr.name, &curr.exe_path) {
+        nearest_ide_pid = Some(curr.pid);
+    } else {
+        while let Some(ppid) = curr.ppid {
+            if !visited.insert(ppid) {
+                break;
+            }
+            let Some(parent) = lookup(ppid) else {
+                break;
+            };
+            if is_supported_ide_host_executable(&parent.name, &parent.exe_path) {
+                nearest_ide_pid = Some(parent.pid);
+                break;
+            }
+            curr = parent;
+        }
+    }
+
+    let window_host_pid = nearest_ide_pid?;
+    let resolved = resolve_host_root_from_entries(entries, window_host_pid).ok()?;
+    let root_entry = lookup(resolved.root_pid)?;
+    if root_entry.args.iter().any(|a| a.starts_with("--type=")) {
+        return None;
+    }
+    Some((resolved.root_pid, window_host_pid))
+}
+
 /// Collect `root_pids` plus all transitive child/descendant PIDs from a snapshot table.
 pub fn collect_process_tree_pids_from_entries(
     entries: &[ProcessEntrySnapshot],

@@ -12,14 +12,12 @@ use crate::domain::{
 use crate::protocol::{ClientSwitchOutcome, RunningCascadeInfo, SwitchResponse};
 use crate::switcher::hub_rpc::{self, SwitchStrategy};
 use crate::targets::keyring_store::{
-    has_unified_environment_markers, read_standard_slot, read_unified_slot,
-    write_gemini_fallback_files, write_standard_slot, write_unified_slot, DiscoveredExternalGrant,
-    GeminiFileScope,
+    read_standard_slot, read_unified_slot, write_gemini_fallback_files, write_standard_slot,
+    write_unified_slot, DiscoveredExternalGrant, GeminiFileScope,
 };
 use crate::targets::runtime_probe::{
-    await_language_server_respawn, compare_version_tuples, is_client_running,
-    is_standalone_agy_cli_active, query_client_semver, relaunch_client, shutdown_sibling_client,
-    snapshot_client_launch_command, terminate_client_language_servers, DetectedBinaryRole,
+    await_language_server_respawn, is_client_running, is_standalone_agy_cli_active,
+    query_client_semver, terminate_client_language_servers, DetectedBinaryRole,
 };
 use crate::targets::vscdb_store::{
     read_grant_from_client_vscdb, stage_profile_in_vscdb, sync_offline_onboarding_stores,
@@ -30,7 +28,6 @@ use crate::targets::wsl_bridge::{
 };
 use crate::vault::Vault;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,19 +170,9 @@ impl ClientTarget for DesktopClientAdapter {
         defer_restart: bool,
     ) -> Result<ClientSwitchOutcome, String> {
         let running = is_client_running(DetectedBinaryRole::DesktopApp);
-        let (snap_exe, snap_args) = if running {
-            snapshot_client_launch_command(DetectedBinaryRole::DesktopApp)
-        } else {
-            (None, Vec::new())
-        };
-        let detected_ver = query_client_semver(DetectedBinaryRole::DesktopApp, snap_exe.as_deref());
-        let needs_full_restart = detected_ver
-            .as_deref()
-            .map(|v| compare_version_tuples(v, "2.40.0") != Ordering::Less)
-            .unwrap_or_else(has_unified_environment_markers);
 
         if !running {
-            self.stage_credentials(profile, needs_full_restart)?;
+            self.stage_credentials(profile, true)?;
             return Ok(ClientSwitchOutcome {
                 target: "classic".to_string(),
                 mode: "credentials_only".to_string(),
@@ -202,49 +189,37 @@ impl ClientTarget for DesktopClientAdapter {
                 target: "classic".to_string(),
                 mode: "deferred_active_thread".to_string(),
                 detail:
-                    "Desktop credentials staged; restart deferred while an active thread is streaming."
+                    "Desktop credentials staged; reload deferred while an active thread is streaming."
                         .to_string(),
             });
         }
 
-        if !needs_full_restart {
-            write_unified_slot(profile, true)?;
-            write_standard_slot(profile)?;
-            write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub)?;
-            let terminated = terminate_client_language_servers(DetectedBinaryRole::DesktopApp);
-            if !terminated.is_empty()
-                && await_language_server_respawn(DetectedBinaryRole::DesktopApp, 15, &terminated)
-            {
-                return Ok(ClientSwitchOutcome {
-                    target: "classic".to_string(),
-                    mode: "hot_switch".to_string(),
-                    detail: format!(
-                        "Hot-reloaded {} Desktop language_server process(es).",
-                        terminated.len()
-                    ),
-                });
-            }
-        } else {
-            write_unified_slot(profile, true)?;
+        // Non-closing AG App switch: NEVER close or relaunch the running `Antigravity.exe` window
+        // (and never mutate `state.vscdb` while Electron holds `BaseStorageMain` in RAM). Write
+        // OS Keyring + `~/.gemini/*` and recycle child `language_server` subprocesses in-place so
+        // the open Desktop window respawns its language server on the new account (interrupting
+        // any in-progress Desktop chat turns).
+        write_unified_slot(profile, true)?;
+        write_standard_slot(profile)?;
+        write_gemini_fallback_files(profile, GeminiFileScope::DesktopAndHub)?;
+        let terminated = terminate_client_language_servers(DetectedBinaryRole::DesktopApp);
+        if !terminated.is_empty()
+            && await_language_server_respawn(DetectedBinaryRole::DesktopApp, 15, &terminated)
+        {
+            return Ok(ClientSwitchOutcome {
+                target: "classic".to_string(),
+                mode: "hot_switch".to_string(),
+                detail: format!(
+                    "Hot-reloaded {} Desktop language_server process(es) without closing AG App.",
+                    terminated.len()
+                ),
+            });
         }
 
-        shutdown_sibling_client(DetectedBinaryRole::DesktopApp, 20)?;
-        self.stage_credentials(profile, needs_full_restart)?;
-        relaunch_client(
-            DetectedBinaryRole::DesktopApp,
-            snap_exe.as_deref(),
-            &snap_args,
-        )?;
         Ok(ClientSwitchOutcome {
             target: "classic".to_string(),
-            mode: "restarted".to_string(),
-            detail: format!(
-                "Restarted running Antigravity Desktop{} cleanly.",
-                detected_ver
-                    .as_deref()
-                    .map(|v| format!(" v{}", v))
-                    .unwrap_or_default()
-            ),
+            mode: "credentials_only".to_string(),
+            detail: "Updated OS Keyring & shared credentials for running Antigravity Desktop without closing window.".to_string(),
         })
     }
 }
@@ -514,6 +489,7 @@ pub async fn execute_account_switch(
                 account_id: profile.id,
                 email: profile.email,
                 deferred: true,
+                initiator_reconnect_required: false,
                 active_cascades: running_list,
                 outcomes: vec![ClientSwitchOutcome {
                     target: "hub".to_string(),
@@ -526,12 +502,14 @@ pub async fn execute_account_switch(
 
     let mut outcomes = Vec::new();
     let deferred = false;
+    let mut initiator_reconnect_required = false;
     let active_cascades = Vec::new();
 
     // When `wants_ide` is true:
     // - Case A (`live_hubs.is_empty()`): write OS Keyring + `~/.gemini/*` and delegate to `IdeClientAdapter`.
-    // - Case B & C (`!live_hubs.is_empty()`): snapshot active cascades BEFORE mutating Keyring,
-    //   then hot-reconnect child `agy --hub` subprocesses (or in-place refresh if already on email).
+    // - Case B & C (`!live_hubs.is_empty()`): evaluate each open IDE window independently — idle
+    //   windows switch in-place via `GetAuthStatus` (Case 2, 0 restarts), while active-thread
+    //   windows hot-reconnect child `agy --hub` subprocesses with `cascade_resume` (Case 1).
     let hub_handled = if wants_ide {
         if live_hubs.is_empty() {
             let profile_creds = profile.clone();
@@ -558,10 +536,12 @@ pub async fn execute_account_switch(
                     account_id: profile.id,
                     email: profile.email,
                     deferred: true,
+                    initiator_reconnect_required: false,
                     active_cascades: report.active_cascades,
                     outcomes: vec![report.outcome],
                 });
             }
+            initiator_reconnect_required = report.initiator_reconnect_required;
             outcomes.push(report.outcome);
             true
         }
@@ -617,6 +597,7 @@ pub async fn execute_account_switch(
         account_id: profile.id,
         email: profile.email,
         deferred,
+        initiator_reconnect_required,
         active_cascades,
         outcomes,
     })

@@ -223,6 +223,8 @@ pub struct SwitchResponse {
     pub email: String,
     #[serde(default)]
     pub deferred: bool,
+    #[serde(default)]
+    pub initiator_reconnect_required: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_cascades: Vec<RunningCascadeInfo>,
     pub outcomes: Vec<ClientSwitchOutcome>,

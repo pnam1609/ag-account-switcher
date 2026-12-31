@@ -1715,6 +1715,7 @@ async function runSuiteA() {
     const targetAcc = fixture.accounts[3];
     const coreCalls = [];
     let nextSwitchDeferred = false;
+    let nextInitiatorReconnectRequired = undefined;
     let nextSwitchOutcomes = [{ target: 'ide', mode: 'hub_reconnected', detail: 'ok' }];
 
     const fakeCore = {
@@ -1724,6 +1725,7 @@ async function runSuiteA() {
           account_id: accountId,
           email: targetAcc.email,
           deferred: nextSwitchDeferred,
+          initiator_reconnect_required: nextInitiatorReconnectRequired,
           active_cascades: nextSwitchDeferred
             ? [{ cascade_id: 'c1', status: 'CASCADE_RUN_STATUS_RUNNING', summary: 'Chat', hub_pid: 123 }]
             : undefined,
@@ -1808,12 +1810,29 @@ async function runSuiteA() {
     // 2. Manual switch targeting 'agy' only (CLI credentials) -> does NOT trigger antigravity.reconnect or quit
     coreCalls.length = 0;
     ctx.executedCommands.length = 0;
+    nextInitiatorReconnectRequired = false;
     nextSwitchOutcomes = [{ target: 'agy', mode: 'synced', detail: 'ok' }];
     await ctrl.runSwitch(targetAcc, 'agy', false);
     assert.deepEqual(coreCalls, [
       ['switchAccount', targetAcc.id, 'agy', true, false, 'force', process.pid],
     ]);
     assert.deepEqual(ctx.executedCommands, [], 'agy-only switch must not trigger antigravity.reconnect');
+
+    // 2b. Case 2 Idle Initiator Window (initiator_reconnect_required=false, mode='hot_switch_in_place') -> does NOT restart AG in idle window
+    coreCalls.length = 0;
+    ctx.executedCommands.length = 0;
+    nextInitiatorReconnectRequired = false;
+    nextSwitchOutcomes = [{ target: 'hub', mode: 'hot_switch_in_place', detail: 'GetAuthStatus in-place' }];
+    await ctrl.runSwitch(targetAcc, 'all', false);
+    assert.deepEqual(coreCalls, [
+      ['switchAccount', targetAcc.id, 'all', true, false, 'force', process.pid],
+    ]);
+    assert.deepEqual(
+      ctx.executedCommands,
+      [],
+      'Case 2 idle window in-place GetAuthStatus switch must NOT call antigravity.reconnect',
+    );
+    nextInitiatorReconnectRequired = undefined;
 
     // 3. Auto-Switch with threadProtectionMode='safe' & active cascade (deferred=true) -> queues switch, does NOT reconnect yet, NEVER quits
     coreCalls.length = 0;

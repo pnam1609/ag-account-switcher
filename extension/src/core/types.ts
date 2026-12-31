@@ -392,6 +392,7 @@ export interface ClientSwitchOutcome {
 export interface SwitchResponse {
   outcomes: Array<ClientSwitchOutcome>;
   active_cascades?: Array<RunningCascadeInfo>;
+  initiator_reconnect_required?: boolean;
   deferred?: boolean;
   email: string;
   account_id: string;

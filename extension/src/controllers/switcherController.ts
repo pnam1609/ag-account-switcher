@@ -338,11 +338,11 @@ export class SwitcherController implements vscode.Disposable {
           this.deferred.clear();
         }
         const shouldReconnectHub =
-          target === 'all' ||
-          target === 'ide' ||
-          res.outcomes.some(
-            (o) => o.mode === 'hub_reconnected' || o.mode === 'hub_restarted',
-          );
+          typeof res.initiator_reconnect_required === 'boolean'
+            ? res.initiator_reconnect_required
+            : res.outcomes.some(
+                (o) => o.mode === 'hub_reconnected' || o.mode === 'hub_restarted',
+              );
         if (shouldReconnectHub) {
           await this.triggerAntigravityReconnect();
         }
