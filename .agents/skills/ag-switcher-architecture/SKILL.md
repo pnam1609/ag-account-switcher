@@ -39,7 +39,7 @@ Every architectural change must preserve these invariants (load `ag-switcher-rus
 
 ### 4.1 Extension Host <-> Rust Sidecar (`coreClient.ts` <-> `protocol.rs`)
 - Invoke `ag-switcher-core` strictly via `child_process.execFile` (one-shot JSON commands with bounded `timeout` and `maxBuffer`) or `child_process.spawn` (`shell: false`, `windowsHide: true` for NDJSON streaming commands such as `oauth-login`) — **NEVER** `exec()` or shell string interpolation.
-- Deliver runtime secrets (refresh tokens on `add-token`, manual OAuth callback URLs) exclusively over `stdin`, never CLI `argv`; ensure relaunched standalone Desktop `2.40+` GUI clients (`start_executable_detached`) never inherit `stdout`/`stderr` pipe handles (`bInheritHandles = FALSE`, `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`).
+- Deliver runtime secrets (refresh tokens on `add-token`, manual OAuth callback URLs) exclusively over `stdin`, never CLI `argv`; ensure any detached subprocess spawns (`start_executable_detached`) never inherit `stdout`/`stderr` pipe handles (`bInheritHandles = FALSE`, `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`).
 - Keep `extension/src/core/types.ts` strictly synchronized with `core/src/protocol.rs`. Logs go strictly to `stderr`; `stdout` emits only `ResponseEnvelope<T>` JSON (or documented NDJSON events).
 - Redact secrets in error handling before logging to `OutputChannel` or surfacing to VS Code notifications.
 

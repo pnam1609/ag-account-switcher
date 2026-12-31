@@ -107,11 +107,11 @@ Apply all 5 checks before reporting ANY rule violation:
   - *Check:* Never invoke `Vault::acquire_lock` (`std::thread::sleep`), `rusqlite::Connection`, `sysinfo::System` process scans, or OS Keyring FFI directly inside `async fn` tasks without `tokio::task::spawn_blocking`.
   - *Anti-Pattern:* Calling `rusqlite::Connection::open(...)` or `sysinfo::System::new_all()` synchronously on an async Tokio future.
   - *Correct Pattern:* `tokio::task::spawn_blocking(move || read_summary_db(&db_path)).await.map_err(|e| e.to_string())??`
-- **`CON-003`** *(🔴 Critical)* — **Inherited Stdio Pipe Handles Blocking Sidecar IPC on Detached Relaunch**
+- **`CON-003`** *(🔴 Critical)* — **Inherited Stdio Pipe Handles Blocking Sidecar IPC on Detached Subprocess Spawn**
   - *Source:* `microsoft/rust-guidelines` & Core Subprocess Handle Invariant (`targets/`)
-  - *Check:* Relaunched standalone GUI clients (`start_executable_detached` for running `Antigravity Desktop >= 2.40.0`) MUST spawn with zero inherited stdio pipe handles (Win32 `CreateProcessW` with `bInheritHandles = FALSE` and `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP`; Unix `Stdio::null()` + `process_group(0)`) so `ag-switcher-core` never holds Node `execFile` pipes open.
-  - *Anti-Pattern:* `std::process::Command::new(desktop_exe).spawn()` (inherits parent `stdout`/`stderr` handles on Windows).
-  - *Correct Pattern:* Spawn detached GUI executables with `bInheritHandles = FALSE` + breakaway flags on Windows and `Stdio::null()` + `process_group(0)` on Unix.
+  - *Check:* Detached subprocesses (`start_executable_detached`) MUST spawn with zero inherited stdio pipe handles (Win32 `CreateProcessW` with `bInheritHandles = FALSE` and `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP`; Unix `Stdio::null()` + `process_group(0)`) so `ag-switcher-core` never holds Node `execFile` pipes open.
+  - *Anti-Pattern:* `std::process::Command::new(child_exe).spawn()` (inherits parent `stdout`/`stderr` handles on Windows).
+  - *Correct Pattern:* Spawn detached executables with `bInheritHandles = FALSE` + breakaway flags on Windows and `Stdio::null()` + `process_group(0)` on Unix.
 - **`CON-004`** *(🔴 Critical)* — **Non-Loopback OAuth Listener, Missing PKCE `S256` / CSRF `state`, or Unbounded Listener**
   - *Source:* `trailofbits/skills:insecure-defaults` & `trailofbits/skills:constant-time-analysis`
   - *Check:* Local OAuth callback servers (`core/src/auth/mod.rs`) MUST bind strictly to `127.0.0.1:0` (never `0.0.0.0`), enforce RFC 7636 PKCE `S256` + cryptographic random CSRF `state` verification (rejecting mismatches without prefix acceptance), and shut down immediately upon receiving the callback or hitting a bounded timeout.
