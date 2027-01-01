@@ -8,6 +8,7 @@ use base64::{
 use prost::bytes::BufMut;
 use prost::Message;
 use serde_json::{json, Value};
+use std::fmt;
 
 const SENTINEL_AUTH_CONTEXT_KEY: &str = "authStateWithContextSentinelKey";
 const SENTINEL_USER_STATUS_KEY: &str = "userStatusSentinelKey";
@@ -71,7 +72,7 @@ pub struct ProtoUnifiedStateEnvelope {
     pub legacy_direct_token: Option<ProtoOAuthToken>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DecodedStateToken {
     pub access_token: Option<String>,
     pub refresh_token: String,
@@ -81,10 +82,29 @@ pub struct DecodedStateToken {
     pub email: Option<String>,
 }
 
+impl fmt::Debug for DecodedStateToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecodedStateToken")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("refresh_token", &"[REDACTED]")
+            .field("expiry_unix", &self.expiry_unix)
+            .field("is_gcp_tos", &self.is_gcp_tos)
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .field("email", &self.email)
+            .finish()
+    }
+}
+
 /// Encode or update the base64 `antigravityUnifiedStateSync.oauthToken` envelope using `prost`,
 /// updating both `authStateWithContextSentinelKey` (frontend JSON state) and
 /// `oauthTokenInfoSentinelKey` (Protobuf token state) while preserving unrelated entries.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicit OAuth token and state envelope fields keep codec calls clear without a single-use wrapper struct"
+)]
 pub fn encode_unified_oauth_state_b64(
     existing_b64: Option<&str>,
     access_token: &str,
@@ -419,5 +439,23 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.key == SENTINEL_AUTH_CONTEXT_KEY));
+    }
+
+    #[test]
+    fn decoded_state_token_debug_redacts_all_secret_fields() {
+        let token = DecodedStateToken {
+            access_token: Some("ya29.CODEC_SECRET_ACCESS".to_string()),
+            refresh_token: "1//0gCODEC_SECRET_REFRESH".to_string(),
+            expiry_unix: 1_850_000_000,
+            is_gcp_tos: false,
+            id_token: Some("eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImFAYi5jb20ifQ.sig".to_string()),
+            email: Some("alice@gmail.com".to_string()),
+        };
+        let dbg = format!("{:?}", token);
+        assert!(!dbg.contains("ya29.CODEC_SECRET_ACCESS"));
+        assert!(!dbg.contains("1//0gCODEC_SECRET_REFRESH"));
+        assert!(!dbg.contains("eyJhbGciOiJub25lIn0"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("alice@gmail.com"));
     }
 }
