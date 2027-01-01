@@ -43,15 +43,18 @@ Before signing off ANY UI or state-handling change, exercise **all 6 hostile sce
 
 ## 4. Verification Execution Order
 
-1. **Static & Rust Core Gate:** `cd core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`, then `cd ../extension && npm run typecheck && npm run typecheck:e2e && npm run compile -- --production`.
-2. **Adversarial Host & Headless Chromium Suite:** run `cd extension && npm test` (`extension/test/run-qa.mjs` — Suite A mocked Host/CSP/zero-shell-exec audit + Suite B real Headless Chromium CDP asserting DOM/ARIA/computed styles across `240px`/`320px`/`600px`, 4 themes, HC focus precedence, 30+ dupes, 150-char strings, XSS, and 10x re-render disposal).
-3. **Real-IDE Sandbox Playwright E2E Suite:** run `cd extension && npm run test:e2e` (`scripts/run-e2e-hidden.mjs` under `AG_SWITCHER_SANDBOX_ROOT`) whenever user-facing UI surfaces, commands, settings, recovery CTAs, or switching/hot-reconnect flows are touched.
-4. **Adversarial Review:** perform a read-only Dev Leader audit using the severity rubric (`Critical / Important / Minor`) and emit an explicit `Ready to merge: Yes | No | With fixes` verdict.
+1. **Clean-Room Sharded Code Audit (BEFORE Locking In Tests):** Run the read-only code audit **before** enshrining behavior in new UT/E2E assertions:
+   - **Scoped Diffs:** Read 100% of every touched file plus its **Transitive Seam Closure** (`M1` coupled state-tuple mutators, `M2` producer<->consumer error/DTO & redaction seams, `M3` `if/else` + `inFlight` re-evaluation + watcher/temp-file wrapper symmetry, `M4` all UI surfaces + `.is-*` CSS state classes).
+   - **Full-Codebase / Post-Merge / Release Audits:** Never audit all `56+` source files in a single monolithic pass. Spawn **5 parallel clean-room subagents** across the **5 Bounded Domain Shards** (`100%` file ownership, `<= 6.5k` LOC/shard) defined in [references/dev-leader-review-checklist.md](./references/dev-leader-review-checklist.md), requiring every subagent to read 100% of its shard files and evaluate `G1–G5` + `M1–M4`. Re-audit touched/cross-seam shards with fresh subagents after fixes until `0` `Critical`/`Important` findings remain.
+2. **Static & Rust Core Gate:** `cd core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`, then `cd ../extension && npm run typecheck && npm run typecheck:e2e && npm run compile -- --production`.
+3. **Adversarial Host & Headless Chromium Suite:** run `cd extension && npm test` (`extension/test/run-qa.mjs` — Suite A mocked Host/CSP/zero-shell-exec audit + Suite B real Headless Chromium CDP asserting DOM/ARIA/computed styles across `240px`/`320px`/`600px`, 4 themes, HC focus precedence, 30+ dupes, 150-char strings, XSS, and 10x re-render disposal).
+4. **Real-IDE Sandbox Playwright E2E Suite:** run `cd extension && npm run test:e2e` (`scripts/run-e2e-hidden.mjs` under `AG_SWITCHER_SANDBOX_ROOT`) whenever user-facing UI surfaces, commands, settings, recovery CTAs, or switching/hot-reconnect flows are touched.
+5. **Final Merge Verdict:** emit a structured Dev Leader report (`Critical / Important / Minor`) with an explicit `Ready to merge: Yes | No | With fixes` verdict.
 
 ## 5. On-Demand References (Load Only What You Need)
 
 | Task | Load Reference |
 | :--- | :--- |
 | Dirty Stress JSON fixtures, Headless Chromium CDP (`run-qa.mjs`) & `@vscode/test-electron` + Playwright UI assertions, evidence rules | [references/dirty-stress-fixtures.md](./references/dirty-stress-fixtures.md) |
-| Dev Leader 5-phase Code & Security Review, CI/VSIX Supply-Chain Audit, Systematic Debugging | [references/dev-leader-review-checklist.md](./references/dev-leader-review-checklist.md) |
+| Dev Leader 5-phase Code & Security Review, 5-Shard Full-Codebase Partition (`M1–M4`), CI/VSIX Audit, Systematic Debugging | [references/dev-leader-review-checklist.md](./references/dev-leader-review-checklist.md) |
 | Cross-OS CI (`macos-15` slots, `preflight` dedup, `shell: bash`, SHA pinning), Paths/Case/CRLF/Locks, foreign `#[cfg]` Clippy, Ubuntu/Windows Chromium HC, Release notes | [references/cross-os-ci-and-release-guardrails.md](./references/cross-os-ci-and-release-guardrails.md) |
