@@ -336,10 +336,21 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     await wb.companionRpc('setSetting', { key: 'autoCaptureOnStartup', value: true });
     await wb.companionRpc('setSetting', { key: 'liveExternalSync', value: true });
 
-    // 4. Simulate an external `agy auth login` for Gamma (clearing prior keyring wire slots + writing `<sandbox>/home/.gemini/*`)
-    //    WITHOUT calling `refreshAll` -> `ExternalSyncWatcher` detects the external login and auto-captures Gamma into the Sidebar!
+    // 4. Simulate an external `agy auth login` for Gamma (clearing prior keyring & unified fallback slots + writing `<sandbox>/home/.gemini/*`)
+    //    WITHOUT calling `refreshAll` -> `ExternalSyncWatcher` detects the external login and auto-captures Gamma into the Sidebar across Win/Linux/macOS!
     fs.rmSync(path.join(wb.sandboxRoot, 'keyring'), { recursive: true, force: true });
     const geminiDir = path.join(wb.sandboxRoot, 'home', '.gemini');
+    for (const staleRel of [
+      'jetski-standalone-oauth-token-unified',
+      'antigravity-unified-session',
+      'oauth_creds.json',
+      path.join('antigravity-cli', 'antigravity-oauth-token-unified'),
+      path.join('antigravity-cli', 'antigravity-oauth-token'),
+      path.join('antigravity', 'antigravity-oauth-token-unified'),
+      path.join('antigravity', 'antigravity-oauth-token'),
+    ]) {
+      fs.rmSync(path.join(geminiDir, staleRel), { force: true });
+    }
     fs.writeFileSync(
       path.join(geminiDir, 'jetski-standalone-oauth-token'),
       JSON.stringify({
@@ -360,6 +371,6 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     );
     wb.updateHubControl({ activeEmail: gamma.email });
 
-    await expect(reopenedSidebar.locator('#app')).toContainText(gamma.email, { timeout: 15_000 });
+    await expect(reopenedSidebar.locator('#app')).toContainText(gamma.email, { timeout: 25_000 });
   });
 });

@@ -91,15 +91,54 @@ export function resolveInstalledAntigravityIdeBinary(): string | null {
   return candidates.find((p) => fs.existsSync(p)) ?? null;
 }
 
+function normalizePlatformExecutablePath(rawPath: string): string {
+  if (fs.existsSync(rawPath) && fs.statSync(rawPath).isFile()) {
+    return rawPath;
+  }
+  if (process.platform === 'darwin') {
+    // Handle `.app` bundle root OR `@vscode/test-electron` returning legacy `Contents/MacOS/Electron`
+    // when VS Code 1.151+ renamed the macOS binary to `Contents/MacOS/Code` (`CFBundleExecutable`).
+    const macOsDir = rawPath.endsWith('.app')
+      ? path.join(rawPath, 'Contents', 'MacOS')
+      : path.dirname(rawPath);
+    const infoPlist = path.resolve(macOsDir, '..', 'Info.plist');
+    if (fs.existsSync(infoPlist)) {
+      const plistRaw = fs.readFileSync(infoPlist, 'utf8');
+      const match = plistRaw.match(/<key>CFBundleExecutable<\/key>\s*<string>([^<]+)<\/string>/);
+      if (match?.[1]) {
+        const plistBin = path.join(macOsDir, match[1].trim());
+        if (fs.existsSync(plistBin)) {
+          return plistBin;
+        }
+      }
+    }
+    for (const candidate of ['Code', 'Code - Insiders', 'Electron']) {
+      const bin = path.join(macOsDir, candidate);
+      if (fs.existsSync(bin)) {
+        return bin;
+      }
+    }
+    if (fs.existsSync(macOsDir)) {
+      const firstFile = fs
+        .readdirSync(macOsDir)
+        .find((f) => !f.startsWith('.') && fs.statSync(path.join(macOsDir, f)).isFile());
+      if (firstFile) {
+        return path.join(macOsDir, firstFile);
+      }
+    }
+  }
+  return rawPath;
+}
+
 export async function resolveDownloadedVSCodeBinary(): Promise<string> {
-  return (
+  const resolved =
     process.env.VSCODE_EXECUTABLE_PATH?.trim() ||
     (await downloadAndUnzipVSCode({
       cachePath: path.join(EXT_ROOT_DIR, '.vscode-test'),
       version: 'stable',
       reporter: new SilentReporter(),
-    }))
-  );
+    }));
+  return normalizePlatformExecutablePath(resolved);
 }
 
 export interface PortableProfileSeed {
@@ -959,14 +998,9 @@ async function createWorkbenchSession(
   explicitExecutablePath?: string,
 ): Promise<WorkerWorkbenchSession> {
   const coreBinPath = resolveStagedCoreBinary();
-  const executablePath =
-    explicitExecutablePath ||
-    process.env.VSCODE_EXECUTABLE_PATH?.trim() ||
-    (await downloadAndUnzipVSCode({
-      cachePath: path.join(EXT_ROOT_DIR, '.vscode-test'),
-      version: 'stable',
-      reporter: new SilentReporter(),
-    }));
+  const executablePath = explicitExecutablePath
+    ? normalizePlatformExecutablePath(explicitExecutablePath)
+    : await resolveDownloadedVSCodeBinary();
 
   const mockGoogle = useLiveGoogle ? null : new MockGoogleCloudServer();
   if (mockGoogle) {
