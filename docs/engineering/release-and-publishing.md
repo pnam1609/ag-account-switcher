@@ -74,12 +74,13 @@ Compare each hash with the matching entry in `SHA256SUMS.txt`.
 
 The release pipeline is defined in [`.github/workflows/release-vsix.yml`](../../.github/workflows/release-vsix.yml) and triggers on:
 - Pushing a SemVer tag matching `v*` (e.g. `v1.0.0`, `v1.1.0`), or
-- Manual `workflow_dispatch` (builds all 7 VSIXs + `SHA256SUMS.txt` as downloadable artifacts without publishing).
+- Manual `workflow_dispatch` (builds all 7 VSIXs + `SHA256SUMS.txt` as downloadable artifacts without publishing; supports `verify_tokens` and `skip_build: true` to test rotated marketplace tokens in ~15 seconds without building).
 
 ### Pipeline Stages
-1. **`build-platform-vsix` (4 Windows/Linux jobs) + `build-macos-vsix` (1 shared `macos-15` job for `darwin-arm64` & `darwin-x64`):** Compiles `ag-switcher-core` in release mode (`opt-level = "s"`, `lto = true`, `strip = true`), stages each target binary into `extension/bin/`, runs `npm ci && npm run typecheck && npm run compile -- --production`, packages `--target <vsce_target>`, and uploads both the `.vsix` and the raw binary. Building both macOS architectures sequentially on a single `macos-15` runner halves macOS runner queue demand while sharing Cargo cache.
-2. **`build-universal-vsix`:** Downloads all 6 raw binaries into `extension/bin/<target>/`, bundles the extension, and packages `<name>-universal-<version>.vsix`.
-3. **`release-and-publish`:**
+1. **`validate-tag` (Fail-Fast Version & Token Preflight):** Verifies that the Git tag, `extension/package.json`, and `core/Cargo.toml` share the exact same SemVer version, then validates **`VSCE_PAT`** (`@vscode/vsce verify-pat`) and **`OVSX_PAT`** (`ovsx verify-pat`) against the publisher namespace **via environment variables** before any 6-platform build starts. Invalid, expired, or unauthorized tokens abort the workflow immediately (~15 seconds) so you can rotate secrets before rebuilding.
+2. **`build-platform-vsix` (4 Windows/Linux jobs) + `build-macos-vsix` (1 shared `macos-15` job for `darwin-arm64` & `darwin-x64`):** Compiles `ag-switcher-core` in release mode (`opt-level = "s"`, `lto = true`, `strip = true`), stages each target binary into `extension/bin/`, runs `npm ci && npm run typecheck && npm run compile -- --production`, packages `--target <vsce_target>`, and uploads both the `.vsix` and the raw binary. Building both macOS architectures sequentially on a single `macos-15` runner halves macOS runner queue demand while sharing Cargo cache.
+3. **`build-universal-vsix`:** Downloads all 6 raw binaries into `extension/bin/<target>/`, bundles the extension, and packages `<name>-universal-<version>.vsix`.
+4. **`release-and-publish`:**
    - Downloads all 6 platform `.vsix` packages + the universal `.vsix` into `release-assets/`.
    - Extracts the matching `## [<version>]` section from `CHANGELOG.md` into `release-assets/RELEASE_NOTES.md` (with automatic fallback to GitHub-generated notes if the section is absent).
    - Generates `SHA256SUMS.txt` and uploads the complete release bundle (`.vsix` files, `SHA256SUMS.txt`, and `RELEASE_NOTES.md`) as a workflow artifact.
