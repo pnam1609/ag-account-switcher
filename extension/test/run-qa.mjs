@@ -790,6 +790,8 @@ async function loadExtensionModules() {
     export * as litellmPricing from './src/services/litellmPricing.ts';
     export * as activityService from './src/services/activityService.ts';
     export * as logger from './src/utils/logger.ts';
+    export * as constants from './src/constants.ts';
+    export * as sandboxEnv from './src/utils/sandboxEnv.ts';
     export * as registerCommandsMod from './src/commands/registerCommands.ts';
     export * as extensionEntry from './src/extension.ts';
   `;
@@ -815,7 +817,69 @@ async function loadExtensionModules() {
   const spawnedMockChildren = [];
   const wrappedChildProcess = {
     ...realChildProcess,
+    execFile(cmd, args, opts, cb) {
+      if (cmd === '__mock_s5_exec_maxbuffer__') {
+        const err = Object.assign(new Error('stdout maxBuffer length exceeded'), {
+          code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+        });
+        queueMicrotask(() => cb(err, '', ''));
+        return {};
+      }
+      if (cmd === '__mock_s5_exec_sigkill__') {
+        const err = Object.assign(new Error('Command failed: killed by SIGKILL'), {
+          killed: true,
+          signal: 'SIGKILL',
+        });
+        queueMicrotask(() => cb(err, '', 'killed externally'));
+        return {};
+      }
+      if (cmd === '__mock_s5_exec_sigterm_timeout__') {
+        const err = Object.assign(new Error('Command timed out'), {
+          killed: true,
+          signal: 'SIGTERM',
+        });
+        queueMicrotask(() => cb(err, '', 'timed out'));
+        return {};
+      }
+      return realChildProcess.execFile(cmd, args, opts, cb);
+    },
     spawn(cmd, args, opts) {
+      if (cmd === '__mock_s5_epipe_early_exit__') {
+        // Exits immediately before reading stdin to provoke EPIPE when parent writes to child.stdin
+        const child = realChildProcess.spawn(
+          process.execPath,
+          ['-e', 'process.stderr.write("early-exit-fail\\n"); process.exit(2);'],
+          opts,
+        );
+        spawnedMockChildren.push(child);
+        return child;
+      }
+      if (cmd === '__mock_s5_stdout_overflow__') {
+        // Streams >4 MiB to stdout to trigger CORE_BUFFER_EXCEEDED in addAccountByToken
+        const child = realChildProcess.spawn(
+          process.execPath,
+          [
+            '-e',
+            'const chunk = Buffer.alloc(256 * 1024, 65); for (let i = 0; i < 20; i++) process.stdout.write(chunk);',
+          ],
+          opts,
+        );
+        spawnedMockChildren.push(child);
+        return child;
+      }
+      if (cmd === '__mock_s5_stderr_flood__') {
+        // Streams >512 KiB to stderr ending with a sentinel marker to prove bounded rolling tail cap (256 KiB)
+        const child = realChildProcess.spawn(
+          process.execPath,
+          [
+            '-e',
+            'process.stderr.write("HEAD_SENTINEL_" + "E".repeat(400 * 1024) + "_TAIL_SENTINEL"); process.exit(1);',
+          ],
+          opts,
+        );
+        spawnedMockChildren.push(child);
+        return child;
+      }
       if (cmd === '__mock_oauth_sidecar_auto__' || cmd === '__mock_oauth_sidecar_manual__') {
         const mode = cmd === '__mock_oauth_sidecar_manual__' ? 'manual' : 'auto';
         const script = `
@@ -974,6 +1038,8 @@ async function runSuiteA() {
     litellmPricing,
     activityService,
     logger,
+    constants,
+    sandboxEnv,
     registerCommandsMod,
     extensionEntry,
   } = ctx.mods;
@@ -4004,6 +4070,390 @@ async function runSuiteA() {
       fs.rmSync(actTemp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
     assert.equal(ctx.registeredCommands.size, 0, 'Disposing context.subscriptions must unregister all 14 commands');
+  });
+
+  await test('Scope S5 Regressions (S5-01/02/04/06/07/08/09/10/11/12): EPIPE, redact parity & idempotency, stdout/stderr caps, strict booleans & ExternalSyncWatcher lifecycle', async () => {
+    // --- S5-02: Secret redaction parity with core/src/utils/redact.rs + strict idempotency ---
+    const camel =
+      '{"clientSecret":"sec1","csrfToken":"csrf2","refreshToken":"rt3","accessToken":"at4","idToken":"id5","apiKey":"key6","adminToken":"adm7"}';
+    const camelRedacted = redact.redactSecrets(camel);
+    assert.equal(
+      camelRedacted,
+      '{"clientSecret":"[REDACTED]","csrfToken":"[REDACTED]","refreshToken":"[REDACTED]","accessToken":"[REDACTED]","idToken":"[REDACTED]","apiKey":"[REDACTED]","adminToken":"[REDACTED]"}',
+    );
+    assert.equal(redact.redactSecrets(camelRedacted), camelRedacted, 'camelCase redaction must be strictly idempotent');
+
+    const escapedJson =
+      'body="{\\"refresh_token\\":\\"1//0gEscapedSecret\\",\\"clientSecret\\":\\"mySecretVal\\",\\"ok\\":false}"';
+    const escapedRedacted = redact.redactSecrets(escapedJson);
+    assert.equal(
+      escapedRedacted,
+      'body="{\\"refresh_token\\":\\"[REDACTED]\\",\\"clientSecret\\":\\"[REDACTED]\\",\\"ok\\":false}"',
+    );
+    assert.equal(redact.redactSecrets(escapedRedacted), escapedRedacted, 'Escaped-quote redaction must be idempotent');
+
+    const singleEscaped = "\\'accessToken\\': \\'ya29.esc_secret_99\\'";
+    const singleRedacted = redact.redactSecrets(singleEscaped);
+    assert.equal(singleRedacted, "\\'accessToken\\': \\'[REDACTED]\\'");
+    assert.equal(redact.redactSecrets(singleRedacted), singleRedacted);
+
+    const encodedRt =
+      'POST /token body=1%2F%2F0gAbC_dEf-456%2Fpart2&alt=1%2f%2f0gLower_789. bare=1%2F%2F';
+    const encodedOut = redact.redactSecrets(encodedRt);
+    assert.equal(encodedOut, 'POST /token body=1//[REDACTED]&alt=1//[REDACTED]. bare=1%2F%2F');
+    assert.equal(redact.redactSecrets(encodedOut), encodedOut);
+
+    const oauthCallback =
+      'GET /oauth-callback?code=4/0AeaYSH_secret123&state=xyz & code=4%2f0Aea_enc456&ok=1';
+    const oauthOut = redact.redactSecrets(oauthCallback);
+    assert.equal(oauthOut, 'GET /oauth-callback?code=[REDACTED]&state=xyz & code=[REDACTED]&ok=1');
+    assert.equal(redact.redactSecrets(oauthOut), oauthOut);
+
+    const benignCodes = 'HTTP code=400 error code=403 {"code":"INVALID_ARGS"} code=4/';
+    assert.equal(redact.redactSecrets(benignCodes), benignCodes, 'Benign HTTP/JSON codes must not be redacted');
+
+    const bracketWrapped = 'err [refresh_token=raw_secret_123] api_key=abc_456&next=1';
+    const bracketOnce = redact.redactSecrets(bracketWrapped);
+    assert.equal(bracketOnce, 'err [refresh_token=[REDACTED]] api_key=[REDACTED]&next=1');
+    assert.equal(
+      redact.redactSecrets(bracketOnce),
+      bracketOnce,
+      'Idempotency must never corrupt `[REDACTED]` into `[REDACTED]]`',
+    );
+
+    const bearerOnce = redact.redactSecrets('Authorization: Bearer super_secret_token_999');
+    assert.equal(bearerOnce, 'Authorization: Bearer [REDACTED]');
+    assert.equal(redact.redactSecrets(bearerOnce), bearerOnce);
+
+    // --- S5-06: Strict boolean parsing fails closed on string "false" ---
+    const fakeState = new Map();
+    const cfgStore = new configStore.ConfigStore({
+      globalState: {
+        get: (k, d) => (fakeState.has(k) ? fakeState.get(k) : d),
+        update: async (k, v) => {
+          fakeState.set(k, v);
+        },
+      },
+    });
+    ctx.configMap.set('autoSwitchEnabled', 'false');
+    assert.equal(
+      cfgStore.getAutoSwitchConfig().enabled,
+      false,
+      'String "false" for autoSwitchEnabled must fail closed to false',
+    );
+    ctx.configMap.set('autoSwitchEnabled', 'true');
+    assert.equal(
+      cfgStore.getAutoSwitchConfig().enabled,
+      false,
+      'Non-boolean string for autoSwitchEnabled must fail closed to false',
+    );
+    ctx.configMap.set('autoSwitchEnabled', true);
+    assert.equal(cfgStore.getAutoSwitchConfig().enabled, true);
+
+    ctx.configMap.set('syncWsl', 'false');
+    assert.equal(cfgStore.getSyncWsl(), true, 'Non-boolean syncWsl must fall back to default true');
+    ctx.configMap.set('syncWsl', false);
+    assert.equal(cfgStore.getSyncWsl(), false);
+
+    ctx.configMap.set('autoCaptureOnStartup', 'false');
+    assert.equal(cfgStore.isAutoCaptureOnStartupEnabled(), true);
+    ctx.configMap.set('liveExternalSync', 'false');
+    assert.equal(cfgStore.isLiveExternalSyncEnabled(), true);
+
+    constants.resetDiagCache();
+    ctx.configMap.set('diagnosticMode', 'false');
+    assert.equal(
+      constants.isDiagEnabled(),
+      false,
+      'String "false" for diagnosticMode must fail closed to false',
+    );
+    constants.resetDiagCache();
+    ctx.configMap.set('diagnosticMode', true);
+    assert.equal(constants.isDiagEnabled(), true);
+    constants.resetDiagCache();
+    ctx.configMap.clear();
+
+    // --- S5-01 & S5-04: CoreClient EPIPE safety, stdout 4 MiB cap, stderr 256 KiB rolling tail cap ---
+    const makeMockCoreClient = (mockBinary) => {
+      const client = new coreClient.CoreClient({
+        extensionPath: extDir,
+        asAbsolutePath: (rel) => path.join(extDir, rel),
+      });
+      client.binaryPath = mockBinary;
+      client.ensureBinaryExists = () => undefined;
+      return client;
+    };
+
+    const uncaughtErrors = [];
+    const onUncaught = (err) => {
+      uncaughtErrors.push(err);
+    };
+    process.on('uncaughtException', onUncaught);
+    try {
+      // S5-01: addAccountByToken against a child that exits immediately before reading large stdin payload
+      const epipeClient = makeMockCoreClient('__mock_s5_epipe_early_exit__');
+      await assert.rejects(
+        () => epipeClient.addAccountByToken('1//0g' + 'X'.repeat(512 * 1024)),
+        (err) => err instanceof coreClient.CoreError && err.code === 'CORE_EXEC_FAILED',
+      );
+      // S5-01: startOAuthLogin early exit + cancel() must not emit unhandled stdin EPIPE
+      const epipeOauth = epipeClient.startOAuthLogin('unified', undefined, () => undefined);
+      epipeOauth.submitManualInput('http://127.0.0.1/cb?code=4/test&state=1');
+      await assert.rejects(
+        () => epipeOauth.promise,
+        (err) => err instanceof coreClient.CoreError && err.code === 'OAUTH_ABORTED',
+      );
+      epipeOauth.cancel();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(uncaughtErrors.length, 0, `Unexpected uncaught stdin error: ${uncaughtErrors[0]}`);
+
+      // S5-04: addAccountByToken >4 MiB stdout kills child & rejects CORE_BUFFER_EXCEEDED
+      const overflowClient = makeMockCoreClient('__mock_s5_stdout_overflow__');
+      await assert.rejects(
+        () => overflowClient.addAccountByToken('1//0gOverflowProbe'),
+        (err) => err instanceof coreClient.CoreError && err.code === 'CORE_BUFFER_EXCEEDED',
+      );
+
+      // S5-04: addAccountByToken & startOAuthLogin bound stderr to a 256 KiB rolling tail
+      const floodClient = makeMockCoreClient('__mock_s5_stderr_flood__');
+      await assert.rejects(
+        () => floodClient.addAccountByToken('1//0gStderrFloodProbe'),
+        (err) => {
+          assert.ok(err instanceof coreClient.CoreError);
+          assert.equal(err.code, 'CORE_EXEC_FAILED');
+          assert.ok(err.message.length <= 256 * 1024, `stderr exceeded 256 KiB cap: ${err.message.length}`);
+          assert.ok(!err.message.includes('HEAD_SENTINEL_'), 'Old stderr head must be evicted by rolling tail');
+          assert.ok(err.message.includes('_TAIL_SENTINEL'), 'Recent stderr tail must be preserved');
+          return true;
+        },
+      );
+      const oauthFlood = floodClient.startOAuthLogin('unified', undefined, () => undefined);
+      await assert.rejects(
+        () => oauthFlood.promise,
+        (err) => {
+          assert.ok(err instanceof coreClient.CoreError);
+          assert.equal(err.code, 'OAUTH_ABORTED');
+          assert.ok(err.message.length <= 256 * 1024, `OAuth stderr exceeded 256 KiB cap: ${err.message.length}`);
+          assert.ok(!err.message.includes('HEAD_SENTINEL_'));
+          assert.ok(err.message.includes('_TAIL_SENTINEL'));
+          return true;
+        },
+      );
+
+      // S5-12: execJson maps ERR_CHILD_PROCESS_STDIO_MAXBUFFER -> CORE_BUFFER_EXCEEDED,
+      // SIGTERM+killed -> CORE_TIMEOUT, and non-SIGTERM signal (SIGKILL) -> CORE_EXEC_FAILED
+      const maxBufClient = makeMockCoreClient('__mock_s5_exec_maxbuffer__');
+      await assert.rejects(
+        () => maxBufClient.ping(),
+        (err) => err instanceof coreClient.CoreError && err.code === 'CORE_BUFFER_EXCEEDED',
+      );
+      const sigkillClient = makeMockCoreClient('__mock_s5_exec_sigkill__');
+      await assert.rejects(
+        () => sigkillClient.ping(),
+        (err) => err instanceof coreClient.CoreError && err.code === 'CORE_EXEC_FAILED',
+      );
+      const sigtermClient = makeMockCoreClient('__mock_s5_exec_sigterm_timeout__');
+      await assert.rejects(
+        () => sigtermClient.ping(),
+        (err) => err instanceof coreClient.CoreError && err.code === 'CORE_TIMEOUT',
+      );
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+
+    // --- S5-07, S5-10 & S5-11: ExternalSyncWatcher post-dispose, mid-paused, pendingRecheck & start() idempotency ---
+    const watcherTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-s5-watcher-'));
+    const prevSbEnv = process.env.AG_SWITCHER_SANDBOX_ROOT;
+    process.env.AG_SWITCHER_SANDBOX_ROOT = watcherTmp;
+    try {
+      const baseStatus = {
+        ide: { running: true, active_account_id: 'a1', active_email: 'a1@example.com' },
+        classic: { running: false },
+        agy: { running: false },
+      };
+      const changedStatus1 = {
+        ide: { running: true, active_account_id: 'a2', active_email: 'a2@example.com' },
+        classic: { running: false },
+        agy: { running: false },
+      };
+      const changedStatus2 = {
+        ide: { running: true, active_account_id: 'a3', active_email: 'a3@example.com' },
+        classic: { running: false },
+        agy: { running: false },
+      };
+
+      // 1) Mid-flight dispose must suppress onExternalChange completely
+      let resolveFirstStatus;
+      let disposeChangeCalls = 0;
+      const out1 = ctx.mockVscode.window.createOutputChannel('S5Watcher1');
+      const wDispose = new syncWatcher.ExternalSyncWatcher(
+        {
+          status: () =>
+            new Promise((resolve) => {
+              resolveFirstStatus = resolve;
+            }),
+        },
+        out1,
+        () => true,
+        async () => {
+          disposeChangeCalls++;
+        },
+      );
+      wDispose.syncBaseline(baseStatus);
+      wDispose.start(baseStatus);
+      // S5-11: calling start() twice must be a safe no-op without duplicating watchers/disposables
+      const watcherCountAfterFirstStart = wDispose.watchers.length;
+      const disposableCountAfterFirstStart = wDispose.disposables.length;
+      wDispose.start(baseStatus);
+      assert.equal(wDispose.watchers.length, watcherCountAfterFirstStart, 'start() must not duplicate fs.FSWatchers');
+      assert.equal(
+        wDispose.disposables.length,
+        disposableCountAfterFirstStart,
+        'start() must not duplicate window state disposables',
+      );
+
+      wDispose.triggerImmediateCheck(false);
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(typeof resolveFirstStatus, 'function', 'First status() call should be in flight');
+      wDispose.dispose();
+      resolveFirstStatus(changedStatus1);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(disposeChangeCalls, 0, 'Disposed watcher must never invoke onExternalChange after await status()');
+      assert.equal(wDispose.watchers.length, 0, 'dispose() must clear watchers array');
+
+      // 2) Mid-flight setPaused(true) must suppress onExternalChange after await status()
+      let resolvePausedStatus;
+      let pausedChangeCalls = 0;
+      const out2 = ctx.mockVscode.window.createOutputChannel('S5Watcher2');
+      const wPause = new syncWatcher.ExternalSyncWatcher(
+        {
+          status: () =>
+            new Promise((resolve) => {
+              resolvePausedStatus = resolve;
+            }),
+        },
+        out2,
+        () => true,
+        async () => {
+          pausedChangeCalls++;
+        },
+      );
+      wPause.syncBaseline(baseStatus);
+      wPause.triggerImmediateCheck(false);
+      await new Promise((r) => setTimeout(r, 70));
+      wPause.setPaused(true);
+      resolvePausedStatus(changedStatus1);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(pausedChangeCalls, 0, 'Paused watcher must suppress onExternalChange after await status()');
+      wPause.dispose();
+
+      // 3) pendingRecheck queues a follow-up check when a trigger arrives while checkInFlight is true
+      let statusCallCount = 0;
+      let resolveInflight;
+      const seenChangeEmails = [];
+      const out3 = ctx.mockVscode.window.createOutputChannel('S5Watcher3');
+      const wRecheck = new syncWatcher.ExternalSyncWatcher(
+        {
+          status: () => {
+            statusCallCount++;
+            if (statusCallCount === 1) {
+              return new Promise((resolve) => {
+                resolveInflight = resolve;
+              });
+            }
+            return Promise.resolve(changedStatus2);
+          },
+        },
+        out3,
+        () => true,
+        async (evt) => {
+          seenChangeEmails.push(evt.clients.ide.active_email);
+        },
+      );
+      wRecheck.syncBaseline(baseStatus);
+      wRecheck.triggerImmediateCheck(false);
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(statusCallCount, 1);
+      // Fire second trigger while first status() is still in flight
+      wRecheck.triggerImmediateCheck(false);
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(statusCallCount, 1, 'Concurrent check must wait while checkInFlight is true');
+      resolveInflight(changedStatus1);
+      await new Promise((r) => setTimeout(r, 140));
+      assert.equal(statusCallCount, 2, 'Queued pendingRecheck must drain automatically in finally');
+      assert.deepEqual(seenChangeEmails, ['a2@example.com', 'a3@example.com']);
+      // S5-10: Output logged via appendSafeLog should also mirror into sandbox output.log
+      const sandboxLogPath = path.join(watcherTmp, 'slots', 'win-0', 'output.log');
+      assert.ok(fs.existsSync(sandboxLogPath), 'LiveSync log must mirror via appendSafeLog to sandbox output.log');
+      assert.ok(
+        fs.readFileSync(sandboxLogPath, 'utf8').includes('[LiveSync] Detected external change'),
+        'Sandbox output.log must contain LiveSync entry',
+      );
+      wRecheck.dispose();
+
+      // --- S5-08: attachOutputChannel returns Disposable and dispatchToSink mirrors to sandbox output.log ---
+      const outLog = ctx.mockVscode.window.createOutputChannel('S5Logger');
+      const detach = logger.attachOutputChannel(outLog, logger.LogLevel.INFO);
+      const scopedLog = logger.createLogger('S5Scope');
+      scopedLog.info('mirror-check-token', 'ya29.a0S5_MIRROR_SECRET_123456');
+      assert.equal(outLog.lines.length, 1);
+      const mirroredText = fs.readFileSync(sandboxLogPath, 'utf8');
+      assert.ok(mirroredText.includes('mirror-check-token'), 'dispatchToSink must mirror to sandbox output.log');
+      assert.ok(!mirroredText.includes('a0S5_MIRROR_SECRET_123456'), 'Mirrored log must remain redacted');
+      detach.dispose();
+      scopedLog.info('after-detach-must-not-write');
+      assert.equal(outLog.lines.length, 1, 'Disposing attachOutputChannel handle must detach sink');
+
+      // --- S5-13: writeAtomicUtf8 unlinks orphaned tmp file if renameSync fails on attempt 6 ---
+      // Make clipboard.txt a directory so fs.renameSync(file, dir) reliably throws EISDIR/EPERM across OSes
+      const collidingDir = path.join(watcherTmp, 'clipboard.txt');
+      fs.mkdirSync(collidingDir, { recursive: true });
+      await assert.rejects(() => sandboxEnv.writeClipboardText('orphan-cleanup-probe'));
+      const leftoverTmps = fs
+        .readdirSync(watcherTmp)
+        .filter((f) => f.startsWith('clipboard.txt.tmp.'));
+      assert.deepEqual(leftoverTmps, [], 'writeAtomicUtf8 must unlink tmpPath when rename fails on attempt 6');
+    } finally {
+      if (prevSbEnv === undefined) {
+        delete process.env.AG_SWITCHER_SANDBOX_ROOT;
+      } else {
+        process.env.AG_SWITCHER_SANDBOX_ROOT = prevSbEnv;
+      }
+      fs.rmSync(watcherTmp, { recursive: true, force: true, maxRetries: 3 });
+    }
+
+    // --- S5-09: lsClient redacts bounded prefix before slicing to ERROR_SNIPPET_LIMIT ---
+    const splitSecretServer = http.createServer((_req, res) => {
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      // Place token spanning the 200-char boundary: without redacting before slicing, a partial secret prefix leaks
+      res.end('A'.repeat(190) + 'ya29.a0BOUNDARY_LEAK_TOKEN_9876543210_SECRET');
+    });
+    const splitPort = await new Promise((resolve, reject) => {
+      splitSecretServer.listen(0, '127.0.0.1', () => {
+        const addr = splitSecretServer.address();
+        resolve(typeof addr === 'object' && addr ? addr.port : 0);
+      });
+      splitSecretServer.on('error', reject);
+    });
+    try {
+      await assert.rejects(
+        () =>
+          lsClient.callLsJson(
+            { port: splitPort, csrfToken: 'csrf-s5', protocol: 'http' },
+            'GetUserStatus',
+            {},
+            3_000,
+          ),
+        (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.ok(!msg.includes('a0BOUNDARY'), `Partial secret leaked across 200-char cut: ${msg}`);
+          assert.ok(msg.includes('ya29.[REDACTED]') || msg.includes('ya29.'), 'Sanitized snippet expected');
+          return true;
+        },
+      );
+    } finally {
+      await new Promise((r) => splitSecretServer.close(r));
+    }
   });
 
   await test('Manifest & Static Source Security Audit: package.json hygiene, 0 shell exec(), 0 raw colors & 0 inline style=', () => {
