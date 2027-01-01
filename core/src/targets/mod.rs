@@ -12,9 +12,10 @@ use crate::domain::{
 use crate::protocol::{ClientSwitchOutcome, SwitchResponse};
 use crate::switcher::{cli_server, hub_rpc};
 use crate::targets::keyring_store::{
-    ensure_cli_shared_server_auto_start, read_standard_slot, read_standard_slot_for_capture,
-    read_unified_slot, read_unified_slot_for_capture, write_gemini_fallback_files,
-    write_standard_slot, write_unified_slot, DiscoveredExternalGrant, GeminiFileScope,
+    ensure_cli_shared_server_auto_start, read_gemini_file_grant, read_gemini_unified_file_grant,
+    read_standard_slot, read_standard_slot_for_capture, read_unified_slot,
+    read_unified_slot_for_capture, write_gemini_fallback_files, write_standard_slot,
+    write_unified_slot, DiscoveredExternalGrant, GeminiFileScope,
 };
 use crate::targets::runtime_probe::{
     await_language_server_respawn, is_any_agy_cli_running, is_client_running,
@@ -784,6 +785,15 @@ pub async fn capture_local_sessions(
         }
         if let Ok(Some(g)) = read_standard_slot_for_capture() {
             found.push(("os_keyring_standard", g));
+        }
+        // Explicitly probe `~/.gemini/*` disk fallback files even when an OS Keyring slot holds
+        // `{"token": null}` (`ExplicitlyCleared`), so external CLI/Desktop logins writing disk
+        // token files are still captured while passive status detection remains strictly gated.
+        if let Ok(Some(g)) = read_gemini_unified_file_grant() {
+            found.push(("gemini_unified_file", g));
+        }
+        if let Ok(Some(g)) = read_gemini_file_grant() {
+            found.push(("gemini_standard_file", g));
         }
         if let Ok(Some(g)) = read_grant_from_client_vscdb(StorageClientKind::AntigravityIde) {
             found.push(("ide_vscdb", g));
