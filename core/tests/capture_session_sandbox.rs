@@ -3,7 +3,7 @@
 use ag_switcher_core::domain::{AccountProfile, GrantTrack, OAuthGrant, TelemetryIds};
 use ag_switcher_core::targets::keyring_store::{
     read_standard_slot, read_unified_slot, write_gemini_fallback_files, write_standard_slot,
-    write_unified_slot, GeminiFileScope,
+    write_unified_slot,
 };
 use ag_switcher_core::targets::{capture_local_sessions, detect_clients_status_with_profiles};
 use ag_switcher_core::vault::Vault;
@@ -293,8 +293,7 @@ async fn capture_discovers_external_gemini_file_despite_explicitly_cleared_keyri
 
     assert!(write_unified_slot(&alpha, true).expect("write unified alpha"));
     assert!(!write_standard_slot(&alpha).expect("clear standard slot for unified alpha"));
-    write_gemini_fallback_files(&alpha, GeminiFileScope::AllLocal)
-        .expect("write gemini fallback files for alpha");
+    write_gemini_fallback_files(&alpha).expect("write gemini fallback files for alpha");
 
     // 2. Simulate an external CLI/Desktop login writing `gamma`'s Standard token to
     //    `~/.gemini/jetski-standalone-oauth-token`, leaving sandbox OS Keyring Standard and
@@ -402,8 +401,7 @@ async fn capture_discovers_external_gemini_file_despite_explicitly_cleared_keyri
     );
     assert!(!write_unified_slot(&beta, true).expect("clear unified slot for beta"));
     assert!(write_standard_slot(&beta).expect("write standard beta"));
-    write_gemini_fallback_files(&beta, GeminiFileScope::AllLocal)
-        .expect("write gemini fallback files for beta");
+    write_gemini_fallback_files(&beta).expect("write gemini fallback files for beta");
 
     fs::write(
         gemini_dir.join("jetski-standalone-oauth-token-unified"),

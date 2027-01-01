@@ -11,7 +11,7 @@ use ag_switcher_core::domain::{
 };
 use ag_switcher_core::spec::{build_hub_user_agent, is_personal_consumer_email};
 use ag_switcher_core::targets::{
-    parse_targets_spec, prepare_account_for_switch,
+    prepare_account_for_switch,
     runtime_probe::{
         classify_agy_cli_args, identify_binary_role, should_allow_force_terminate_from_entries,
         AgyProcessRole, DetectedBinaryRole, ProcessEntrySnapshot,
@@ -214,17 +214,7 @@ fn codec_handles_corrupt_wire_legacy_direct_token_json_fallback_and_jwt_email() 
 }
 
 #[tokio::test]
-async fn targets_parse_spec_and_prepare_account_blocks_disabled_and_banned_profiles() {
-    assert_eq!(
-        parse_targets_spec("").expect("empty -> all"),
-        vec!["ide", "classic", "agy"]
-    );
-    assert_eq!(
-        parse_targets_spec("vscode, desktop, cli, IDE").expect("aliases + dedupe"),
-        vec!["ide", "classic", "agy"]
-    );
-    assert!(parse_targets_spec("ide,invalid_client").is_err());
-
+async fn targets_prepare_account_blocks_disabled_and_banned_profiles() {
     let tmp = tempdir().expect("tempdir");
     let vault = Vault::open_at(tmp.path().to_path_buf()).expect("open vault");
 

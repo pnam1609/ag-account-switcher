@@ -638,7 +638,7 @@ export class WorkbenchTestController {
     if (activeEmail) {
       const target = profiles.find((p) => p.email.toLowerCase() === activeEmail.toLowerCase());
       if (target) {
-        this.invokeCoreCliJson(['switch', '--id', target.id, '--targets', 'all']);
+        this.invokeCoreCliJson(['switch', '--id', target.id]);
       }
     }
 

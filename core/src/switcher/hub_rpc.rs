@@ -2,7 +2,7 @@ use crate::domain::AccountProfile;
 use crate::protocol::{ClientSwitchOutcome, HubInfo, HubStatusResponse, RunningCascadeInfo};
 use crate::switcher::cascade_resume;
 use crate::targets::keyring_store::{
-    write_gemini_fallback_files, write_standard_slot, write_unified_slot, GeminiFileScope,
+    write_gemini_fallback_files, write_standard_slot, write_unified_slot,
 };
 use crate::targets::runtime_probe::{self, HubHostKind, ProcessEntrySnapshot};
 use crate::vault::Vault;
@@ -114,23 +114,6 @@ impl DiscoveredHub {
             self.http_port
         } else {
             self.https_port
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HubTargetFilter {
-    All,
-    IdeOnly,
-    DesktopOnly,
-}
-
-impl HubTargetFilter {
-    pub fn includes_host_kind(self, kind: HubHostKind) -> bool {
-        match self {
-            HubTargetFilter::All => true,
-            HubTargetFilter::IdeOnly => kind != HubHostKind::DesktopApp,
-            HubTargetFilter::DesktopOnly => kind == HubHostKind::DesktopApp,
         }
     }
 }
@@ -817,7 +800,6 @@ pub trait HubReconnectOps: Send + Sync {
 struct ProductionHubReconnectOps {
     vault_root: PathBuf,
     profile: AccountProfile,
-    file_scope: GeminiFileScope,
 }
 
 impl HubReconnectOps for ProductionHubReconnectOps {
@@ -828,7 +810,7 @@ impl HubReconnectOps for ProductionHubReconnectOps {
     fn write_credentials(&self) -> Result<(), String> {
         write_unified_slot(&self.profile, true)?;
         write_standard_slot(&self.profile)?;
-        write_gemini_fallback_files(&self.profile, self.file_scope)?;
+        write_gemini_fallback_files(&self.profile)?;
         Ok(())
     }
 
@@ -906,56 +888,14 @@ pub async fn hot_reconnect_hubs(
     live_hubs: &[DiscoveredHub],
     initiator_host_pid: Option<u32>,
 ) -> Result<HubAdoptionReport, String> {
-    hot_reconnect_hubs_filtered(
-        vault,
-        profile,
-        live_hubs,
-        initiator_host_pid,
-        HubTargetFilter::All,
-    )
-    .await
-}
-
-pub async fn hot_reconnect_hubs_filtered(
-    vault: &Vault,
-    profile: &AccountProfile,
-    live_hubs: &[DiscoveredHub],
-    initiator_host_pid: Option<u32>,
-    target_filter: HubTargetFilter,
-) -> Result<HubAdoptionReport, String> {
-    let file_scope = match target_filter {
-        HubTargetFilter::All => GeminiFileScope::AllLocal,
-        HubTargetFilter::IdeOnly | HubTargetFilter::DesktopOnly => GeminiFileScope::DesktopAndHub,
-    };
-    hot_reconnect_hubs_filtered_with_scope(
-        vault,
-        profile,
-        live_hubs,
-        initiator_host_pid,
-        target_filter,
-        file_scope,
-    )
-    .await
-}
-
-pub async fn hot_reconnect_hubs_filtered_with_scope(
-    vault: &Vault,
-    profile: &AccountProfile,
-    live_hubs: &[DiscoveredHub],
-    initiator_host_pid: Option<u32>,
-    target_filter: HubTargetFilter,
-    file_scope: GeminiFileScope,
-) -> Result<HubAdoptionReport, String> {
     let ops: Arc<dyn HubReconnectOps> = Arc::new(ProductionHubReconnectOps {
         vault_root: vault.root().to_path_buf(),
         profile: profile.clone(),
-        file_scope,
     });
-    hot_reconnect_hub_list_with_filter_and_timeout(
+    hot_reconnect_hub_list_with_timeout(
         live_hubs,
         &profile.email,
         initiator_host_pid,
-        target_filter,
         Duration::from_millis(CASE2_IN_PLACE_ADOPT_WAIT_MS),
         ops,
     )
@@ -985,25 +925,6 @@ pub async fn hot_reconnect_hub_list_with_timeout(
     case2_adopt_timeout: Duration,
     ops: Arc<dyn HubReconnectOps>,
 ) -> Result<HubAdoptionReport, String> {
-    hot_reconnect_hub_list_with_filter_and_timeout(
-        initial_hubs,
-        target_email,
-        initiator_host_pid,
-        HubTargetFilter::All,
-        case2_adopt_timeout,
-        ops,
-    )
-    .await
-}
-
-pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
-    initial_hubs: &[DiscoveredHub],
-    target_email: &str,
-    initiator_host_pid: Option<u32>,
-    target_filter: HubTargetFilter,
-    case2_adopt_timeout: Duration,
-    ops: Arc<dyn HubReconnectOps>,
-) -> Result<HubAdoptionReport, String> {
     if initial_hubs.is_empty() {
         return Ok(HubAdoptionReport {
             outcome: ClientSwitchOutcome {
@@ -1022,32 +943,12 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
         .await
         .map_err(|e| format!("Process snapshot worker join error: {}", e))?;
 
-    let mut filtered_hubs: Vec<DiscoveredHub> = Vec::with_capacity(initial_hubs.len());
-    let mut filtered_ide_hub_count = 0usize;
-    let mut sibling_unselected_hubs: Vec<DiscoveredHub> = Vec::new();
+    let mut ide_hub_count = 0usize;
     for hub in initial_hubs {
         let (_, kind) = runtime_probe::classify_hub_host_from_entries(&entries, hub.pid);
-        if target_filter.includes_host_kind(kind) {
-            if kind != HubHostKind::DesktopApp {
-                filtered_ide_hub_count += 1;
-            }
-            filtered_hubs.push(hub.clone());
-        } else {
-            sibling_unselected_hubs.push(hub.clone());
+        if kind != HubHostKind::DesktopApp {
+            ide_hub_count += 1;
         }
-    }
-
-    if filtered_hubs.is_empty() {
-        return Ok(HubAdoptionReport {
-            outcome: ClientSwitchOutcome {
-                target: "hub".to_string(),
-                mode: "credentials_only".to_string(),
-                detail: "No matching target hub running; credentials synced silently.".to_string(),
-            },
-            initiator_reconnect_required: false,
-            ide_hubs_handled: false,
-            desktop_outcome: None,
-        });
     }
 
     let client = build_rpc_client()?;
@@ -1057,7 +958,7 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
     let mut already_on_target: Vec<DiscoveredHub> = Vec::new();
     let mut pending_hubs: Vec<DiscoveredHub> = Vec::new();
     let mut already_desktop_count = 0usize;
-    for hub in &filtered_hubs {
+    for hub in initial_hubs {
         let (_, kind) = runtime_probe::classify_hub_host_from_entries(&entries, hub.pid);
         let cur = get_hub_user_status(&client, hub)
             .await
@@ -1104,7 +1005,7 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
                 ),
             },
             initiator_reconnect_required: false,
-            ide_hubs_handled: filtered_ide_hub_count > 0,
+            ide_hubs_handled: ide_hub_count > 0,
             desktop_outcome,
         });
     }
@@ -1243,23 +1144,17 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
                 ),
             },
             initiator_reconnect_required: false,
-            ide_hubs_handled: filtered_ide_hub_count > 0,
+            ide_hubs_handled: ide_hub_count > 0,
             desktop_outcome,
         });
     }
 
-    // Collect live running cascades from untouched sibling hubs (`already_on_target` + filtered-out
-    // siblings such as AG App under `IdeOnly`) so staggered handoff demotes and guards them against
-    // hijack by any newly respawned hub in `active_groups`.
-    let external_sibling_hubs: Vec<DiscoveredHub> = already_on_target
-        .iter()
-        .chain(sibling_unselected_hubs.iter())
-        .cloned()
-        .collect();
-    let external_sibling_cascades = if external_sibling_hubs.is_empty() {
+    // Collect live running cascades from untouched `already_on_target` sibling hubs so staggered
+    // handoff demotes and guards them against hijack by any newly respawned hub in `active_groups`.
+    let external_sibling_cascades = if already_on_target.is_empty() {
         Vec::new()
     } else {
-        collect_running_cascades_with_client(&client, &external_sibling_hubs)
+        collect_running_cascades_with_client(&client, &already_on_target)
             .await
             .0
     };
@@ -1290,10 +1185,8 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
         .collect();
     let recycled_hub_count = recycled_hubs.len();
     let total_cascade_count = total_active_cascades.len();
-    let has_live_sibling_hub = active_groups.len() > 1
-        || in_place_switched_hubs > 0
-        || !already_on_target.is_empty()
-        || !sibling_unselected_hubs.is_empty();
+    let has_live_sibling_hub =
+        active_groups.len() > 1 || in_place_switched_hubs > 0 || !already_on_target.is_empty();
     let ops_recycle = ops.clone();
 
     tokio::task::spawn_blocking(move || {
@@ -1431,7 +1324,7 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
             detail,
         },
         initiator_reconnect_required,
-        ide_hubs_handled: filtered_ide_hub_count > 0,
+        ide_hubs_handled: ide_hub_count > 0,
         desktop_outcome,
     })
 }
@@ -2437,8 +2330,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn desktop_ag_app_case2_idle_and_target_filters_isolate_ide_only_vs_desktop_only() {
-        let cid_app = "dddd1111-2222-3333-4444-555555555555";
+    async fn desktop_ag_app_case2_idle_switches_alongside_ide_hubs() {
         let (port_vsc, counters_vsc) =
             spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), None).await;
         let (port_app_idle, counters_app_idle) =
@@ -2504,60 +2396,27 @@ mod tests {
             },
         ];
 
-        // 1. `DesktopOnly` touches ONLY AG App (4099) via Case 2 GetAuthStatus (0 kills, 0 VS Code RPCs)
-        let ops_desk = Arc::new(RecordingReconnectOps {
-            entries: entries.clone(),
-            ..Default::default()
-        });
-        let rep_desk = hot_reconnect_hub_list_with_filter_and_timeout(
-            &hubs,
-            "new@gmail.com",
-            Some(1000),
-            HubTargetFilter::DesktopOnly,
-            Duration::from_millis(200),
-            ops_desk.clone(),
-        )
-        .await
-        .unwrap();
-        assert!(!rep_desk.initiator_reconnect_required);
-        assert!(!rep_desk.ide_hubs_handled);
-        assert_eq!(
-            rep_desk.desktop_outcome.unwrap().mode,
-            "hot_switch_in_place"
-        );
-        assert_eq!(counters_app_idle.auth_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(counters_vsc.auth_calls.load(Ordering::SeqCst), 0);
-        assert!(ops_desk.terminated_desktop_pids.lock().unwrap().is_empty());
-
-        // 2. `IdeOnly` touches ONLY VS Code (1099) even when AG App has an active thread!
-        let (port_app_active, counters_app_active) =
-            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), Some(cid_app)).await;
-        let hubs_ide_only = vec![
-            hubs[0].clone(),
-            DiscoveredHub {
-                http_port: port_app_active,
-                ..hubs[1].clone()
-            },
-        ];
-        let ops_ide = Arc::new(RecordingReconnectOps {
+        // Both VS Code (1099) and idle AG App (4099) switch in-place via Case 2 GetAuthStatus (0 kills)
+        let ops_all = Arc::new(RecordingReconnectOps {
             entries,
             ..Default::default()
         });
-        let rep_ide = hot_reconnect_hub_list_with_filter_and_timeout(
-            &hubs_ide_only,
+        let rep_all = hot_reconnect_hub_list_with_timeout(
+            &hubs,
             "new@gmail.com",
             Some(1000),
-            HubTargetFilter::IdeOnly,
             Duration::from_millis(200),
-            ops_ide.clone(),
+            ops_all.clone(),
         )
         .await
         .unwrap();
-        assert!(rep_ide.ide_hubs_handled);
-        assert!(rep_ide.desktop_outcome.is_none());
+        assert!(!rep_all.initiator_reconnect_required);
+        assert!(rep_all.ide_hubs_handled);
+        assert_eq!(rep_all.desktop_outcome.unwrap().mode, "hot_switch_in_place");
+        assert_eq!(counters_app_idle.auth_calls.load(Ordering::SeqCst), 1);
         assert_eq!(counters_vsc.auth_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(counters_app_active.auth_calls.load(Ordering::SeqCst), 0);
-        assert!(ops_ide.terminated_desktop_pids.lock().unwrap().is_empty());
+        assert!(ops_all.terminated_desktop_pids.lock().unwrap().is_empty());
+        assert!(ops_all.terminated_pids.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2677,7 +2536,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn external_sibling_cascades_from_already_on_target_and_filtered_hubs_are_demoted_and_force_staggered_guard(
+    async fn external_sibling_cascades_from_already_on_target_hubs_are_demoted_and_force_staggered_guard(
     ) {
         let cid_vsc = "1111aaaa-2222-3333-4444-555555555555";
         let cid_already = "2222bbbb-2222-3333-4444-555555555555";
@@ -2740,7 +2599,7 @@ mod tests {
         ];
 
         // Case A: Pending VS Code (cid_vsc) + already_on_target sibling window (cid_already) +
-        // filtered-out DesktopApp under `IdeOnly` (cid_desktop). Both external cascades MUST be demoted & guarded!
+        // pending DesktopApp (cid_desktop). Active IDE + Desktop stagger cleanly while `cid_already` is demoted & guarded!
         let (port_vsc, _) = spawn_mock_hub("old@gmail.com", Some(cid_vsc)).await;
         let (port_already, _) = spawn_mock_hub("new@gmail.com", Some(cid_already)).await;
         let (port_desktop, _) = spawn_mock_hub("old@gmail.com", Some(cid_desktop)).await;
@@ -2778,11 +2637,10 @@ mod tests {
             entries: entries.clone(),
             ..Default::default()
         });
-        let rep_a = hot_reconnect_hub_list_with_filter_and_timeout(
+        let rep_a = hot_reconnect_hub_list_with_timeout(
             &hubs_a,
             "new@gmail.com",
             Some(1050),
-            HubTargetFilter::IdeOnly,
             Duration::from_millis(80),
             ops_a.clone(),
         )
@@ -2791,20 +2649,37 @@ mod tests {
 
         assert_eq!(rep_a.outcome.mode, "hub_reconnected");
         assert_eq!(*ops_a.terminated_pids.lock().unwrap(), vec![1099]);
-        assert!(ops_a.terminated_desktop_pids.lock().unwrap().is_empty());
+        assert_eq!(*ops_a.terminated_desktop_pids.lock().unwrap(), vec![4099]);
         assert_eq!(
             *ops_a.staggered_checkpoints.lock().unwrap(),
-            vec![(
-                vec![cid_vsc.to_string()],
-                vec![cid_already.to_string(), cid_desktop.to_string()],
-            )]
+            vec![
+                (
+                    vec![cid_vsc.to_string()],
+                    vec![cid_desktop.to_string(), cid_already.to_string()],
+                ),
+                // AG App (exit-42) pre-stages staggered checkpoint before kill and re-applies after write_credentials().
+                (
+                    vec![cid_desktop.to_string()],
+                    vec![cid_vsc.to_string(), cid_already.to_string()],
+                ),
+                (
+                    vec![cid_desktop.to_string()],
+                    vec![cid_vsc.to_string(), cid_already.to_string()],
+                ),
+            ]
         );
         assert_eq!(
             *ops_a.staggered_guards.lock().unwrap(),
-            vec![(
-                vec![cid_vsc.to_string()],
-                vec![cid_already.to_string(), cid_desktop.to_string()],
-            )]
+            vec![
+                (
+                    vec![cid_vsc.to_string()],
+                    vec![cid_desktop.to_string(), cid_already.to_string()],
+                ),
+                (
+                    vec![cid_desktop.to_string()],
+                    vec![cid_vsc.to_string(), cid_already.to_string()],
+                ),
+            ]
         );
 
         // Case B: Promoted idle VS Code (0 own running cascades) + already_on_target sibling (cid_already)

@@ -706,10 +706,7 @@ fn cli_sandbox_root_isolates_vault_keyring_clipboard_vscdb_runtime_and_loopback_
         r#"{"ide_running":false,"classic_running":false,"agy_cli_active":false}"#,
     )
     .unwrap();
-    let sw_alpha = run_sandboxed(
-        &["--json", "switch", "--id", &alpha_id, "--targets", "all"],
-        None,
-    );
+    let sw_alpha = run_sandboxed(&["--json", "switch", "--id", &alpha_id], None);
     assert!(sw_alpha.status.success());
     let _ = std::fs::remove_file(desktop_db.with_extension("vscdb.backup"));
     let _ = std::fs::remove_file(ide_db.with_extension("vscdb.backup"));
@@ -725,18 +722,7 @@ fn cli_sandbox_root_isolates_vault_keyring_clipboard_vscdb_runtime_and_loopback_
         r#"{"ide_running":true,"classic_running":false,"agy_cli_active":false,"wsl_active_distro":"Ubuntu-24.04"}"#,
     )
     .unwrap();
-    let sw_beta = run_sandboxed(
-        &[
-            "--json",
-            "switch",
-            "--id",
-            &beta_id,
-            "--targets",
-            "all",
-            "--sync-wsl",
-        ],
-        None,
-    );
+    let sw_beta = run_sandboxed(&["--json", "switch", "--id", &beta_id, "--sync-wsl"], None);
     assert!(sw_beta.status.success());
 
     // Running IDE state.vscdb MUST remain byte-for-byte untouched while stopped Desktop state.vscdb updates + backs up
@@ -767,18 +753,7 @@ fn cli_sandbox_root_isolates_vault_keyring_clipboard_vscdb_runtime_and_loopback_
         r#"{"ide_running":true,"classic_running":false,"agy_cli_active":true}"#,
     )
     .unwrap();
-    let auto_blocked = run_sandboxed(
-        &[
-            "--json",
-            "switch",
-            "--id",
-            &alpha_id,
-            "--targets",
-            "all",
-            "--auto",
-        ],
-        None,
-    );
+    let auto_blocked = run_sandboxed(&["--json", "switch", "--id", &alpha_id, "--auto"], None);
     assert!(!auto_blocked.status.success());
     let blocked_env = parse_single_json_envelope(&auto_blocked);
     assert_eq!(blocked_env["ok"], false);
@@ -906,8 +881,9 @@ fn cli_flag_parsing_prevents_flag_swallowing_validates_bounds_and_creates_sandbo
     for args in [
         vec!["--json", "remove", "--id"],
         vec!["--json", "remove", "--id="],
-        vec!["--json", "switch", "--id", "--targets", "all"],
-        vec!["--json", "switch", "--id", "acc-1", "--targets"],
+        vec!["--json", "switch", "--id"],
+        vec!["--json", "switch", "--id", "acc-1", "--targets", "ide"],
+        vec!["--json", "switch", "--id", "acc-1", "--targets=classic"],
         vec!["--json", "copy-token", "--id"],
         vec!["--json", "export-backup", "--out"],
         vec!["--json", "import-backup", "--in"],

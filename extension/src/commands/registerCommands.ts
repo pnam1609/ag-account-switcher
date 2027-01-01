@@ -50,7 +50,7 @@ export function registerCommands(
       const state = ctrl.getLastList() ?? (await ctrl.refreshState(false));
       const choice = await showAccountQuickPick(state, ctrl.config.getQuotaAlertThreshold());
       if (!choice) return;
-      if (choice.action === 'switch') await ctrl.runSwitch(choice.account, 'all', false);
+      if (choice.action === 'switch') await ctrl.runSwitch(choice.account, false);
       else if (choice.action === 'reauth') await ctrl.verifyOrReauthAccount(choice.account.id);
       else if (choice.action === 'copyToken') await vscode.commands.executeCommand('antigravitySwitcher.copyAccountToken', choice.account.id);
       else if (choice.action === 'remove') await vscode.commands.executeCommand('antigravitySwitcher.removeAccount', choice.account.id);
@@ -64,27 +64,10 @@ export function registerCommands(
     vscode.commands.registerCommand('antigravitySwitcher.switchAccount', async (arg?: unknown) => {
       const account = resolveAccount(arg);
       if (account) {
-        await ctrl.runSwitch(account, 'all', false);
+        await ctrl.runSwitch(account, false);
         return;
       }
       await vscode.commands.executeCommand('antigravitySwitcher.openQuickPick');
-    }),
-
-    vscode.commands.registerCommand('antigravitySwitcher.switchAccountTarget', async (arg?: unknown) => {
-      const account = resolveAccount(arg);
-      if (!account) return;
-      const target = await vscode.window.showQuickPick(
-        [
-          { label: 'All Clients (Sync All)', target: 'all' as const },
-          { label: 'Antigravity IDE / VS Code Hub only', target: 'ide' as const },
-          { label: 'Antigravity Desktop App only', target: 'classic' as const },
-          { label: 'agy CLI only', target: 'agy' as const },
-        ],
-        { placeHolder: `Choose target client for ${account.email}` },
-      );
-      if (target) {
-        await ctrl.runSwitch(account, target.target, false);
-      }
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.addAccountOAuth', async () => {
@@ -171,17 +154,18 @@ export function registerCommands(
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.addAccountChannel', async (arg?: unknown) => {
-      const account = resolveAccount(arg);
+      const account = await resolveOrPickAccount(arg, 'Select an account to add an OAuth channel');
+      if (!account) return;
       const channel = await vscode.window.showQuickPick(
         [
           { label: 'Antigravity Unified (Personal, 2.40+)', id: 'unified' as const },
           { label: 'Google Cloud / Vertex AI (Enterprise)', id: 'gcp' as const },
           { label: 'Antigravity Standard (IDE / CLI)', id: 'standard' as const },
         ],
-        { placeHolder: 'Choose OAuth channel to authorize' },
+        { placeHolder: `Choose OAuth channel to authorize for ${account.email}` },
       );
       if (!channel) return;
-      await ctrl.runInteractiveOAuth(channel.id, account?.id);
+      await ctrl.runInteractiveOAuth(channel.id, account.id);
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.captureCurrent', async () => {

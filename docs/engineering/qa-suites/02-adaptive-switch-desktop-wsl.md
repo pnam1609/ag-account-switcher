@@ -59,15 +59,14 @@ Covers `core/src/switcher/{hub_rpc,cli_server,cascade_resume}.rs`, `core/src/tar
 - **Trigger:** Decode UTF-16LE `wsl -l` output containing `docker-desktop*`, build `6`-record `WslSyncBundle` across `Standard`/`Unified`/dual profiles (including `auto_enable_cli_shared_server`), and trigger `--auto` switch across shared-server (`cli-server.json` + `auto-start`), unmanaged (`--no-server`), and `Unverifiable` WSL/host states.
 - **Expected Invariants:** Filters container distros, passes zero secrets in `wsl.exe` `argv`, syncs/deletes all 4 `*-unified-session` markers, non-destructively merges `"sharedServer": "auto-start"` when unset, allows Auto-Switch for managed `Shared Server` CLI sessions, and aborts Auto-Switch fail-closed on unmanaged/`--no-server` CLI or `Unverifiable` probe failure.
 
-## `TC-SWT-009` — Zero-Interrupt `Antigravity Desktop` (`AG App` `v2.42+`) Exit-42 Hot-Restart & Target-Filter Isolation
+## `TC-SWT-009` — Zero-Interrupt `Antigravity Desktop` (`AG App` `v2.42+`) Exit-42 Hot-Restart Alongside IDE Hubs
 - **Tier:** `[AI-AUTO]` · **OS:** Windows, Linux, macOS
-- **Automated In:** `core/src/switcher/hub_rpc.rs::tests::desktop_app_active_window_terminates_with_exit_42_excludes_ide_peers_and_filters_ cleanly` (and `desktop_app_case1_active_and_case2_idle_plus_target_filter_isolation`)
+- **Automated In:** `core/src/switcher/hub_rpc.rs::tests::desktop_ag_app_case2_idle_switches_alongside_ide_hubs`
 - **Preconditions:** Running `AG App` (`HubHostKind::DesktopApp` child `language_server --subclient_type hub`) alongside open IDE windows (`HubHostKind::IdeWindow`).
-- **Trigger:** Execute switches across idle `AG App` (`0` running cascades), active `AG App` (`>= 1` running cascades), `--targets ide` (`HubTargetFilter::IdeOnly`), and `--targets classic` (`HubTargetFilter::DesktopOnly`).
+- **Trigger:** Execute switches across idle `AG App` (`0` running cascades) and active `AG App` (`>= 1` running cascades) alongside open IDE hubs (Sync All across all clients).
 - **Expected Invariants:**
   1. Idle `AG App` adopts Account B in-place via `GetAuthStatus` (`0` kills, `desktop_outcome.mode == "hot_switch_in_place"`).
   2. Active `AG App` terminates via `terminate_desktop_hub_pid` (Win32 exit code `42` for `0ms` immediate respawn without crash-counter increment), coordinates staggered `RUNNING` resume checkpoints in `agyhub_summaries_proto.pb` & `conversation_summaries.db`, never leaks `AG App` PIDs into IDE `.reconnect-peers.json`, and skips redundant `DesktopClientAdapter` double-kills.
-  3. `HubTargetFilter::IdeOnly` leaves `AG App` untouched, and `HubTargetFilter::DesktopOnly` leaves IDE windows untouched.
 
 ## `TC-SWT-010` — Zero-Interrupt `agy` CLI `Shared Server` (`cli-server.json`) Auto-Resume & Non-Clobbering `settings.json`
 - **Tier:** `[AI-AUTO]` / `[AI-SANDBOX]` · **OS:** Windows, Linux, macOS

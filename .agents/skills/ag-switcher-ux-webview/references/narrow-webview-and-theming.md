@@ -12,7 +12,7 @@ Only build a Webview when native APIs cannot satisfy the requirement. When a Web
 - **NO horizontal tablist scroll:** NEVER put `overflow-x: auto` on navigation tabs, filter bars, or action strips. Use a compact native `<select>` / dropdown, VS Code view title actions, or `<= 3` short stacked/wrapped controls.
 - **Single-column linear flow:** stack vertically at `240px–360px`; only promote to 2-column grid via `@container (min-width: 480px)` if dragged to the bottom Panel or Editor area.
 - **Info-block cap:** `<= 3–4` top-level sections/cards visible without scrolling. Flatten containers — never nest cards inside cards. Keep the `Accounts` tab Control Pod to a clean **1-row Auto-Switch pod** (`Auto-Switch` toggle + `≤ 5%` threshold dropdown + `Any` pool dropdown).
-- **Action hierarchy:** `1` primary button + optional `More (⋯)` menu triggering VS Code `webview/context` or QuickPick.
+- **Action hierarchy:** `1` primary button + optional `More (⋯)` overflow menu (`Add OAuth Channel…`, `Copy Refresh Token`, `Delete Account`).
 - **Telemetry vs. Detail split:** top summary strip displays wordless numeric KPIs (`C:85%`, `G:100%` with `font-variant-numeric: tabular-nums`); verbose client lists, timestamps, and error diagnostics live in `<details>/<summary>` or collapsible sections.
 
 ### 1.2 Mandatory CSS Overflow & Ellipsis Pattern

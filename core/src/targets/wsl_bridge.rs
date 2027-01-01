@@ -479,10 +479,9 @@ fn sync_wsl_bundle_into_sandbox(
 ) -> Result<usize, String> {
     use crate::targets::keyring_store::{
         ensure_cli_shared_server_auto_start_in_dir, write_gemini_fallback_files_in_dir,
-        GeminiFileScope,
     };
     let wsl_gemini = root.join("wsl-home").join(".gemini");
-    write_gemini_fallback_files_in_dir(&wsl_gemini, profile, GeminiFileScope::AllLocal)?;
+    write_gemini_fallback_files_in_dir(&wsl_gemini, profile)?;
     if auto_enable_cli_shared_server {
         let _ = ensure_cli_shared_server_auto_start_in_dir(&wsl_gemini);
     }

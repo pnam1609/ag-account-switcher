@@ -180,13 +180,3 @@ export function pickQuotaPools(
 export function isBucketLow(bucket: QuotaWindowBucket | undefined, threshold: number): boolean {
   return bucket !== undefined && clampPct(bucket.percentage) <= threshold;
 }
-
-export function buildCardContextAttr(trackingId: string | undefined): string {
-  if (!trackingId) return '';
-  const serialized = JSON.stringify({
-    accountId: trackingId,
-    preventDefaultContextMenuItems: true,
-    webviewSection: 'accountCard',
-  });
-  return ` data-vscode-context="${escHtml(serialized)}"`;
-}

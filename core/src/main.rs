@@ -641,17 +641,16 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
         Ok(id) => id,
         Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
-    let targets_arg = match lookup_flag_value(args, "--targets") {
-        FlagValue::Absent => "all",
-        FlagValue::Present(v) => v,
-        FlagValue::MissingValue => {
-            return emit_error(
-                json_mode,
-                "INVALID_ARGS",
-                "Missing value for --targets (valid: all | ide | classic | agy)",
-            );
-        }
-    };
+    if args
+        .iter()
+        .any(|&a| a == "--targets" || a.starts_with("--targets="))
+    {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "The --targets flag was removed; `switch` now always synchronizes all clients together.",
+        );
+    }
     let sync_wsl = args.contains(&"--sync-wsl");
     let is_auto = args.contains(&"--auto");
     let cli_auto_shared_server = !args.contains(&"--no-cli-auto-shared-server");
@@ -684,7 +683,6 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
     match targets::execute_account_switch_with_options(
         &vault,
         id,
-        targets_arg,
         sync_wsl,
         is_auto,
         initiator_host_pid,

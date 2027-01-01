@@ -9,7 +9,7 @@ use ag_switcher_core::targets::keyring_store::{
     build_standard_slot_wire_bounded, parse_stored_grant_state, parse_stored_grant_wire,
     read_standard_slot_with_fallback, read_unified_slot_with, read_unified_slot_with_fallback,
     write_gemini_fallback_files_in_dir, write_standard_slot_with, write_unified_slot_with,
-    GeminiFileScope, SecretStoreBackend, SlotReadState,
+    SecretStoreBackend, SlotReadState,
 };
 use ag_switcher_core::targets::vscdb_store::{
     read_grant_from_vscdb_path, stage_profile_in_vscdb_path, sync_telemetry_storage_json_path,
@@ -268,8 +268,7 @@ fn keyring_and_gemini_file_fallback_enforce_strict_cross_slot_isolation() {
     // 1. Activate Unified-only profile
     assert!(write_unified_slot_with(&keyring, &uni_profile, true).expect("write uni"));
     assert!(!write_standard_slot_with(&keyring, &uni_profile).expect("null std"));
-    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile, GeminiFileScope::AllLocal)
-        .expect("write gemini files uni");
+    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile).expect("write gemini files uni");
 
     assert!(gemini_dir.join("antigravity-unified-session").is_file());
     assert!(
@@ -301,8 +300,7 @@ fn keyring_and_gemini_file_fallback_enforce_strict_cross_slot_isolation() {
     // 2. Switch to Standard-only profile -> Unified slot MUST become {"token": null} and session marker deleted!
     assert!(!write_unified_slot_with(&keyring, &std_profile, true).expect("null uni"));
     assert!(write_standard_slot_with(&keyring, &std_profile).expect("write std"));
-    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile, GeminiFileScope::AllLocal)
-        .expect("write gemini files std");
+    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile).expect("write gemini files std");
 
     assert!(
         !gemini_dir.join("antigravity-unified-session").exists(),
@@ -409,11 +407,9 @@ fn scoped_slot_isolation_and_windows_wire_bound_prevent_stale_fallback_resurrect
         .id_token = Some(format!("eyJhbGciOiJSUzI1NiJ9.{}.sig", "x".repeat(3200)));
     let std_profile = build_profile("acc-s2", "std2@example.com", GrantTrack::Standard, None);
 
-    // 1. Seed Unified across all scopes, then switch to Standard-only with DesktopAndHub scope.
-    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile, GeminiFileScope::AllLocal)
-        .expect("seed uni");
-    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile, GeminiFileScope::DesktopAndHub)
-        .expect("switch std desktop scope");
+    // 1. Seed Unified, then switch to Standard-only.
+    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile).expect("seed uni");
+    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile).expect("switch std");
 
     // Even antigravity-cli unified file & marker MUST be cleared so CLI never resurrects Unified.
     let cli_uni_raw = fs::read_to_string(
@@ -433,7 +429,7 @@ fn scoped_slot_isolation_and_windows_wire_bound_prevent_stale_fallback_resurrect
 
     // 2. Authoritative Keyring `{"token": null}` blocks stale disk fallback for BOTH slots.
     assert!(!write_unified_slot_with(&keyring, &std_profile, true).expect("clear uni keyring"));
-    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile, GeminiFileScope::AllLocal)
+    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile)
         .expect("reseed stale uni files on disk");
     assert!(
         read_unified_slot_with_fallback(&keyring, Some(&gemini_dir), true)
@@ -443,7 +439,7 @@ fn scoped_slot_isolation_and_windows_wire_bound_prevent_stale_fallback_resurrect
     );
 
     assert!(!write_standard_slot_with(&keyring, &uni_profile).expect("clear std keyring"));
-    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile, GeminiFileScope::AllLocal)
+    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile)
         .expect("reseed stale std files on disk");
     assert!(
         read_standard_slot_with_fallback(&keyring, Some(&gemini_dir), true)

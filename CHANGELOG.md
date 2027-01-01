@@ -19,15 +19,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Cleaner Account Card Headers with `[⋯]` Overflow Menu & Right-Aligned Active Tier Badge:**
-  - Removed the standalone `[🔑]` Copy Token button from Active Hero and Standby card headers and replaced it with a compact **`[⋯]` overflow menu** (`Copy Refresh Token` and `Delete Account`, with keyboard `ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape` navigation and High Contrast theme parity).
+  - Removed the standalone `[🔑]` Copy Token button from Active Hero and Standby card headers and replaced it with a compact **`[⋯]` overflow menu** (`Add OAuth Channel…`, `Copy Refresh Token`, and `Delete Account`, with keyboard `ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape` navigation and High Contrast theme parity).
   - Right-aligned the Active Account Hero Card's tier badge directly beside `[⋯]` to match Standby cards (`[Tier] [⇄] [⋯]`), freeing horizontal space for long emails at `240px`.
   - Added a per-row `$(trash)` Delete Account button alongside `$(key)` Copy Refresh Token in the QuickPick switcher, and upgraded the delete confirmation modal for active accounts to name the fallback standby account and automatically switch to it on confirmation.
+- **Disabled Redundant In-Webview Right-Click Menus:**
+  - Removed `menus["webview/context"]` card right-click items (now consolidated into the card **`[⋯]`** overflow menu) and suppressed VS Code's default in-webview `Cut / Copy / Paste` popup (`data-vscode-context='{"preventDefaultContextMenuItems":true}'` on `<body>` plus `contextmenu` `preventDefault()`), while keeping VS Code's native View Header context menu untouched.
+
+### Removed
+
+- **Specific-Client Switching (`Switch for Specific Client…` / `--targets`):**
+  - Removed `antigravitySwitcher.switchAccountTarget` and the sidecar `--targets` CLI flag so every manual and Auto-Switch consistently synchronizes all clients together (`VS Code / Antigravity IDE`, `Antigravity Desktop`, `agy CLI`, and `WSL`).
 
 ### Fixed
 
-- **Account Card Right-Click Context Menu & Command Palette Discovery:**
-  - Fixed `menus["webview/context"]` in `extension/package.json` to use `webviewId == antigravitySwitcher.accountsView` instead of `view == antigravitySwitcher.accountsView` so right-clicking any account card in VS Code / Antigravity IDE displays Switch, Copy Refresh Token, Add Channel, Add by Token, and Remove Account actions.
-  - Enabled `Antigravity: Remove Account` and `Antigravity: Copy Account Refresh Token` in the Command Palette with an interactive account picker when invoked without an argument.
+- **Command Palette Discovery:**
+  - Enabled `Antigravity: Remove Account`, `Antigravity: Copy Account Refresh Token`, and `Antigravity: Add Unified 2.40+ / Enterprise OAuth Channel…` in the Command Palette with an interactive account picker when invoked without an argument.
 - **Queued Auto-Switch Re-Evaluation During In-Flight Background Quota Checks:**
   - Queued follow-up Auto-Switch policy evaluation (`autoCheckPending`) and re-read the latest `autoSwitchEnabled` configuration after `recommend-fallback` resolves so enabling Auto-Switch or updating threshold/pool during a concurrent background refresh never drops immediate failover.
 - **Google Account Verification (`VALIDATION_REQUIRED`) & Suspended Account Action Flow:**

@@ -12,7 +12,6 @@ import type {
   SidebarSnapshot,
 } from '../../core/types';
 import {
-  buildCardContextAttr,
   clampPct,
   escHtml,
   formatCountdown,
@@ -21,6 +20,7 @@ import {
   pickQuotaPools,
 } from '../format';
 import {
+  ICON_CHANNEL,
   ICON_CHECK,
   ICON_CHEVRON_DOWN_SM,
   ICON_CHEVRON_RIGHT,
@@ -65,6 +65,9 @@ function renderCardMenuControl(
     `aria-haspopup="menu" aria-expanded="${isOpen ? 'true' : 'false'}" aria-controls="card-menu-${safeId}" ` +
     `title="More actions for ${safeEmail}" aria-label="More actions for ${safeEmail}">${ICON_MORE}</button>` +
     `<div id="card-menu-${safeId}" class="card-menu${isOpen ? '' : ' hidden'}" role="menu" aria-label="Actions for ${safeEmail}">` +
+    `<button type="button" class="card-menu-opt" role="menuitem" data-action="add-account-channel" data-id="${safeTrackingId}">` +
+    `${ICON_CHANNEL}<span>Add OAuth Channel…</span>` +
+    `</button>` +
     `<button type="button" class="card-menu-opt" role="menuitem" data-action="copy-account-token" data-id="${safeTrackingId}">` +
     `${ICON_KEY}<span>Copy Refresh Token</span>` +
     `</button>` +
@@ -269,7 +272,6 @@ function renderHeroCard(
   const safeEmail = escHtml(card.email);
   const safeTrackingId = card.trackingId ? escHtml(card.trackingId) : '';
   const tier = normalizeTier(card.tierName, card.tierId);
-  const ctxAttr = buildCardContextAttr(card.trackingId);
   const isBlocked = Boolean(card.validationBlocked || card.banned);
   const blockedUi = isBlocked || card.isError ? resolveBlockedPresentation(card) : null;
   const menuOpen = Boolean(safeTrackingId && openCardMenuId === card.id);
@@ -318,7 +320,7 @@ function renderHeroCard(
   }
 
   return (
-    `<article class="hero-card${blockedUi ? ' is-blocked' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}"${ctxAttr} aria-label="Active account ${safeEmail}">` +
+    `<article class="hero-card${blockedUi ? ' is-blocked' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}" aria-label="Active account ${safeEmail}">` +
     `<div class="hero-header">` +
     `<span class="active-dot${blockedUi ? ' is-error' : ''}" aria-hidden="true" title="${blockedUi ? 'Active account needs attention' : 'Active account'}"></span>` +
     `<span class="acct-email hero-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
@@ -341,7 +343,6 @@ function renderStandbyCard(
   const safeEmail = escHtml(card.email);
   const safeTrackingId = card.trackingId ? escHtml(card.trackingId) : '';
   const tier = normalizeTier(card.tierName, card.tierId);
-  const ctxAttr = buildCardContextAttr(card.trackingId);
   const isBlocked = Boolean(card.validationBlocked || card.banned);
   const menuOpen = Boolean(safeTrackingId && openCardMenuId === card.id);
 
@@ -358,7 +359,7 @@ function renderStandbyCard(
         : '';
 
     return (
-      `<article class="standby-card is-blocked${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}"${ctxAttr}>` +
+      `<article class="standby-card is-blocked${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}">` +
       `<div class="standby-top">` +
       `<span class="lead-ico is-error">${ICON_ERROR}</span>` +
       `<span class="acct-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
@@ -417,7 +418,7 @@ function renderStandbyCard(
   }
 
   return (
-    `<article class="standby-card${isExpanded ? ' is-expanded' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}"${ctxAttr}>` +
+    `<article class="standby-card${isExpanded ? ' is-expanded' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}">` +
     `<div class="standby-top">` +
     `<button type="button" class="standby-toggle-btn" data-action="toggle-standby-expand" data-id="${safeId}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="${extraId}" title="${isExpanded ? 'Hide Claude 5h/7d quotas' : 'Show Claude 5h/7d quotas'}">` +
     `<span class="standby-chev">${ICON_CHEVRON_RIGHT}</span>` +

@@ -23,10 +23,10 @@ Covers `extension/src/extension.ts`, `extension/src/commands/registerCommands.ts
   1. `NaN` `pollIntervalSeconds` falls back to `60_000ms` (never `NaN`, which Node `setInterval` would treat as `1ms`), and `< 30` clamps to `30_000ms`.
   2. `quotaAlertThreshold` clamps strictly to `[0, 50]`; invalid `autoSwitchPool` falls back to `'any'`; non-boolean `cliAutoEnableSharedServer` falls back to `true`, while `false` omits `--ensure-cli-shared-server` on `ping` and passes `--no-cli-auto-shared-server` on `switch`.
 
-## `TC-EXT-003` — All 14 Command Handlers, Input Validation & Modal Cancel Safety
+## `TC-EXT-003` — All 13 Command Handlers, Input Validation & Modal Cancel Safety
 - **Tier:** `[AI-AUTO]` · **OS:** Windows, Linux, macOS
-- **Automated In:** `extension/test/run-qa.mjs` (`ConfigStore CON-005 Cliffs, Logger Secret Redaction, All 14 Commands...`)
-- **Trigger:** Invoke `addAccountByToken` (testing `validateInput` on empty/`ya29.*`/`1//*` + 2-step `EMAIL_REQUIRED` retry), `removeAccount` (modal Cancel `undefined` vs `'Remove'`), `switchAccount`, `switchAccountTarget`, `copyAccountToken`, `addAccountChannel`, `captureCurrent`, `refreshAll`, `exportBackup`, `importBackup`, `openActivityExplorer`, and `openSettings`.
+- **Automated In:** `extension/test/run-qa.mjs` (`ConfigStore CON-005 Cliffs, Logger Secret Redaction, All 13 Commands...`)
+- **Trigger:** Invoke `addAccountByToken` (testing `validateInput` on empty/`ya29.*`/`1//*` + 2-step `EMAIL_REQUIRED` retry), `removeAccount` (modal Cancel `undefined` vs `'Delete'`, active-account fallback auto-switch, and argumentless Command Palette QuickPick picker), `switchAccount`, `copyAccountToken` (explicit & argumentless picker), `addAccountChannel`, `captureCurrent`, `refreshAll`, `exportBackup`, `importBackup`, `openActivityExplorer`, and `openSettings`.
 - **Expected Invariants:**
   1. `addAccountByToken` rejects `ya29.` short-lived access tokens upfront and prompts for `@` email when `CoreError('EMAIL_REQUIRED')` is returned.
   2. Dismissing/canceling `removeAccount`, target/channel QuickPicks, or file dialogs executes `0` destructive sidecar mutations.

@@ -373,10 +373,14 @@ function handleClick(event: MouseEvent): void {
       }
       break;
     }
-    case 'attach-token': {
+    case 'add-account-channel': {
       const accountId = actionEl.dataset.id;
       if (accountId) {
-        postToHost({ type: 'attachToken', accountId });
+        if (store.openCardMenuId) {
+          setOpenCardMenu(null, true);
+        }
+        postToHost({ type: 'addAccountChannel', accountId });
+        announceStatus('Opening OAuth channel selector…');
       }
       break;
     }
@@ -593,6 +597,9 @@ function handleHostMessage(event: MessageEvent): void {
 // Attach delegated listeners ONCE (zero listener leaks across re-renders)
 document.addEventListener('click', handleClick);
 document.addEventListener('keydown', handleKeydown);
+document.addEventListener('contextmenu', (event) => {
+  event.preventDefault();
+});
 appEl?.addEventListener('change', handleChange);
 appEl?.addEventListener(
   'toggle',

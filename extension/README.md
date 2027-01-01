@@ -8,7 +8,7 @@ Lightweight **Zero-Interrupt** multi-account switcher, proactive **Auto-Switch**
 
 ## Why AG Account Switcher?
 
-- **Minimalist 2-Tab Sidebar (`Accounts` & `Activity`)**: Distraction-free UI built exclusively with VS Code semantic & chart tokens (`Dark Modern`, `Light Modern`, `High Contrast Dark`, `High Contrast Light` — Gemini sky blue, Claude warm orange, pastel tier pills, one-click `[🔑]` Copy Refresh Token on Active & Standby cards) and responsive down to `240px`.
+- **Minimalist 2-Tab Sidebar (`Accounts` & `Activity`)**: Distraction-free UI built exclusively with VS Code semantic & chart tokens (`Dark Modern`, `Light Modern`, `High Contrast Dark`, `High Contrast Light` — Gemini sky blue, Claude warm orange, right-aligned pastel tier pills, and compact `[⋯]` card overflow menus for `Add OAuth Channel…`, `Copy Refresh Token` & `Delete Account`) and responsive down to `240px`.
 - **Glanceable Status Bar & Hover Tooltip**: Compact email-free Status Bar showing the custom app logo and Gemini `5h · 7d` quota (`5h: 94% · 7d: 88%`), with a streamlined read-only hover card displaying active email, tier badge, 4-theme `5h`/`7d` progress bars for **Gemini** and **Claude / 3P**, reset countdowns, and live runtime summary.
 - **Per-Window Adaptive Switch & Active-Chat Auto-Resume (IDE, `AG App` & `agy` CLI)**: Switches accounts across open `VS Code`, VS Code forks, `Antigravity IDE`, standalone `Antigravity Desktop` (`AG App` `v2.42+`), and `agy` CLI (`Shared Server` mode) without closing windows or interrupting terminals, tasks, or debug sessions. Idle instances (**Case 2**) switch silently in-place via `GetAuthStatus` (`< 300ms`, `0` restarts), while active-thread instances (**Case 1**) hot-reconnect their child Hub / `language_server` (exit code `42` `0ms` respawn on `AG App`) / `agy server` daemon in `1–2s` and automatically resume in-progress AI turns across all open windows and terminals — while stopped apps stay closed.
 - **Proactive Auto-Switch on Low Quota**: Rotates automatically to your healthiest standby account when remaining `5h` quota drops to or below your threshold (`0–50%`), seamlessly continuing active IDE, `AG App`, and shared-server `agy` CLI turns while failing closed on unmanaged standalone `agy --no-server` sessions.
@@ -46,13 +46,12 @@ Lightweight **Zero-Interrupt** multi-account switcher, proactive **Auto-Switch**
 
 ## Commands
 
-All commands are available from the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`), the View Title toolbar, or right-click account context menus:
+All commands are available from the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`), the View Title toolbar, or each account card's **`[⋯]`** overflow menu:
 
 | Command ID | Title | Description |
 | :--- | :--- | :--- |
 | `antigravitySwitcher.openQuickPick` | Antigravity: Switch Account… | Opens the native QuickPick switcher from the Status Bar or Command Palette |
-| `antigravitySwitcher.switchAccount` | Antigravity: Switch Account (Zero-Interrupt) | Syncs credentials and reconnects running Antigravity hubs in-place while preserving open threads and active AI tasks |
-| `antigravitySwitcher.switchAccountTarget` | Antigravity: Switch for Specific Client… | Switches only a selected client (`ide`, `classic`, or `agy`) |
+| `antigravitySwitcher.switchAccount` | Antigravity: Switch Account (Zero-Interrupt) | Syncs credentials across all clients (`VS Code / Antigravity IDE`, `Antigravity Desktop`, `agy CLI`, and `WSL`) and reconnects running hubs in-place |
 | `antigravitySwitcher.addAccountOAuth` | Antigravity: Add Account (Google OAuth) | Starts browser OAuth login with Remote/SSH manual callback URL paste support |
 | `antigravitySwitcher.addAccountByToken` | Antigravity: Add Account by Token… | Imports an account from a refresh token or credential JSON (transmitted via `stdin`) |
 | `antigravitySwitcher.copyAccountToken` | Antigravity: Copy Account Refresh Token | Copies an account's OAuth refresh token directly to the OS clipboard via the Rust core (`stdin`) with zero IPC exposure |
