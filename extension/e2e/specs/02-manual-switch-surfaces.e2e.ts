@@ -39,7 +39,7 @@ function seedThreeStandardAccounts() {
   ];
 }
 
-e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context Menu & SQLite Safety', () => {
+e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [⋯] Menu & SQLite Safety', () => {
   e2e('switches active account when clicking Standby [⇄] swap button in Sidebar HTML', async ({
     wb,
     page,
@@ -244,7 +244,7 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context
     expect(fs.readFileSync(desktopDbPath).toString('latin1')).toContain(beta.email);
   });
 
-  e2e('handles Standby & QuickPick inline [🔑] token copy, keyboard tab navigation, rapid-click single-flight guard, and running classic Desktop hot_switch', async ({
+  e2e('handles Standby [⋯] & QuickPick inline [🔑] token copy, keyboard tab navigation, rapid-click single-flight guard, and running classic Desktop hot_switch', async ({
     wb,
     page,
     sidebar,

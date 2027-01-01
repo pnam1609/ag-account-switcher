@@ -154,17 +154,18 @@ export function registerCommands(
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.addAccountChannel', async (arg?: unknown) => {
-      const account = resolveAccount(arg);
+      const account = await resolveOrPickAccount(arg, 'Select an account to add an OAuth channel');
+      if (!account) return;
       const channel = await vscode.window.showQuickPick(
         [
           { label: 'Antigravity Unified (Personal, 2.40+)', id: 'unified' as const },
           { label: 'Google Cloud / Vertex AI (Enterprise)', id: 'gcp' as const },
           { label: 'Antigravity Standard (IDE / CLI)', id: 'standard' as const },
         ],
-        { placeHolder: 'Choose OAuth channel to authorize' },
+        { placeHolder: `Choose OAuth channel to authorize for ${account.email}` },
       );
       if (!channel) return;
-      await ctrl.runInteractiveOAuth(channel.id, account?.id);
+      await ctrl.runInteractiveOAuth(channel.id, account.id);
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.captureCurrent', async () => {

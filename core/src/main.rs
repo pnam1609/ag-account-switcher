@@ -641,6 +641,16 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
         Ok(id) => id,
         Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
+    if args
+        .iter()
+        .any(|&a| a == "--targets" || a.starts_with("--targets="))
+    {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "The --targets flag was removed; `switch` now always synchronizes all clients together.",
+        );
+    }
     let sync_wsl = args.contains(&"--sync-wsl");
     let is_auto = args.contains(&"--auto");
     let cli_auto_shared_server = !args.contains(&"--no-cli-auto-shared-server");

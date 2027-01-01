@@ -882,6 +882,8 @@ fn cli_flag_parsing_prevents_flag_swallowing_validates_bounds_and_creates_sandbo
         vec!["--json", "remove", "--id"],
         vec!["--json", "remove", "--id="],
         vec!["--json", "switch", "--id"],
+        vec!["--json", "switch", "--id", "acc-1", "--targets", "ide"],
+        vec!["--json", "switch", "--id", "acc-1", "--targets=classic"],
         vec!["--json", "copy-token", "--id"],
         vec!["--json", "export-backup", "--out"],
         vec!["--json", "import-backup", "--in"],

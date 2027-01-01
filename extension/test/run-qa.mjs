@@ -3811,6 +3811,27 @@ async function runSuiteA() {
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.addAccountChannel', sampleAcc.id);
       assert.deepEqual(calls.oauth, [{ ch: 'gcp', accId: 'cmd-acc-01' }]);
 
+      // Argumentless Command Palette `addAccountChannel` prompts account picker first, then channel picker
+      let addChannelPickStep = 0;
+      ctx.quickPickInvocations.length = 0;
+      ctx.setNextQuickPickSelection((items) => {
+        addChannelPickStep++;
+        if (addChannelPickStep === 1) {
+          return items.find((i) => i.account?.id === sampleAcc.id);
+        }
+        return items.find((i) => i.id === 'unified');
+      });
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.addAccountChannel');
+      assert.equal(ctx.quickPickInvocations.length, 2, 'Argumentless addAccountChannel must show account picker then channel picker');
+      assert.deepEqual(calls.oauth.at(-1), { ch: 'unified', accId: 'cmd-acc-01' });
+
+      // Stale explicit accountId on `addAccountChannel` must NOT open QuickPick or start OAuth
+      const oauthCountBeforeStale = calls.oauth.length;
+      ctx.quickPickInvocations.length = 0;
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.addAccountChannel', { accountId: 'stale-missing-id' });
+      assert.equal(ctx.quickPickInvocations.length, 0, 'Stale explicit accountId on addAccountChannel must NOT open QuickPick');
+      assert.equal(calls.oauth.length, oauthCountBeforeStale, 'Stale explicit accountId on addAccountChannel must NOT start OAuth');
+
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.captureCurrent');
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.refreshAll');
 
@@ -4108,6 +4129,10 @@ async function runSuiteA() {
     assert.ok(
       !cpItems.some((m) => m.command === 'antigravitySwitcher.removeAccount' && m.when === 'false'),
       'removeAccount must remain visible in Command Palette',
+    );
+    assert.ok(
+      !cpItems.some((m) => m.command === 'antigravitySwitcher.addAccountChannel' && m.when === 'false'),
+      'addAccountChannel must remain visible in Command Palette',
     );
 
     assert.ok(!pkgRaw.includes('openContextDetail'), 'Zero openContextDetail leftovers in package.json');
