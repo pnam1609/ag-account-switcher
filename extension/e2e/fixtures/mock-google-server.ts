@@ -25,10 +25,12 @@ export interface MockGoogleAccountSeed {
   claude7d: number;
   validationBlocked?: boolean;
   validationUrl?: string | null;
+  validationUrlMode?: 'metadata' | 'help_links' | 'learn_more' | 'omit';
   validationLearnMoreUrl?: string;
   validationHelpLinks?: MockGoogleHelpLink[];
   suspended?: boolean;
   appealUrl?: string | null;
+  appealUrlMode?: 'metadata' | 'omit';
   appealHelpLinks?: MockGoogleHelpLink[];
   genericForbidden?: boolean;
   revokedGrant?: boolean;
@@ -38,6 +40,7 @@ export interface MockGoogleAccountSeed {
   summaryStatus503?: boolean;
   totalOutage?: boolean;
   omitUserInfoEmail?: boolean;
+  quotaDelayMs?: number;
 }
 
 export const DEFAULT_MOCK_ACCOUNTS: readonly MockGoogleAccountSeed[] = [
@@ -147,10 +150,12 @@ export class MockGoogleCloudServer {
         | 'claude7d'
         | 'validationBlocked'
         | 'validationUrl'
+        | 'validationUrlMode'
         | 'validationLearnMoreUrl'
         | 'validationHelpLinks'
         | 'suspended'
         | 'appealUrl'
+        | 'appealUrlMode'
         | 'appealHelpLinks'
         | 'genericForbidden'
         | 'revokedGrant'
@@ -160,6 +165,7 @@ export class MockGoogleCloudServer {
         | 'summaryStatus503'
         | 'totalOutage'
         | 'omitUserInfoEmail'
+        | 'quotaDelayMs'
       >
     >,
   ): void {
@@ -395,8 +401,9 @@ export class MockGoogleCloudServer {
         res.end(JSON.stringify({ error: 'unauthorized' }));
         return;
       }
-      if (authedAcc.quotaSummaryDelayMs && authedAcc.quotaSummaryDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, authedAcc.quotaSummaryDelayMs));
+      const summaryDelayMs = authedAcc.quotaSummaryDelayMs ?? authedAcc.quotaDelayMs ?? 0;
+      if (summaryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, summaryDelayMs));
       }
       if (authedAcc.totalOutage || authedAcc.summaryStatus503) {
         res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -416,26 +423,73 @@ export class MockGoogleCloudServer {
           authedAcc.validationUrl === undefined
             ? `https://accounts.google.com/signin/v2/challenge/selection?flowName=GlifWebSignIn&email=${encodeURIComponent(authedAcc.email)}`
             : authedAcc.validationUrl;
-        const metadata: Record<string, string> = {};
-        if (validationUrl) {
-          metadata.validation_url = validationUrl;
-        }
-        if (authedAcc.validationLearnMoreUrl) {
-          metadata.validation_learn_more_url = authedAcc.validationLearnMoreUrl;
-        }
-        const details: Array<Record<string, unknown>> = [
-          {
-            '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
-            reason: 'VALIDATION_REQUIRED',
-            domain: 'cloudcode-pa.googleapis.com',
-            metadata,
-          },
-        ];
-        if (authedAcc.validationHelpLinks && authedAcc.validationHelpLinks.length > 0) {
-          details.push({
-            '@type': 'type.googleapis.com/google.rpc.Help',
-            links: authedAcc.validationHelpLinks,
-          });
+        let details: Array<Record<string, unknown>>;
+        if (authedAcc.validationUrlMode === 'omit') {
+          details = [
+            {
+              '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+              reason: 'VALIDATION_REQUIRED',
+              domain: 'cloudcode-pa.googleapis.com',
+            },
+          ];
+        } else if (authedAcc.validationUrlMode === 'help_links') {
+          details = [
+            {
+              '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+              reason: 'VALIDATION_REQUIRED',
+              domain: 'cloudcode-pa.googleapis.com',
+            },
+            {
+              '@type': 'type.googleapis.com/google.rpc.Help',
+              links: [
+                {
+                  description: 'General policy overview',
+                  url: 'https://support.google.com/cloud/answer/general-policy',
+                },
+                {
+                  description: 'Verify your account',
+                  url:
+                    validationUrl ??
+                    `https://accounts.google.com/signin/v2/challenge/selection?flowName=GlifWebSignIn&email=${encodeURIComponent(authedAcc.email)}`,
+                },
+              ],
+            },
+          ];
+        } else if (authedAcc.validationUrlMode === 'learn_more') {
+          details = [
+            {
+              '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+              reason: 'VALIDATION_REQUIRED',
+              domain: 'cloudcode-pa.googleapis.com',
+              metadata: {
+                validation_learn_more_url:
+                  validationUrl ??
+                  `https://accounts.google.com/signin/v2/challenge/selection?flowName=GlifWebSignIn&email=${encodeURIComponent(authedAcc.email)}`,
+              },
+            },
+          ];
+        } else {
+          const metadata: Record<string, string> = {};
+          if (validationUrl) {
+            metadata.validation_url = validationUrl;
+          }
+          if (authedAcc.validationLearnMoreUrl) {
+            metadata.validation_learn_more_url = authedAcc.validationLearnMoreUrl;
+          }
+          details = [
+            {
+              '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+              reason: 'VALIDATION_REQUIRED',
+              domain: 'cloudcode-pa.googleapis.com',
+              metadata,
+            },
+          ];
+          if (authedAcc.validationHelpLinks && authedAcc.validationHelpLinks.length > 0) {
+            details.push({
+              '@type': 'type.googleapis.com/google.rpc.Help',
+              links: authedAcc.validationHelpLinks,
+            });
+          }
         }
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(
@@ -456,17 +510,18 @@ export class MockGoogleCloudServer {
             ? `https://support.google.com/accounts/contact/disabled2?email=${encodeURIComponent(authedAcc.email)}`
             : authedAcc.appealUrl;
         const metadata: Record<string, string> = {};
-        if (appealUrl) {
+        if (authedAcc.appealUrlMode !== 'omit' && appealUrl) {
           metadata.appeal_url = appealUrl;
         }
-        const details: Array<Record<string, unknown>> = [
-          {
-            '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
-            reason: 'TOS_VIOLATION',
-            domain: 'cloudcode-pa.googleapis.com',
-            metadata,
-          },
-        ];
+        const errorInfo: Record<string, unknown> = {
+          '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+          reason: 'TOS_VIOLATION',
+          domain: 'cloudcode-pa.googleapis.com',
+        };
+        if (Object.keys(metadata).length > 0) {
+          errorInfo.metadata = metadata;
+        }
+        const details: Array<Record<string, unknown>> = [errorInfo];
         if (authedAcc.appealHelpLinks && authedAcc.appealHelpLinks.length > 0) {
           details.push({
             '@type': 'type.googleapis.com/google.rpc.Help',

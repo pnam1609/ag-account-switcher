@@ -19,6 +19,14 @@ Covers `core/src/{auth,telemetry,policy}/mod.rs`, `core/src/utils/redact.rs`, `e
 - **Trigger:** Non-default `project_id` returns `403` `"Consumer subscription track header required"` on pass 0.
 - **Expected Invariants:** Client retries immediately with `X-Aicode-Account-Track: consumer` on pass 1 and succeeds.
 
+## `TC-TLM-003` — Google Verification (`validation_url`), Suspension Appeal (`appeal_url`), Phishing Sanitization & Closed-Loop Recovery Across All Surfaces (Chaos Tour 7.2 & 8.1–8.3)
+- **Tier:** `[AI-E2E-IDE]` + `[AI-UNIT-PROPTEST]` · **OS:** Windows, Linux, macOS
+- **Automated In:** `core/tests/telemetry_and_policy.rs::google_action_url_extraction_and_sanitization_reject_phishing_and_fall_back_safely` & `telemetry_extracts_sanitizes_persists_and_clears_validation_and_appeal_urls`, `extension/test/run-qa.mjs`, and `extension/e2e/specs/09-degraded-states-and-closed-loop-recovery.e2e.ts`
+- **Trigger:** Exercise `403 VALIDATION_REQUIRED` (`metadata.validation_url`, `google.rpc.Help` `links[]`, `metadata.validation_learn_more_url`, omitted/phishing URLs), `403 TOS_VIOLATION` (with and without valid `appeal_url`), `validation_blocked + 400 invalid_grant` crossover, freshly added `quota: null` first-poll `403`, `503 -> fetchAvailableModels` recovery, and concurrent double-clicks on `[Verify]` across Hero Card, Standby Card, Status Bar, Hover SVG Tooltip, QuickPick row selection, and Notification Toast CTAs (`Copy Verification/Appeal URL`, `Refresh Status`, `Re-authenticate (OAuth)`).
+- **Expected Invariants:**
+  1. Malicious non-`https://*.google.com` or insecure `http://` action URLs are stripped to `None` before IPC/UI, rendering `[Check]` (`Account suspended by Google`) and fallback Warning Toasts with `0` `openExternal` calls.
+  2. Clicking blocked rows in QuickPick or `[Verify]`/`[Appeal]` on Hero/Standby cards routes through `verifyOrReauthAccount` with `verifyInFlight` single-flight protection, opens exact Google URLs, preserves `preferredChannel` on OAuth fallback, pivots automatically to OAuth PKCE on `invalid_grant`, and clears stale URLs on recovery.
+
 ## `TC-POL-001` — Auto-Switch Failover Safety, Hysteresis, `7d` Reserve & Tier Tie-Break
 - **Tier:** `[AI-AUTO]` (`proptest` 128 cases + boundary unit test) · **OS:** Windows, Linux, macOS
 - **Automated In:** `core/tests/proptest_invariants.rs::prop_failover_policy_safety_and_monotonicity` & `core/tests/telemetry_and_policy.rs::policy_boundaries_exact_threshold_hysteresis_7d_reserve_and_tier_tiebreak`

@@ -324,7 +324,11 @@ export class WorkbenchTestController {
     );
     fs.mkdirSync(path.join(this.sandboxRoot, 'appdata'), { recursive: true });
 
-    // 3. Reset extension settings, close extra editors, focus sidebar, and refresh snapshot
+    // 3. Reset extension settings, close extra editors/quick-picks/hovers/notifications, focus sidebar, and refresh snapshot
+    await this.executeCommand('workbench.action.closeQuickOpen').catch(() => undefined);
+    await this.executeCommand('notifications.clearAll').catch(() => undefined);
+    await this.executeCommand('notifications.hideList').catch(() => undefined);
+    await this.page.mouse.move(600, 120).catch(() => undefined);
     await this.companionRpc('resetForNextTest');
     await dismissHostWelcomeOverlays(this.page);
 
@@ -620,12 +624,18 @@ export class WorkbenchTestController {
    */
   public async refreshLocalOnly(): Promise<void> {
     const indexPath = path.join(this.sandboxRoot, 'vault', 'index.json');
-    if (fs.existsSync(indexPath)) {
-      const raw = fs.readFileSync(indexPath, 'utf8');
-      const next = raw.endsWith('\n\n') ? `${raw.trimEnd()}\n` : `${raw.trimEnd()}\n\n`;
-      fs.writeFileSync(indexPath, next, 'utf8');
-    }
-    await new Promise((r) => setTimeout(r, 1_100));
+    const touchIndex = () => {
+      if (fs.existsSync(indexPath)) {
+        const raw = fs.readFileSync(indexPath, 'utf8');
+        const next = raw.endsWith('\n\n') ? `${raw.trimEnd()}\n` : `${raw.trimEnd()}\n\n`;
+        fs.writeFileSync(indexPath, next, 'utf8');
+      }
+    };
+    touchIndex();
+    await new Promise((r) => setTimeout(r, 2_050));
+    // Re-touch after any prior `refreshState(true)` `suppressVaultEvents(1500..2000)` window expires
+    touchIndex();
+    await new Promise((r) => setTimeout(r, 700));
   }
 
   public writeRuntimeState(state: SandboxRuntimeStatePatch): void {
@@ -791,12 +801,17 @@ export class WorkbenchTestController {
     const b64 = src.slice('data:image/svg+xml;base64,'.length);
     const svg = Buffer.from(b64, 'base64').toString('utf8');
 
-    await this.page.mouse.move(4, 4);
-    await this.page
-      .locator('.monaco-hover')
-      .first()
-      .waitFor({ state: 'hidden', timeout: 4_000 })
-      .catch(() => undefined);
+    await this.page.mouse.move(600, 120);
+    const hoverBox = this.page.locator('.monaco-hover').first();
+    const hiddenQuickly = await hoverBox
+      .waitFor({ state: 'hidden', timeout: 1_500 })
+      .then(() => true)
+      .catch(() => false);
+    if (!hiddenQuickly) {
+      await this.page.mouse.move(10, 400);
+      await this.page.keyboard.press('Escape').catch(() => undefined);
+      await hoverBox.waitFor({ state: 'hidden', timeout: 3_000 }).catch(() => undefined);
+    }
 
     return { alt, svg };
   }

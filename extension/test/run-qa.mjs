@@ -3054,6 +3054,40 @@ async function runSuiteA() {
       } finally {
         ctx.mockVscode.window.showWarningMessage = origShowWarn;
       }
+
+      // Phase E: Enabling Auto-Switch WHILE a background recommendFallback check is still in-flight
+      // must queue re-evaluation (`autoCheckPending`) instead of dropping the user's toggle!
+      await ctrl.updateAutoSwitch({ enabled: false, threshold: 10, pool: 'gemini' });
+      await waitForAutoCheck();
+      ctrl.lastAutoSwitchAt = 0;
+      const prevRecommend = realCore.recommendFallback;
+      let releaseSlowRecommend;
+      let slowOnce = true;
+      realCore.recommendFallback = async (opts) => {
+        if (slowOnce) {
+          slowOnce = false;
+          await new Promise((r) => {
+            releaseSlowRecommend = r;
+          });
+        }
+        return prevRecommend(opts);
+      };
+      try {
+        const bgRefresh = ctrl.refreshState(false);
+        await bgRefresh;
+        // `checkAutoSwitchAndAlert` is now mid-flight inside slow `recommendFallback` (`autoCheckInFlight === true`)
+        assert.equal(ctrl.autoCheckInFlight, true);
+        await ctrl.updateAutoSwitch({ enabled: true, threshold: 10, pool: 'gemini' });
+        releaseSlowRecommend();
+        await waitForAutoCheck();
+        assert.equal(
+          switchCalls.length,
+          4,
+          'Enabling Auto-Switch during an in-flight background check must never drop immediate failover',
+        );
+      } finally {
+        realCore.recommendFallback = prevRecommend;
+      }
     } finally {
       ctrl.dispose();
       sbProvider.dispose();

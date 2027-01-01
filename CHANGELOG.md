@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Queued Auto-Switch Re-Evaluation During In-Flight Background Quota Checks:**
+  - Queued follow-up Auto-Switch policy evaluation (`autoCheckPending`) and re-read the latest `autoSwitchEnabled` configuration after `recommend-fallback` resolves so enabling Auto-Switch or updating threshold/pool during a concurrent background refresh never drops immediate failover.
 - **Google Account Verification (`VALIDATION_REQUIRED`) & Suspended Account Action Flow:**
   - Extracted and sanitized Google's `validation_url` and `appeal_url` from HTTP `403` Cloud Code responses (strictly allowing `https://*.google.com` links), persisted forbidden quota metadata even on freshly added accounts without prior quota snapshots, preserved prior `subscription_tier` when `loadCodeAssist` returns `403` for suspended accounts, redacted secrets from quota error/forbidden diagnostics, and cleared cached verification/appeal URLs and `quota.is_forbidden` flags automatically upon recovery, re-authentication, or archive merge.
   - Updated the Sidebar **Verify** / **Appeal** / **Check** button and QuickPick blocked-account action to check live account status first and open Google's verification or appeal URL in the browser (with **Refresh Status**, **Copy Verification URL**, and **Re-authenticate (OAuth)** actions) instead of looping interactive OAuth login, while falling back to OAuth automatically on all `400`/`401` token endpoint rejections (`invalid_grant`, `invalid_client`, `unauthorized_client`).
