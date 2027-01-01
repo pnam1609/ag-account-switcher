@@ -39,9 +39,9 @@ Audit the read-only diff against **`SUP-001` to `SUP-007`** (`getsentry/skill-sc
   - Active pre-checkout RCE / credential-exfiltration vectors under `SUP-003..004` or `SEC-001..002` (e.g., `pull_request_target` fork checkouts, untrusted `${{ github.event.* }}` shell injection inside `run:`, malicious/typosquatted dependencies, or outbound exfiltration hosts — whereas non-malicious `SUP-003..004`/`SEC-001..002` hygiene bugs like an unpinned tag or missing redaction stay `🔴 Critical` under Cap #2 `<= 49/100 REJECT_OR_REWORK`).
 - If triggered: **DO NOT checkout, install, or compile**. Emit the security block report immediately.
 
-## Step 3: Code-Area Ownership & 57-Rule Knowledge Audit + `fp-check` Gate
+## Step 3: Scope Expansion (`Diff + Transitive Seam Closure`), 57-Rule Audit & `fp-check` Gate
 
-Load [references/knowledge-rules-catalog.md](./references/knowledge-rules-catalog.md). Map every touched file to its domain and check all **57 source-cited rules**:
+Load [references/knowledge-rules-catalog.md](./references/knowledge-rules-catalog.md). **Never audit +/- diff hunks in isolation:** read **100% of every touched file** PLUS its **Transitive Seam Closure** (`M1` all sibling mutators of any touched state tuple; `M2` cross-language producer<->consumer error/DTO & redaction sites; `M3` sibling `if/else` arms, `inFlight` re-evaluation & watcher/temp-file wrappers; `M4` all sibling UI surfaces & `.is-*` CSS selectors rendering the touched state — and escalate to the 5-Shard Full-Codebase Audit in `ag-switcher-qa-and-review` on release/integration sweeps). Map every touched file and check all **57 source-cited rules**:
 
 | Touched Path Pattern | Primary Rule Group | Companion Skill (Max 1) |
 | :--- | :--- | :--- |
