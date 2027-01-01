@@ -30,6 +30,13 @@ pub struct DiscoveredExternalGrant {
     pub is_gcp_tos: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotReadState {
+    Found(DiscoveredExternalGrant),
+    ExplicitlyCleared,
+    MissingOrUnreadable,
+}
+
 /// Abstract OS secret storage backend enabling clean cross-platform drivers and deterministic unit tests.
 pub trait SecretStoreBackend {
     fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, String>;
@@ -89,41 +96,75 @@ struct GoKeyringRecord {
 }
 
 const MAX_MACOS_B64_WIRE_BYTES: usize = 3_750;
+const MAX_WINDOWS_CRED_BLOB_BYTES: usize = 2_560;
 const MAX_MACOS_SECURITY_INTERACTIVE_CMD_BYTES: usize = 3_900;
 
 fn uses_go_keyring_base64_wrapper() -> bool {
     cfg!(target_os = "macos")
 }
 
+fn os_keyring_max_wire_bytes() -> Option<usize> {
+    if cfg!(target_os = "macos") {
+        Some(MAX_MACOS_B64_WIRE_BYTES)
+    } else if cfg!(target_os = "windows") {
+        Some(MAX_WINDOWS_CRED_BLOB_BYTES)
+    } else {
+        None
+    }
+}
+
 fn serialize_go_keyring_record_bounded(
     mut record: GoKeyringRecord,
     encode_b64: bool,
+    max_wire_bytes: Option<usize>,
     context_label: &str,
 ) -> Result<String, String> {
     let json = serde_json::to_string(&record)
         .map_err(|e| format!("Failed serializing {} record: {}", context_label, e))?;
     let wrapped = wrap_go_keyring_wire(&json, encode_b64);
-    if !encode_b64 || wrapped.len() <= MAX_MACOS_B64_WIRE_BYTES {
+    let Some(limit) = max_wire_bytes else {
+        return Ok(wrapped);
+    };
+    if wrapped.len() <= limit {
         return Ok(wrapped);
     }
 
-    // Apple `/usr/bin/security -i` reads lines via a fixed 4096-byte `fgets` buffer.
-    // If an oversized enterprise `id_token` JWT or passthrough metadata pushes the Base64
-    // envelope past `MAX_MACOS_B64_WIRE_BYTES`, drop non-essential `passthrough` and raw
-    // `id_token` (preserving `token`, `id_token_email`, `unified`, `auth_method`, and
-    // `aicode_scope_sign_out_attempted_at`; the encrypted Vault retains the full JWT).
+    // Both macOS `/usr/bin/security -i` (4096-byte `fgets` line buffer) and Windows
+    // Credential Manager (`CRED_MAX_CREDENTIAL_BLOB_SIZE = 2560` bytes) enforce strict wire
+    // payload limits. If oversized enterprise `id_token` JWTs or passthrough metadata push the
+    // wire payload past `limit`, drop non-essential `passthrough` first and raw `id_token` second
+    // (preserving `token`, `id_token_email`, `unified`, `auth_method`, and
+    // `aicode_scope_sign_out_attempted_at`; the encrypted Vault and disk files retain the full JWT).
     record.passthrough.clear();
     let trimmed_json = serde_json::to_string(&record)
         .map_err(|e| format!("Failed serializing trimmed {} record: {}", context_label, e))?;
-    let trimmed_wrapped = wrap_go_keyring_wire(&trimmed_json, true);
-    if trimmed_wrapped.len() <= MAX_MACOS_B64_WIRE_BYTES {
+    let trimmed_wrapped = wrap_go_keyring_wire(&trimmed_json, encode_b64);
+    if trimmed_wrapped.len() <= limit {
         return Ok(trimmed_wrapped);
     }
 
     record.id_token = None;
     let compact_json = serde_json::to_string(&record)
         .map_err(|e| format!("Failed serializing compact {} record: {}", context_label, e))?;
-    Ok(wrap_go_keyring_wire(&compact_json, true))
+    Ok(wrap_go_keyring_wire(&compact_json, encode_b64))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_linux_secret_service_unavailable_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("cannot autolaunch d-bus")
+        || lower.contains("failed to execute child process \"dbus-launch\"")
+        || lower.contains("not provided by any .service files")
+        || lower.contains("org.freedesktop.secrets")
+        || lower.contains("no such interface")
+        || lower.contains("dbus")
+        || lower.contains("d-bus")
+        || lower.contains("secret service")
+        || (lower.contains("keyring") && lower.contains("locked"))
+        || lower.contains("cannot create an item in a locked collection")
+        || lower.contains("collection is locked")
+        || (lower.contains("unlock") && lower.contains("prompt"))
+        || (lower.contains("display") && lower.contains("cannot open"))
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -274,6 +315,16 @@ pub fn build_unified_slot_wire(
     profile: &AccountProfile,
     encode_b64: bool,
 ) -> Result<String, String> {
+    let max_wire_bytes = encode_b64.then_some(MAX_MACOS_B64_WIRE_BYTES);
+    build_unified_slot_wire_bounded(existing_wire, profile, encode_b64, max_wire_bytes)
+}
+
+pub fn build_unified_slot_wire_bounded(
+    existing_wire: Option<&str>,
+    profile: &AccountProfile,
+    encode_b64: bool,
+    max_wire_bytes: Option<usize>,
+) -> Result<String, String> {
     let now_unix = chrono::Utc::now().timestamp();
     let prev_record = existing_wire
         .filter(|s| !s.trim().is_empty())
@@ -318,13 +369,23 @@ pub fn build_unified_slot_wire(
         passthrough,
     };
 
-    serialize_go_keyring_record_bounded(populated, encode_b64, "unified")
+    serialize_go_keyring_record_bounded(populated, encode_b64, max_wire_bytes, "unified")
 }
 
 pub fn build_standard_slot_wire(
     existing_wire: Option<&str>,
     profile: &AccountProfile,
     encode_b64: bool,
+) -> Result<String, String> {
+    let max_wire_bytes = encode_b64.then_some(MAX_MACOS_B64_WIRE_BYTES);
+    build_standard_slot_wire_bounded(existing_wire, profile, encode_b64, max_wire_bytes)
+}
+
+pub fn build_standard_slot_wire_bounded(
+    existing_wire: Option<&str>,
+    profile: &AccountProfile,
+    encode_b64: bool,
+    max_wire_bytes: Option<usize>,
 ) -> Result<String, String> {
     let now_unix = chrono::Utc::now().timestamp();
     let prev_record = existing_wire
@@ -374,23 +435,23 @@ pub fn build_standard_slot_wire(
         id_token: grant.id_token.clone(),
         passthrough,
     };
-    serialize_go_keyring_record_bounded(record, encode_b64, "standard")
+    serialize_go_keyring_record_bounded(record, encode_b64, max_wire_bytes, "standard")
 }
 
-pub fn parse_stored_grant_wire(
+pub fn parse_stored_grant_state(
     raw_wire: &str,
     fallback_track: GrantTrack,
-) -> Result<Option<DiscoveredExternalGrant>, String> {
+) -> Result<SlotReadState, String> {
     let trimmed = raw_wire.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok(SlotReadState::MissingOrUnreadable);
     }
     let decoded_json = unwrap_go_keyring_wire(trimmed)?;
     let val: Value = serde_json::from_str(&decoded_json)
         .map_err(|e| format!("Credential JSON parse error: {}", e))?;
 
     if val.get("token").is_some_and(Value::is_null) {
-        return Ok(None);
+        return Ok(SlotReadState::ExplicitlyCleared);
     }
 
     let inner = val.get("token").filter(|v| v.is_object()).unwrap_or(&val);
@@ -457,7 +518,7 @@ pub fn parse_stored_grant_wire(
         fallback_track
     };
 
-    Ok(Some(DiscoveredExternalGrant {
+    Ok(SlotReadState::Found(DiscoveredExternalGrant {
         track,
         access_token,
         refresh_token,
@@ -466,6 +527,16 @@ pub fn parse_stored_grant_wire(
         id_token,
         is_gcp_tos: track == GrantTrack::EnterpriseGcp,
     }))
+}
+
+pub fn parse_stored_grant_wire(
+    raw_wire: &str,
+    fallback_track: GrantTrack,
+) -> Result<Option<DiscoveredExternalGrant>, String> {
+    match parse_stored_grant_state(raw_wire, fallback_track)? {
+        SlotReadState::Found(grant) => Ok(Some(grant)),
+        SlotReadState::ExplicitlyCleared | SlotReadState::MissingOrUnreadable => Ok(None),
+    }
 }
 
 fn read_existing_gemini_unified_wire() -> Option<String> {
@@ -500,34 +571,98 @@ fn read_existing_gemini_standard_wire() -> Option<String> {
     .filter(|s| !s.trim().is_empty())
 }
 
-/// Passive/silent Unified slot lookup (`0` UI prompts, `0` `/usr/bin/security` subprocesses on macOS).
-pub fn read_unified_slot() -> Result<Option<DiscoveredExternalGrant>, String> {
-    if let Ok(Some(grant)) = read_unified_slot_with(&NativeOsSecretStore) {
-        return Ok(Some(grant));
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        read_gemini_unified_file_grant()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        Ok(None)
-    }
+pub fn read_unified_slot_state_with(
+    backend: &dyn SecretStoreBackend,
+) -> Result<SlotReadState, String> {
+    let Some(wire) = backend.get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED)? else {
+        return Ok(SlotReadState::MissingOrUnreadable);
+    };
+    parse_stored_grant_state(&wire, GrantTrack::Unified)
 }
 
-/// Capture-path Unified slot lookup: tries silent OS Keyring first, then `~/.gemini/*-unified`
-/// fallback files, and finally (on macOS only) a preflight-verified zero-popup `/usr/bin/security`
-/// lookup when an untouched `apple-tool:` item exists without disk fallback files.
+pub fn read_standard_slot_state_with(
+    backend: &dyn SecretStoreBackend,
+) -> Result<SlotReadState, String> {
+    let Some(wire) = backend.get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD)? else {
+        return Ok(SlotReadState::MissingOrUnreadable);
+    };
+    parse_stored_grant_state(&wire, GrantTrack::Standard)
+}
+
+pub fn read_unified_slot_with_fallback(
+    backend: &dyn SecretStoreBackend,
+    gemini_root: Option<&Path>,
+    allow_file_fallback: bool,
+) -> Result<Option<DiscoveredExternalGrant>, String> {
+    match read_unified_slot_state_with(backend) {
+        Ok(SlotReadState::Found(grant)) => return Ok(Some(grant)),
+        Ok(SlotReadState::ExplicitlyCleared) => return Ok(None),
+        Ok(SlotReadState::MissingOrUnreadable) | Err(_) => {}
+    }
+    if allow_file_fallback {
+        if let Some(root) = gemini_root {
+            return read_gemini_unified_file_grant_in_dir(root);
+        }
+    }
+    Ok(None)
+}
+
+pub fn read_standard_slot_with_fallback(
+    backend: &dyn SecretStoreBackend,
+    gemini_root: Option<&Path>,
+    allow_file_fallback: bool,
+) -> Result<Option<DiscoveredExternalGrant>, String> {
+    match read_standard_slot_state_with(backend) {
+        Ok(SlotReadState::Found(grant)) => return Ok(Some(grant)),
+        Ok(SlotReadState::ExplicitlyCleared) => return Ok(None),
+        Ok(SlotReadState::MissingOrUnreadable) | Err(_) => {}
+    }
+    if allow_file_fallback {
+        if let Some(root) = gemini_root {
+            return read_gemini_file_grant_in_dir(root);
+        }
+    }
+    Ok(None)
+}
+
+/// Passive/silent Unified slot lookup (`0` UI prompts, `0` `/usr/bin/security` subprocesses on macOS).
+pub fn read_unified_slot() -> Result<Option<DiscoveredExternalGrant>, String> {
+    let allow_files = cfg!(any(target_os = "linux", target_os = "macos"));
+    let gemini_root = allow_files.then(resolve_gemini_root_dir).flatten();
+    read_unified_slot_with_fallback(&NativeOsSecretStore, gemini_root.as_deref(), allow_files)
+}
+
+/// Capture-path Unified slot lookup: tries silent OS Keyring first, then (on macOS outside
+/// sandboxed keyring mode) a preflight-verified zero-popup `/usr/bin/security` lookup for
+/// untouched `apple-tool:` Keychain items, and finally `~/.gemini/*-unified` fallback files.
+/// Never falls back past an authoritative `SlotReadState::ExplicitlyCleared` (`"token": null`).
 pub fn read_unified_slot_for_capture() -> Result<Option<DiscoveredExternalGrant>, String> {
-    if let Some(grant) = read_unified_slot()? {
-        return Ok(Some(grant));
+    match read_unified_slot_state_with(&NativeOsSecretStore) {
+        Ok(SlotReadState::Found(grant)) => return Ok(Some(grant)),
+        Ok(SlotReadState::ExplicitlyCleared) => return Ok(None),
+        Ok(SlotReadState::MissingOrUnreadable) | Err(_) => {}
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(Some(wire)) =
-            os_driver::fetch_secret_for_capture(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED)
-        {
-            return parse_stored_grant_wire(&wire, GrantTrack::Unified);
+        if !crate::sandbox::use_sandbox_keyring() {
+            if let Ok(Some(wire)) =
+                os_driver::fetch_secret_for_capture(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED)
+            {
+                match parse_stored_grant_state(&wire, GrantTrack::Unified) {
+                    Ok(SlotReadState::Found(grant)) => return Ok(Some(grant)),
+                    Ok(SlotReadState::ExplicitlyCleared) => return Ok(None),
+                    Ok(SlotReadState::MissingOrUnreadable) | Err(_) => {}
+                }
+            }
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if let Some(gemini_root) = resolve_gemini_root_dir() {
+            match read_gemini_unified_file_grant_state_in_dir(&gemini_root)? {
+                SlotReadState::Found(grant) => return Ok(Some(grant)),
+                SlotReadState::ExplicitlyCleared | SlotReadState::MissingOrUnreadable => {}
+            }
         }
     }
     Ok(None)
@@ -536,41 +671,52 @@ pub fn read_unified_slot_for_capture() -> Result<Option<DiscoveredExternalGrant>
 pub fn read_unified_slot_with(
     backend: &dyn SecretStoreBackend,
 ) -> Result<Option<DiscoveredExternalGrant>, String> {
-    let Some(wire) = backend.get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED)? else {
-        return Ok(None);
-    };
-    parse_stored_grant_wire(&wire, GrantTrack::Unified)
+    match read_unified_slot_state_with(backend)? {
+        SlotReadState::Found(grant) => Ok(Some(grant)),
+        SlotReadState::ExplicitlyCleared | SlotReadState::MissingOrUnreadable => Ok(None),
+    }
 }
 
 /// Passive/silent Standard slot lookup (`0` UI prompts, `0` `/usr/bin/security` subprocesses on macOS).
 pub fn read_standard_slot(
     allow_file_fallback: bool,
 ) -> Result<Option<DiscoveredExternalGrant>, String> {
-    if let Ok(Some(wire)) =
-        NativeOsSecretStore.get_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD)
-    {
-        if let Ok(Some(grant)) = parse_stored_grant_wire(&wire, GrantTrack::Standard) {
-            return Ok(Some(grant));
-        }
-    }
-    if allow_file_fallback {
-        return read_gemini_file_grant();
-    }
-    Ok(None)
+    let gemini_root = allow_file_fallback.then(resolve_gemini_root_dir).flatten();
+    read_standard_slot_with_fallback(
+        &NativeOsSecretStore,
+        gemini_root.as_deref(),
+        allow_file_fallback,
+    )
 }
 
-/// Capture-path Standard slot lookup: tries silent OS Keyring + `~/.gemini/*` files first, then
-/// (on macOS only) a preflight-verified zero-popup `/usr/bin/security` lookup for untouched `apple-tool:` items.
+/// Capture-path Standard slot lookup: tries silent OS Keyring first, then (on macOS outside
+/// sandboxed keyring mode) a preflight-verified zero-popup `/usr/bin/security` lookup for
+/// untouched `apple-tool:` Keychain items, and finally `~/.gemini/*` fallback files.
+/// Never falls back past an authoritative `SlotReadState::ExplicitlyCleared` (`"token": null`).
 pub fn read_standard_slot_for_capture() -> Result<Option<DiscoveredExternalGrant>, String> {
-    if let Some(grant) = read_standard_slot(true)? {
-        return Ok(Some(grant));
+    match read_standard_slot_state_with(&NativeOsSecretStore) {
+        Ok(SlotReadState::Found(grant)) => return Ok(Some(grant)),
+        Ok(SlotReadState::ExplicitlyCleared) => return Ok(None),
+        Ok(SlotReadState::MissingOrUnreadable) | Err(_) => {}
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(Some(wire)) =
-            os_driver::fetch_secret_for_capture(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD)
-        {
-            return parse_stored_grant_wire(&wire, GrantTrack::Standard);
+        if !crate::sandbox::use_sandbox_keyring() {
+            if let Ok(Some(wire)) =
+                os_driver::fetch_secret_for_capture(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD)
+            {
+                match parse_stored_grant_state(&wire, GrantTrack::Standard) {
+                    Ok(SlotReadState::Found(grant)) => return Ok(Some(grant)),
+                    Ok(SlotReadState::ExplicitlyCleared) => return Ok(None),
+                    Ok(SlotReadState::MissingOrUnreadable) | Err(_) => {}
+                }
+            }
+        }
+    }
+    if let Some(gemini_root) = resolve_gemini_root_dir() {
+        match read_gemini_file_grant_state_in_dir(&gemini_root)? {
+            SlotReadState::Found(grant) => return Ok(Some(grant)),
+            SlotReadState::ExplicitlyCleared | SlotReadState::MissingOrUnreadable => {}
         }
     }
     Ok(None)
@@ -613,8 +759,12 @@ fn write_unified_slot_with_fallback(
         return Ok(false);
     }
 
-    let payload =
-        build_unified_slot_wire(metadata_wire, profile, uses_go_keyring_base64_wrapper())?;
+    let payload = build_unified_slot_wire_bounded(
+        metadata_wire,
+        profile,
+        uses_go_keyring_base64_wrapper(),
+        os_keyring_max_wire_bytes(),
+    )?;
     backend.put_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED, &payload)?;
     Ok(has_uni)
 }
@@ -642,8 +792,12 @@ fn write_standard_slot_with_fallback(
         .flatten();
     let metadata_wire = existing.as_deref().or(fallback_existing_wire);
     let has_std = profile.standard_slot_grant().is_some();
-    let payload =
-        build_standard_slot_wire(metadata_wire, profile, uses_go_keyring_base64_wrapper())?;
+    let payload = build_standard_slot_wire_bounded(
+        metadata_wire,
+        profile,
+        uses_go_keyring_base64_wrapper(),
+        os_keyring_max_wire_bytes(),
+    )?;
     backend.put_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD, &payload)?;
     Ok(has_std)
 }
@@ -698,64 +852,98 @@ pub fn write_gemini_fallback_files_in_dir(
     .find_map(|p| fs::read_to_string(p).ok())
     .filter(|s| !s.trim().is_empty());
 
-    let unified_json = build_unified_slot_wire(existing_unified.as_deref(), profile, false)?;
-    let standard_json = build_standard_slot_wire(existing_standard.as_deref(), profile, false)?;
+    let unified_json =
+        build_unified_slot_wire_bounded(existing_unified.as_deref(), profile, false, None)?;
+    let standard_json =
+        build_standard_slot_wire_bounded(existing_standard.as_deref(), profile, false, None)?;
     let has_uni = profile.unified_grant().is_some();
+    let has_std = profile.standard_slot_grant().is_some();
 
-    if matches!(scope, GeminiFileScope::AllLocal | GeminiFileScope::CliOnly) {
-        fs::create_dir_all(&cli_dir)
-            .map_err(|e| format!("Failed creating {:?}: {}", cli_dir, e))?;
-        write_atomic_private(
-            &cli_dir.join("antigravity-oauth-token"),
-            standard_json.as_bytes(),
-        )?;
-        write_atomic_private(
-            &cli_dir.join("antigravity-oauth-token-unified"),
-            unified_json.as_bytes(),
-        )?;
-    }
-    if matches!(
+    let in_cli_scope = matches!(scope, GeminiFileScope::AllLocal | GeminiFileScope::CliOnly);
+    let in_desktop_scope = matches!(
         scope,
         GeminiFileScope::AllLocal | GeminiFileScope::DesktopAndHub
-    ) {
+    );
+
+    // Always null ALL 3 Unified fallback files when switching to a Standard-only account (`!has_uni`)
+    // and symmetrically null ALL 3 Standard fallback files when switching to a Unified-only account
+    // (`!has_std`), regardless of `scope`, so out-of-scope slots can never leak stale credentials.
+    let write_cli_std = in_cli_scope || !has_std;
+    let write_cli_uni = in_cli_scope || !has_uni;
+    if write_cli_std || write_cli_uni {
+        fs::create_dir_all(&cli_dir)
+            .map_err(|e| format!("Failed creating {:?}: {}", cli_dir, e))?;
+        if write_cli_std {
+            write_atomic_private(
+                &cli_dir.join("antigravity-oauth-token"),
+                standard_json.as_bytes(),
+            )?;
+        }
+        if write_cli_uni {
+            write_atomic_private(
+                &cli_dir.join("antigravity-oauth-token-unified"),
+                unified_json.as_bytes(),
+            )?;
+        }
+    }
+
+    let write_desktop_std = in_desktop_scope || !has_std;
+    let write_desktop_uni = in_desktop_scope || !has_uni;
+    if write_desktop_std || write_desktop_uni {
         fs::create_dir_all(&ag_dir).map_err(|e| format!("Failed creating {:?}: {}", ag_dir, e))?;
-        write_atomic_private(
-            &gemini_root.join("jetski-standalone-oauth-token"),
-            standard_json.as_bytes(),
-        )?;
-        write_atomic_private(
-            &gemini_root.join("jetski-standalone-oauth-token-unified"),
-            unified_json.as_bytes(),
-        )?;
-        write_atomic_private(
-            &ag_dir.join("antigravity-oauth-token"),
-            standard_json.as_bytes(),
-        )?;
-        write_atomic_private(
-            &ag_dir.join("antigravity-oauth-token-unified"),
-            unified_json.as_bytes(),
-        )?;
+        if write_desktop_std {
+            write_atomic_private(
+                &gemini_root.join("jetski-standalone-oauth-token"),
+                standard_json.as_bytes(),
+            )?;
+            write_atomic_private(
+                &ag_dir.join("antigravity-oauth-token"),
+                standard_json.as_bytes(),
+            )?;
+        }
+        if write_desktop_uni {
+            write_atomic_private(
+                &gemini_root.join("jetski-standalone-oauth-token-unified"),
+                unified_json.as_bytes(),
+            )?;
+            write_atomic_private(
+                &ag_dir.join("antigravity-oauth-token-unified"),
+                unified_json.as_bytes(),
+            )?;
+        }
     }
 
     // Keep `~/.gemini/antigravity-unified-session` and per-slot `*-unified-session` markers
     // strictly aligned with Unified grant presence so neither `agy --hub`, `AG App`, nor
     // `agy server` (`antigravity-cli`) retains a stale unified session latch on Standard-only switches.
-    let mut unified_markers = vec![gemini_root.join("antigravity-unified-session")];
-    if matches!(scope, GeminiFileScope::AllLocal | GeminiFileScope::CliOnly) {
-        unified_markers.push(cli_dir.join("antigravity-oauth-token-unified-session"));
-    }
-    if matches!(
-        scope,
-        GeminiFileScope::AllLocal | GeminiFileScope::DesktopAndHub
-    ) {
-        unified_markers.push(gemini_root.join("jetski-standalone-oauth-token-unified-session"));
-        unified_markers.push(ag_dir.join("antigravity-oauth-token-unified-session"));
-    }
-    for marker in unified_markers {
-        if has_uni {
-            let _ = write_atomic_private(&marker, b"1\n");
-        } else if marker.exists() {
-            let _ = fs::remove_file(&marker);
+    if has_uni {
+        let mut unified_markers = vec![gemini_root.join("antigravity-unified-session")];
+        if in_cli_scope {
+            unified_markers.push(cli_dir.join("antigravity-oauth-token-unified-session"));
+        }
+        if in_desktop_scope {
+            unified_markers.push(gemini_root.join("jetski-standalone-oauth-token-unified-session"));
+            unified_markers.push(ag_dir.join("antigravity-oauth-token-unified-session"));
+        }
+        for marker in unified_markers {
+            write_atomic_private(&marker, b"1\n")?;
+        }
+    } else {
+        for marker in [
+            gemini_root.join("antigravity-unified-session"),
+            cli_dir.join("antigravity-oauth-token-unified-session"),
+            gemini_root.join("jetski-standalone-oauth-token-unified-session"),
+            ag_dir.join("antigravity-oauth-token-unified-session"),
+        ] {
+            if let Err(err) = fs::remove_file(&marker) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = ?marker,
+                        error = %err,
+                        "Failed removing stale unified session marker"
+                    );
+                }
+            }
         }
     }
 
@@ -773,19 +961,48 @@ pub fn write_gemini_fallback_files_in_dir(
             "expiry_date": expiry_ms,
             "id_token": std_grant.id_token,
         });
-        if let Ok(bytes) = serde_json::to_vec_pretty(&legacy_oauth_creds) {
-            let _ = write_atomic_private(&oauth_creds_path, &bytes);
+        match serde_json::to_vec_pretty(&legacy_oauth_creds) {
+            Ok(bytes) => {
+                if let Err(err) = write_atomic_private(&oauth_creds_path, &bytes) {
+                    tracing::warn!(
+                        path = ?oauth_creds_path,
+                        error = %err,
+                        "Failed writing legacy oauth_creds.json"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed serializing legacy oauth_creds.json");
+            }
         }
-    } else if oauth_creds_path.exists() {
-        let _ = fs::remove_file(&oauth_creds_path);
+    } else if let Err(err) = fs::remove_file(&oauth_creds_path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                path = ?oauth_creds_path,
+                error = %err,
+                "Failed removing stale legacy oauth_creds.json"
+            );
+        }
     }
 
     let accounts_meta = serde_json::json!({
         "active": profile.email,
         "old": []
     });
-    if let Ok(bytes) = serde_json::to_vec_pretty(&accounts_meta) {
-        let _ = write_atomic_private(&gemini_root.join("google_accounts.json"), &bytes);
+    let accounts_path = gemini_root.join("google_accounts.json");
+    match serde_json::to_vec_pretty(&accounts_meta) {
+        Ok(bytes) => {
+            if let Err(err) = write_atomic_private(&accounts_path, &bytes) {
+                tracing::warn!(
+                    path = ?accounts_path,
+                    error = %err,
+                    "Failed writing google_accounts.json"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed serializing google_accounts.json");
+        }
     }
 
     Ok(())
@@ -878,6 +1095,34 @@ pub fn is_cli_shared_server_auto_start_configured_in_dir(gemini_root: &Path) -> 
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto-start"))
 }
 
+fn read_gemini_unified_file_grant_state_in_dir(root: &Path) -> Result<SlotReadState, String> {
+    let candidates = [
+        root.join("antigravity-cli")
+            .join("antigravity-oauth-token-unified"),
+        root.join("jetski-standalone-oauth-token-unified"),
+        root.join("antigravity")
+            .join("antigravity-oauth-token-unified"),
+    ];
+
+    let mut saw_explicitly_cleared = false;
+    for file in candidates {
+        if let Ok(raw) = fs::read_to_string(&file) {
+            match parse_stored_grant_state(&raw, GrantTrack::Unified) {
+                Ok(SlotReadState::Found(grant)) => return Ok(SlotReadState::Found(grant)),
+                Ok(SlotReadState::ExplicitlyCleared) => {
+                    saw_explicitly_cleared = true;
+                }
+                Ok(SlotReadState::MissingOrUnreadable) | Err(_) => {}
+            }
+        }
+    }
+    if saw_explicitly_cleared {
+        Ok(SlotReadState::ExplicitlyCleared)
+    } else {
+        Ok(SlotReadState::MissingOrUnreadable)
+    }
+}
+
 pub fn read_gemini_unified_file_grant() -> Result<Option<DiscoveredExternalGrant>, String> {
     let Some(gemini_root) = resolve_gemini_root_dir() else {
         return Ok(None);
@@ -888,22 +1133,37 @@ pub fn read_gemini_unified_file_grant() -> Result<Option<DiscoveredExternalGrant
 pub fn read_gemini_unified_file_grant_in_dir(
     root: &Path,
 ) -> Result<Option<DiscoveredExternalGrant>, String> {
+    match read_gemini_unified_file_grant_state_in_dir(root)? {
+        SlotReadState::Found(grant) => Ok(Some(grant)),
+        SlotReadState::ExplicitlyCleared | SlotReadState::MissingOrUnreadable => Ok(None),
+    }
+}
+
+fn read_gemini_file_grant_state_in_dir(root: &Path) -> Result<SlotReadState, String> {
     let candidates = [
-        root.join("antigravity-cli")
-            .join("antigravity-oauth-token-unified"),
-        root.join("jetski-standalone-oauth-token-unified"),
-        root.join("antigravity")
-            .join("antigravity-oauth-token-unified"),
+        root.join("antigravity-cli").join("antigravity-oauth-token"),
+        root.join("jetski-standalone-oauth-token"),
+        root.join("antigravity").join("antigravity-oauth-token"),
+        root.join("oauth_creds.json"),
     ];
 
+    let mut saw_explicitly_cleared = false;
     for file in candidates {
         if let Ok(raw) = fs::read_to_string(&file) {
-            if let Ok(Some(grant)) = parse_stored_grant_wire(&raw, GrantTrack::Unified) {
-                return Ok(Some(grant));
+            match parse_stored_grant_state(&raw, GrantTrack::Standard) {
+                Ok(SlotReadState::Found(grant)) => return Ok(SlotReadState::Found(grant)),
+                Ok(SlotReadState::ExplicitlyCleared) => {
+                    saw_explicitly_cleared = true;
+                }
+                Ok(SlotReadState::MissingOrUnreadable) | Err(_) => {}
             }
         }
     }
-    Ok(None)
+    if saw_explicitly_cleared {
+        Ok(SlotReadState::ExplicitlyCleared)
+    } else {
+        Ok(SlotReadState::MissingOrUnreadable)
+    }
 }
 
 pub fn read_gemini_file_grant() -> Result<Option<DiscoveredExternalGrant>, String> {
@@ -916,21 +1176,10 @@ pub fn read_gemini_file_grant() -> Result<Option<DiscoveredExternalGrant>, Strin
 pub fn read_gemini_file_grant_in_dir(
     root: &Path,
 ) -> Result<Option<DiscoveredExternalGrant>, String> {
-    let candidates = [
-        root.join("antigravity-cli").join("antigravity-oauth-token"),
-        root.join("jetski-standalone-oauth-token"),
-        root.join("antigravity").join("antigravity-oauth-token"),
-        root.join("oauth_creds.json"),
-    ];
-
-    for file in candidates {
-        if let Ok(raw) = fs::read_to_string(&file) {
-            if let Ok(Some(grant)) = parse_stored_grant_wire(&raw, GrantTrack::Standard) {
-                return Ok(Some(grant));
-            }
-        }
+    match read_gemini_file_grant_state_in_dir(root)? {
+        SlotReadState::Found(grant) => Ok(Some(grant)),
+        SlotReadState::ExplicitlyCleared | SlotReadState::MissingOrUnreadable => Ok(None),
     }
-    Ok(None)
 }
 
 mod os_driver {
@@ -1526,13 +1775,29 @@ mod os_driver {
             if let Some(cmd_line) =
                 super::super::format_macos_security_add_cmd(service, account, value)
             {
-                run_security_interactive_stdin(&cmd_line)?;
-                let item_present = {
-                    let _no_ui = ScopedNoKeychainUi::acquire();
-                    copy_generic_password_item_ref(service, account).is_some()
-                };
-                if item_present {
-                    return Ok(());
+                match run_security_interactive_stdin(&cmd_line) {
+                    Ok(()) => {
+                        let item_present = {
+                            let _no_ui = ScopedNoKeychainUi::acquire();
+                            copy_generic_password_item_ref(service, account).is_some()
+                        };
+                        if item_present {
+                            return Ok(());
+                        }
+                        tracing::warn!(
+                            service,
+                            account,
+                            "macOS /usr/bin/security -i succeeded without visible item; falling back to silent C API"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            service,
+                            account,
+                            error = %redact_secrets(&err),
+                            "macOS /usr/bin/security -i failed; falling back to silent C API"
+                        );
+                    }
                 }
             }
 
@@ -1580,65 +1845,174 @@ mod os_driver {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn fetch_secret(service: &str, account: &str) -> Result<Option<String>, String> {
-        use std::process::{Command, Stdio};
+    mod linux_secret_tool {
+        use crate::utils::redact::redact_secrets;
+        use std::io::{Read, Write};
+        use std::process::{Child, Command, ExitStatus, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
 
-        let output = match Command::new("secret-tool")
-            .args(["lookup", "service", service, "username", account])
-            .stdin(Stdio::null())
-            .output()
-        {
-            Ok(o) => o,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("secret-tool lookup error: {}", e)),
-        };
-        if !output.status.success() {
-            return Ok(None);
+        const SECRET_TOOL_TIMEOUT: Duration = Duration::from_secs(5);
+
+        enum WaitOutcome {
+            Exited {
+                status: ExitStatus,
+                stdout: String,
+                stderr: String,
+            },
+            TimedOut,
         }
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok((!text.is_empty()).then_some(text))
+
+        fn wait_child_with_timeout(
+            mut child: Child,
+            timeout: Duration,
+        ) -> Result<WaitOutcome, String> {
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Ok(WaitOutcome::TimedOut);
+                        }
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(e) => return Err(format!("secret-tool wait error: {}", e)),
+                }
+            };
+
+            let mut stdout_buf = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                let _ = out.read_to_end(&mut stdout_buf);
+            }
+            let mut stderr_buf = Vec::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_end(&mut stderr_buf);
+            }
+            Ok(WaitOutcome::Exited {
+                status,
+                stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr_buf).into_owned(),
+            })
+        }
+
+        pub(super) fn fetch_secret(service: &str, account: &str) -> Result<Option<String>, String> {
+            let child = match Command::new("secret-tool")
+                .args(["lookup", "service", service, "username", account])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("secret-tool lookup error: {}", e)),
+            };
+
+            match wait_child_with_timeout(child, SECRET_TOOL_TIMEOUT)? {
+                WaitOutcome::TimedOut => {
+                    tracing::warn!(
+                        service,
+                        account,
+                        "secret-tool lookup timed out after 5s; falling back to ~/.gemini files"
+                    );
+                    Ok(None)
+                }
+                WaitOutcome::Exited {
+                    status,
+                    stdout,
+                    stderr,
+                } => {
+                    if !status.success() {
+                        let trimmed_err = stderr.trim();
+                        if !trimmed_err.is_empty()
+                            && super::super::is_linux_secret_service_unavailable_stderr(trimmed_err)
+                        {
+                            tracing::warn!(
+                                service,
+                                account,
+                                error = %redact_secrets(trimmed_err),
+                                "Linux D-Bus secret service unavailable or locked during lookup; falling back to ~/.gemini files"
+                            );
+                        }
+                        return Ok(None);
+                    }
+                    let text = stdout.trim().to_string();
+                    Ok((!text.is_empty()).then_some(text))
+                }
+            }
+        }
+
+        pub(super) fn store_secret(
+            service: &str,
+            account: &str,
+            value: &str,
+        ) -> Result<(), String> {
+            let mut child = match Command::new("secret-tool")
+                .args([
+                    "store",
+                    &format!("--label={}:{}", service, account),
+                    "service",
+                    service,
+                    "username",
+                    account,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::warn!("secret-tool binary not installed; relying on ~/.gemini files");
+                    return Ok(());
+                }
+                Err(e) => return Err(format!("secret-tool store spawn error: {}", e)),
+            };
+
+            if let Some(mut pipe) = child.stdin.take() {
+                let _ = pipe.write_all(value.as_bytes());
+            }
+
+            match wait_child_with_timeout(child, SECRET_TOOL_TIMEOUT)? {
+                WaitOutcome::TimedOut => {
+                    tracing::warn!(
+                        service,
+                        account,
+                        "secret-tool store timed out after 5s; relying on ~/.gemini files"
+                    );
+                    Ok(())
+                }
+                WaitOutcome::Exited { status, stderr, .. } => {
+                    if !status.success() {
+                        let redacted = redact_secrets(stderr.trim());
+                        if super::super::is_linux_secret_service_unavailable_stderr(&stderr) {
+                            tracing::warn!(
+                                service,
+                                account,
+                                error = %redacted,
+                                "Linux D-Bus secret service unavailable or locked; relying on ~/.gemini files"
+                            );
+                            return Ok(());
+                        }
+                        return Err(format!("secret-tool store failed: {}", redacted));
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn fetch_secret(service: &str, account: &str) -> Result<Option<String>, String> {
+        linux_secret_tool::fetch_secret(service, account)
     }
 
     #[cfg(target_os = "linux")]
     pub fn store_secret(service: &str, account: &str, value: &str) -> Result<(), String> {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let mut proc = match Command::new("secret-tool")
-            .args([
-                "store",
-                &format!("--label={}:{}", service, account),
-                "service",
-                service,
-                "username",
-                account,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::warn!("secret-tool binary not installed; relying on ~/.gemini files");
-                return Ok(());
-            }
-            Err(e) => return Err(format!("secret-tool store spawn error: {}", e)),
-        };
-
-        if let Some(mut pipe) = proc.stdin.take() {
-            let _ = pipe.write_all(value.as_bytes());
-        }
-        let res = proc
-            .wait_with_output()
-            .map_err(|e| format!("secret-tool wait error: {}", e))?;
-        if !res.status.success() {
-            return Err(format!(
-                "secret-tool store failed: {}",
-                String::from_utf8_lossy(&res.stderr).trim()
-            ));
-        }
-        Ok(())
+        linux_secret_tool::store_secret(service, account, value)
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -2053,6 +2427,245 @@ mod tests {
                 rel
             );
         }
+    }
+
+    #[test]
+    fn scoped_gemini_fallback_writes_still_clear_all_opposite_slot_files_and_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let uni_prof = make_profile(GrantTrack::Unified, "1//0g_uni_scoped");
+        let std_prof = make_profile(GrantTrack::Standard, "1//0g_std_scoped");
+
+        // 1. Populate all Unified files + all 4 markers via AllLocal.
+        write_gemini_fallback_files_in_dir(root, &uni_prof, GeminiFileScope::AllLocal).unwrap();
+        assert!(read_gemini_unified_file_grant_in_dir(root)
+            .unwrap()
+            .is_some());
+
+        // 2. Switch to Standard-only with narrow `DesktopAndHub` scope: MUST STILL null ALL 3
+        //    `*-oauth-token-unified` files (including `antigravity-cli`) and delete ALL 4 markers!
+        write_gemini_fallback_files_in_dir(root, &std_prof, GeminiFileScope::DesktopAndHub)
+            .unwrap();
+        for rel in [
+            "jetski-standalone-oauth-token-unified",
+            "antigravity-cli/antigravity-oauth-token-unified",
+            "antigravity/antigravity-oauth-token-unified",
+        ] {
+            let raw = fs::read_to_string(root.join(rel)).unwrap();
+            assert_eq!(
+                parse_stored_grant_state(&raw, GrantTrack::Unified).unwrap(),
+                SlotReadState::ExplicitlyCleared,
+                "Expected {} to be explicitly nulled even under DesktopAndHub scope",
+                rel
+            );
+        }
+        for marker in [
+            "antigravity-unified-session",
+            "jetski-standalone-oauth-token-unified-session",
+            "antigravity-cli/antigravity-oauth-token-unified-session",
+            "antigravity/antigravity-oauth-token-unified-session",
+        ] {
+            assert!(
+                !root.join(marker).exists(),
+                "Expected {} to be removed on Standard-only switch regardless of scope",
+                marker
+            );
+        }
+
+        // 3. Re-populate Standard files across all scopes, then switch to Unified-only with narrow
+        //    `CliOnly` scope: MUST symmetrically null ALL 3 Standard files (incl. Desktop/Hub)!
+        write_gemini_fallback_files_in_dir(root, &std_prof, GeminiFileScope::AllLocal).unwrap();
+        write_gemini_fallback_files_in_dir(root, &uni_prof, GeminiFileScope::CliOnly).unwrap();
+        for rel in [
+            "jetski-standalone-oauth-token",
+            "antigravity-cli/antigravity-oauth-token",
+            "antigravity/antigravity-oauth-token",
+        ] {
+            let raw = fs::read_to_string(root.join(rel)).unwrap();
+            assert_eq!(
+                parse_stored_grant_state(&raw, GrantTrack::Standard).unwrap(),
+                SlotReadState::ExplicitlyCleared,
+                "Expected {} to be explicitly nulled even under CliOnly scope",
+                rel
+            );
+        }
+    }
+
+    #[test]
+    fn explicitly_cleared_keyring_or_primary_file_blocks_stale_disk_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let keyring = MockSecretStore::default();
+
+        let uni_prof = make_profile(GrantTrack::Unified, "1//0g_stale_uni");
+        let std_prof = make_profile(GrantTrack::Standard, "1//0g_stale_std");
+
+        // Seed disk files for BOTH slots (Unified via AllLocal + Standard in antigravity/).
+        write_gemini_fallback_files_in_dir(root, &uni_prof, GeminiFileScope::AllLocal).unwrap();
+        fs::write(
+            root.join("antigravity").join("antigravity-oauth-token"),
+            build_standard_slot_wire_bounded(None, &std_prof, false, None).unwrap(),
+        )
+        .unwrap();
+
+        // (a) Authoritative ExplicitlyCleared OS Keyring (`{"token": null}`) MUST NOT fall back to stale disk files!
+        let cleared_uni = r#"{"token":null,"aicode_scope_sign_out_attempted_at":1798000000}"#;
+        let cleared_std = r#"{"token":null,"aicode_scope_sign_out_attempted_at":1798000000}"#;
+        keyring
+            .put_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_UNIFIED, cleared_uni)
+            .unwrap();
+        keyring
+            .put_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD, cleared_std)
+            .unwrap();
+
+        assert_eq!(
+            read_unified_slot_state_with(&keyring).unwrap(),
+            SlotReadState::ExplicitlyCleared
+        );
+        assert_eq!(
+            read_standard_slot_state_with(&keyring).unwrap(),
+            SlotReadState::ExplicitlyCleared
+        );
+        assert!(
+            read_unified_slot_with_fallback(&keyring, Some(root), true)
+                .unwrap()
+                .is_none(),
+            "ExplicitlyCleared Unified keyring must suppress stale disk Unified fallback"
+        );
+        assert!(
+            read_standard_slot_with_fallback(&keyring, Some(root), true)
+                .unwrap()
+                .is_none(),
+            "ExplicitlyCleared Standard keyring must suppress stale disk Standard fallback"
+        );
+
+        // (b) When OS Keyring is missing/unreadable and `antigravity-cli/*` is `{"token": null}`
+        //     while `antigravity/*` holds a valid grant, disk fallback discovers that valid grant.
+        let empty_keyring = MockSecretStore::default();
+        fs::write(
+            root.join("antigravity-cli")
+                .join("antigravity-oauth-token-unified"),
+            cleared_uni,
+        )
+        .unwrap();
+        fs::write(
+            root.join("jetski-standalone-oauth-token-unified"),
+            cleared_uni,
+        )
+        .unwrap();
+        fs::write(
+            root.join("antigravity-cli").join("antigravity-oauth-token"),
+            cleared_std,
+        )
+        .unwrap();
+        fs::write(root.join("jetski-standalone-oauth-token"), cleared_std).unwrap();
+
+        let discovered_uni = read_unified_slot_with_fallback(&empty_keyring, Some(root), true)
+            .unwrap()
+            .expect(
+                "valid grant in antigravity/* must be discovered despite cleared antigravity-cli/*",
+            );
+        assert_eq!(discovered_uni.refresh_token, "1//0g_stale_uni");
+        let discovered_std = read_standard_slot_with_fallback(&empty_keyring, Some(root), true)
+            .unwrap()
+            .expect("valid Standard grant in antigravity/* must be discovered despite cleared antigravity-cli/*");
+        assert_eq!(discovered_std.refresh_token, "1//0g_stale_std");
+
+        // (c) When ALL present disk files are `{"token": null}`, `read_gemini_*_file_grant_state_in_dir`
+        //     returns `SlotReadState::ExplicitlyCleared` and `read_*_with_fallback` returns `None`.
+        fs::write(
+            root.join("antigravity")
+                .join("antigravity-oauth-token-unified"),
+            cleared_uni,
+        )
+        .unwrap();
+        fs::write(
+            root.join("antigravity").join("antigravity-oauth-token"),
+            cleared_std,
+        )
+        .unwrap();
+        assert_eq!(
+            read_gemini_unified_file_grant_state_in_dir(root).unwrap(),
+            SlotReadState::ExplicitlyCleared
+        );
+        assert_eq!(
+            read_gemini_file_grant_state_in_dir(root).unwrap(),
+            SlotReadState::ExplicitlyCleared
+        );
+        assert!(
+            read_unified_slot_with_fallback(&empty_keyring, Some(root), true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_standard_slot_with_fallback(&empty_keyring, Some(root), true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn windows_plain_json_wire_compacts_under_2560_bytes_while_disk_preserves_full_jwt() {
+        let mut prof = make_profile(GrantTrack::Standard, "1//0g_win_enterprise_rt");
+        let huge_jwt = format!("eyJhbGciOiJSUzI1NiJ9.{}.sig", "b".repeat(3000));
+        prof.grants.get_mut(&GrantTrack::Standard).unwrap().id_token = Some(huge_jwt.clone());
+
+        let existing = format!(
+            r#"{{"token":null,"aicode_scope_sign_out_attempted_at":1798555666,"extra":"{}"}}"#,
+            "z".repeat(400)
+        );
+
+        // Windows Credential Manager limit (`MAX_WINDOWS_CRED_BLOB_BYTES = 2560`) compacts plain JSON
+        let win_wire = build_standard_slot_wire_bounded(
+            Some(&existing),
+            &prof,
+            false,
+            Some(MAX_WINDOWS_CRED_BLOB_BYTES),
+        )
+        .unwrap();
+        assert!(
+            win_wire.len() <= MAX_WINDOWS_CRED_BLOB_BYTES,
+            "Windows plain-JSON keyring wire {} exceeded {} bytes",
+            win_wire.len(),
+            MAX_WINDOWS_CRED_BLOB_BYTES
+        );
+        let parsed = parse_stored_grant_wire(&win_wire, GrantTrack::Standard)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.refresh_token, "1//0g_win_enterprise_rt");
+        assert_eq!(parsed.email.as_deref(), Some("user@gmail.com"));
+        let decoded: Value = serde_json::from_str(&win_wire).unwrap();
+        assert_eq!(
+            decoded["aicode_scope_sign_out_attempted_at"].as_i64(),
+            Some(1_798_555_666)
+        );
+        assert!(decoded.get("id_token").is_none());
+
+        // Disk fallback (`max_wire_bytes = None`) preserves the full JWT intact.
+        let disk_wire =
+            build_standard_slot_wire_bounded(Some(&existing), &prof, false, None).unwrap();
+        assert!(disk_wire.len() > MAX_WINDOWS_CRED_BLOB_BYTES);
+        assert!(disk_wire.contains(&huge_jwt));
+    }
+
+    #[test]
+    fn linux_secret_service_unavailable_stderr_classifier_matches_dbus_and_locked_keyring() {
+        for benign in [
+            "Cannot autolaunch D-Bus without X11 $DISPLAY",
+            "The name org.freedesktop.secrets was not provided by any .service files",
+            "Cannot create an item in a locked collection",
+            "secret-tool: Collection is locked",
+        ] {
+            assert!(
+                is_linux_secret_service_unavailable_stderr(benign),
+                "Expected graceful degradation for: {}",
+                benign
+            );
+        }
+        assert!(!is_linux_secret_service_unavailable_stderr(
+            "invalid command line option --unknown"
+        ));
     }
 
     #[cfg(target_os = "macos")]
