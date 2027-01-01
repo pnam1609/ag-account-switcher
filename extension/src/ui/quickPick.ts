@@ -12,6 +12,7 @@ export type QuickPickAction =
   | { action: 'switch'; account: AccountView }
   | { action: 'reauth'; account: AccountView }
   | { action: 'copyToken'; account: AccountView }
+  | { action: 'remove'; account: AccountView }
   | { action: 'addOAuth' }
   | { action: 'addByToken' }
   | { action: 'capture' }
@@ -24,7 +25,7 @@ export interface SwitcherQuickPickItem extends vscode.QuickPickItem {
 }
 
 interface QuickPickButtonWithId extends vscode.QuickInputButton {
-  readonly id: 'copyToken' | 'refresh' | 'openSettings';
+  readonly id: 'copyToken' | 'remove' | 'refresh' | 'openSettings';
 }
 
 interface ParsedAccountEntry {
@@ -77,7 +78,7 @@ function parseAccountEntry(acc: AccountView): ParsedAccountEntry {
   return {
     account: acc,
     isActive: acc.active_on.length > 0,
-    isBlocked: Boolean(acc.banned || acc.validation_blocked),
+    isBlocked: Boolean(acc.banned || acc.validation_blocked || acc.quota?.is_forbidden),
     tierLabel: formatTierBadge(acc.quota?.subscription_tier)?.label || 'Free',
     g5,
     g7,
@@ -111,6 +112,7 @@ function buildAccountItem(
   entry: ParsedAccountEntry,
   alertThreshold: number,
   copyTokenButton: QuickPickButtonWithId,
+  removeAccountButton: QuickPickButtonWithId,
 ): SwitcherQuickPickItem {
   const { account: acc, isActive, isBlocked, tierLabel, g5, g7, c5, g5Reset, g7Reset } = entry;
   const isLow =
@@ -127,7 +129,17 @@ function buildAccountItem(
 
   const descParts: string[] = [tierLabel];
   if (isBlocked) {
-    descParts.push(acc.banned ? 'Suspended' : 'Validation Required');
+    const reason = (acc.quota?.forbidden_reason ?? '').toLowerCase();
+    const isExpired = reason.includes('invalid_grant') || reason.includes('expired or revoked');
+    descParts.push(
+      acc.banned
+        ? 'Suspended'
+        : acc.validation_blocked
+          ? 'Validation Required'
+          : isExpired
+            ? 'Session Expired'
+            : 'Access Forbidden',
+    );
   } else {
     if (g5 != null && g7 != null) {
       descParts.push(`G ${g5}% / ${g7}%`);
@@ -143,7 +155,21 @@ function buildAccountItem(
 
   const detailParts: string[] = [];
   if (isBlocked) {
-    detailParts.push('Select to re-authenticate via Google OAuth');
+    const reason = (acc.quota?.forbidden_reason ?? '').toLowerCase();
+    const isExpired = reason.includes('invalid_grant') || reason.includes('expired or revoked');
+    if (acc.banned) {
+      detailParts.push(
+        acc.appeal_url
+          ? 'Account suspended by Google · Select to open appeal page'
+          : 'Account suspended by Google · Select to check status',
+      );
+    } else if (acc.validation_blocked) {
+      detailParts.push('Google requires verification · Select to verify in browser');
+    } else if (isExpired) {
+      detailParts.push('Session expired · Select to re-authenticate via Google OAuth');
+    } else {
+      detailParts.push('Access forbidden · Select to re-authenticate via Google OAuth');
+    }
   } else {
     const resetSegments: string[] = [];
     if (g5Reset) resetSegments.push(`5h: ${g5Reset}`);
@@ -164,7 +190,7 @@ function buildAccountItem(
     label: `${icon} ${acc.email}`,
     description: descParts.join(' · '),
     detail: detailParts.length > 0 ? detailParts.join(' · ') : undefined,
-    buttons: [copyTokenButton],
+    buttons: [copyTokenButton, removeAccountButton],
     action: isBlocked ? 'reauth' : 'switch',
     account: acc,
   };
@@ -176,6 +202,7 @@ export function buildAccountQuickPickItems(
 ): SwitcherQuickPickItem[] {
   const items: SwitcherQuickPickItem[] = [];
   const copyTokenButton = createButton('copyToken', 'key', 'Copy Refresh Token');
+  const removeAccountButton = createButton('remove', 'trash', 'Delete Account');
 
   if (state && state.accounts.length > 0) {
     const parsed = state.accounts.map(parseAccountEntry);
@@ -188,7 +215,7 @@ export function buildAccountQuickPickItems(
         kind: vscode.QuickPickItemKind.Separator,
       });
       for (const entry of activeEntries) {
-        items.push(buildAccountItem(entry, alertThreshold, copyTokenButton));
+        items.push(buildAccountItem(entry, alertThreshold, copyTokenButton, removeAccountButton));
       }
     }
 
@@ -198,7 +225,7 @@ export function buildAccountQuickPickItems(
         kind: vscode.QuickPickItemKind.Separator,
       });
       for (const entry of standbyEntries) {
-        items.push(buildAccountItem(entry, alertThreshold, copyTokenButton));
+        items.push(buildAccountItem(entry, alertThreshold, copyTokenButton, removeAccountButton));
       }
     }
   }
@@ -272,7 +299,12 @@ export async function showAccountQuickPick(
           finish(undefined);
           return;
         }
-        if (picked.action === 'switch' || picked.action === 'reauth' || picked.action === 'copyToken') {
+        if (
+          picked.action === 'switch' ||
+          picked.action === 'reauth' ||
+          picked.action === 'copyToken' ||
+          picked.action === 'remove'
+        ) {
           if (!picked.account) {
             finish(undefined);
             return;
@@ -294,6 +326,8 @@ export async function showAccountQuickPick(
         const id = (event.button as Partial<QuickPickButtonWithId>).id;
         if (id === 'copyToken' && event.item.account) {
           finish({ action: 'copyToken', account: event.item.account });
+        } else if (id === 'remove' && event.item.account) {
+          finish({ action: 'remove', account: event.item.account });
         }
       }),
       qp.onDidHide(() => {

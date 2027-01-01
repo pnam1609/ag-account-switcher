@@ -19,7 +19,6 @@ import type {
   QuotaRefreshReport,
   ResponseEnvelope,
   SwitchResponse,
-  SwitchTarget,
 } from './types';
 import { redactSecrets } from '../utils/redact';
 
@@ -142,8 +141,9 @@ export class CoreClient {
     });
   }
 
-  public ping(): Promise<PingResponse> {
-    return this.execJson<PingResponse>(['ping'], 5_000);
+  public ping(ensureCliSharedServer = false): Promise<PingResponse> {
+    const args = ensureCliSharedServer ? ['ping', '--ensure-cli-shared-server'] : ['ping'];
+    return this.execJson<PingResponse>(args, 5_000);
   }
 
   public status(passive = false): Promise<ActiveClientsStatus> {
@@ -205,25 +205,20 @@ export class CoreClient {
 
   public switchAccount(
     accountId: string,
-    targets: SwitchTarget = 'all',
     syncWsl = true,
     isAuto = false,
     hostPid: number = process.pid,
+    cliAutoSharedServer = true,
   ): Promise<SwitchResponse> {
-    const args = [
-      'switch',
-      '--id',
-      accountId,
-      '--targets',
-      targets,
-      '--host-pid',
-      String(hostPid),
-    ];
+    const args = ['switch', '--id', accountId, '--host-pid', String(hostPid)];
     if (syncWsl) {
       args.push('--sync-wsl');
     }
     if (isAuto) {
       args.push('--auto');
+    }
+    if (!cliAutoSharedServer) {
+      args.push('--no-cli-auto-shared-server');
     }
     return this.execJson<SwitchResponse>(args, 45_000);
   }

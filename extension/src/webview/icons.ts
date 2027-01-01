@@ -11,6 +11,29 @@ export const ICON_KEY =
   '<path d="M9.6 6.4 11.1 7.9"/>' +
   '</svg>';
 
+export const ICON_CHANNEL =
+  '<svg class="ico ico-14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M8 2.1 13.1 4.15v3.5c0 3.05-2.1 5.3-5.1 6.25-3-.95-5.1-3.2-5.1-6.25v-3.5L8 2.1Z"/>' +
+  '<path d="M8 5.65v4.3"/>' +
+  '<path d="M5.85 7.8h4.3"/>' +
+  '</svg>';
+
+export const ICON_MORE =
+  '<svg class="ico ico-14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">' +
+  '<circle cx="3.5" cy="8" r="1.15"/>' +
+  '<circle cx="8" cy="8" r="1.15"/>' +
+  '<circle cx="12.5" cy="8" r="1.15"/>' +
+  '</svg>';
+
+export const ICON_TRASH =
+  '<svg class="ico ico-14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M2.5 4.25h11"/>' +
+  '<path d="M6 4.25V2.75a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 .75.75v1.5"/>' +
+  '<path d="M4.25 4.25l.65 8.6a1.1 1.1 0 0 0 1.1 1h4a1.1 1.1 0 0 0 1.1-1l.65-8.6"/>' +
+  '<path d="M6.75 7.25v4"/>' +
+  '<path d="M9.25 7.25v4"/>' +
+  '</svg>';
+
 export const ICON_SWAP =
   '<svg class="ico ico-14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
   '<path d="M5.5 3.25 3 5.75l2.5 2.5"/>' +

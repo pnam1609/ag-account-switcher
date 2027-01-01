@@ -93,12 +93,47 @@ export function classifyModel(raw: string): { displayName: string; family: 'gemi
   return { displayName: clean ? clean.replace(/\b\w/g, (c) => c.toUpperCase()) : 'Unknown', family: 'other' };
 }
 
+function matchPricingFamilyKey(lower: string): string | null {
+  if (lower.includes('opus')) return 'opus';
+  if (lower.includes('haiku')) return 'haiku';
+  if (lower.includes('sonnet')) return 'sonnet';
+  if (lower.includes('flash-lite') || lower.includes('flash lite')) return 'flash-lite';
+  const is25 = lower.includes('2.5') || lower.includes('2_5');
+  if (lower.includes('flash')) return is25 ? 'gemini-2-flash' : 'gemini-3-flash';
+  if (lower.includes('gemini') || lower.includes('pro')) return is25 ? 'gemini-2-pro' : 'gemini-3-pro';
+  if (lower.includes('gpt')) return 'gpt-oss';
+  return null;
+}
+
 export function resolvePricingRate(
   rawModel: string,
   displayName: string,
   rates: Record<string, PricingRate>,
+  explicitUserKeys?: ReadonlySet<string>,
 ): PricingRate {
   const modelId = resolveRawModelId(rawModel);
+  const lower = `${modelId} ${displayName}`.toLowerCase();
+  if (lower.includes('checkpoint')) return ZERO_RATE;
+
+  // 1. Explicit user `antigravitySwitcher.modelPricing` overrides ALWAYS win over remote LiteLLM catalog
+  const directKey = [modelId.toLowerCase(), displayName.toLowerCase()].find((k) => rates[k] !== undefined);
+  const familyKey = matchPricingFamilyKey(lower);
+  if (directKey && (!DEFAULT_RATES[directKey] || explicitUserKeys?.has(directKey))) {
+    return rates[directKey];
+  }
+  if (
+    familyKey &&
+    rates[familyKey] &&
+    (explicitUserKeys
+      ? explicitUserKeys.has(familyKey)
+      : DEFAULT_RATES[familyKey]?.input !== rates[familyKey].input ||
+        DEFAULT_RATES[familyKey]?.output !== rates[familyKey].output ||
+        DEFAULT_RATES[familyKey]?.cache !== rates[familyKey].cache)
+  ) {
+    return rates[familyKey];
+  }
+
+  // 2. Remote LiteLLM catalog
   const lite = resolveLiteLlmPricing(modelId) ?? resolveLiteLlmPricing(displayName);
   if (lite) {
     return {
@@ -108,16 +143,11 @@ export function resolvePricingRate(
       reasoning: (lite.reasoningCostPerToken ?? lite.outputCostPerToken) * 1e6,
     };
   }
-  const lower = `${modelId} ${displayName}`.toLowerCase();
-  if (lower.includes('checkpoint')) return ZERO_RATE;
-  if (lower.includes('opus')) return rates.opus ?? DEFAULT_RATES.opus;
-  if (lower.includes('haiku')) return rates.haiku ?? DEFAULT_RATES.haiku;
-  if (lower.includes('sonnet')) return rates.sonnet ?? DEFAULT_RATES.sonnet;
-  if (lower.includes('flash-lite') || lower.includes('flash lite')) return rates['flash-lite'] ?? DEFAULT_RATES['flash-lite'];
-  const is25 = lower.includes('2.5') || lower.includes('2_5');
-  if (lower.includes('flash')) return rates[is25 ? 'gemini-2-flash' : 'gemini-3-flash'] ?? DEFAULT_RATES['gemini-3-flash'];
-  if (lower.includes('gemini') || lower.includes('pro')) return rates[is25 ? 'gemini-2-pro' : 'gemini-3-pro'] ?? DEFAULT_RATES['gemini-3-pro'];
-  if (lower.includes('gpt')) return rates['gpt-oss'] ?? DEFAULT_RATES['gpt-oss'];
+
+  // 3. Bundled default rates
+  if (familyKey) {
+    return rates[familyKey] ?? DEFAULT_RATES[familyKey] ?? ZERO_RATE;
+  }
   return ZERO_RATE;
 }
 
@@ -126,6 +156,7 @@ export function aggregateActivity(
   range: ActivityRange,
   rates: Record<string, PricingRate>,
   now = new Date(),
+  explicitUserKeys?: ReadonlySet<string>,
 ): ActivitySummaryView {
   const nowMs = now.getTime();
   const cutoffMs =
@@ -159,7 +190,7 @@ export function aggregateActivity(
     for (const t of convo.turns) {
       if (cutoffMs > 0 && t.tsMs < cutoffMs) continue;
       const { displayName, family } = classifyModel(t.model);
-      const rate = resolvePricingRate(t.model, displayName, rates);
+      const rate = resolvePricingRate(t.model, displayName, rates, explicitUserKeys);
       const costUsd = (t.inp * rate.input + t.out * rate.output + t.cache * rate.cache + t.reas * rate.reasoning) / 1e6;
       const savedUsd = Math.max(0, (t.cache * (rate.input - rate.cache)) / 1e6);
       const total = t.inp + t.out + t.cache + t.reas;

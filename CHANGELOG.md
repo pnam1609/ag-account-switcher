@@ -6,6 +6,61 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.0] - 2027-01-02
+
+### Added
+
+- **Zero-Interrupt Active-Chat Auto-Resume for `Antigravity Desktop` (`AG App` `v2.42+`):**
+  - Idle `AG App` windows (`0` active turns) now switch accounts silently in-place via `GetAuthStatus` (`< 300ms`, `0` subprocess kills, `0` UI reloads).
+  - Active-thread `AG App` windows (`>= 1` running turn) hot-restart their child `language_server` with self-restart exit code `42` (`0ms` respawn without `2000ms` crash cooldown or `MAX_RESTARTS` counter increments), coordinate staggered `RUNNING` resume checkpoints across `agyhub_summaries_proto.pb` and `conversation_summaries.db` alongside open VS Code / Antigravity IDE windows, eliminate redundant `DesktopClientAdapter` double-kills, and reload directly inside `/c/<id>` to continue streaming turns automatically without closing the window.
+- **Zero-Interrupt Active-Chat Auto-Resume for `agy` CLI (`Shared Server` Mode) & `cliAutoEnableSharedServer` Setting:**
+  - Added `antigravitySwitcher.cliAutoEnableSharedServer` (default `true`) to non-destructively set `"sharedServer": "auto-start"` in `~/.gemini/antigravity-cli/settings.json` on Host and running WSL2 distros whenever `sharedServer` is not already configured (never overwriting explicit `"off"` or `"attach"` user choices).
+  - Added adaptive live `cli-server.json` switching: idle `agy server` daemons switch silently via `GetAuthStatus`, while active-turn `agy server` daemons preserve `RUNNING` checkpoints across `~/.gemini/antigravity-cli/jetbox_summaries_proto.pb` and `conversation_summaries.db` and immediately respawn via `agy server start` so open terminal `agy` TUIs auto-reconnect (`tryRediscover`) and resume streaming turns in-place.
+  - Synchronized per-slot `*-unified-session` markers across `~/.gemini/*` and WSL2, and refined Auto-Switch CLI safety guards on Host and WSL2 to seamlessly rotate & resume `Shared Server` CLI sessions while continuing to fail closed on unmanaged `agy --no-server` sessions.
+
+### Changed
+
+- **Cleaner Account Card Headers with `[⋯]` Overflow Menu & Right-Aligned Active Tier Badge:**
+  - Removed the standalone `[🔑]` Copy Token button from Active Hero and Standby card headers and replaced it with a compact **`[⋯]` overflow menu** (`Add OAuth Channel` with `Unified 2.40+ · Enterprise` sublabel, `Copy Refresh Token`, and `Delete Account`, with keyboard `ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape` navigation and High Contrast theme parity).
+  - Right-aligned the Active Account Hero Card's tier badge directly beside `[⋯]` to match Standby cards (`[Tier] [⇄] [⋯]`), freeing horizontal space for long emails at `240px`.
+  - Added a per-row `$(trash)` Delete Account button alongside `$(key)` Copy Refresh Token in the QuickPick switcher, and upgraded the delete confirmation modal for active accounts to name the fallback standby account and automatically switch to it on confirmation.
+- **Disabled Redundant In-Webview Right-Click Menus:**
+  - Removed `menus["webview/context"]` card right-click items (now consolidated into the card **`[⋯]`** overflow menu) and suppressed VS Code's default in-webview `Cut / Copy / Paste` popup (`data-vscode-context='{"preventDefaultContextMenuItems":true}'` on `<body>` plus `contextmenu` `preventDefault()`), while keeping VS Code's native View Header context menu untouched.
+
+### Removed
+
+- **Specific-Client Switching (`Switch for Specific Client…` / `--targets`):**
+  - Removed `antigravitySwitcher.switchAccountTarget` and the sidecar `--targets` CLI flag so every manual and Auto-Switch consistently synchronizes all clients together (`VS Code / Antigravity IDE`, `Antigravity Desktop`, `agy CLI`, and `WSL`).
+
+### Fixed
+
+- **Command Palette Discovery:**
+  - Enabled `Antigravity: Remove Account`, `Antigravity: Copy Account Refresh Token`, and `Antigravity: Add Unified 2.40+ / Enterprise OAuth Channel…` in the Command Palette with an interactive account picker when invoked without an argument.
+- **Queued Auto-Switch Re-Evaluation During In-Flight Background Quota Checks:**
+  - Queued follow-up Auto-Switch policy evaluation (`autoCheckPending`) and re-read the latest `autoSwitchEnabled` configuration after `recommend-fallback` resolves so enabling Auto-Switch or updating threshold/pool during a concurrent background refresh never drops immediate failover.
+- **Google Account Verification (`VALIDATION_REQUIRED`) & Suspended Account Action Flow:**
+  - Extracted and sanitized Google's `validation_url` and `appeal_url` from HTTP `403` Cloud Code responses (strictly allowing `https://*.google.com` links), persisted forbidden quota metadata even on freshly added accounts without prior quota snapshots, preserved prior `subscription_tier` when `loadCodeAssist` returns `403` for suspended accounts, redacted secrets from quota error/forbidden diagnostics, and cleared cached verification/appeal URLs and `quota.is_forbidden` flags automatically upon recovery, re-authentication, or archive merge.
+  - Updated the Sidebar **Verify** / **Appeal** / **Check** button and QuickPick blocked-account action to check live account status first and open Google's verification or appeal URL in the browser (with **Refresh Status**, **Copy Verification URL**, and **Re-authenticate (OAuth)** actions) instead of looping interactive OAuth login, while falling back to OAuth automatically on all `400`/`401` token endpoint rejections (`invalid_grant`, `invalid_client`, `unauthorized_client`).
+  - Replaced the hardcoded `"Session expired · Re-authentication required"` text on blocked Hero and Standby cards with accurate account-state messaging (`Validation required · Verify Google account`, `Account suspended`, or `Access forbidden`) and error-dot parity across Sidebar cards, QuickPick, Status Bar, Hover Tooltip, and Auto-Switch-OFF unhealthy-account warning toasts.
+- **Revoked OAuth Session Detection, Unhealthy-Active Auto-Switch & `fetchAvailableModels` Fallback Hydration:**
+  - Persisted revoked/expired OAuth refresh-token failures (`invalid_grant`) and non-validation Cloud Code `403` responses across Sidebar cards, QuickPick, Status Bar, and Hover Tooltip (`Session expired · Re-authentication required` / `Access forbidden`), allowed Auto-Switch to fail over immediately when the active account becomes blocked/revoked, and synthesized Gemini & Claude quota groups when falling back to `fetchAvailableModels` during primary quota summary outages.
+- **Activity Custom Pricing Precedence, Empty/Error Activity States, Stale Hub Status Cleanup & Non-Preset Poll Selector:**
+  - Prioritized explicit `antigravitySwitcher.modelPricing` user overrides ahead of the remote LiteLLM rate catalog (ignoring negative or non-finite values), pruned cached conversations when the local catalog becomes empty, surfaced Language Server trajectory failures with **Retry** recovery, cleared stale live-hub `userStatus` metadata when a hub exits or an active account switches/removes, and rendered custom non-preset `pollIntervalSeconds` values in the Sidebar footer selector.
+- **Non-Blocking Low-Quota Notification Toast & Auto-Switch Enablement:**
+  - Released the Auto-Switch evaluation guard immediately after displaying a non-modal low-quota warning toast so enabling Auto-Switch while an unread low-quota notification remains open in the VS Code Notification Center triggers failover immediately instead of waiting for toast dismissal.
+- **Offline `state.vscdb` Empty-Database Initialization & Pre-Switch `.vscdb.backup` Preservation:**
+  - Checked `sqlite_master` before reading `ItemTable` so staging credentials into a freshly created offline `state.vscdb` initializes `ItemTable` cleanly without failing on missing-table queries, and skipped redundant onboarding writes on already-synchronized databases so pre-switch `.vscdb.backup` snapshots retain the prior account state.
+- **Wave 1 Rust Core Security, Vault, Multi-Window Resume & Client-Target Hardening:**
+  - Hardened atomic vault/backup file writes (`0600` creation before writing bytes on Unix, bounded Windows rename retries, owner-token `.vault.lock` protection, corrupt `index.json` recovery snapshot, v2 account-ID integrity check, and trimmed email reconciliation) and stopped `index.json` rewrite loops on unreadable orphan files.
+  - Preserved durable `subscription_tier` and cleared sticky `quota.is_forbidden` flags during duplicate merges (including healthy `quota: None` profiles), synthesized quota groups on empty `200 OK` summary fallbacks, clamped `summary_percentages()` model minimums, added HTTP `401` force-refresh retry, fixed `pool = "model:..."` case/empty handling, and offloaded blocking `Vault`/Keyring/SQLite calls onto `spawn_blocking`.
+  - Hardened OAuth2 loopback handling (concurrent preconnect-safe reads with 3s per-socket timeouts), rejected CLI `--refresh-token` argv delivery and malformed/missing CLI flag values, expanded secret redaction (camelCase JSON keys, escaped quotes, URL-encoded `1%2F%2F` tokens, OAuth `code=`, `CaptureSummary.warnings`, and `conv-catalog` titles), redacted `Debug` output on secret-bearing structs, and tightened loopback sandbox URL validation.
+  - Hardened multi-window adaptive switching: guarded promoted idle windows & sibling `already_on_target` / filtered hubs against cross-window cascade hijacking, failed safe to `Case 1` on `GetAllCascadeTrajectories` errors/timeouts, verified hub/CLI `cmd()` roles before PID termination, executed SQLite staggered checkpoint updates atomically in `IMMEDIATE` transactions, enforced last-tag-wins protobuf flags & authoritative trajectory metadata, and bounded WSL/non-Windows stdin/respawn timeouts.
+  - Enforced strict OS Keyring/fallback cross-slot clearing across all target scopes, distinguished authoritative `"token": null` tombstones without blocking multi-client disk discovery or leaking sandboxed macOS Keychain reads, prioritized live Keyring over stale offline `state.vscdb` for running Antigravity IDE status, fixed `--no-server` prompt-keyword bypasses on Host & WSL `/proc` probes, compacted Windows Credential Manager payloads to `<= 2560` bytes, added graceful Linux `secret-tool` timeout/fallback, and prevented corrupt JSON or failed `.vscdb.backup` writes from clobbering `storage.json` / `state.vscdb`.
+
+### Security
+
+- **CLI `argv` Token Prohibition & Producer-Side Secret Redaction:** Disabled passing raw OAuth tokens via `--refresh-token` CLI arguments (requiring `stdin`), redacted upstream HTTP error bodies in OAuth and `capture` warnings, redacted conversation catalog titles, and added custom redacting `Debug` implementations on credential/CSRF structs.
+
 ## [1.0.1] - 2027-01-01
 
 ### Changed

@@ -17,9 +17,13 @@ fn core_bin() -> &'static str {
 }
 
 fn run_cli(vault_dir: &Path, args: &[&str], stdin_data: Option<&str>) -> Output {
+    let isolated_gemini = vault_dir.join("__isolated_gemini");
+    let isolated_sandbox = vault_dir.join("__sandbox");
     let mut cmd = Command::new(core_bin());
     cmd.args(args)
         .env("AG_SWITCHER_VAULT_DIR", vault_dir)
+        .env("AG_SWITCHER_GEMINI_DIR", &isolated_gemini)
+        .env("AG_SWITCHER_SANDBOX_ROOT", &isolated_sandbox)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -32,7 +36,8 @@ fn run_cli(vault_dir: &Path, args: &[&str], stdin_data: Option<&str>) -> Output 
     let mut child = cmd.spawn().expect("spawn ag-switcher-core");
     if let Some(input) = stdin_data {
         if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(input.as_bytes()).expect("write stdin");
+            // Child may exit early on INVALID_ARGS / >1 MiB limit, causing BrokenPipe.
+            let _ = pipe.write_all(input.as_bytes());
         }
     }
     child.wait_with_output().expect("wait ag-switcher-core")
@@ -203,10 +208,14 @@ fn cli_error_envelopes_and_stdin_secret_redaction_never_leak_credentials() {
 fn cli_oauth_login_streams_ndjson_pkce_auth_url_and_rejects_csrf_state_mismatch() {
     let tmp = tempdir().expect("tempdir");
     let vault_dir = tmp.path().join("oauth-vault");
+    let gemini_dir = tmp.path().join("oauth-gemini");
+    let sandbox_dir = tmp.path().join("oauth-sandbox");
 
     let mut child = Command::new(core_bin())
         .args(["--json", "oauth-login", "--channel", "unified"])
         .env("AG_SWITCHER_VAULT_DIR", &vault_dir)
+        .env("AG_SWITCHER_GEMINI_DIR", &gemini_dir)
+        .env("AG_SWITCHER_SANDBOX_ROOT", &sandbox_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -426,4 +435,543 @@ fn cli_recommend_fallback_supports_live_active_pct_and_rejects_malformed_arg() {
     let bad_env = parse_single_json_envelope(&bad_res);
     assert_eq!(bad_env["ok"], false);
     assert_eq!(bad_env["error"]["code"], "INVALID_ARGS");
+}
+
+#[test]
+fn cli_ping_ensure_cli_shared_server_provisions_isolated_home_without_clobbering_user_choice() {
+    let tmp = tempdir().expect("tempdir");
+    let fake_gemini = tmp.path().join("isolated-gemini");
+    let vault_dir = tmp.path().join("isolated-vault");
+    let sandbox_dir = tmp.path().join("isolated-sandbox");
+    std::fs::create_dir_all(&fake_gemini).expect("create fake_gemini");
+
+    let run_isolated_ping = |extra_args: &[&str]| -> Output {
+        let mut cmd = Command::new(core_bin());
+        cmd.arg("--json")
+            .arg("ping")
+            .args(extra_args)
+            .env("AG_SWITCHER_VAULT_DIR", &vault_dir)
+            .env("AG_SWITCHER_GEMINI_DIR", &fake_gemini)
+            .env("AG_SWITCHER_SANDBOX_ROOT", &sandbox_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.output().expect("run isolated ping")
+    };
+
+    let settings_file = fake_gemini.join("antigravity-cli").join("settings.json");
+
+    // 1. Plain `ping` does NOT touch `.gemini/antigravity-cli/settings.json`
+    let plain_out = run_isolated_ping(&[]);
+    assert!(plain_out.status.success());
+    assert!(!settings_file.exists());
+
+    // 2. `ping --ensure-cli-shared-server` provisions `{"sharedServer": "auto-start"}` cleanly
+    let ensure_out = run_isolated_ping(&["--ensure-cli-shared-server"]);
+    assert!(ensure_out.status.success());
+    let env = parse_single_json_envelope(&ensure_out);
+    assert_eq!(env["ok"], true);
+    let doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_file).expect("read settings"))
+            .expect("valid settings json");
+    assert_eq!(doc["sharedServer"], "auto-start");
+
+    // 3. Explicit user `"sharedServer": "off"` is never overwritten
+    std::fs::write(
+        &settings_file,
+        r#"{"sharedServer":"off","colorScheme":"dark"}"#,
+    )
+    .expect("seed user override");
+    let ensure_again = run_isolated_ping(&["--ensure-cli-shared-server"]);
+    assert!(ensure_again.status.success());
+    let doc_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_file).expect("read settings"))
+            .expect("valid settings json");
+    assert_eq!(doc_after["sharedServer"], "off");
+    assert_eq!(doc_after["colorScheme"], "dark");
+}
+
+#[test]
+fn cli_sandbox_root_isolates_vault_keyring_clipboard_vscdb_runtime_and_loopback_google() {
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::thread;
+    use std::time::Duration;
+
+    let tmp = tempdir().expect("tempdir");
+    let sandbox_root = tmp.path().join("hermetic-e2e-sandbox");
+    std::fs::create_dir_all(&sandbox_root).expect("create sandbox root");
+
+    // Spin up a lightweight 127.0.0.1:0 loopback mock Google OAuth + CloudCode HTTP server
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock google");
+    listener
+        .set_nonblocking(true)
+        .expect("set nonblocking listener");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop_flag.clone();
+
+    let server_handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(2_000)));
+                    let mut raw_bytes = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 2048];
+                    let mut expected_total = None;
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw_bytes.extend_from_slice(&chunk[..n]);
+                                if expected_total.is_none() {
+                                    let text_so_far = String::from_utf8_lossy(&raw_bytes);
+                                    if let Some(hdr_end) = text_so_far.find("\r\n\r\n") {
+                                        let hdrs = &text_so_far[..hdr_end];
+                                        let content_len = hdrs
+                                            .lines()
+                                            .find_map(|l| {
+                                                let lower = l.to_ascii_lowercase();
+                                                lower
+                                                    .strip_prefix("content-length:")
+                                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                            })
+                                            .unwrap_or(0);
+                                        expected_total = Some(hdr_end + 4 + content_len);
+                                    }
+                                }
+                                if let Some(total) = expected_total {
+                                    if raw_bytes.len() >= total {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw_bytes);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let is_beta = req.contains("1%2F%2F0gSandboxBetaRefresh222222222")
+                        || req.contains("1//0gSandboxBetaRefresh222222222")
+                        || req.contains("ya29.sb_beta_access");
+
+                    let (status, body) = if first_line.starts_with("POST /token ") {
+                        if is_beta {
+                            (
+                                "200 OK",
+                                r#"{"access_token":"ya29.sb_beta_access","refresh_token":"1//0gSandboxBetaRefresh222222222","expires_in":3600,"token_type":"Bearer"}"#.to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"access_token":"ya29.sb_alpha_access","refresh_token":"1//0gSandboxAlphaRefresh111111111","expires_in":3600,"token_type":"Bearer"}"#.to_string(),
+                            )
+                        }
+                    } else if first_line.starts_with("GET /oauth2/v2/userinfo") {
+                        if is_beta {
+                            (
+                                "200 OK",
+                                r#"{"email":"sb.beta@corp.example","name":"Sandbox Beta"}"#
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"email":"sb.alpha@corp.example","name":"Sandbox Alpha"}"#
+                                    .to_string(),
+                            )
+                        }
+                    } else if first_line.starts_with("POST /v1internal:loadCodeAssist") {
+                        (
+                            "200 OK",
+                            r#"{"cloudaicompanionProject":"sb-proj","paidTier":{"name":"Google AI Pro"}}"#
+                                .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /v1internal:retrieveUserQuotaSummary") {
+                        (
+                            "200 OK",
+                            r#"{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"g-5h","window":"5h","remainingFraction":0.91},{"bucketId":"g-7d","window":"7d","remainingFraction":0.87}]}]}"#
+                                .to_string(),
+                        )
+                    } else {
+                        ("200 OK", r#"{"models":[]}"#.to_string())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let run_sandboxed = |args: &[&str], stdin_data: Option<&str>| -> Output {
+        let mut cmd = Command::new(core_bin());
+        cmd.args(args)
+            .env_remove("AG_SWITCHER_VAULT_DIR")
+            .env("AG_SWITCHER_SANDBOX_ROOT", &sandbox_root)
+            .env("AG_SWITCHER_TEST_GOOGLE_BASE_URL", &base_url)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.spawn().expect("spawn sandboxed core");
+        if let Some(s) = stdin_data {
+            if let Some(mut pipe) = child.stdin.take() {
+                pipe.write_all(s.as_bytes()).expect("write stdin");
+            }
+        }
+        child.wait_with_output().expect("wait sandboxed core")
+    };
+
+    // 1. Add Alpha & Beta via `add-token` against the loopback mock Google server
+    let add_alpha = run_sandboxed(
+        &["--json", "add-token"],
+        Some(r#"{"token_input":"1//0gSandboxAlphaRefresh111111111"}"#),
+    );
+    assert!(
+        add_alpha.status.success(),
+        "add-token alpha failed: {}",
+        String::from_utf8_lossy(&add_alpha.stdout)
+    );
+    let alpha_env = parse_single_json_envelope(&add_alpha);
+    let alpha_id = alpha_env["data"]["account"]["id"]
+        .as_str()
+        .expect("alpha id")
+        .to_string();
+    assert_eq!(
+        alpha_env["data"]["account"]["email"],
+        "sb.alpha@corp.example"
+    );
+    assert!(
+        sandbox_root.join("vault").join("index.json").is_file(),
+        "Vault must be confined under <sandbox>/vault"
+    );
+
+    let add_beta = run_sandboxed(
+        &["--json", "add-token"],
+        Some(r#"{"token_input":"1//0gSandboxBetaRefresh222222222"}"#),
+    );
+    assert!(add_beta.status.success());
+    let beta_id = parse_single_json_envelope(&add_beta)["data"]["account"]["id"]
+        .as_str()
+        .expect("beta id")
+        .to_string();
+
+    // 2. `copy-token` writes exclusively to `<sandbox>/clipboard.txt` (never host OS clipboard)
+    let copy_out = run_sandboxed(&["--json", "copy-token", "--id", &alpha_id], None);
+    assert!(copy_out.status.success());
+    let clip_text =
+        std::fs::read_to_string(sandbox_root.join("clipboard.txt")).expect("sandbox clipboard.txt");
+    assert_eq!(clip_text, "1//0gSandboxAlphaRefresh111111111");
+
+    // 3. Pre-create empty Desktop & IDE `state.vscdb` files inside `<sandbox>/appdata`, switch to Alpha
+    //    while both stopped so bundled `rusqlite` initializes both DBs, then mark IDE running + WSL active
+    //    and switch to Beta -> verifies offline-only `state.vscdb` guard + file-keyring + WSL sandbox sync!
+    let desktop_db = sandbox_root
+        .join("appdata")
+        .join("Antigravity")
+        .join("User")
+        .join("globalStorage")
+        .join("state.vscdb");
+    let ide_db = sandbox_root
+        .join("appdata")
+        .join("Antigravity IDE")
+        .join("User")
+        .join("globalStorage")
+        .join("state.vscdb");
+    std::fs::create_dir_all(desktop_db.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(ide_db.parent().unwrap()).unwrap();
+    std::fs::write(&desktop_db, b"").unwrap();
+    std::fs::write(&ide_db, b"").unwrap();
+
+    std::fs::write(
+        sandbox_root.join("runtime-state.json"),
+        r#"{"ide_running":false,"classic_running":false,"agy_cli_active":false}"#,
+    )
+    .unwrap();
+    let sw_alpha = run_sandboxed(&["--json", "switch", "--id", &alpha_id], None);
+    assert!(sw_alpha.status.success());
+    let _ = std::fs::remove_file(desktop_db.with_extension("vscdb.backup"));
+    let _ = std::fs::remove_file(ide_db.with_extension("vscdb.backup"));
+    let ide_bytes_before = std::fs::read(&ide_db).expect("read seeded ide state.vscdb");
+    assert!(
+        String::from_utf8_lossy(&ide_bytes_before).contains("sb.alpha@corp.example"),
+        "Initial offline switch must populate IDE state.vscdb"
+    );
+
+    // Mark IDE running, Desktop stopped, and WSL distro active -> switch to Beta with `--sync-wsl`
+    std::fs::write(
+        sandbox_root.join("runtime-state.json"),
+        r#"{"ide_running":true,"classic_running":false,"agy_cli_active":false,"wsl_active_distro":"Ubuntu-24.04"}"#,
+    )
+    .unwrap();
+    let sw_beta = run_sandboxed(&["--json", "switch", "--id", &beta_id, "--sync-wsl"], None);
+    assert!(sw_beta.status.success());
+
+    // Running IDE state.vscdb MUST remain byte-for-byte untouched while stopped Desktop state.vscdb updates + backs up
+    let ide_bytes_after = std::fs::read(&ide_db).unwrap();
+    assert_eq!(
+        ide_bytes_before, ide_bytes_after,
+        "Running IDE state.vscdb must NEVER be mutated while ide_running=true"
+    );
+    assert!(!ide_db.with_extension("vscdb.backup").exists());
+    assert!(desktop_db.with_extension("vscdb.backup").is_file());
+    let desktop_bytes_after = std::fs::read(&desktop_db).unwrap();
+    assert!(String::from_utf8_lossy(&desktop_bytes_after).contains("sb.beta@corp.example"));
+
+    // File-backed keyring & sandbox WSL home received Beta's credentials
+    assert!(sandbox_root.join("keyring").is_dir());
+    let wsl_accounts = std::fs::read_to_string(
+        sandbox_root
+            .join("wsl-home")
+            .join(".gemini")
+            .join("google_accounts.json"),
+    )
+    .expect("sandbox wsl google_accounts.json");
+    assert!(wsl_accounts.contains("sb.beta@corp.example"));
+
+    // 4. `agy_cli_active: true` MUST fail-close `--auto` switch without changing active account
+    std::fs::write(
+        sandbox_root.join("runtime-state.json"),
+        r#"{"ide_running":true,"classic_running":false,"agy_cli_active":true}"#,
+    )
+    .unwrap();
+    let auto_blocked = run_sandboxed(&["--json", "switch", "--id", &alpha_id, "--auto"], None);
+    assert!(!auto_blocked.status.success());
+    let blocked_env = parse_single_json_envelope(&auto_blocked);
+    assert_eq!(blocked_env["ok"], false);
+    assert_eq!(blocked_env["error"]["code"], "SWITCH_FAILED");
+    assert!(
+        blocked_env["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Auto-switch aborted"),
+        "Expected fail-closed CLI message, got: {:?}",
+        blocked_env["error"]
+    );
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = server_handle.join();
+}
+
+#[test]
+fn cli_help_documents_all_15_subcommands_and_redacts_all_secret_families() {
+    let tmp = tempdir().expect("tempdir");
+    let help = run_cli(tmp.path(), &["--help"], None);
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+
+    for cmd in [
+        "ping",
+        "status",
+        "hub-status",
+        "recommend-fallback",
+        "conv-catalog",
+        "list",
+        "remove",
+        "copy-token",
+        "oauth-login",
+        "add-token",
+        "capture",
+        "switch",
+        "quota",
+        "export-backup",
+        "import-backup",
+    ] {
+        assert!(
+            help_text.contains(cmd),
+            "--help output must document subcommand '{}'",
+            cmd
+        );
+    }
+
+    let sample = "err ya29.a0AfH6SMBx1234567890 1//0gRefresh9876543210 eyJhbGciOi.eyJzdWIiOi.sig \
+                  GOCSPX-secretClientKey12345 AIzaSyD1234567890abcdefghijklmnop \
+                  refresh_token=tok_abc_123 csrf_token=csrf_xyz_999 api_key=key_val_777";
+    let redacted = ag_switcher_core::utils::redact::redact_secrets(sample);
+    for raw in [
+        "a0AfH6SMBx1234567890",
+        "0gRefresh9876543210",
+        "eyJzdWIiOi",
+        "secretClientKey12345",
+        "SyD1234567890abcdefghijklmnop",
+        "tok_abc_123",
+        "csrf_xyz_999",
+        "key_val_777",
+    ] {
+        assert!(
+            !redacted.contains(raw),
+            "Redacted output leaked '{}': {}",
+            raw,
+            redacted
+        );
+    }
+}
+
+#[test]
+fn cli_rejects_refresh_token_argv_and_oversized_stdin_without_leaking_secret() {
+    let tmp = tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("sec-cli-vault");
+
+    // 1. `--refresh-token <secret>` rejected explicitly with INVALID_ARGS and zero secret echo
+    let secret_space = "1//0gArgvSecretSpaceProbe999999";
+    let out_space = run_cli(
+        &vault_dir,
+        &["--json", "add-token", "--refresh-token", secret_space],
+        None,
+    );
+    assert!(!out_space.status.success());
+    assert!(!String::from_utf8_lossy(&out_space.stdout).contains(secret_space));
+    assert!(!String::from_utf8_lossy(&out_space.stderr).contains(secret_space));
+    let env_space = parse_single_json_envelope(&out_space);
+    assert_eq!(env_space["ok"], false);
+    assert_eq!(env_space["error"]["code"], "INVALID_ARGS");
+    assert!(env_space["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("stdin"));
+
+    // 2. `--refresh-token=<secret>` rejected explicitly with INVALID_ARGS and zero secret echo
+    let secret_eq = "1//0gArgvSecretEqualsProbe888888";
+    let eq_arg = format!("--refresh-token={}", secret_eq);
+    let out_eq = run_cli(&vault_dir, &["--json", "add-token", &eq_arg], None);
+    assert!(!out_eq.status.success());
+    assert!(!String::from_utf8_lossy(&out_eq.stdout).contains(secret_eq));
+    assert!(!String::from_utf8_lossy(&out_eq.stderr).contains(secret_eq));
+    let env_eq = parse_single_json_envelope(&out_eq);
+    assert_eq!(env_eq["ok"], false);
+    assert_eq!(env_eq["error"]["code"], "INVALID_ARGS");
+
+    // 3. Oversized stdin (> 1 MiB) rejected cleanly with INVALID_ARGS
+    let huge_stdin = "a".repeat(1_048_577);
+    let out_huge = run_cli(&vault_dir, &["--json", "add-token"], Some(&huge_stdin));
+    assert!(!out_huge.status.success());
+    let env_huge = parse_single_json_envelope(&out_huge);
+    assert_eq!(env_huge["ok"], false);
+    assert_eq!(env_huge["error"]["code"], "INVALID_ARGS");
+    assert!(env_huge["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("1 MiB"));
+}
+
+#[test]
+fn cli_flag_parsing_prevents_flag_swallowing_validates_bounds_and_creates_sandbox_clipboard_dir() {
+    let tmp = tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("flags-vault");
+
+    // 1. Missing flag values must NEVER be treated as positional IDs or file paths
+    for args in [
+        vec!["--json", "remove", "--id"],
+        vec!["--json", "remove", "--id="],
+        vec!["--json", "switch", "--id"],
+        vec!["--json", "switch", "--id", "acc-1", "--targets", "ide"],
+        vec!["--json", "switch", "--id", "acc-1", "--targets=classic"],
+        vec!["--json", "copy-token", "--id"],
+        vec!["--json", "export-backup", "--out"],
+        vec!["--json", "import-backup", "--in"],
+        vec!["--json", "quota", "--id"],
+        vec!["--json", "oauth-login", "--account-id"],
+        vec!["--json", "add-token", "--account-id"],
+        vec!["--json", "add-token", "--email"],
+        vec!["--json", "hub-status", "--workspace"],
+        vec!["--json", "recommend-fallback", "--exclude"],
+        vec!["--json", "recommend-fallback", "--pool"],
+        vec!["--json", "recommend-fallback", "--threshold", "abc"],
+        vec!["--json", "recommend-fallback", "--min-gain", "xyz"],
+        vec![
+            "--json",
+            "recommend-fallback",
+            "--threshold",
+            "--min-gain",
+            "10",
+        ],
+        vec![
+            "--json",
+            "recommend-fallback",
+            "--active-pct",
+            "--pool",
+            "gemini",
+        ],
+    ] {
+        let out = run_cli(&vault_dir, &args, None);
+        assert!(!out.status.success(), "Expected failure for {:?}", args);
+        let env = parse_single_json_envelope(&out);
+        assert_eq!(env["ok"], false, "Expected ok=false for {:?}", args);
+        assert_eq!(
+            env["error"]["code"], "INVALID_ARGS",
+            "Expected INVALID_ARGS for {:?}, got {:?}",
+            args, env
+        );
+    }
+
+    // 2. Clamped negative / >100 `--threshold` and `--min-gain` with `--flag=value` syntax succeed
+    let clamped = run_cli(
+        &vault_dir,
+        &[
+            "--json",
+            "recommend-fallback",
+            "--threshold=-5",
+            "--min-gain=250",
+        ],
+        None,
+    );
+    assert!(clamped.status.success());
+    assert_eq!(parse_single_json_envelope(&clamped)["ok"], true);
+
+    // 3. Seed an account -> `copy-token` creates missing sandbox root dir -> `remove --id=<id>` succeeds
+    let vault = Vault::open_at(vault_dir.clone()).expect("open vault");
+    let (acc, _) = vault
+        .upsert_grant(
+            Some("flags@example.com"),
+            None,
+            None,
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: "ya29.flags_acc".to_string(),
+                refresh_token: "1//0g_flags_refresh_secret".to_string(),
+                expires_in: 3600,
+                expires_at: 1_950_000_000,
+                token_type: "Bearer".to_string(),
+                id_token: None,
+            },
+            None,
+            false,
+        )
+        .expect("seed")
+        .expect("created");
+
+    let uncreated_sandbox = vault_dir.join("__sandbox");
+    assert!(!uncreated_sandbox.exists());
+    let copy_out = run_cli(&vault_dir, &["--json", "copy-token", "--id", &acc.id], None);
+    assert!(copy_out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(uncreated_sandbox.join("clipboard.txt")).unwrap(),
+        "1//0g_flags_refresh_secret"
+    );
+
+    let id_eq = format!("--id={}", acc.id);
+    let rem_out = run_cli(&vault_dir, &["--json", "remove", &id_eq], None);
+    assert!(rem_out.status.success());
+    assert_eq!(
+        parse_single_json_envelope(&rem_out)["data"]["removed"],
+        true
+    );
 }

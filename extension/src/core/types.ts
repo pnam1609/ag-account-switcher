@@ -10,7 +10,6 @@
 export type TransportProtocol = 'http' | 'https';
 export type ActivityRange = 'all' | '30d' | '7d' | '24h';
 export type AutoSwitchPoolMode = 'claude' | 'gemini' | 'any';
-export type SwitchTarget = 'all' | 'ide' | 'classic' | 'agy';
 export type ModelFamily = 'other' | 'claude' | 'gemini';
 export type SidebarTabId = 'activity' | 'accounts';
 export type QuotaWindowKind = 'weekly' | '5h' | string;
@@ -64,7 +63,7 @@ export type WebviewToExtensionMessage =
   | { ms: number; type: 'setPollInterval' }
   | { type: 'openActivityExplorer' }
   | { range: ActivityRange; type: 'setActivityRange' }
-  | { accountId: string; type: 'attachToken' }
+  | { accountId: string; type: 'addAccountChannel' }
   | { accountId: string; type: 'copyAccountToken' }
   | { patch: Partial<AutoSwitchConfigView>; type: 'updateAutoSwitch' }
   | { accountId: string; type: 'reauthAccount' }
@@ -214,6 +213,8 @@ export interface AccountLifecycleFlags {
   isPendingTarget?: boolean;
   isTransitioning?: boolean;
   isUntracked?: boolean;
+  hasValidationUrl?: boolean;
+  hasAppealUrl?: boolean;
   validationBlocked?: boolean;
   banned?: boolean;
   isLocal: boolean;
@@ -286,6 +287,7 @@ export interface QuotaGroup {
 
 export interface QuotaView {
   groups: Array<QuotaGroup>;
+  forbidden_reason?: string | null;
   is_forbidden: boolean;
   last_updated: number;
   subscription_tier?: string | null;
@@ -297,6 +299,8 @@ export interface AccountView {
   last_used: number;
   quota?: QuotaView;
   active_on: Array<string>;
+  appeal_url?: string;
+  validation_url?: string;
   validation_blocked: boolean;
   banned: boolean;
   disabled: boolean;
@@ -387,6 +391,8 @@ export interface CaptureSummary {
 }
 
 export interface QuotaRefreshItem {
+  appeal_url?: string;
+  validation_url?: string;
   error?: string;
   subscription_tier?: string;
   gemini_pct?: number;

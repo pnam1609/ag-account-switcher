@@ -68,7 +68,7 @@ async fn async_main(raw_args: &[String], json_mode: bool) -> ExitCode {
             println!("ag-switcher-core {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        "ping" => handle_ping(json_mode),
+        "ping" => handle_ping(cmd_args, json_mode),
         "status" => handle_status(cmd_args, json_mode),
         "hub-status" => handle_hub_status(cmd_args, json_mode).await,
         "recommend-fallback" => handle_recommend_fallback(cmd_args, json_mode),
@@ -101,7 +101,10 @@ fn init_logging() {
         .try_init();
 }
 
-fn handle_ping(json_mode: bool) -> ExitCode {
+fn handle_ping(args: &[&str], json_mode: bool) -> ExitCode {
+    if args.contains(&"--ensure-cli-shared-server") {
+        let _ = targets::keyring_store::ensure_cli_shared_server_auto_start();
+    }
     match Vault::open_default() {
         Ok(vault) => {
             let payload = PingResponse {
@@ -191,12 +194,9 @@ fn handle_list(json_mode: bool) -> ExitCode {
 }
 
 fn handle_remove(args: &[&str], json_mode: bool) -> ExitCode {
-    let Some(id) = find_flag_value(args, "--id").or_else(|| args.first().copied()) else {
-        return emit_error(
-            json_mode,
-            "INVALID_ARGS",
-            "Missing required --id <account_id>",
-        );
+    let id = match required_flag_or_positional(args, "--id", "<account_id>") {
+        Ok(id) => id,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
     let vault = match Vault::open_default() {
         Ok(v) => v,
@@ -219,12 +219,25 @@ fn handle_remove(args: &[&str], json_mode: bool) -> ExitCode {
 }
 
 async fn handle_oauth_login(args: &[&str], json_mode: bool) -> ExitCode {
-    let raw_track = find_flag_value(args, "--channel").unwrap_or("unified");
+    let raw_track = match lookup_flag_value(args, "--channel") {
+        FlagValue::Absent => "unified",
+        FlagValue::Present(v) => v,
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --channel (valid: standard | unified | gcp)",
+            );
+        }
+    };
     let track = match GrantTrack::parse_flexible(raw_track) {
         Ok(t) => t,
         Err(e) => return emit_error(json_mode, "INVALID_ARGS", &e),
     };
-    let target_account_id = find_flag_value(args, "--account-id");
+    let target_account_id = match optional_flag_value(args, "--account-id") {
+        Ok(v) => v,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
 
     let authorized = match auth::authorize_interactive_pkce(
         track,
@@ -293,7 +306,28 @@ async fn handle_oauth_login(args: &[&str], json_mode: bool) -> ExitCode {
 }
 
 async fn handle_add_token(args: &[&str], json_mode: bool) -> ExitCode {
-    let channel_raw = find_flag_value(args, "--channel").unwrap_or("auto");
+    if args
+        .iter()
+        .any(|&a| a == "--refresh-token" || a.starts_with("--refresh-token="))
+    {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "Passing --refresh-token via CLI arguments is disallowed for security; pass {\"token_input\":\"...\"} via stdin instead.",
+        );
+    }
+
+    let channel_raw = match lookup_flag_value(args, "--channel") {
+        FlagValue::Absent => "auto",
+        FlagValue::Present(v) => v,
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --channel (valid: auto | standard | unified | gcp)",
+            );
+        }
+    };
     let explicit_track = if channel_raw.eq_ignore_ascii_case("auto") {
         None
     } else {
@@ -302,36 +336,59 @@ async fn handle_add_token(args: &[&str], json_mode: bool) -> ExitCode {
             Err(e) => return emit_error(json_mode, "INVALID_ARGS", &e),
         }
     };
-    let target_account_id = find_flag_value(args, "--account-id");
-    let email_override = find_flag_value(args, "--email")
-        .map(str::trim)
-        .filter(|s| s.contains('@'))
-        .map(str::to_string);
+    let target_account_id = match optional_flag_value(args, "--account-id") {
+        Ok(v) => v,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
+    let email_override = match optional_flag_value(args, "--email") {
+        Ok(v) => v
+            .map(str::trim)
+            .filter(|s| s.contains('@'))
+            .map(str::to_string),
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
 
-    let raw_input = if let Some(cli_val) = find_flag_value(args, "--refresh-token") {
-        cli_val.to_string()
-    } else {
-        let mut buf = String::new();
-        if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+    const MAX_STDIN_TOKEN_BYTES: u64 = 1_048_576;
+    let mut raw_bytes = Vec::new();
+    if let Err(e) = std::io::stdin()
+        .take(MAX_STDIN_TOKEN_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+    {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            &format!("Failed reading token from stdin: {}", e),
+        );
+    }
+    if raw_bytes.len() as u64 > MAX_STDIN_TOKEN_BYTES {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "Token payload on stdin exceeds maximum allowed size (1 MiB).",
+        );
+    }
+    let buf = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(_) => {
             return emit_error(
                 json_mode,
                 "INVALID_ARGS",
-                &format!("Failed reading token from stdin: {}", e),
+                "Token payload on stdin is not valid UTF-8.",
             );
         }
-        let trimmed = buf.trim();
-        if trimmed.starts_with('{') {
-            serde_json::from_str::<serde_json::Value>(trimmed)
-                .ok()
-                .and_then(|v| {
-                    v.get("token_input")
-                        .and_then(|t| t.as_str())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| trimmed.to_string())
-        } else {
-            trimmed.to_string()
-        }
+    };
+    let trimmed = buf.trim();
+    let raw_input = if trimmed.starts_with('{') {
+        serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .and_then(|v| {
+                v.get("token_input")
+                    .and_then(|t| t.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| trimmed.to_string())
+    } else {
+        trimmed.to_string()
     };
 
     let parsed = match auth::parse_pasted_credential(&raw_input) {
@@ -437,7 +494,10 @@ async fn handle_capture(args: &[&str], json_mode: bool) -> ExitCode {
 }
 
 async fn handle_hub_status(args: &[&str], json_mode: bool) -> ExitCode {
-    let workspace = find_flag_value(args, "--workspace");
+    let workspace = match optional_flag_value(args, "--workspace") {
+        Ok(v) => v,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
     match switcher::hub_rpc::probe_hub_status(workspace).await {
         Ok(resp) => emit_ok(json_mode, &resp, |r| {
             format!(
@@ -451,16 +511,58 @@ async fn handle_hub_status(args: &[&str], json_mode: bool) -> ExitCode {
 }
 
 fn handle_recommend_fallback(args: &[&str], json_mode: bool) -> ExitCode {
-    let exclude = find_flag_value(args, "--exclude");
-    let pool = MonitoredQuotaPool::from_arg(find_flag_value(args, "--pool"));
-    let threshold: i32 = find_flag_value(args, "--threshold")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(5);
-    let min_gain: i32 = find_flag_value(args, "--min-gain")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10);
-    let live_active_pct: Option<i32> = match find_flag_value(args, "--active-pct") {
-        Some(raw) => match raw.parse::<i32>() {
+    let exclude = match optional_flag_value(args, "--exclude") {
+        Ok(v) => v,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
+    let pool_arg = match optional_flag_value(args, "--pool") {
+        Ok(v) => v,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
+    let pool = MonitoredQuotaPool::from_arg(pool_arg);
+    let threshold: i32 = match lookup_flag_value(args, "--threshold") {
+        FlagValue::Absent => 5,
+        FlagValue::Present(raw) => match raw.parse::<i32>() {
+            Ok(val) => val.clamp(0, 100),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --threshold (expected integer 0..100)",
+                );
+            }
+        },
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --threshold (expected integer 0..100)",
+            );
+        }
+    };
+    let min_gain: i32 = match lookup_flag_value(args, "--min-gain") {
+        FlagValue::Absent => 10,
+        FlagValue::Present(raw) => match raw.parse::<i32>() {
+            Ok(val) => val.clamp(0, 100),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --min-gain (expected integer 0..100)",
+                );
+            }
+        },
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --min-gain (expected integer 0..100)",
+            );
+        }
+    };
+    let live_active_pct: Option<i32> = match lookup_flag_value(args, "--active-pct") {
+        FlagValue::Absent => None,
+        FlagValue::Present(raw) => match raw.parse::<i32>() {
             Ok(pct) => Some(pct.clamp(0, 100)),
             Err(_) => {
                 return emit_error(
@@ -470,7 +572,13 @@ fn handle_recommend_fallback(args: &[&str], json_mode: bool) -> ExitCode {
                 );
             }
         },
-        None => None,
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --active-pct (expected integer 0..100)",
+            );
+        }
     };
 
     let vault = match Vault::open_default() {
@@ -529,18 +637,26 @@ fn handle_conv_catalog(json_mode: bool) -> ExitCode {
 }
 
 async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
-    let Some(id) = find_flag_value(args, "--id").or_else(|| args.first().copied()) else {
+    let id = match required_flag_or_positional(args, "--id", "<account_id>") {
+        Ok(id) => id,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
+    if args
+        .iter()
+        .any(|&a| a == "--targets" || a.starts_with("--targets="))
+    {
         return emit_error(
             json_mode,
             "INVALID_ARGS",
-            "Missing required --id <account_id>",
+            "The --targets flag was removed; `switch` now always synchronizes all clients together.",
         );
-    };
-    let targets_arg = find_flag_value(args, "--targets").unwrap_or("all");
+    }
     let sync_wsl = args.contains(&"--sync-wsl");
     let is_auto = args.contains(&"--auto");
-    let initiator_host_pid = match find_flag_value(args, "--host-pid") {
-        Some(raw) => match raw.parse::<u32>() {
+    let cli_auto_shared_server = !args.contains(&"--no-cli-auto-shared-server");
+    let initiator_host_pid = match lookup_flag_value(args, "--host-pid") {
+        FlagValue::Absent => None,
+        FlagValue::Present(raw) => match raw.parse::<u32>() {
             Ok(pid) if pid > 0 => Some(pid),
             _ => {
                 return emit_error(
@@ -550,7 +666,13 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
                 );
             }
         },
-        None => None,
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --host-pid (expected positive integer)",
+            );
+        }
     };
 
     let vault = match Vault::open_default() {
@@ -558,13 +680,13 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
     };
 
-    match targets::execute_account_switch(
+    match targets::execute_account_switch_with_options(
         &vault,
         id,
-        targets_arg,
         sync_wsl,
         is_auto,
         initiator_host_pid,
+        cli_auto_shared_server,
     )
     .await
     {
@@ -582,7 +704,10 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
 }
 
 async fn handle_quota(args: &[&str], json_mode: bool) -> ExitCode {
-    let target_id = find_flag_value(args, "--id");
+    let target_id = match optional_flag_value(args, "--id") {
+        Ok(v) => v,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
     let vault = match Vault::open_default() {
         Ok(v) => v,
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
@@ -627,12 +752,9 @@ async fn handle_quota(args: &[&str], json_mode: bool) -> ExitCode {
 }
 
 fn handle_copy_token(args: &[&str], json_mode: bool) -> ExitCode {
-    let Some(id) = find_flag_value(args, "--id").or_else(|| args.first().copied()) else {
-        return emit_error(
-            json_mode,
-            "INVALID_ARGS",
-            "Missing required --id <account_id>",
-        );
+    let id = match required_flag_or_positional(args, "--id", "<account_id>") {
+        Ok(id) => id,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
     let vault = match Vault::open_default() {
         Ok(v) => v,
@@ -662,8 +784,9 @@ fn handle_copy_token(args: &[&str], json_mode: bool) -> ExitCode {
 }
 
 fn handle_export_backup(args: &[&str], json_mode: bool) -> ExitCode {
-    let Some(out_path) = find_flag_value(args, "--out").or_else(|| args.first().copied()) else {
-        return emit_error(json_mode, "INVALID_ARGS", "Missing required --out <path>");
+    let out_path = match required_flag_or_positional(args, "--out", "<path>") {
+        Ok(p) => p,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
     let vault = match Vault::open_default() {
         Ok(v) => v,
@@ -678,8 +801,9 @@ fn handle_export_backup(args: &[&str], json_mode: bool) -> ExitCode {
 }
 
 fn handle_import_backup(args: &[&str], json_mode: bool) -> ExitCode {
-    let Some(in_path) = find_flag_value(args, "--in").or_else(|| args.first().copied()) else {
-        return emit_error(json_mode, "INVALID_ARGS", "Missing required --in <path>");
+    let in_path = match required_flag_or_positional(args, "--in", "<path>") {
+        Ok(p) => p,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
     let vault = match Vault::open_default() {
         Ok(v) => v,
@@ -696,14 +820,55 @@ fn handle_import_backup(args: &[&str], json_mode: bool) -> ExitCode {
     }
 }
 
-fn find_flag_value<'a>(args: &'a [&'a str], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1])
-        .or_else(|| {
-            let prefix = format!("{}=", flag);
-            args.iter().find_map(|a| a.strip_prefix(&prefix))
-        })
+enum FlagValue<'a> {
+    Absent,
+    Present(&'a str),
+    MissingValue,
+}
+
+fn lookup_flag_value<'a>(args: &'a [&'a str], flag: &str) -> FlagValue<'a> {
+    let prefix = format!("{}=", flag);
+    for (idx, &arg) in args.iter().enumerate() {
+        if arg == flag {
+            return match args.get(idx + 1).copied() {
+                Some(val) if !val.starts_with("--") => FlagValue::Present(val),
+                _ => FlagValue::MissingValue,
+            };
+        }
+        if let Some(val) = arg.strip_prefix(&prefix) {
+            return if val.is_empty() {
+                FlagValue::MissingValue
+            } else {
+                FlagValue::Present(val)
+            };
+        }
+    }
+    FlagValue::Absent
+}
+
+fn optional_flag_value<'a>(args: &'a [&'a str], flag: &str) -> Result<Option<&'a str>, String> {
+    match lookup_flag_value(args, flag) {
+        FlagValue::Absent => Ok(None),
+        FlagValue::Present(val) => Ok(Some(val)),
+        FlagValue::MissingValue => Err(format!("Missing value for {}", flag)),
+    }
+}
+
+fn required_flag_or_positional<'a>(
+    args: &'a [&'a str],
+    flag: &str,
+    placeholder: &str,
+) -> Result<&'a str, String> {
+    match lookup_flag_value(args, flag) {
+        FlagValue::Present(val) => Ok(val),
+        FlagValue::MissingValue => Err(format!("Missing value for {} {}", flag, placeholder)),
+        FlagValue::Absent => first_positional_arg(args)
+            .ok_or_else(|| format!("Missing required {} {}", flag, placeholder)),
+    }
+}
+
+fn first_positional_arg<'a>(args: &'a [&'a str]) -> Option<&'a str> {
+    args.first().copied().filter(|a| !a.starts_with('-'))
 }
 
 fn emit_ok<T: Serialize>(
@@ -748,6 +913,8 @@ fn print_help() {
          COMMANDS:\n\
            ping               Verify core health and vault path\n\
            status             Detect active accounts & running clients (--passive for silent watcher polls)\n\
+           hub-status         Inspect running Antigravity Hub daemons and active cascade trajectories\n\
+           recommend-fallback Evaluate Auto-Switch failover candidate against monitored quota threshold\n\
            list               List accounts in ~/.antigravity-switcher/\n\
            capture            Capture active account(s) from local IDE / Desktop / Keyring\n\
            oauth-login        Authenticate via Google OAuth PKCE (Standard / Unified / GCP)\n\

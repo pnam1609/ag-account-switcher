@@ -1,6 +1,6 @@
 # QA Suite 02 — Per-Window Adaptive Hub Switch, Active-Cascade Auto-Resume, Desktop & WSL2 (`TC-SWT-*`)
 
-Covers `core/src/switcher/{hub_rpc,cascade_resume}.rs`, `core/src/targets/{mod,runtime_probe,wsl_bridge}.rs`, `extension/src/controllers/switcherController.ts`, and `extension/src/core/externalSyncWatcher.ts`.
+Covers `core/src/switcher/{hub_rpc,cli_server,cascade_resume}.rs`, `core/src/targets/{mod,keyring_store,runtime_probe,wsl_bridge}.rs`, `extension/src/controllers/switcherController.ts`, and `extension/src/core/externalSyncWatcher.ts`.
 
 ---
 
@@ -53,8 +53,27 @@ Covers `core/src/switcher/{hub_rpc,cascade_resume}.rs`, `core/src/targets/{mod,r
 - **Trigger:** Rapid concurrent switch calls + peer `.reconnect-peers.json` broadcast while `google.google-antigravity` `exports.port` drains to `undefined`.
 - **Expected Invariants:** At most `1` concurrent sidecar switch runs; `antigravity.reconnect` executes at `0ms` backoff after old port drains; `0` occurrences of `workbench.action.quit` exist anywhere in source.
 
-## `TC-SWT-008` — Fail-Closed WSL2 CLI Guard & Single-Pass `stdin` Credential Bundle (Chaos Tour 3.4)
+## `TC-SWT-008` — Fail-Closed WSL2 Unmanaged CLI Guard & Single-Pass `stdin` Credential Bundle (Chaos Tour 3.4)
 - **Tier:** `[AI-AUTO]` · **OS:** Windows + WSL2
-- **Automated In:** `core/src/targets/wsl_bridge.rs::tests` & `extension/test/run-qa.mjs`
-- **Trigger:** Decode UTF-16LE `wsl -l` output containing `docker-desktop*`, build `WslSyncBundle` across `Standard`/`Unified`/dual profiles, and trigger `--auto` switch when host/WSL `agy` is active or `Unverifiable`.
-- **Expected Invariants:** Filters container distros, passes zero secrets in `wsl.exe` `argv`, nulls unused Unified/Standard WSL files, and aborts Auto-Switch fail-closed on active CLI or probe failure.
+- **Automated In:** `core/src/targets/wsl_bridge.rs::tests`, `core/src/targets/runtime_probe.rs::tests`, & `extension/test/run-qa.mjs`
+- **Trigger:** Decode UTF-16LE `wsl -l` output containing `docker-desktop*`, build `6`-record `WslSyncBundle` across `Standard`/`Unified`/dual profiles (including `auto_enable_cli_shared_server`), and trigger `--auto` switch across shared-server (`cli-server.json` + `auto-start`), unmanaged (`--no-server`), and `Unverifiable` WSL/host states.
+- **Expected Invariants:** Filters container distros, passes zero secrets in `wsl.exe` `argv`, syncs/deletes all 4 `*-unified-session` markers, non-destructively merges `"sharedServer": "auto-start"` when unset, allows Auto-Switch for managed `Shared Server` CLI sessions, and aborts Auto-Switch fail-closed on unmanaged/`--no-server` CLI or `Unverifiable` probe failure.
+
+## `TC-SWT-009` — Zero-Interrupt `Antigravity Desktop` (`AG App` `v2.42+`) Exit-42 Hot-Restart Alongside IDE Hubs
+- **Tier:** `[AI-AUTO]` · **OS:** Windows, Linux, macOS
+- **Automated In:** `core/src/switcher/hub_rpc.rs::tests::desktop_ag_app_case2_idle_switches_alongside_ide_hubs`
+- **Preconditions:** Running `AG App` (`HubHostKind::DesktopApp` child `language_server --subclient_type hub`) alongside open IDE windows (`HubHostKind::IdeWindow`).
+- **Trigger:** Execute switches across idle `AG App` (`0` running cascades) and active `AG App` (`>= 1` running cascades) alongside open IDE hubs (Sync All across all clients).
+- **Expected Invariants:**
+  1. Idle `AG App` adopts Account B in-place via `GetAuthStatus` (`0` kills, `desktop_outcome.mode == "hot_switch_in_place"`).
+  2. Active `AG App` terminates via `terminate_desktop_hub_pid` (Win32 exit code `42` for `0ms` immediate respawn without crash-counter increment), coordinates staggered `RUNNING` resume checkpoints in `agyhub_summaries_proto.pb` & `conversation_summaries.db`, never leaks `AG App` PIDs into IDE `.reconnect-peers.json`, and skips redundant `DesktopClientAdapter` double-kills.
+
+## `TC-SWT-010` — Zero-Interrupt `agy` CLI `Shared Server` (`cli-server.json`) Auto-Resume & Non-Clobbering `settings.json`
+- **Tier:** `[AI-AUTO]` / `[AI-SANDBOX]` · **OS:** Windows, Linux, macOS
+- **Automated In:** `core/src/switcher/cli_server.rs::tests`, `core/src/switcher/cascade_resume.rs::tests`, `core/src/targets/keyring_store.rs::tests`, & `core/tests/cli_contract.rs`
+- **Preconditions:** Isolated `AG_SWITCHER_GEMINI_DIR` sandbox with `antigravity-cli/settings.json` and mock loopback `cli-server.json` daemon.
+- **Trigger:** Run `ping --ensure-cli-shared-server` against missing/existing/explicit-`"off"`/malformed `settings.json`, then switch accounts across idle `cli-server.json` (`Case 2`), active-turn `cli-server.json` (`Case 1`), and missing `exePath` (`Case 1` fail-safe).
+- **Expected Invariants:**
+  1. `ensure_cli_shared_server_auto_start` sets `"sharedServer": "auto-start"` only when `sharedServer` / `shared_server` is absent — never clobbering `"off"`, `"attach"`, sibling keys, or malformed JSON.
+  2. Idle `cli-server.json` switches in-place via `GetAuthStatus` (`0` kills, `0` respawns).
+  3. Active-turn `cli-server.json` verifies `exePath` before force-terminating the daemon PID, stamps `RUNNING` into `jetbox_summaries_proto.pb` & `conversation_summaries.db`, and invokes `agy server start` so open terminal TUIs auto-reconnect and resume active turns.

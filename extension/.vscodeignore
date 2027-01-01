@@ -2,8 +2,13 @@
 .vscode-test/**
 src/**
 test/**
+e2e/**
+test-results/**
+playwright-report/**
 node_modules/**
 tsconfig.json
+playwright.config.*
+.env*
 esbuild.mjs
 eslint.config.mjs
 **/*.ts

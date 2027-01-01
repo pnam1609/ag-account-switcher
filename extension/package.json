@@ -1,8 +1,8 @@
 {
   "name": "ag-account-switcher",
   "displayName": "AG Account Switcher — Auto-Switch for Antigravity",
-  "description": "Minimalist multi-account switcher, active-thread auto-switch, in-place hub hot-reconnect, and token activity explorer for VS Code & Antigravity IDE — powered by a Rust core sidecar.",
-  "version": "1.0.1",
+  "description": "Switch Antigravity accounts mid-chat without breaking active AI threads or closing windows. Auto-switch on low quota + token/cost tracker (IDE, Desktop & CLI).",
+  "version": "1.1.0",
   "publisher": "pnam1609",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -92,11 +92,6 @@
         "icon": "$(arrow-swap)"
       },
       {
-        "command": "antigravitySwitcher.switchAccountTarget",
-        "category": "Antigravity",
-        "title": "Switch for Specific Client…"
-      },
-      {
         "command": "antigravitySwitcher.addAccountOAuth",
         "category": "Antigravity",
         "title": "Add Account (Google OAuth)",
@@ -160,24 +155,6 @@
       }
     ],
     "menus": {
-      "commandPalette": [
-        {
-          "command": "antigravitySwitcher.switchAccountTarget",
-          "when": "false"
-        },
-        {
-          "command": "antigravitySwitcher.addAccountChannel",
-          "when": "false"
-        },
-        {
-          "command": "antigravitySwitcher.removeAccount",
-          "when": "false"
-        },
-        {
-          "command": "antigravitySwitcher.copyAccountToken",
-          "when": "false"
-        }
-      ],
       "view/title": [
         {
           "command": "antigravitySwitcher.addAccountOAuth",
@@ -219,38 +196,6 @@
           "when": "view == antigravitySwitcher.accountsView",
           "group": "6_settings@1"
         }
-      ],
-      "webview/context": [
-        {
-          "command": "antigravitySwitcher.switchAccount",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
-          "group": "1_switch@1"
-        },
-        {
-          "command": "antigravitySwitcher.switchAccountTarget",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
-          "group": "1_switch@2"
-        },
-        {
-          "command": "antigravitySwitcher.copyAccountToken",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
-          "group": "2_manage@0"
-        },
-        {
-          "command": "antigravitySwitcher.addAccountChannel",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
-          "group": "2_manage@1"
-        },
-        {
-          "command": "antigravitySwitcher.addAccountByToken",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
-          "group": "2_manage@2"
-        },
-        {
-          "command": "antigravitySwitcher.removeAccount",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
-          "group": "3_danger@1"
-        }
       ]
     },
     "configuration": {
@@ -289,6 +234,11 @@
           "type": "boolean",
           "default": true,
           "description": "On Windows, automatically synchronize credentials into running WSL distributions during switch."
+        },
+        "antigravitySwitcher.cliAutoEnableSharedServer": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically configure \"sharedServer\": \"auto-start\" in ~/.gemini/antigravity-cli/settings.json (only when unset) so open agy CLI terminal sessions switch and auto-resume active turns with zero interruption."
         },
         "antigravitySwitcher.autoCaptureOnStartup": {
           "type": "boolean",
@@ -363,12 +313,19 @@
     "compile": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit",
+    "typecheck:e2e": "tsc -p e2e/tsconfig.json --noEmit",
     "test": "node test/run-qa.mjs",
+    "test:e2e": "node ../scripts/run-e2e-hidden.mjs",
+    "test:e2e:live": "node ../scripts/run-e2e-hidden.mjs e2e/specs/06-live-google-free-accounts.e2e.ts",
+    "test:e2e:ag-ide": "node ../scripts/run-e2e-hidden.mjs e2e/specs/08-antigravity-ide-host.e2e.ts",
+    "test:e2e:headed": "AG_E2E_HEADED=1 npx playwright test",
     "package": "vsce package --no-dependencies"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.90.0",
+    "@vscode/test-electron": "^2.5.2",
     "esbuild": "^0.24.2",
     "typescript": "^5.7.2"
   }

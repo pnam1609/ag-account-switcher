@@ -20,8 +20,12 @@ impl MonitoredQuotaPool {
             "gemini" => Self::GeminiPool,
             "claude" | "3p" => Self::ClaudePool,
             _ => {
-                let needle = cleaned.strip_prefix("model:").unwrap_or(cleaned).trim();
-                Self::NamedModel(needle.to_ascii_lowercase())
+                let needle = lower.strip_prefix("model:").unwrap_or(&lower).trim();
+                if needle.is_empty() {
+                    Self::Combined
+                } else {
+                    Self::NamedModel(needle.to_string())
+                }
             }
         }
     }
@@ -137,10 +141,29 @@ fn score_profile_for_pool(
                         .to_ascii_lowercase()
                         .contains(needle)
             })?;
+            let sig = format!(
+                "{} {}",
+                entry.model_id,
+                entry.display_name.as_deref().unwrap_or_default()
+            )
+            .to_ascii_lowercase();
+            let is_claude_family = sig.contains("claude")
+                || sig.contains("anthropic")
+                || sig.contains("3p")
+                || sig.contains("third")
+                || sig.contains("sonnet")
+                || sig.contains("opus")
+                || sig.contains("haiku")
+                || sig.contains("gpt");
+            let (reserve_7d, secondary_5h) = if is_claude_family {
+                (cla_7d.unwrap_or(100), gem_5h.unwrap_or(0))
+            } else {
+                (gem_7d.unwrap_or(100), cla_5h.unwrap_or(0))
+            };
             Some(CandidateRank {
                 primary_5h: entry.remaining_pct,
-                reserve_7d: gem_7d.unwrap_or(100),
-                secondary_5h: gem_5h.unwrap_or(0),
+                reserve_7d,
+                secondary_5h,
                 plan_rank,
             })
         }
@@ -168,6 +191,8 @@ pub fn select_failover_candidate_with_live_pct(
     min_gain: i32,
     live_active_pct: Option<i32>,
 ) -> FallbackRecommendation {
+    let threshold = threshold.clamp(0, 99);
+    let min_gain = min_gain.clamp(1, 100);
     let active_prof = active_id.and_then(|id| profiles.iter().find(|p| p.id == id));
     let active_rank = active_prof.and_then(|p| score_profile_for_pool(p, pool));
     let clamped_live = live_active_pct.map(|pct| pct.clamp(0, 100));
@@ -216,7 +241,15 @@ pub fn select_failover_candidate_with_live_pct(
         .filter(|p| active_id != Some(p.id.as_str()))
         .filter_map(|p| score_profile_for_pool(p, pool).map(|rank| (p, rank)))
         .filter(|(_, rank)| rank.primary_5h >= floor_required && rank.reserve_7d > 0)
-        .max_by_key(|(_, rank)| *rank);
+        .max_by(|(pa, ra), (pb, rb)| {
+            ra.cmp(rb)
+                .then_with(|| {
+                    pb.email
+                        .to_ascii_lowercase()
+                        .cmp(&pa.email.to_ascii_lowercase())
+                })
+                .then_with(|| pb.id.cmp(&pa.id))
+        });
 
     match best {
         Some((winner, rank)) => FallbackRecommendation {
@@ -291,6 +324,8 @@ mod tests {
             disabled: false,
             banned: false,
             validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
             created_at: 1,
             last_used: 1,
         }

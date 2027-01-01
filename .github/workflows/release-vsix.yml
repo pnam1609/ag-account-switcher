@@ -3,6 +3,15 @@ run-name: ${{ startsWith(github.ref, 'refs/tags/v') && format('Release {0}', git
 
 on:
   workflow_dispatch:
+    inputs:
+      verify_tokens:
+        description: "Verify VSCE_PAT & OVSX_PAT before building"
+        type: boolean
+        default: true
+      skip_build:
+        description: "Only validate version & marketplace tokens (skip 6-OS VSIX build)"
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*'
@@ -21,7 +30,7 @@ env:
 
 jobs:
   validate-tag:
-    name: Validate Release Version & Metadata
+    name: Validate Release Version & Marketplace Tokens
     runs-on: ubuntu-latest
     outputs:
       is_prerelease: ${{ steps.check.outputs.is_prerelease }}
@@ -29,14 +38,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
       - name: Verify tag matches package.json & Cargo.toml
         id: check
         shell: bash
         run: |
           set -euo pipefail
           PKG_VER="$(node -p "require('./extension/package.json').version")"
+          PUBLISHER="$(node -p "require('./extension/package.json').publisher")"
           CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' core/Cargo.toml | head -n 1)"
-          echo "package.json=${PKG_VER}, Cargo.toml=${CARGO_VER}"
+          echo "package.json=${PKG_VER}, Cargo.toml=${CARGO_VER}, publisher=${PUBLISHER}"
+          echo "publisher=${PUBLISHER}" >> "$GITHUB_OUTPUT"
           if [ "${PKG_VER}" != "${CARGO_VER}" ]; then
             echo "Version mismatch between extension/package.json (${PKG_VER}) and core/Cargo.toml (${CARGO_VER}). Run: node scripts/release.mjs ${PKG_VER}" >&2
             exit 1
@@ -54,9 +71,57 @@ jobs:
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Verify marketplace tokens (fail-fast before build)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.verify_tokens != false
+        shell: bash
+        env:
+          PUBLISHER: ${{ steps.check.outputs.publisher }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          SKIP_BUILD: ${{ inputs.skip_build == true }}
+        run: |
+          set -euo pipefail
+          failed=0
+
+          if [ -n "${VSCE_PAT}" ]; then
+            echo "Verifying VSCE_PAT against VS Code Marketplace for publisher '${PUBLISHER}'..."
+            if ! npx --yes "${VSCE_CLI}" verify-pat "${PUBLISHER}"; then
+              echo "::error::VSCE_PAT is invalid, expired, or lacks Marketplace (Manage) scope for publisher '${PUBLISHER}'. Rotate VSCE_PAT in GitHub Secrets and re-run."
+              failed=1
+            else
+              echo "OK: VSCE_PAT verified for '${PUBLISHER}'."
+            fi
+          elif [ "${SKIP_BUILD}" = "true" ]; then
+            echo "::error::VSCE_PAT secret is empty (skip_build token check requires configured secrets)."
+            failed=1
+          else
+            echo "::warning::VSCE_PAT secret is not configured; VS Code Marketplace publish will be skipped."
+          fi
+
+          if [ -n "${OVSX_PAT}" ]; then
+            echo "Verifying OVSX_PAT against Open VSX (Antigravity Marketplace) for namespace '${PUBLISHER}'..."
+            if ! npx --yes "${OVSX_CLI}" verify-pat "${PUBLISHER}"; then
+              echo "::error::OVSX_PAT is invalid, expired, or unauthorized for Open VSX namespace '${PUBLISHER}'. Rotate OVSX_PAT in GitHub Secrets (https://open-vsx.org/user-settings/tokens) and re-run."
+              failed=1
+            else
+              echo "OK: OVSX_PAT verified for '${PUBLISHER}'."
+            fi
+          elif [ "${SKIP_BUILD}" = "true" ]; then
+            echo "::error::OVSX_PAT secret is empty (skip_build token check requires configured secrets)."
+            failed=1
+          else
+            echo "::warning::OVSX_PAT secret is not configured; Open VSX publish will be skipped."
+          fi
+
+          if [ "${failed}" -ne 0 ]; then
+            echo "Marketplace token preflight failed — aborting BEFORE the 6-platform VSIX build." >&2
+            exit 1
+          fi
+
   build-platform-vsix:
     name: Build VSIX (${{ matrix.vsce_target }})
     needs: validate-tag
+    if: github.event_name != 'workflow_dispatch' || inputs.skip_build != true
     strategy:
       fail-fast: false
       matrix:
@@ -127,7 +192,7 @@ jobs:
       - name: Install extension dependencies, typecheck & bundle
         working-directory: extension
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm run typecheck
           npm run compile -- --production
 
@@ -151,6 +216,7 @@ jobs:
   build-macos-vsix:
     name: Build VSIX (darwin-arm64 + darwin-x64)
     needs: validate-tag
+    if: github.event_name != 'workflow_dispatch' || inputs.skip_build != true
     runs-on: macos-15
 
     steps:
@@ -178,7 +244,7 @@ jobs:
       - name: Install extension dependencies, typecheck & bundle
         working-directory: extension
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm run typecheck
           npm run compile -- --production
 
@@ -252,6 +318,7 @@ jobs:
     needs:
       - build-platform-vsix
       - build-macos-vsix
+    if: github.event_name != 'workflow_dispatch' || inputs.skip_build != true
     runs-on: ubuntu-latest
 
     steps:
@@ -291,7 +358,7 @@ jobs:
         working-directory: extension
         run: |
           set -euo pipefail
-          npm ci
+          npm ci --ignore-scripts
           npm run typecheck
           npm run compile -- --production
           PKG_NAME="$(node -p "require('./package.json').name")"
@@ -311,6 +378,7 @@ jobs:
       - build-platform-vsix
       - build-macos-vsix
       - build-universal-vsix
+    if: github.event_name != 'workflow_dispatch' || inputs.skip_build != true
     runs-on: ubuntu-latest
     permissions:
       contents: write

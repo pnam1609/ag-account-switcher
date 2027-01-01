@@ -40,7 +40,7 @@ const GENERIC_TITLES: &[&str] = &[
 ];
 
 fn ag_root_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity"))
+    crate::sandbox::resolve_home_dir().map(|h| h.join(".gemini").join("antigravity"))
 }
 
 fn system_time_to_ms(t: SystemTime) -> i64 {
@@ -153,7 +153,8 @@ fn clean_candidate_title(raw: &str, conv_id: &str) -> Option<String> {
         return None;
     }
 
-    Some(truncate_chars(trimmed, MAX_TITLE_CHARS))
+    let redacted = crate::utils::redact::redact_secrets(trimmed);
+    Some(truncate_chars(&redacted, MAX_TITLE_CHARS))
 }
 
 fn extract_text_value(val: ValueRef<'_>) -> Option<String> {
@@ -161,10 +162,15 @@ fn extract_text_value(val: ValueRef<'_>) -> Option<String> {
         ValueRef::Text(bytes) => String::from_utf8(bytes.to_vec()).ok(),
         ValueRef::Blob(bytes) => {
             // Only accept blobs that are clean printable UTF-8 text (never binary protobuf garbage).
+            // Protobuf wire field 1 (length-delimited) starts with 0x0a (`\n`) + varint length,
+            // so reject any blob starting with a control byte or containing NUL/DEL/control bytes.
+            if bytes.first().is_some_and(|&b| b < 0x20 || b == 0x7f) {
+                return None;
+            }
             let text = std::str::from_utf8(bytes).ok()?;
             if text
                 .bytes()
-                .any(|b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+                .any(|b| b == 0 || b == 0x7f || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
             {
                 return None;
             }
@@ -184,22 +190,27 @@ fn load_titles_from_summaries_db(db_path: &Path, target_map: &mut HashMap<String
     let Ok(conn) = Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .or_else(|_| Connection::open(db_path)) else {
+    ) else {
         return;
     };
     let _ = conn.busy_timeout(Duration::from_millis(1500));
 
-    let columns: Vec<String> = match conn.prepare("PRAGMA table_info(conversation_summaries)") {
-        Ok(mut stmt) => stmt
-            .query_map([], |row| row.get::<_, String>(1))
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect(),
-        Err(_) => return,
-    };
+    let columns: Vec<(String, String)> =
+        match conn.prepare("PRAGMA table_info(conversation_summaries)") {
+            Ok(mut stmt) => stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2).unwrap_or_default(),
+                    ))
+                })
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect(),
+            Err(_) => return,
+        };
 
     if columns.is_empty() {
         return;
@@ -210,8 +221,8 @@ fn load_titles_from_summaries_db(db_path: &Path, target_map: &mut HashMap<String
         .find_map(|preferred| {
             columns
                 .iter()
-                .find(|c| c.eq_ignore_ascii_case(preferred) && is_safe_sql_ident(c))
-                .cloned()
+                .find(|(c, _)| c.eq_ignore_ascii_case(preferred) && is_safe_sql_ident(c))
+                .map(|(c, _)| c.clone())
         });
     let Some(id_col) = id_col else {
         return;
@@ -226,17 +237,22 @@ fn load_titles_from_summaries_db(db_path: &Path, target_map: &mut HashMap<String
         "topic",
         "subject",
     ] {
-        if let Some(col) = columns
+        if let Some((col, col_type)) = columns
             .iter()
-            .find(|c| c.eq_ignore_ascii_case(preferred) && is_safe_sql_ident(c))
+            .find(|(c, _)| c.eq_ignore_ascii_case(preferred) && is_safe_sql_ident(c))
         {
-            if !title_cols.iter().any(|existing| existing == col) {
+            if !col_type.to_ascii_uppercase().contains("BLOB")
+                && !title_cols.iter().any(|existing| existing == col)
+            {
                 title_cols.push(col.clone());
             }
         }
     }
-    for col in &columns {
+    for (col, col_type) in &columns {
         if !is_safe_sql_ident(col) || col == &id_col || title_cols.contains(col) {
+            continue;
+        }
+        if col_type.to_ascii_uppercase().contains("BLOB") {
             continue;
         }
         let lower = col.to_ascii_lowercase();
@@ -245,6 +261,9 @@ fn load_titles_from_summaries_db(db_path: &Path, target_map: &mut HashMap<String
             && !lower.contains("bytes")
             && !lower.contains("hash")
             && !lower.contains("time")
+            && !lower.starts_with("raw_")
+            && !lower.ends_with("_raw")
+            && !lower.contains("blob")
         {
             title_cols.push(col.clone());
         }
@@ -762,5 +781,107 @@ mod tests {
             by_id["conv-body-line"].title.as_deref(),
             Some("Audit keyring fallback on Linux")
         );
+    }
+
+    #[test]
+    fn excludes_raw_and_blob_summary_columns_and_falls_back_to_markdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let conv_dir = root.join("conversations");
+        let brain_dir = root.join("brain");
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(brain_dir.join("conv-raw-fallback")).unwrap();
+
+        fs::write(conv_dir.join("conv-raw-fallback.pb"), b"pb").unwrap();
+        fs::write(conv_dir.join("conv-raw-only.pb"), b"pb").unwrap();
+        fs::write(
+            brain_dir
+                .join("conv-raw-fallback")
+                .join("implementation_plan.md"),
+            "# Clean Markdown Fallback Title\nDetails",
+        )
+        .unwrap();
+
+        let summaries_db = conv_dir.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&summaries_db).unwrap();
+            // Include real agy 2.43+ `raw_summary BLOB` plus text-typed `summary_raw` & `summary_blob` decoys
+            conn.execute(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    raw_summary BLOB,
+                    summary_raw TEXT,
+                    summary_blob TEXT,
+                    raw_title TEXT
+                )",
+                [],
+            )
+            .unwrap();
+            // Craft a protobuf-like payload whose bytes are all printable ASCII + leading 0x0a (`\n`)
+            let proto_like_blob: &[u8] = b"\x0a\x24ProtobufWireHeaderTitleDecoyPayload!";
+            conn.execute(
+                "INSERT INTO conversation_summaries (conversation_id, title, raw_summary, summary_raw, summary_blob, raw_title)
+                 VALUES (?1, 'Untitled', ?2, 'Decoy Suffix Raw', 'Decoy Blob Col', 'Decoy Prefix Raw')",
+                rusqlite::params!["conv-raw-fallback", proto_like_blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries (conversation_id, title, raw_summary, summary_raw, summary_blob, raw_title)
+                 VALUES (?1, '', ?2, 'Decoy Suffix Raw 2', 'Decoy Blob Col 2', 'Decoy Prefix Raw 2')",
+                rusqlite::params!["conv-raw-only", proto_like_blob],
+            )
+            .unwrap();
+        }
+
+        let catalog = build_conversation_catalog_in(root).unwrap();
+        let by_id: HashMap<&str, &ConversationCatalogItem> =
+            catalog.items.iter().map(|i| (i.id.as_str(), i)).collect();
+
+        assert_eq!(
+            by_id["conv-raw-fallback"].title.as_deref(),
+            Some("Clean Markdown Fallback Title"),
+            "raw_summary/summary_raw/summary_blob/raw_title columns must be skipped"
+        );
+        assert_eq!(
+            by_id["conv-raw-only"].title, None,
+            "Without markdown fallback, excluded raw/blob columns must yield None"
+        );
+    }
+
+    #[test]
+    fn redacts_secrets_in_candidate_titles_before_truncation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let brain_dir = root.join("brain");
+        let conv_id = "conv-secret-title";
+        let logs_dir = brain_dir
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        // Place secret straddling the 60-char truncation boundary so naive post-truncation redaction would leak a prefix
+        let secret = "ya29.a0SuperSecretTokenThatCrossesTheSixtyCharacterLimit1234567890";
+        fs::write(
+            logs_dir.join("overview.txt"),
+            format!(
+                "<USER_REQUEST>\nFix failing OAuth refresh when handling bearer {}\n</USER_REQUEST>",
+                secret
+            ),
+        )
+        .unwrap();
+
+        let catalog = build_conversation_catalog_in(root).unwrap();
+        assert_eq!(catalog.items.len(), 1);
+        let title = catalog.items[0].title.as_deref().unwrap();
+        assert!(title.chars().count() <= MAX_TITLE_CHARS);
+        assert!(
+            title.contains("[REDACTED]"),
+            "Expected redacted placeholder in title, got: {}",
+            title
+        );
+        assert!(!title.contains("ya29."));
+        assert!(!title.contains("SuperSecret"));
     }
 }

@@ -6,11 +6,14 @@ use ag_switcher_core::spec::{
     VSCDB_KEY_ONBOARDING_DONE,
 };
 use ag_switcher_core::targets::keyring_store::{
-    parse_stored_grant_wire, read_unified_slot_with, write_gemini_fallback_files_in_dir,
-    write_standard_slot_with, write_unified_slot_with, GeminiFileScope, SecretStoreBackend,
+    build_standard_slot_wire_bounded, parse_stored_grant_state, parse_stored_grant_wire,
+    read_standard_slot_with_fallback, read_unified_slot_with, read_unified_slot_with_fallback,
+    write_gemini_fallback_files_in_dir, write_standard_slot_with, write_unified_slot_with,
+    SecretStoreBackend, SlotReadState,
 };
 use ag_switcher_core::targets::vscdb_store::{
-    read_grant_from_vscdb_path, stage_profile_in_vscdb_path, StorageClientKind,
+    read_grant_from_vscdb_path, stage_profile_in_vscdb_path, sync_telemetry_storage_json_path,
+    StorageClientKind,
 };
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::Value;
@@ -72,6 +75,8 @@ fn build_profile(
         disabled: false,
         banned: false,
         validation_blocked: false,
+        validation_url: None,
+        appeal_url: None,
         created_at: 1_800_000_000,
         last_used: 1_800_000_000,
     }
@@ -262,11 +267,8 @@ fn keyring_and_gemini_file_fallback_enforce_strict_cross_slot_isolation() {
 
     // 1. Activate Unified-only profile
     assert!(write_unified_slot_with(&keyring, &uni_profile, true).expect("write uni"));
-    assert!(
-        !write_standard_slot_with(&keyring, &std_profile_empty(&uni_profile)).expect("null std")
-    );
-    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile, GeminiFileScope::AllLocal)
-        .expect("write gemini files uni");
+    assert!(!write_standard_slot_with(&keyring, &uni_profile).expect("null std"));
+    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile).expect("write gemini files uni");
 
     assert!(gemini_dir.join("antigravity-unified-session").is_file());
     assert!(
@@ -298,8 +300,7 @@ fn keyring_and_gemini_file_fallback_enforce_strict_cross_slot_isolation() {
     // 2. Switch to Standard-only profile -> Unified slot MUST become {"token": null} and session marker deleted!
     assert!(!write_unified_slot_with(&keyring, &std_profile, true).expect("null uni"));
     assert!(write_standard_slot_with(&keyring, &std_profile).expect("write std"));
-    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile, GeminiFileScope::AllLocal)
-        .expect("write gemini files std");
+    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile).expect("write gemini files std");
 
     assert!(
         !gemini_dir.join("antigravity-unified-session").exists(),
@@ -320,6 +321,148 @@ fn keyring_and_gemini_file_fallback_enforce_strict_cross_slot_isolation() {
         .is_none());
 }
 
-fn std_profile_empty(profile: &AccountProfile) -> AccountProfile {
-    profile.clone()
+#[test]
+fn vscdb_symmetrically_sets_and_deletes_top_level_strategy_rows_and_preserves_corrupt_storage_json()
+{
+    let tmp = tempdir().expect("tempdir");
+    let db_path = tmp.path().join("state.vscdb");
+
+    // 1. Enterprise GCP profile sets both top-level `*.onboarding.lastLoginStrategy = "gcp"` rows.
+    let enterprise = build_profile(
+        "p-corp-strategy",
+        "lead@acme-enterprise.io",
+        GrantTrack::EnterpriseGcp,
+        Some("acme-vertex-1"),
+    );
+    stage_profile_in_vscdb_path(&db_path, StorageClientKind::AntigravityIde, &enterprise)
+        .expect("stage enterprise");
+
+    {
+        let conn = Connection::open(&db_path).expect("open verify enterprise");
+        for key in [
+            "agy.onboarding.lastLoginStrategy",
+            "jetski.onboarding.lastLoginStrategy",
+        ] {
+            let val: String = conn
+                .query_row(
+                    "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .expect("enterprise strategy row must exist");
+            assert_eq!(val, "gcp");
+        }
+    }
+
+    // 2. Switching back to a consumer Gmail account deletes both top-level strategy rows cleanly.
+    let consumer = build_profile(
+        "p-consumer-strategy",
+        "dev@gmail.com",
+        GrantTrack::Standard,
+        None,
+    );
+    stage_profile_in_vscdb_path(&db_path, StorageClientKind::AntigravityIde, &consumer)
+        .expect("stage consumer");
+
+    {
+        let conn = Connection::open(&db_path).expect("open verify consumer");
+        for key in [
+            "agy.onboarding.lastLoginStrategy",
+            "jetski.onboarding.lastLoginStrategy",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ItemTable WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .expect("count strategy row");
+            assert_eq!(count, 0, "Stale {} row must be deleted for consumer", key);
+        }
+    }
+
+    // 3. Corrupt storage.json is never clobbered with `{}`.
+    let storage_json = tmp.path().join("storage.json");
+    fs::write(&storage_json, "{broken-json-sentinel").expect("seed corrupt storage.json");
+    let wrote = sync_telemetry_storage_json_path(&storage_json, &TelemetryIds::generate_random())
+        .expect("corrupt storage.json skips cleanly");
+    assert!(!wrote);
+    assert_eq!(
+        fs::read_to_string(&storage_json).expect("read back"),
+        "{broken-json-sentinel"
+    );
+}
+
+#[test]
+fn scoped_slot_isolation_and_windows_wire_bound_prevent_stale_fallback_resurrection() {
+    let tmp = tempdir().expect("tempdir");
+    let gemini_dir = tmp.path().join(".gemini");
+    let keyring = InMemoryKeyring::default();
+
+    let mut uni_profile = build_profile("acc-u2", "uni2@example.com", GrantTrack::Unified, None);
+    uni_profile
+        .grants
+        .get_mut(&GrantTrack::Unified)
+        .expect("uni grant")
+        .id_token = Some(format!("eyJhbGciOiJSUzI1NiJ9.{}.sig", "x".repeat(3200)));
+    let std_profile = build_profile("acc-s2", "std2@example.com", GrantTrack::Standard, None);
+
+    // 1. Seed Unified, then switch to Standard-only.
+    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile).expect("seed uni");
+    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile).expect("switch std");
+
+    // Even antigravity-cli unified file & marker MUST be cleared so CLI never resurrects Unified.
+    let cli_uni_raw = fs::read_to_string(
+        gemini_dir
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token-unified"),
+    )
+    .expect("read cli uni");
+    assert_eq!(
+        parse_stored_grant_state(&cli_uni_raw, GrantTrack::Unified).expect("parse cli uni"),
+        SlotReadState::ExplicitlyCleared
+    );
+    assert!(!gemini_dir
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token-unified-session")
+        .exists());
+
+    // 2. Authoritative Keyring `{"token": null}` blocks stale disk fallback for BOTH slots.
+    assert!(!write_unified_slot_with(&keyring, &std_profile, true).expect("clear uni keyring"));
+    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile)
+        .expect("reseed stale uni files on disk");
+    assert!(
+        read_unified_slot_with_fallback(&keyring, Some(&gemini_dir), true)
+            .expect("read uni with fallback")
+            .is_none(),
+        "ExplicitlyCleared Unified keyring must never fall back to stale disk files"
+    );
+
+    assert!(!write_standard_slot_with(&keyring, &uni_profile).expect("clear std keyring"));
+    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile)
+        .expect("reseed stale std files on disk");
+    assert!(
+        read_standard_slot_with_fallback(&keyring, Some(&gemini_dir), true)
+            .expect("read std with fallback")
+            .is_none(),
+        "ExplicitlyCleared Standard keyring must never fall back to stale disk files"
+    );
+
+    // 3. Plain-JSON wire bounded to Windows 2560-byte Credential Manager limit compacts cleanly.
+    let mut big_std = std_profile.clone();
+    big_std
+        .grants
+        .get_mut(&GrantTrack::Standard)
+        .expect("std grant")
+        .id_token = Some(format!("eyJhbGciOiJSUzI1NiJ9.{}.sig", "y".repeat(3200)));
+    let bounded =
+        build_standard_slot_wire_bounded(None, &big_std, false, Some(2_560)).expect("bounded");
+    assert!(bounded.len() <= 2_560);
+    assert_eq!(
+        parse_stored_grant_wire(&bounded, GrantTrack::Standard)
+            .expect("parse bounded")
+            .expect("grant")
+            .refresh_token,
+        "1//refresh_standard_acc-s2"
+    );
 }

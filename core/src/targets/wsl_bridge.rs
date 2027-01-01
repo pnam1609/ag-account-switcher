@@ -3,7 +3,7 @@
 use crate::domain::AccountProfile;
 use crate::targets::keyring_store::{build_standard_slot_wire, build_unified_slot_wire};
 use std::collections::HashSet;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use std::time::Duration;
 
 #[cfg(target_os = "windows")]
@@ -11,24 +11,137 @@ const NO_CONSOLE_WINDOW_FLAG: u32 = 0x0800_0000;
 
 #[cfg(target_os = "windows")]
 const PROC_SCAN_SH: &str = r#"
+cli_srv_alive=0
+cli_srv_json="$HOME/.gemini/antigravity-cli/daemon/cli-server.json"
+if [ -f "$cli_srv_json" ]; then
+  srv_pid=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$cli_srv_json" | head -n 1)
+  if [ -n "$srv_pid" ] && [ -d "/proc/$srv_pid" ] && [ "$(cat "/proc/$srv_pid/comm" 2>/dev/null)" = "agy" ]; then
+    cli_srv_alive=1
+  fi
+fi
+cli_auto_start=0
+cli_settings="$HOME/.gemini/antigravity-cli/settings.json"
+if [ -f "$cli_settings" ] && grep -Eq '"shared_?[sS]erver"[[:space:]]*:[[:space:]]*"auto-start"' "$cli_settings" 2>/dev/null; then
+  cli_auto_start=1
+fi
+classify_agy_cmdline() {
+  arg_idx=0
+  after_dd=0
+  skip_next=0
+  expect_log_val=0
+  is_hub=0
+  has_cli_log=0
+  is_mgmt_first=0
+  explicit_srv=0
+  first_pos=""
+  second_pos=""
+  has_first_pos=0
+  has_second_pos=0
+
+  while IFS= read -r tok || [ -n "$tok" ]; do
+    arg_idx=$((arg_idx + 1))
+    if [ "$arg_idx" -eq 1 ]; then
+      continue
+    fi
+    if [ "$expect_log_val" = "1" ]; then
+      expect_log_val=0
+      case "$tok" in
+        cli-server.log|*/cli-server.log) has_cli_log=1 ;;
+      esac
+      continue
+    fi
+    if [ "$skip_next" = "1" ]; then
+      skip_next=0
+      continue
+    fi
+    if [ "$after_dd" = "0" ]; then
+      if [ "$tok" = "--" ]; then
+        after_dd=1
+        continue
+      fi
+      case "$tok" in
+        --no-server|--no-server=*)
+          return 10
+          ;;
+        --hub|--hub=*|--hub-port|--hub-port=*|--standalone|--standalone=*|--subclient_type|--subclient_type=*|--lsp|--lsp=*|--language_server|--language_server=*|--language-server|--language-server=*)
+          is_hub=1
+          continue
+          ;;
+        --log-file)
+          expect_log_val=1
+          continue
+          ;;
+        --log-file=cli-server.log|--log-file=*/cli-server.log)
+          has_cli_log=1
+          continue
+          ;;
+        --server|--server=*)
+          explicit_srv=1
+          continue
+          ;;
+        -p|--prompt|-m|--model|--config|--workspace|--cwd|--dir|--profile|--file|-f)
+          skip_next=1
+          continue
+          ;;
+      esac
+      if [ "$arg_idx" -eq 2 ]; then
+        case "$tok" in
+          language_server) is_hub=1 ;;
+          help|--help|-h|--version|-v) is_mgmt_first=1 ;;
+        esac
+      fi
+      case "$tok" in
+        -*) continue ;;
+      esac
+      if [ "$has_first_pos" = "0" ]; then
+        first_pos="$tok"
+        has_first_pos=1
+      elif [ "$has_second_pos" = "0" ]; then
+        second_pos="$tok"
+        has_second_pos=1
+      fi
+    fi
+  done
+
+  if [ "$arg_idx" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$is_hub" = "1" ]; then
+    return 0
+  fi
+  if [ "$first_pos" = "server" ]; then
+    case "$second_pos" in
+      ""|run|start|stop|status|restart) return 0 ;;
+    esac
+  fi
+  if [ "$has_cli_log" = "1" ] || [ "$is_mgmt_first" = "1" ]; then
+    return 0
+  fi
+  if [ "$cli_srv_alive" = "1" ]; then
+    if [ "$explicit_srv" = "1" ] || [ "$first_pos" = "agentview" ] || [ "$cli_auto_start" = "1" ]; then
+      return 0
+    fi
+  fi
+  return 10
+}
 for entry in /proc/[0-9]*; do
   [ "$entry" = "/proc/$$" ] && continue
   comm_val=$(cat "$entry/comm" 2>/dev/null) || continue
-  cmdline_flat=$(tr '\0' ' ' < "$entry/cmdline" 2>/dev/null) || continue
   is_agy=0
   if [ "$comm_val" = "agy" ]; then
     is_agy=1
   else
-    argv0=$(tr '\0' '\n' < "$entry/cmdline" 2>/dev/null | head -n 1)
+    argv0=$(tr '\n' ' ' < "$entry/cmdline" 2>/dev/null | tr '\0' '\n' | head -n 1)
     case "$argv0" in
       agy|*/agy) is_agy=1 ;;
     esac
   fi
   if [ "$is_agy" = "1" ]; then
-    case "$cmdline_flat" in
-      *--hub*|*--hub-port*|*--standalone*|*--subclient_type*|*--lsp*|*language_server*) continue ;;
-    esac
-    exit 10
+    if tr '\n' ' ' < "$entry/cmdline" 2>/dev/null | tr '\0' '\n' | classify_agy_cmdline; then
+      :
+    else
+      [ "$?" -eq 10 ] && exit 10
+    fi
   fi
 done
 exit 0
@@ -42,6 +155,7 @@ IFS= read -r std_line || exit 1
 IFS= read -r acc_line || exit 1
 IFS= read -r uni_flag || exit 1
 IFS= read -r legacy_line || true
+IFS= read -r cli_auto_flag || cli_auto_flag="0"
 mkdir -p "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/antigravity" || exit 1
 write_atom() {
   tmp="$1.tmp.$$"
@@ -56,13 +170,40 @@ write_atom "$HOME/.gemini/antigravity/antigravity-oauth-token" "$std_line" || ex
 write_atom "$HOME/.gemini/google_accounts.json" "$acc_line" || exit 1
 if [ "$uni_flag" = "1" ]; then
   write_atom "$HOME/.gemini/antigravity-unified-session" "1" || exit 1
+  write_atom "$HOME/.gemini/jetski-standalone-oauth-token-unified-session" "1" || exit 1
+  write_atom "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" "1" || exit 1
+  write_atom "$HOME/.gemini/antigravity/antigravity-oauth-token-unified-session" "1" || exit 1
 else
-  rm -f "$HOME/.gemini/antigravity-unified-session"
+  rm -f \
+    "$HOME/.gemini/antigravity-unified-session" \
+    "$HOME/.gemini/jetski-standalone-oauth-token-unified-session" \
+    "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" \
+    "$HOME/.gemini/antigravity/antigravity-oauth-token-unified-session"
 fi
 if [ -n "$legacy_line" ]; then
   write_atom "$HOME/.gemini/oauth_creds.json" "$legacy_line" || exit 1
 else
   rm -f "$HOME/.gemini/oauth_creds.json"
+fi
+if [ "$cli_auto_flag" = "1" ]; then
+  st="$HOME/.gemini/antigravity-cli/settings.json"
+  if [ ! -s "$st" ]; then
+    write_atom "$st" '{"sharedServer":"auto-start"}' || true
+  elif ! grep -Eq '"shared_?[sS]erver"[[:space:]]*:' "$st" 2>/dev/null; then
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import json,os,sys
+p=sys.argv[1]
+try:
+  with open(p,"r",encoding="utf-8") as f: d=json.load(f)
+  if isinstance(d,dict) and "sharedServer" not in d and "shared_server" not in d:
+    d["sharedServer"]="auto-start"
+    t=p+".tmp."+str(os.getpid())
+    with open(t,"w",encoding="utf-8") as out: json.dump(d,out,indent=2); out.write("\n")
+    os.replace(t,p)
+except Exception:
+  pass' "$st" 2>/dev/null || true
+    fi
+  fi
 fi
 "#;
 
@@ -76,10 +217,18 @@ pub struct WslSyncBundle {
     pub accounts_json: String,
     pub has_unified: bool,
     pub oauth_creds_json: Option<String>,
+    pub auto_enable_cli_shared_server: bool,
 }
 
 impl WslSyncBundle {
     pub fn from_profile(profile: &AccountProfile) -> Result<Self, String> {
+        Self::from_profile_with_options(profile, true)
+    }
+
+    pub fn from_profile_with_options(
+        profile: &AccountProfile,
+        auto_enable_cli_shared_server: bool,
+    ) -> Result<Self, String> {
         let unified_json = build_unified_slot_wire(None, profile, false)?;
         let standard_json = build_standard_slot_wire(None, profile, false)?;
         let has_unified = profile.unified_grant().is_some();
@@ -115,15 +264,21 @@ impl WslSyncBundle {
             accounts_json,
             has_unified,
             oauth_creds_json,
+            auto_enable_cli_shared_server,
         })
     }
 
     pub fn to_stdin_payload(&self) -> Vec<u8> {
         let flag = if self.has_unified { "1" } else { "0" };
         let legacy = self.oauth_creds_json.as_deref().unwrap_or("");
+        let cli_auto = if self.auto_enable_cli_shared_server {
+            "1"
+        } else {
+            "0"
+        };
         format!(
-            "{}\n{}\n{}\n{}\n{}\n",
-            self.unified_json, self.standard_json, self.accounts_json, flag, legacy
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            self.unified_json, self.standard_json, self.accounts_json, flag, legacy, cli_auto
         )
         .into_bytes()
     }
@@ -165,20 +320,17 @@ pub fn parse_wsl_distro_lines(raw_bytes: &[u8]) -> Vec<String> {
     distros
 }
 
-#[cfg(target_os = "windows")]
-async fn exec_wsl_async(
-    args: &[&str],
+#[cfg(any(target_os = "windows", test))]
+async fn run_command_with_stdin_timeout(
+    mut cmd: tokio::process::Command,
     stdin_payload: Option<&[u8]>,
     budget: Duration,
+    label: &str,
 ) -> Result<std::process::Output, String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
-    use tokio::process::Command;
 
-    let mut cmd = Command::new("wsl.exe");
-    cmd.args(args)
-        .creation_flags(NO_CONSOLE_WINDOW_FLAG)
-        .kill_on_drop(true)
+    cmd.kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(if stdin_payload.is_some() {
@@ -189,19 +341,60 @@ async fn exec_wsl_async(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed spawning wsl.exe: {}", e))?;
+        .map_err(|e| format!("Failed spawning {}: {}", label, e))?;
 
-    if let Some(bytes) = stdin_payload {
-        if let Some(mut writer) = child.stdin.take() {
-            let _ = writer.write_all(bytes).await;
-            let _ = writer.shutdown().await;
+    let stdin_writer = child.stdin.take();
+    tokio::time::timeout(budget, async {
+        let write_fut = async move {
+            if let (Some(bytes), Some(mut writer)) = (stdin_payload, stdin_writer) {
+                if let Err(err) = writer.write_all(bytes).await {
+                    if err.kind() == std::io::ErrorKind::BrokenPipe {
+                        return Ok(Some(err));
+                    }
+                    return Err(format!("Failed writing {} stdin: {}", label, err));
+                }
+                if let Err(err) = writer.shutdown().await {
+                    if err.kind() == std::io::ErrorKind::BrokenPipe {
+                        return Ok(Some(err));
+                    }
+                    return Err(format!("Failed closing {} stdin: {}", label, err));
+                }
+            }
+            Ok(None)
+        };
+        let wait_fut = async move {
+            child
+                .wait_with_output()
+                .await
+                .map_err(|e| format!("{} execution error: {}", label, e))
+        };
+
+        let (broken_pipe, output) = tokio::try_join!(write_fut, wait_fut)?;
+        if let Some(err) = broken_pipe {
+            if output.status.success() {
+                return Err(format!(
+                    "{} closed stdin before reading payload: {}",
+                    label, err
+                ));
+            }
         }
-    }
+        Ok(output)
+    })
+    .await
+    .map_err(|_| format!("{} exceeded {:?} timeout", label, budget))?
+}
 
-    tokio::time::timeout(budget, child.wait_with_output())
-        .await
-        .map_err(|_| format!("wsl.exe exceeded {:?} timeout", budget))?
-        .map_err(|e| format!("wsl.exe execution error: {}", e))
+#[cfg(target_os = "windows")]
+async fn exec_wsl_async(
+    args: &[&str],
+    stdin_payload: Option<&[u8]>,
+    budget: Duration,
+) -> Result<std::process::Output, String> {
+    use tokio::process::Command;
+
+    let mut cmd = Command::new("wsl.exe");
+    cmd.args(args).creation_flags(NO_CONSOLE_WINDOW_FLAG);
+    run_command_with_stdin_timeout(cmd, stdin_payload, budget, "wsl.exe").await
 }
 
 #[cfg(target_os = "windows")]
@@ -226,6 +419,15 @@ pub async fn list_active_distros_async() -> Result<Vec<String>, String> {
 /// Fail-closed async `/proc` check across all running WSL distributions before an automatic switch.
 #[cfg(target_os = "windows")]
 pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        if let Some(reason) = st.wsl_unverifiable_reason {
+            return WslCliSafety::Unverifiable(reason);
+        }
+        if let Some(distro) = st.wsl_active_distro {
+            return WslCliSafety::ActiveSession(distro);
+        }
+        return WslCliSafety::Idle;
+    }
     let distros = match list_active_distros_async().await {
         Ok(list) => list,
         Err(err) => return WslCliSafety::Unverifiable(err),
@@ -259,19 +461,54 @@ pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
 
 #[cfg(not(target_os = "windows"))]
 pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        if let Some(reason) = st.wsl_unverifiable_reason {
+            return WslCliSafety::Unverifiable(reason);
+        }
+        if let Some(distro) = st.wsl_active_distro {
+            return WslCliSafety::ActiveSession(distro);
+        }
+    }
     WslCliSafety::Idle
+}
+
+fn sync_wsl_bundle_into_sandbox(
+    root: &std::path::Path,
+    profile: &AccountProfile,
+    auto_enable_cli_shared_server: bool,
+) -> Result<usize, String> {
+    use crate::targets::keyring_store::{
+        ensure_cli_shared_server_auto_start_in_dir, write_gemini_fallback_files_in_dir,
+    };
+    let wsl_gemini = root.join("wsl-home").join(".gemini");
+    write_gemini_fallback_files_in_dir(&wsl_gemini, profile)?;
+    if auto_enable_cli_shared_server {
+        let _ = ensure_cli_shared_server_auto_start_in_dir(&wsl_gemini);
+    }
+    Ok(1)
 }
 
 /// Synchronize `~/.gemini` Unified + Standard + `antigravity-cli` fallback files into any
 /// **already running** WSL distribution (never boots stopped distros).
-#[cfg(target_os = "windows")]
 pub async fn sync_credentials_to_wsl_async(profile: &AccountProfile) -> Result<usize, String> {
+    sync_credentials_to_wsl_with_options_async(profile, true).await
+}
+
+#[cfg(target_os = "windows")]
+pub async fn sync_credentials_to_wsl_with_options_async(
+    profile: &AccountProfile,
+    auto_enable_cli_shared_server: bool,
+) -> Result<usize, String> {
+    if let Some(root) = crate::sandbox::sandbox_root() {
+        return sync_wsl_bundle_into_sandbox(&root, profile, auto_enable_cli_shared_server);
+    }
     let distros = list_active_distros_async().await.unwrap_or_default();
     if distros.is_empty() {
         return Ok(0);
     }
 
-    let payload = WslSyncBundle::from_profile(profile)?.to_stdin_payload();
+    let payload = WslSyncBundle::from_profile_with_options(profile, auto_enable_cli_shared_server)?
+        .to_stdin_payload();
 
     let mut synced_count = 0usize;
     for distro in distros {
@@ -291,7 +528,13 @@ pub async fn sync_credentials_to_wsl_async(profile: &AccountProfile) -> Result<u
 }
 
 #[cfg(not(target_os = "windows"))]
-pub async fn sync_credentials_to_wsl_async(_profile: &AccountProfile) -> Result<usize, String> {
+pub async fn sync_credentials_to_wsl_with_options_async(
+    profile: &AccountProfile,
+    auto_enable_cli_shared_server: bool,
+) -> Result<usize, String> {
+    if let Some(root) = crate::sandbox::sandbox_root() {
+        return sync_wsl_bundle_into_sandbox(&root, profile, auto_enable_cli_shared_server);
+    }
     Ok(0)
 }
 
@@ -342,6 +585,8 @@ mod tests {
             disabled: false,
             banned: false,
             validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
             created_at: 1,
             last_used: 1,
         };
@@ -405,9 +650,73 @@ mod tests {
         let lines: Vec<&str> = payload.lines().collect();
         assert_eq!(
             lines.len(),
-            5,
-            "WSL stdin bundle must emit exactly 5 single-line records"
+            6,
+            "WSL stdin bundle must emit exactly 6 single-line records"
         );
         assert_eq!(lines[3], "1");
+        assert_eq!(lines[5], "1");
+    }
+
+    #[tokio::test]
+    async fn run_command_with_stdin_timeout_bounds_blocked_stdin_writer() {
+        use tokio::process::Command;
+
+        // Spawn a child that sleeps without reading stdin and pipe a large payload that exceeds
+        // OS pipe buffer capacity (~64KB), proving `write_all` is bounded by `budget` instead of
+        // hanging before `tokio::time::timeout`.
+        let payload = vec![b'A'; 512 * 1024];
+        #[cfg(target_os = "windows")]
+        let cmd = {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/d", "/c", "ping -n 6 127.0.0.1 >nul"])
+                .creation_flags(NO_CONSOLE_WINDOW_FLAG);
+            c
+        };
+        #[cfg(not(target_os = "windows"))]
+        let cmd = {
+            let mut c = Command::new("/bin/sleep");
+            c.arg("5");
+            c
+        };
+
+        let started = std::time::Instant::now();
+        let err = run_command_with_stdin_timeout(
+            cmd,
+            Some(&payload),
+            Duration::from_millis(250),
+            "test-child",
+        )
+        .await
+        .expect_err("Hung child must hit stdin+wait timeout");
+        assert!(
+            err.contains("exceeded"),
+            "Expected timeout error, got: {}",
+            err
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Timeout helper took {:?}, suggesting stdin write was not bounded!",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn wsl_proc_scan_script_checks_no_server_before_exemptions_and_avoids_substring_spoofing() {
+        // Verify structural invariants of `PROC_SCAN_SH`:
+        // 1. No bare `*language_server*` or `*" -h"*` substring wildcard bypasses.
+        assert!(!PROC_SCAN_SH.contains("*language_server*"));
+        assert!(!PROC_SCAN_SH.contains("*\" -h\"*"));
+        // 2. Iterates NUL-delimited tokens (`tr '\0' '\n'`) and checks `--no-server` before hub/server exemptions.
+        let no_server_pos = PROC_SCAN_SH
+            .find("--no-server|--no-server=*)")
+            .expect("missing exact --no-server match");
+        let hub_pos = PROC_SCAN_SH
+            .find("--hub|--hub=*")
+            .expect("missing exact --hub match");
+        assert!(
+            no_server_pos < hub_pos,
+            "--no-server must be checked before --hub exemptions in PROC_SCAN_SH"
+        );
     }
 }

@@ -26,6 +26,9 @@ pub enum StorageClientKind {
 }
 
 fn platform_roaming_config_base() -> Option<PathBuf> {
+    if let Some(sb) = crate::sandbox::resolve_roaming_config_base() {
+        return Some(sb);
+    }
     #[cfg(target_os = "windows")]
     {
         std::env::var("APPDATA").ok().map(PathBuf::from)
@@ -119,7 +122,7 @@ fn collect_offline_editor_vscdb_paths(
     }
 
     if !any_editor_running {
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = crate::sandbox::resolve_home_dir() {
             let shared_db = home
                 .join(".vscode-shared")
                 .join("sharedStorage")
@@ -145,7 +148,6 @@ fn open_vscdb_readonly(db_path: &Path) -> Result<Connection, String> {
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .or_else(|_| Connection::open(db_path))
     .map_err(|e| format!("Failed opening SQLite {:?}: {}", db_path, e))?;
     let _ = conn.busy_timeout(Duration::from_millis(1500));
     Ok(conn)
@@ -164,8 +166,24 @@ fn create_backup_copy(db_path: &Path) -> Result<(), String> {
     })
 }
 
+fn has_item_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ItemTable' LIMIT 1",
+        [],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
 fn decode_blob_or_text(conn: &Connection, key: &str) -> Result<Option<String>, String> {
     use rusqlite::types::ValueRef;
+
+    if !has_item_table(conn) {
+        return Ok(None);
+    }
 
     conn.query_row(
         "SELECT value FROM ItemTable WHERE key = ?1",
@@ -227,6 +245,67 @@ pub fn populate_onboarding_fields(map: &mut Map<String, Value>, email: &str, is_
         .or_insert_with(|| Value::String("engineering".to_string()));
 }
 
+fn compute_extension_onboarding_update(
+    existing_raw: Option<&str>,
+    email: &str,
+    is_gcp_tos: bool,
+    only_if_present: bool,
+) -> Result<Option<String>, String> {
+    if only_if_present && existing_raw.is_none() {
+        return Ok(None);
+    }
+
+    let mut outer: Map<String, Value> = match existing_raw.map(str::trim) {
+        None | Some("") => Map::new(),
+        Some(raw) => match serde_json::from_str::<Map<String, Value>>(raw) {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Skipping google.google-antigravity onboarding update because existing row is not a valid JSON object"
+                );
+                return Ok(None);
+            }
+        },
+    };
+
+    let mut bucket: Map<String, Value> = match outer.remove(VSCDB_BUCKET_AG_STORAGE) {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(Value::String(inner_json)) if inner_json.trim().is_empty() => Map::new(),
+        Some(Value::String(inner_json)) => {
+            match serde_json::from_str::<Map<String, Value>>(&inner_json) {
+                Ok(m) => m,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Skipping google.google-antigravity onboarding update because antigravity-storage string is not valid JSON"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        Some(_) => {
+            tracing::warn!(
+                "Skipping google.google-antigravity onboarding update because antigravity-storage has unexpected non-object JSON type"
+            );
+            return Ok(None);
+        }
+    };
+
+    populate_onboarding_fields(&mut bucket, email, is_gcp_tos);
+    outer.insert(VSCDB_BUCKET_AG_STORAGE.to_string(), Value::Object(bucket));
+
+    let serialized = serde_json::to_string(&Value::Object(outer))
+        .map_err(|e| format!("Failed serializing extension onboarding bucket: {}", e))?;
+
+    if existing_raw == Some(serialized.as_str()) {
+        return Ok(None);
+    }
+
+    Ok(Some(serialized))
+}
+
 fn update_extension_onboarding_in_tx(
     tx: &rusqlite::Transaction<'_>,
     email: &str,
@@ -246,26 +325,15 @@ fn update_extension_onboarding_in_tx(
         return Ok(false);
     }
 
-    let mut outer: Map<String, Value> = existing_raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
-
-    let mut bucket: Map<String, Value> = match outer.remove(VSCDB_BUCKET_AG_STORAGE) {
-        Some(Value::Object(m)) => m,
-        Some(Value::String(inner_json)) => serde_json::from_str(&inner_json).unwrap_or_default(),
-        _ => Map::new(),
+    let Some(serialized) = compute_extension_onboarding_update(
+        existing_raw.as_deref(),
+        email,
+        is_gcp_tos,
+        only_if_present,
+    )?
+    else {
+        return Ok(false);
     };
-
-    populate_onboarding_fields(&mut bucket, email, is_gcp_tos);
-    outer.insert(VSCDB_BUCKET_AG_STORAGE.to_string(), Value::Object(bucket));
-
-    let serialized = serde_json::to_string(&Value::Object(outer))
-        .map_err(|e| format!("Failed serializing extension onboarding bucket: {}", e))?;
-
-    if existing_raw.as_deref() == Some(serialized.as_str()) {
-        return Ok(true);
-    }
 
     tx.execute(
         "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
@@ -378,6 +446,30 @@ pub fn stage_profile_in_vscdb_path(
         .map_err(|e| format!("Failed writing {}: {}", key, e))?;
     }
 
+    if is_gcp {
+        for strategy_key in [
+            "agy.onboarding.lastLoginStrategy",
+            "jetski.onboarding.lastLoginStrategy",
+        ] {
+            tx.execute(
+                "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
+                params![strategy_key, "gcp"],
+            )
+            .map_err(|e| format!("Failed writing {}: {}", strategy_key, e))?;
+        }
+    } else {
+        for strategy_key in [
+            "agy.onboarding.lastLoginStrategy",
+            "jetski.onboarding.lastLoginStrategy",
+        ] {
+            tx.execute(
+                "DELETE FROM ItemTable WHERE key = ?1",
+                params![strategy_key],
+            )
+            .map_err(|e| format!("Failed deleting {}: {}", strategy_key, e))?;
+        }
+    }
+
     if let Some(pid) = profile
         .project_id
         .as_deref()
@@ -385,34 +477,49 @@ pub fn stage_profile_in_vscdb_path(
         .filter(|s| !s.is_empty())
     {
         let ent_b64 = encode_enterprise_project_state_b64(pid);
-        let _ = tx.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
             params!["antigravityUnifiedStateSync.enterprisePreferences", ent_b64],
-        );
+        )
+        .map_err(|e| {
+            format!(
+                "Failed writing antigravityUnifiedStateSync.enterprisePreferences: {}",
+                e
+            )
+        })?;
     } else {
-        let _ = tx.execute(
+        tx.execute(
             "DELETE FROM ItemTable WHERE key = ?1",
             params!["antigravityUnifiedStateSync.enterprisePreferences"],
-        );
+        )
+        .map_err(|e| {
+            format!(
+                "Failed deleting antigravityUnifiedStateSync.enterprisePreferences: {}",
+                e
+            )
+        })?;
     }
 
     if let Some(ref ids) = profile.telemetry {
-        let _ = tx.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
             params!["telemetry.serviceMachineId", ids.dev_device_id.as_str()],
-        );
-        let _ = tx.execute(
+        )
+        .map_err(|e| format!("Failed writing telemetry.serviceMachineId: {}", e))?;
+        tx.execute(
             "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
             params!["storage.serviceMachineId", ids.dev_device_id.as_str()],
-        );
+        )
+        .map_err(|e| format!("Failed writing storage.serviceMachineId: {}", e))?;
     }
 
-    let _ = tx.execute(
+    tx.execute(
         "DELETE FROM ItemTable WHERE key = ?1",
         params![VSCDB_KEY_JETSKI_INIT_STATE],
-    );
+    )
+    .map_err(|e| format!("Failed deleting {}: {}", VSCDB_KEY_JETSKI_INIT_STATE, e))?;
 
-    let _ = update_extension_onboarding_in_tx(&tx, &profile.email, is_gcp, false);
+    update_extension_onboarding_in_tx(&tx, &profile.email, is_gcp, false)?;
 
     tx.commit().map_err(|e| {
         format!(
@@ -501,11 +608,46 @@ pub fn sync_telemetry_storage_json(
     let Some(gs_dir) = find_client_global_storage_dir(kind) else {
         return Ok(());
     };
-    let storage_file = gs_dir.join("storage.json");
-    let mut doc: Map<String, Value> = fs::read_to_string(&storage_file)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let _ = sync_telemetry_storage_json_path(&gs_dir.join("storage.json"), telemetry)?;
+    Ok(())
+}
+
+/// Write synthetic telemetry IDs into an explicit `storage.json` path without clobbering
+/// existing non-empty corrupt or unreadable JSON files.
+pub fn sync_telemetry_storage_json_path(
+    storage_file: &Path,
+    telemetry: &TelemetryIds,
+) -> Result<bool, String> {
+    let mut doc: Map<String, Value> = if storage_file.exists() {
+        let raw = match fs::read_to_string(storage_file) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(
+                    path = ?storage_file,
+                    error = %err,
+                    "Skipping storage.json telemetry update because existing file could not be read"
+                );
+                return Ok(false);
+            }
+        };
+        if raw.trim().is_empty() {
+            Map::new()
+        } else {
+            match serde_json::from_str::<Map<String, Value>>(&raw) {
+                Ok(m) => m,
+                Err(err) => {
+                    tracing::warn!(
+                        path = ?storage_file,
+                        error = %err,
+                        "Skipping storage.json telemetry update because existing file is not a valid JSON object"
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+    } else {
+        Map::new()
+    };
 
     doc.insert(
         "telemetry.machineId".to_string(),
@@ -526,7 +668,63 @@ pub fn sync_telemetry_storage_json(
 
     let bytes = serde_json::to_vec_pretty(&Value::Object(doc))
         .map_err(|e| format!("Failed serializing storage.json: {}", e))?;
-    write_atomic_private(&storage_file, &bytes)
+    write_atomic_private(storage_file, &bytes)?;
+    Ok(true)
+}
+
+fn sync_app_storage_json_path(app_storage_path: &Path, email: &str, is_gcp_tos: bool) -> bool {
+    if !app_storage_path.is_file() {
+        return false;
+    }
+    let raw = match fs::read_to_string(app_storage_path) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(
+                path = ?app_storage_path,
+                error = %err,
+                "Skipping app_storage.json update because existing file could not be read"
+            );
+            return false;
+        }
+    };
+    let mut map: Map<String, Value> = if raw.trim().is_empty() {
+        Map::new()
+    } else {
+        match serde_json::from_str::<Map<String, Value>>(&raw) {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(
+                    path = ?app_storage_path,
+                    error = %err,
+                    "Skipping app_storage.json update because existing file is not a valid JSON object"
+                );
+                return false;
+            }
+        }
+    };
+
+    populate_onboarding_fields(&mut map, email, is_gcp_tos);
+    match serde_json::to_vec_pretty(&Value::Object(map)) {
+        Ok(bytes) => match write_atomic_private(app_storage_path, &bytes) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(
+                    path = ?app_storage_path,
+                    error = %err,
+                    "Failed writing app_storage.json"
+                );
+                false
+            }
+        },
+        Err(err) => {
+            tracing::warn!(
+                path = ?app_storage_path,
+                error = %err,
+                "Failed serializing app_storage.json"
+            );
+            false
+        }
+    }
 }
 
 /// Offline-only synchronization of onboarding & ToS markers across existing `app_storage.json` files
@@ -540,22 +738,43 @@ pub fn sync_offline_onboarding_stores(email: &str, is_gcp_tos: bool) -> usize {
         let Ok(ro_conn) = open_vscdb_readonly(&db_path) else {
             continue;
         };
-        let has_ag_row = ro_conn
+        if !has_item_table(&ro_conn) {
+            continue;
+        }
+        let existing_ag_row: Option<String> = ro_conn
             .query_row(
-                "SELECT 1 FROM ItemTable WHERE key = ?1",
+                "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?1",
                 params![VSCDB_KEY_GOOGLE_EXTENSION],
-                |_| Ok(()),
+                |r| r.get(0),
             )
             .optional()
             .ok()
-            .flatten()
-            .is_some();
+            .flatten();
         drop(ro_conn);
-        if !has_ag_row {
+
+        // Skip without copying `.vscdb.backup` if missing or already synchronized (preserving any
+        // pre-switch `.vscdb.backup` created moments earlier by `stage_profile_in_vscdb`).
+        let needs_write = compute_extension_onboarding_update(
+            existing_ag_row.as_deref(),
+            email,
+            is_gcp_tos,
+            true,
+        )
+        .ok()
+        .flatten()
+        .is_some();
+        if !needs_write {
             continue;
         }
 
-        let _ = create_backup_copy(&db_path);
+        if let Err(err) = create_backup_copy(&db_path) {
+            tracing::warn!(
+                path = ?db_path,
+                error = %err,
+                "Skipping offline onboarding DB write because pre-mutation backup failed"
+            );
+            continue;
+        }
         let Ok(mut conn) = open_vscdb_writable(&db_path) else {
             continue;
         };
@@ -582,18 +801,8 @@ pub fn sync_offline_onboarding_stores(email: &str, is_gcp_tos: bool) -> usize {
                 continue;
             }
             let app_storage_path = base.join(app_folder).join("app_storage.json");
-            if !app_storage_path.is_file() {
-                continue;
-            }
-            let mut map: Map<String, Value> = fs::read_to_string(&app_storage_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            populate_onboarding_fields(&mut map, email, is_gcp_tos);
-            if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(map)) {
-                if write_atomic_private(&app_storage_path, &bytes).is_ok() {
-                    updated += 1;
-                }
+            if sync_app_storage_json_path(&app_storage_path, email, is_gcp_tos) {
+                updated += 1;
             }
         }
     }
@@ -656,5 +865,135 @@ mod tests {
         let read_back = read_grant_from_vscdb_path(&db_path).unwrap().unwrap();
         assert_eq!(read_back.refresh_token, "1//0g_db_refresh");
         assert_eq!(read_back.email.as_deref(), Some("dbuser@gmail.com"));
+    }
+
+    #[test]
+    fn empty_vscdb_initializes_cleanly_and_unchanged_onboarding_preserves_backup() {
+        use crate::domain::OAuthGrant;
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.vscdb");
+        fs::write(&db_path, b"").unwrap();
+
+        let make_profile = |id: &str, email: &str, rt: &str| {
+            let mut grants = BTreeMap::new();
+            grants.insert(
+                GrantTrack::Unified,
+                OAuthGrant {
+                    access_token: format!("ya29.{}", id),
+                    refresh_token: rt.to_string(),
+                    expires_in: 3600,
+                    expires_at: 1_950_000_000,
+                    token_type: "Bearer".to_string(),
+                    id_token: None,
+                },
+            );
+            AccountProfile {
+                id: id.to_string(),
+                email: email.to_string(),
+                display_name: None,
+                project_id: None,
+                preferred_track: GrantTrack::Unified,
+                grants,
+                telemetry: None,
+                quota: None,
+                disabled: false,
+                banned: false,
+                validation_blocked: false,
+                validation_url: None,
+                appeal_url: None,
+                created_at: 1_900_000_000,
+                last_used: 1_900_000_000,
+            }
+        };
+
+        let alpha = make_profile("a1", "alpha.first@gmail.com", "1//0gAlphaFirst");
+        let beta = make_profile("b2", "beta.second@gmail.com", "1//0gBetaSecond");
+
+        // 1. Brand-new 0-byte state.vscdb (no ItemTable yet) initializes cleanly without error
+        assert!(
+            stage_profile_in_vscdb_path(&db_path, StorageClientKind::DesktopApp, &alpha).unwrap()
+        );
+        let first_read = read_grant_from_vscdb_path(&db_path).unwrap().unwrap();
+        assert_eq!(first_read.email.as_deref(), Some("alpha.first@gmail.com"));
+
+        // 2. Switching to Beta creates `.vscdb.backup` holding Alpha, and compute_extension_onboarding_update
+        //    returns None once Beta's onboarding JSON is already current (so `.vscdb.backup` isn't clobbered).
+        assert!(
+            stage_profile_in_vscdb_path(&db_path, StorageClientKind::DesktopApp, &beta).unwrap()
+        );
+        let backup_read = read_grant_from_vscdb_path(&db_path.with_extension("vscdb.backup"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(backup_read.email.as_deref(), Some("alpha.first@gmail.com"));
+
+        let ro = open_vscdb_readonly(&db_path).unwrap();
+        let raw_ext: Option<String> = ro
+            .query_row(
+                "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?1",
+                params![VSCDB_KEY_GOOGLE_EXTENSION],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            compute_extension_onboarding_update(
+                raw_ext.as_deref(),
+                "beta.second@gmail.com",
+                false,
+                true
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn corrupt_json_in_storage_app_storage_and_extension_row_is_never_clobbered() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Corrupt `storage.json` is skipped without clobbering existing content
+        let storage_path = tmp.path().join("storage.json");
+        let corrupt_storage = "{corrupt-telemetry-json";
+        fs::write(&storage_path, corrupt_storage).unwrap();
+        let updated =
+            sync_telemetry_storage_json_path(&storage_path, &TelemetryIds::generate_random())
+                .unwrap();
+        assert!(!updated);
+        assert_eq!(fs::read_to_string(&storage_path).unwrap(), corrupt_storage);
+
+        // 2. Corrupt `app_storage.json` is skipped without clobbering existing content
+        let app_storage_path = tmp.path().join("app_storage.json");
+        let corrupt_app = "{not-valid-json";
+        fs::write(&app_storage_path, corrupt_app).unwrap();
+        assert!(!sync_app_storage_json_path(
+            &app_storage_path,
+            "user@gmail.com",
+            false
+        ));
+        assert_eq!(fs::read_to_string(&app_storage_path).unwrap(), corrupt_app);
+
+        // 3. Corrupt `google.google-antigravity` outer JSON or stringified bucket skips cleanly
+        assert_eq!(
+            compute_extension_onboarding_update(
+                Some("{corrupt-ext-row"),
+                "user@gmail.com",
+                false,
+                false
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            compute_extension_onboarding_update(
+                Some(r#"{"antigravity-storage":"{broken-inner-json"}"#),
+                "user@gmail.com",
+                false,
+                false
+            )
+            .unwrap(),
+            None
+        );
     }
 }

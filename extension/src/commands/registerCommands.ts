@@ -2,6 +2,8 @@ import * as vscode from 'vscode';
 import { CoreError } from '../core/coreClient';
 import { hasActiveTokenButNotInVault } from '../core/externalSyncWatcher';
 import type { SwitcherController } from '../controllers/switcherController';
+import type { AccountView } from '../core/types';
+import { formatTierBadge } from '../shared/helpers';
 import { showAccountQuickPick } from '../ui/quickPick';
 import { resolveAccountIdFromCommandArg } from '../ui/sidebarProvider';
 
@@ -11,14 +13,47 @@ export function registerCommands(
 ): vscode.Disposable[] {
   const resolveAccount = (arg: unknown) => ctrl.findAccount(resolveAccountIdFromCommandArg(arg));
 
+  const resolveOrPickAccount = async (
+    arg: unknown,
+    placeHolder: string,
+  ): Promise<AccountView | undefined> => {
+    const explicitId = resolveAccountIdFromCommandArg(arg);
+    if (explicitId) {
+      const direct = ctrl.findAccount(explicitId);
+      if (direct) return direct;
+      if (!ctrl.getLastList()) {
+        await ctrl.refreshState(false);
+        return ctrl.findAccount(explicitId);
+      }
+      return undefined;
+    }
+    const state = ctrl.getLastList() ?? (await ctrl.refreshState(false));
+    if (!state || state.accounts.length === 0) {
+      void vscode.window.showInformationMessage('No saved accounts available.');
+      return undefined;
+    }
+    const items = state.accounts.map((account) => {
+      const tier = formatTierBadge(account.quota?.subscription_tier)?.label || 'Free';
+      const status = ctrl.isAccountActive(account) ? 'Active' : 'Standby';
+      return {
+        label: account.email,
+        description: `${tier} · ${status}`,
+        account,
+      };
+    });
+    const picked = await vscode.window.showQuickPick(items, { placeHolder });
+    return picked?.account;
+  };
+
   return [
     vscode.commands.registerCommand('antigravitySwitcher.openQuickPick', async () => {
       const state = ctrl.getLastList() ?? (await ctrl.refreshState(false));
       const choice = await showAccountQuickPick(state, ctrl.config.getQuotaAlertThreshold());
       if (!choice) return;
-      if (choice.action === 'switch') await ctrl.runSwitch(choice.account, 'all', false);
-      else if (choice.action === 'reauth') await ctrl.runInteractiveOAuth('standard', choice.account.id);
+      if (choice.action === 'switch') await ctrl.runSwitch(choice.account, false);
+      else if (choice.action === 'reauth') await ctrl.verifyOrReauthAccount(choice.account.id);
       else if (choice.action === 'copyToken') await vscode.commands.executeCommand('antigravitySwitcher.copyAccountToken', choice.account.id);
+      else if (choice.action === 'remove') await vscode.commands.executeCommand('antigravitySwitcher.removeAccount', choice.account.id);
       else if (choice.action === 'addOAuth') await vscode.commands.executeCommand('antigravitySwitcher.addAccountOAuth');
       else if (choice.action === 'addByToken') await vscode.commands.executeCommand('antigravitySwitcher.addAccountByToken');
       else if (choice.action === 'capture') await vscode.commands.executeCommand('antigravitySwitcher.captureCurrent');
@@ -29,27 +64,10 @@ export function registerCommands(
     vscode.commands.registerCommand('antigravitySwitcher.switchAccount', async (arg?: unknown) => {
       const account = resolveAccount(arg);
       if (account) {
-        await ctrl.runSwitch(account, 'all', false);
+        await ctrl.runSwitch(account, false);
         return;
       }
       await vscode.commands.executeCommand('antigravitySwitcher.openQuickPick');
-    }),
-
-    vscode.commands.registerCommand('antigravitySwitcher.switchAccountTarget', async (arg?: unknown) => {
-      const account = resolveAccount(arg);
-      if (!account) return;
-      const target = await vscode.window.showQuickPick(
-        [
-          { label: 'All Clients (Sync All)', target: 'all' as const },
-          { label: 'Antigravity IDE / VS Code Hub only', target: 'ide' as const },
-          { label: 'Antigravity Desktop App only', target: 'classic' as const },
-          { label: 'agy CLI only', target: 'agy' as const },
-        ],
-        { placeHolder: `Choose target client for ${account.email}` },
-      );
-      if (target) {
-        await ctrl.runSwitch(account, target.target, false);
-      }
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.addAccountOAuth', async () => {
@@ -123,7 +141,7 @@ export function registerCommands(
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.copyAccountToken', async (arg?: unknown) => {
-      const account = resolveAccount(arg);
+      const account = await resolveOrPickAccount(arg, 'Select an account to copy refresh token');
       if (!account) return;
       try {
         const res = await ctrl.core.copyAccountToken(account.id);
@@ -136,17 +154,18 @@ export function registerCommands(
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.addAccountChannel', async (arg?: unknown) => {
-      const account = resolveAccount(arg);
+      const account = await resolveOrPickAccount(arg, 'Select an account to add an OAuth channel');
+      if (!account) return;
       const channel = await vscode.window.showQuickPick(
         [
           { label: 'Antigravity Unified (Personal, 2.40+)', id: 'unified' as const },
           { label: 'Google Cloud / Vertex AI (Enterprise)', id: 'gcp' as const },
           { label: 'Antigravity Standard (IDE / CLI)', id: 'standard' as const },
         ],
-        { placeHolder: 'Choose OAuth channel to authorize' },
+        { placeHolder: `Choose OAuth channel to authorize for ${account.email}` },
       );
       if (!channel) return;
-      await ctrl.runInteractiveOAuth(channel.id, account?.id);
+      await ctrl.runInteractiveOAuth(channel.id, account.id);
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.captureCurrent', async () => {
@@ -194,15 +213,22 @@ export function registerCommands(
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.removeAccount', async (arg?: unknown) => {
-      const account = resolveAccount(arg);
+      const account = await resolveOrPickAccount(arg, 'Select an account to delete');
       if (!account) return;
+      const isActive = ctrl.isAccountActive(account);
+      const fallback = isActive ? ctrl.getFallbackAccountForDeletion(account.id) : undefined;
+      const message = isActive
+        ? fallback
+          ? `Delete active account ${account.email}? Your active session will automatically switch to ${fallback.email}.`
+          : `Delete active account ${account.email} from ~/.antigravity-switcher/? No other saved accounts remain to switch to.`
+        : `Delete ${account.email} from ~/.antigravity-switcher/?`;
       const confirm = await vscode.window.showWarningMessage(
-        `Remove ${account.email} from ~/.antigravity-switcher/?`,
+        message,
         { modal: true },
-        'Remove',
+        'Delete',
       );
-      if (confirm !== 'Remove') return;
-      await ctrl.removeAccount(account);
+      if (confirm !== 'Delete') return;
+      await ctrl.removeAccount(account, isActive ? fallback : undefined);
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.openActivityExplorer', () => {

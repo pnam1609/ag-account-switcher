@@ -14,7 +14,8 @@
 Paste or confirm the exact commands you ran locally (or run `node scripts/verify-pre-push.mjs --full`):
 
 - [ ] `node scripts/verify-pre-push.mjs --full` *(Unified Rust + Sidecar + TypeScript + Headless Chromium QA Gate)*
-- [ ] **Unit / Regression Tests (`RED -> GREEN`):** Added or updated deterministic unit/integration tests covering happy, error, and boundary branches without weakening existing assertions (see [`docs/engineering/testing-and-qa.md`](../docs/engineering/testing-and-qa.md)).
+- [ ] `cd extension && npm run typecheck:e2e && npm run test:e2e` *(Hermetic Real-VS-Code Electron Playwright E2E; required + updated for user-facing UI, command, setting, or switch changes)*
+- [ ] **Unit / Regression & E2E Tests (`RED -> GREEN`):** Added or updated deterministic unit/integration and Playwright E2E tests covering happy, error, and boundary branches without weakening existing assertions (see [`docs/engineering/testing-and-qa.md`](../docs/engineering/testing-and-qa.md)).
 
 ## Quality & Security Checklist
 

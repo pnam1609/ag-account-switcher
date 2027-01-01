@@ -43,13 +43,13 @@ export function activate(context: vscode.ExtensionContext): void {
       },
       onSwitchAccount: async (accountId) => {
         const account = controller.findAccount(accountId);
-        if (account) await controller.runSwitch(account, 'all', false);
+        if (account) await controller.runSwitch(account, false);
       },
       onReauthAccount: async (accountId) => {
-        await controller.runInteractiveOAuth('standard', accountId);
+        await controller.verifyOrReauthAccount(accountId);
       },
-      onAttachToken: async (accountId) => {
-        await vscode.commands.executeCommand('antigravitySwitcher.addAccountByToken', { accountId });
+      onAddAccountChannel: async (accountId) => {
+        await vscode.commands.executeCommand('antigravitySwitcher.addAccountChannel', { accountId });
       },
       onCopyAccountToken: async (accountId) => {
         await vscode.commands.executeCommand('antigravitySwitcher.copyAccountToken', { accountId });

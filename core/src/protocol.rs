@@ -1,4 +1,4 @@
-use crate::domain::{AccountProfile, ActiveClientsStatus, QuotaGroup};
+use crate::domain::{sanitize_google_action_url, AccountProfile, ActiveClientsStatus, QuotaGroup};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -54,6 +54,8 @@ pub struct QuotaView {
     pub subscription_tier: Option<String>,
     pub last_updated: i64,
     pub is_forbidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbidden_reason: Option<String>,
     pub groups: Vec<QuotaGroup>,
 }
 
@@ -68,6 +70,10 @@ pub struct AccountView {
     pub disabled: bool,
     pub banned: bool,
     pub validation_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appeal_url: Option<String>,
     pub active_on: Vec<String>,
     pub quota: Option<QuotaView>,
     pub last_used: i64,
@@ -112,6 +118,13 @@ impl AccountView {
                 subscription_tier: q.subscription_tier.clone(),
                 last_updated: q.last_updated,
                 is_forbidden: q.is_forbidden,
+                forbidden_reason: if q.is_forbidden {
+                    q.forbidden_reason
+                        .as_deref()
+                        .map(crate::utils::redact::redact_secrets)
+                } else {
+                    None
+                },
                 groups: q.groups.clone(),
             }
         });
@@ -125,6 +138,22 @@ impl AccountView {
             disabled: account.disabled,
             banned: account.banned,
             validation_blocked: account.validation_blocked,
+            validation_url: if account.validation_blocked {
+                account
+                    .validation_url
+                    .as_deref()
+                    .and_then(sanitize_google_action_url)
+            } else {
+                None
+            },
+            appeal_url: if account.banned {
+                account
+                    .appeal_url
+                    .as_deref()
+                    .and_then(sanitize_google_action_url)
+            } else {
+                None
+            },
             active_on,
             quota,
             last_used: account.last_used,
@@ -146,7 +175,7 @@ pub struct RunningCascadeInfo {
     pub hub_pid: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct HubInfo {
     pub pid: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -163,6 +192,30 @@ pub struct HubInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_email: Option<String>,
     pub running_cascades: usize,
+}
+
+impl std::fmt::Debug for HubInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubInfo")
+            .field("pid", &self.pid)
+            .field("ppid", &self.ppid)
+            .field("port", &self.port)
+            .field("https_port", &self.https_port)
+            .field("protocol", &self.protocol)
+            .field(
+                "csrf_token",
+                &if self.csrf_token.is_empty() {
+                    "<empty>"
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("ls_version", &self.ls_version)
+            .field("workspace_dir", &self.workspace_dir)
+            .field("active_email", &self.active_email)
+            .field("running_cascades", &self.running_cascades)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,5 +295,31 @@ mod tests {
         assert!(!msg.contains("1//"));
         assert!(!msg.contains("GOCSPX-"));
         assert!(msg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn hub_info_debug_redacts_csrf_token_while_preserving_serde() {
+        let info = HubInfo {
+            pid: 4242,
+            ppid: Some(1000),
+            port: 51234,
+            https_port: None,
+            protocol: "http".to_string(),
+            csrf_token: "super_secret_csrf_token_987654".to_string(),
+            ls_version: Some("2.42.0".to_string()),
+            workspace_dir: Some("/work".to_string()),
+            active_email: Some("dev@example.com".to_string()),
+            running_cascades: 1,
+        };
+
+        let dbg = format!("{:?}", info);
+        assert!(!dbg.contains("super_secret_csrf_token_987654"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Serde wire representation must remain 100% intact for IPC consumers
+        let json = serde_json::to_string(&info).unwrap();
+        let roundtrip: HubInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.csrf_token, "super_secret_csrf_token_987654");
+        assert_eq!(roundtrip.pid, 4242);
     }
 }

@@ -12,7 +12,6 @@ import type {
   SidebarSnapshot,
 } from '../../core/types';
 import {
-  buildCardContextAttr,
   clampPct,
   escHtml,
   formatCountdown,
@@ -21,14 +20,17 @@ import {
   pickQuotaPools,
 } from '../format';
 import {
+  ICON_CHANNEL,
   ICON_CHECK,
   ICON_CHEVRON_DOWN_SM,
   ICON_CHEVRON_RIGHT,
   ICON_CLOCK,
   ICON_ERROR,
   ICON_KEY,
+  ICON_MORE,
   ICON_ORBIT,
   ICON_SWAP,
+  ICON_TRASH,
   ICON_WARN,
 } from '../icons';
 import type { AutoSwitchMenuKind } from '../state';
@@ -43,8 +45,40 @@ const POOL_OPTIONS: ReadonlyArray<{ value: AutoSwitchConfigView['pool']; label: 
 
 export interface AccountsRenderOptions {
   openAsMenu: AutoSwitchMenuKind | null;
+  openCardMenuId: string | null;
   claudeFoldOpen: boolean;
   expandedStandbyIds: ReadonlySet<string>;
+}
+
+function renderCardMenuControl(
+  cardId: string,
+  trackingId: string,
+  email: string,
+  isOpen: boolean,
+): string {
+  const safeId = escHtml(cardId);
+  const safeTrackingId = escHtml(trackingId);
+  const safeEmail = escHtml(email);
+  return (
+    `<div class="card-menu-wrap">` +
+    `<button type="button" class="card-icon-btn card-more-btn" data-action="toggle-card-menu" data-id="${safeId}" ` +
+    `aria-haspopup="menu" aria-expanded="${isOpen ? 'true' : 'false'}" aria-controls="card-menu-${safeId}" ` +
+    `title="More actions for ${safeEmail}" aria-label="More actions for ${safeEmail}">${ICON_MORE}</button>` +
+    `<div id="card-menu-${safeId}" class="card-menu${isOpen ? '' : ' hidden'}" role="menu" aria-label="Actions for ${safeEmail}">` +
+    `<button type="button" class="card-menu-opt has-sub" role="menuitem" data-action="add-account-channel" data-id="${safeTrackingId}" ` +
+    `title="Authorize Unified 2.40+, Google Cloud / Vertex AI Enterprise, or Standard OAuth channel for ${safeEmail}">` +
+    `${ICON_CHANNEL}` +
+    `<span class="card-menu-copy"><span class="card-menu-title">Add OAuth Channel</span><span class="card-menu-sub">Unified 2.40+ · Enterprise</span></span>` +
+    `</button>` +
+    `<button type="button" class="card-menu-opt" role="menuitem" data-action="copy-account-token" data-id="${safeTrackingId}">` +
+    `${ICON_KEY}<span>Copy Refresh Token</span>` +
+    `</button>` +
+    `<button type="button" class="card-menu-opt is-danger" role="menuitem" data-action="remove-account" data-id="${safeTrackingId}">` +
+    `${ICON_TRASH}<span>Delete Account</span>` +
+    `</button>` +
+    `</div>` +
+    `</div>`
+  );
 }
 
 function renderControlPod(
@@ -180,23 +214,76 @@ function renderClaudeCompactFold(
   );
 }
 
+interface BlockedCardPresentation {
+  fullText: string;
+  shortText: string;
+  buttonLabel: string;
+  buttonAria: string;
+  buttonTitle: string;
+}
+
+function resolveBlockedPresentation(card: AccountCard): BlockedCardPresentation {
+  if (card.banned) {
+    const fullText =
+      card.errorMessage ||
+      (card.hasAppealUrl
+        ? 'Account suspended · Appeal required'
+        : 'Account suspended by Google');
+    return {
+      fullText,
+      shortText: 'Account suspended',
+      buttonLabel: card.hasAppealUrl ? 'Appeal' : 'Check',
+      buttonAria: card.hasAppealUrl
+        ? `Appeal suspension for ${card.email}`
+        : `Check account status for ${card.email}`,
+      buttonTitle: card.hasAppealUrl
+        ? `Open Google appeal page for ${card.email}`
+        : `Check Google account status for ${card.email}`,
+    };
+  }
+  if (card.validationBlocked) {
+    const fullText = card.errorMessage || 'Validation required · Verify Google account';
+    return {
+      fullText,
+      shortText: 'Validation required',
+      buttonLabel: 'Verify',
+      buttonAria: `Verify ${card.email}`,
+      buttonTitle: `Verify ${card.email} with Google`,
+    };
+  }
+  const fullText = card.errorMessage || 'Session expired · Re-authentication required';
+  const shortText = card.errorMessage
+    ? card.errorMessage.split(' · ')[0] || 'Re-authentication required'
+    : 'Re-authentication required';
+  return {
+    fullText,
+    shortText,
+    buttonLabel: 'Verify',
+    buttonAria: `Verify ${card.email}`,
+    buttonTitle: `Re-authenticate ${card.email}`,
+  };
+}
+
 function renderHeroCard(
   card: AccountCard,
   threshold: number,
   claudeFoldOpen: boolean,
+  openCardMenuId: string | null,
 ): string {
   const safeId = escHtml(card.id);
   const safeEmail = escHtml(card.email);
   const safeTrackingId = card.trackingId ? escHtml(card.trackingId) : '';
   const tier = normalizeTier(card.tierName, card.tierId);
-  const ctxAttr = buildCardContextAttr(card.trackingId);
   const isBlocked = Boolean(card.validationBlocked || card.banned);
+  const blockedUi = isBlocked || card.isError ? resolveBlockedPresentation(card) : null;
+  const menuOpen = Boolean(safeTrackingId && openCardMenuId === card.id);
 
   let rightMeta = '';
-  if (isBlocked && safeTrackingId) {
+  if (blockedUi && safeTrackingId) {
     rightMeta =
       `<div class="hero-right">` +
-      `<button type="button" class="pill-btn" data-action="reauth-account" data-id="${safeTrackingId}" aria-label="Verify ${safeEmail}">Verify</button>` +
+      `<button type="button" class="pill-btn" data-action="reauth-account" data-id="${safeTrackingId}" title="${escHtml(blockedUi.buttonTitle)}" aria-label="${escHtml(blockedUi.buttonAria)}">${escHtml(blockedUi.buttonLabel)}</button>` +
+      renderCardMenuControl(card.id, card.trackingId!, card.email, menuOpen) +
       `</div>`;
   } else if (card.isUntracked) {
     rightMeta =
@@ -206,21 +293,17 @@ function renderHeroCard(
   } else if (safeTrackingId) {
     rightMeta =
       `<div class="hero-right">` +
-      `<button type="button" class="card-icon-btn key-copy-btn" data-action="copy-account-token" data-id="${safeTrackingId}" title="Copy refresh token for ${safeEmail}" aria-label="Copy refresh token for ${safeEmail}">${ICON_KEY}</button>` +
+      renderCardMenuControl(card.id, card.trackingId!, card.email, menuOpen) +
       `</div>`;
   }
 
   let bodyHtml = '';
-  if (isBlocked) {
-    const errText = card.errorMessage || 'Session expired · Re-authentication required';
+  if (blockedUi) {
     bodyHtml =
-      `<div class="hero-status-line is-error" title="${escHtml(errText)}">` +
-      `<span class="err-full">${escHtml(errText)}</span>` +
-      `<span class="err-short">Re-authentication required</span>` +
+      `<div class="hero-status-line is-error" title="${escHtml(blockedUi.fullText)}">` +
+      `<span class="err-full">${escHtml(blockedUi.fullText)}</span>` +
+      `<span class="err-short">${escHtml(blockedUi.shortText)}</span>` +
       `</div>`;
-  } else if (card.isError) {
-    const errText = card.errorMessage || 'Unable to load quota data';
-    bodyHtml = `<div class="hero-status-line is-error" title="${escHtml(errText)}">${escHtml(errText)}</div>`;
   } else {
     const { gemini, claude } = pickQuotaPools(card.quotaGroups);
     const geminiHtml = gemini ? renderPoolBlock('Gemini', gemini, threshold, true, 'gemini') : '';
@@ -239,9 +322,9 @@ function renderHeroCard(
   }
 
   return (
-    `<article class="hero-card" data-account-id="${safeId}"${ctxAttr} aria-label="Active account ${safeEmail}">` +
+    `<article class="hero-card${blockedUi ? ' is-blocked' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}" aria-label="Active account ${safeEmail}">` +
     `<div class="hero-header">` +
-    `<span class="active-dot" aria-hidden="true" title="Active account"></span>` +
+    `<span class="active-dot${blockedUi ? ' is-error' : ''}" aria-hidden="true" title="${blockedUi ? 'Active account needs attention' : 'Active account'}"></span>` +
     `<span class="acct-email hero-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
     `<span class="tier-pill tier-${tier.variant}" title="${escHtml(tier.tooltip)}">${escHtml(tier.label)}</span>` +
     rightMeta +
@@ -256,36 +339,38 @@ function renderStandbyCard(
   card: AccountCard,
   threshold: number,
   isExpanded: boolean,
+  openCardMenuId: string | null,
 ): string {
   const safeId = escHtml(card.id);
   const safeEmail = escHtml(card.email);
   const safeTrackingId = card.trackingId ? escHtml(card.trackingId) : '';
   const tier = normalizeTier(card.tierName, card.tierId);
-  const ctxAttr = buildCardContextAttr(card.trackingId);
   const isBlocked = Boolean(card.validationBlocked || card.banned);
+  const menuOpen = Boolean(safeTrackingId && openCardMenuId === card.id);
 
   if (isBlocked || card.isError) {
-    const errText = isBlocked
-      ? 'Session expired · Re-authentication required'
-      : card.errorMessage || 'Account unavailable';
+    const blockedUi = resolveBlockedPresentation(card);
 
     const actionHtml = safeTrackingId
-      ? `<button type="button" class="pill-btn" data-action="reauth-account" data-id="${safeTrackingId}" aria-label="Verify ${safeEmail}">Verify</button>`
+      ? `<div class="standby-actions">` +
+        `<button type="button" class="pill-btn" data-action="reauth-account" data-id="${safeTrackingId}" title="${escHtml(blockedUi.buttonTitle)}" aria-label="${escHtml(blockedUi.buttonAria)}">${escHtml(blockedUi.buttonLabel)}</button>` +
+        renderCardMenuControl(card.id, card.trackingId!, card.email, menuOpen) +
+        `</div>`
       : card.isUntracked
         ? `<button type="button" class="pill-btn" data-action="capture-current" aria-label="Save ${safeEmail}">Save</button>`
         : '';
 
     return (
-      `<article class="standby-card is-blocked" data-account-id="${safeId}"${ctxAttr}>` +
+      `<article class="standby-card is-blocked${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}">` +
       `<div class="standby-top">` +
       `<span class="lead-ico is-error">${ICON_ERROR}</span>` +
       `<span class="acct-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
       `<span class="tier-pill tier-${tier.variant}" title="${escHtml(tier.tooltip)}">${escHtml(tier.label)}</span>` +
       actionHtml +
       `</div>` +
-      `<div class="standby-err-line" title="${escHtml(errText)}">` +
-      `<span class="err-full">${escHtml(errText)}</span>` +
-      `<span class="err-short">${isBlocked ? 'Re-authentication required' : escHtml(errText)}</span>` +
+      `<div class="standby-err-line" title="${escHtml(blockedUi.fullText)}">` +
+      `<span class="err-full">${escHtml(blockedUi.fullText)}</span>` +
+      `<span class="err-short">${escHtml(blockedUi.shortText)}</span>` +
       `</div>` +
       `</article>`
     );
@@ -301,8 +386,8 @@ function renderStandbyCard(
     const disabledAttr = card.isPendingTarget ? ' disabled' : '';
     actionsHtml =
       `<div class="standby-actions">` +
-      `<button type="button" class="card-icon-btn key-copy-btn" data-action="copy-account-token" data-id="${safeTrackingId}" title="Copy refresh token for ${safeEmail}" aria-label="Copy refresh token for ${safeEmail}">${ICON_KEY}</button>` +
       `<button type="button" class="swap-btn" data-action="switch-account" data-id="${safeTrackingId}"${disabledAttr} title="Switch to ${safeEmail}" aria-label="Switch to ${safeEmail}">${ICON_SWAP}</button>` +
+      renderCardMenuControl(card.id, card.trackingId!, card.email, menuOpen) +
       `</div>`;
   } else if (card.isUntracked) {
     actionsHtml =
@@ -335,7 +420,7 @@ function renderStandbyCard(
   }
 
   return (
-    `<article class="standby-card${isExpanded ? ' is-expanded' : ''}" data-account-id="${safeId}"${ctxAttr}>` +
+    `<article class="standby-card${isExpanded ? ' is-expanded' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}">` +
     `<div class="standby-top">` +
     `<button type="button" class="standby-toggle-btn" data-action="toggle-standby-expand" data-id="${safeId}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="${extraId}" title="${isExpanded ? 'Hide Claude 5h/7d quotas' : 'Show Claude 5h/7d quotas'}">` +
     `<span class="standby-chev">${ICON_CHEVRON_RIGHT}</span>` +
@@ -382,13 +467,20 @@ export function renderAccountsTab(
     parts.push(renderEmptyState());
   } else {
     if (activeCard) {
-      parts.push(renderHeroCard(activeCard, threshold, opts.claudeFoldOpen));
+      parts.push(
+        renderHeroCard(activeCard, threshold, opts.claudeFoldOpen, opts.openCardMenuId),
+      );
     }
 
     if (standbyCards.length > 0) {
       const standbyRows = standbyCards
         .map((card) =>
-          renderStandbyCard(card, threshold, opts.expandedStandbyIds.has(card.id)),
+          renderStandbyCard(
+            card,
+            threshold,
+            opts.expandedStandbyIds.has(card.id),
+            opts.openCardMenuId,
+          ),
         )
         .join('');
 

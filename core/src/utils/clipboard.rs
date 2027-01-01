@@ -36,10 +36,14 @@ fn pipe_to_command(program: &str, args: &[&str], text: &str) -> Result<(), std::
     }
 
     let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes())?;
-    }
-    let status = child.wait()?;
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())
+    } else {
+        Ok(())
+    };
+    let wait_res = child.wait();
+    write_res?;
+    let status = wait_res?;
     if status.success() {
         Ok(())
     } else {
@@ -50,9 +54,19 @@ fn pipe_to_command(program: &str, args: &[&str], text: &str) -> Result<(), std::
     }
 }
 
+fn copy_text_to_sandbox_dir(sb: &std::path::Path, text: &str) -> Result<(), String> {
+    std::fs::create_dir_all(sb)
+        .map_err(|e| format!("Failed creating sandbox directory {:?}: {}", sb, e))?;
+    crate::vault::write_atomic_private(&sb.join("clipboard.txt"), text.as_bytes())
+}
+
 /// Copies a secret string directly into the OS clipboard via child stdin so the secret
 /// never appears in process argv, stdout, IPC JSON envelopes, or logs.
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    if let Some(sb) = crate::sandbox::sandbox_root() {
+        return copy_text_to_sandbox_dir(&sb, text);
+    }
+
     #[cfg(target_os = "windows")]
     {
         pipe_to_command("clip.exe", &[], text)
@@ -138,6 +152,8 @@ mod tests {
             disabled: false,
             banned: false,
             validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
             created_at: 0,
             last_used: 0,
         }
@@ -161,5 +177,25 @@ mod tests {
         let acc = sample_profile(GrantTrack::Unified, "   ");
         let err = resolve_account_refresh_token(&acc).unwrap_err();
         assert!(err.contains("bob@studio.dev"));
+    }
+
+    #[test]
+    fn copy_text_to_sandbox_dir_creates_missing_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested_sb = tmp.path().join("deep").join("missing-sandbox");
+        assert!(!nested_sb.exists());
+        copy_text_to_sandbox_dir(&nested_sb, "1//0g_sandbox_clip_secret").unwrap();
+        let content = std::fs::read_to_string(nested_sb.join("clipboard.txt")).unwrap();
+        assert_eq!(content, "1//0g_sandbox_clip_secret");
+    }
+
+    #[test]
+    fn pipe_to_command_reaps_child_even_when_write_or_exit_fails() {
+        let large_payload = "x".repeat(256 * 1024);
+        #[cfg(target_os = "windows")]
+        let res = pipe_to_command("cmd.exe", &["/C", "exit", "1"], &large_payload);
+        #[cfg(not(target_os = "windows"))]
+        let res = pipe_to_command("sh", &["-c", "exit 1"], &large_payload);
+        assert!(res.is_err());
     }
 }

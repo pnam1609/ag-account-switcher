@@ -1,4 +1,4 @@
-# AG Account Switcher — Distilled PR Review Knowledge Rule Catalog (55 Rules)
+# AG Account Switcher — Distilled PR Review Knowledge Rule Catalog (57 Rules)
 
 Every rule in this catalog is **distilled directly from verified first-party engineering & security repositories** (`trailofbits/skills`, `getsentry/skills`, `github/awesome-copilot`, `microsoft/rust-guidelines`, `microsoft/vscode`, `vercel-labs/agent-skills`) and adapted to `ag-account-switcher`. Every `[AI Review]` violation MUST cite an exact `[RULE_ID]` and its `Upstream Source` below. Never invent unlisted rule IDs.
 
@@ -11,7 +11,7 @@ Apply all 5 checks before reporting ANY rule violation:
 2. **Source-to-Sink Data Flow (`getsentry/security-review`):** Distinguish untrusted inputs (OAuth responses, `state.vscdb` blobs, `.pb` files, Webview `postMessage`, peer sync files, CLI args, filenames) from compile-time constants and operator-owned settings.
 3. **Upstream Conditional & Bounds Math (`fp-check` #1a/#5):** Trace preceding `if`/`match` guards in callers before claiming OOB, underflow, or TOCTOU.
 4. **Whole-Repo `Holder <-> Sink` Trace (`getsentry/secret-serialization`):** Search outside the diff when a PR adds either a credential field on a serializable type (`Holder`) or a wholesale object logger/serializer (`Sink`).
-5. **Known Safe Idioms (Never Flag):** `.unwrap()`/`expect()` inside `#[cfg(test)]`; `Mutex::lock().unwrap_or_else(|e| e.into_inner())`; mutate-under-lock -> drop guard -> `notify_waiters()` (`trailofbits/rust-review` `CONDVAR`); `spawn(..., { shell: false })`; first-party `actions/*` tags in read-only CI (`getsentry/gha-security-review`); reference hex codes inside `docs/*.md` prose tables.
+5. **Known Safe Idioms (Never Flag):** `.unwrap()`/`expect()` inside `#[cfg(test)]`; `Mutex::lock().unwrap_or_else(|e| e.into_inner())`; mutate-under-lock -> drop guard -> `notify_waiters()` (`trailofbits/rust-review` `CONDVAR`); `spawn(..., { shell: false })`; local `./` or `docker://` workflow references (all external `uses:` — including `actions/*` — MUST still be pinned to 40-char commit SHAs per `SUP-003` & Suite A); 4-theme `vscode.ColorThemeKind` palettes inside isolated `MarkdownString` `data:image/svg+xml` `<img>` tooltips (`statusBarTooltip.ts`, which cannot inherit host `var(--vscode-*)` CSS custom properties); reference hex codes inside `docs/*.md` prose tables.
 
 ---
 
@@ -21,7 +21,7 @@ Apply all 5 checks before reporting ANY rule violation:
   - *Source:* `trailofbits/skills:supply-chain-risk-auditor` & `getsentry/skills:skill-scanner` (Phase 5)
   - *Check:* Reject any `core/build.rs`, custom proc-macro crate, `package.json` lifecycle hook (`preinstall`/`install`/`postinstall`/`prepare`), `.vscode/tasks.json` (`runOn: "folderOpen"`), or auto-discovered rogue test runners outside `extension/test/` and `core/`.
   - *Anti-Pattern:* `"scripts": { "postinstall": "node scripts/bootstrap.js" }`
-  - *Correct Pattern:* Restrict `extension/package.json` scripts to explicit `compile`, `watch`, `typecheck`, `test`, and `package`; build with `npm ci --ignore-scripts`.
+  - *Correct Pattern:* Restrict `extension/package.json` scripts to explicit `compile`, `watch`, `typecheck`, `typecheck:e2e`, `test`, `test:e2e`, `test:e2e:live`, `test:e2e:ag-ide`, `test:e2e:headed`, and `package`; build with `npm ci --ignore-scripts`.
 - **`SUP-002`** *(🔴 Critical — Hard Stop)* — **Pure-Markdown `.agents/` or Prompt-Injection Violation**
   - *Source:* `getsentry/skills:skill-scanner` (Phases 4–6) & Repo Supply-Chain Policy
   - *Check:* `.agents/` and `AGENTS.md` must be 100% English pure `.md` (`SKILL.md <= 150` lines, `0` scripts/binaries/frontmatter `PreToolUse` hooks/`!` shell-expansion syntax), with zero hidden prompt-injection instructions altering agent permissions or reading `~/.ssh` / credentials.
@@ -39,7 +39,7 @@ Apply all 5 checks before reporting ANY rule violation:
   - *Correct Pattern:* Implement OS/SQLite/TLS mechanics inside `core/` using pure-Rust / bundled crates verified in `Cargo.lock`.
 - **`SUP-005`** *(🟠 High)* — **VSIX Archive Leak or Missing POSIX Executable Permission**
   - *Source:* `microsoft/vscode-docs:bundling-extension`
-  - *Check:* `.vscodeignore` must exclude `src/`, `test/`, `node_modules/`, `*.map`, and `.agents/`; release staging must set `chmod +x` (`0o755`) on `ag-switcher-core` for `darwin-*` and `linux-*`.
+  - *Check:* `.vscodeignore` must exclude `src/`, `test/`, `e2e/`, `playwright.config.*`, `test-results/`, `playwright-report/`, `.vscode-test/`, `.env*`, `node_modules/`, `*.map`, and `.agents/`; release staging must set `chmod +x` (`0o755`) on `ag-switcher-core` for `darwin-*` and `linux-*`.
   - *Anti-Pattern:* Packaging unminified sourcemaps or omitting `chmod +x` on cross-compiled Linux/macOS binaries.
   - *Correct Pattern:* Bundle with `node esbuild.mjs --production`, `chmod 0755`, and verify via `vsce ls --no-dependencies`.
 - **`SUP-006`** *(🔴 Critical — Hard Stop)* — **Symlink Escape or Out-of-Tree File Inclusion**
@@ -60,13 +60,13 @@ Apply all 5 checks before reporting ANY rule violation:
 - **`SEC-001`** *(🔴 Critical)* — **OS Command / Shell Injection Across IPC or Sidecar**
   - *Source:* `getsentry/skills:security-review` (`injection.md`)
   - *Check:* Ban `child_process.exec`/`execSync`, `shell: true` (outside fixed static dev build wrappers), and Rust `Command::new("powershell"|"cmd"|"sh"|"bash")` with interpolated data.
-  - *Anti-Pattern:* `exec(\`"${bin}" --json switch --account ${id}\`)`
-  - *Correct Pattern:* `execFile(bin, ['--json', 'switch', '--account', id], { timeout: 45_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true })`
+  - *Anti-Pattern:* `exec(\`"${bin}" --json switch --id ${id}\`)`
+  - *Correct Pattern:* `execFile(bin, ['--json', 'switch', '--id', id], { timeout: 45_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true })`
 - **`SEC-002`** *(🔴 Critical)* — **Direct Secret Exposure in CLI `argv`, IPC `stdout`, Peer Signal Files, or Error Strings**
   - *Source:* `getsentry/skills:security-review` (`data-protection.md`)
-  - *Check:* Never pass `access_token`, `refresh_token`, `id_token`, `client_secret`, or manual OAuth callback URLs via CLI flags (`argv` is world-readable via `ps`/`sysinfo`), `AccountView` DTOs, `.reconnect-peers.json`, `OutputChannel`, or unredacted `ResponseEnvelope::err`.
-  - *Anti-Pattern:* `execFile(bin, ['--json', 'add-token', '--token', rawRefreshToken])`
-  - *Correct Pattern:* Deliver runtime secrets over `stdin` (`{"token_input":"..."}` / `{"manual_input":"..."}`) and pass all error strings through `utils::redact::redact_secrets`.
+  - *Check:* Never pass `access_token`, `refresh_token`, `id_token`, `client_secret`, or manual OAuth callback URLs via CLI flags (`argv` is world-readable via `ps`/`sysinfo`), `AccountView` DTOs, `.reconnect-peers.json`, `OutputChannel`, or unredacted error/reason fields across top-level `ResponseEnvelope::err`, per-item batch report structs, or persisted snapshot error strings.
+  - *Anti-Pattern:* `execFile(bin, ['--json', 'add-token', '--token', rawRefreshToken])` or persisting/returning raw upstream HTTP error strings into report or snapshot structs without redaction.
+  - *Correct Pattern:* Deliver runtime secrets over `stdin` (`{"token_input":"..."}` / `{"manual_input":"..."}`) and pass **every** error/reason string across all `Ok`/`Err` arms through `utils::redact::redact_secrets` before persistence or serialization.
 - **`SEC-003`** *(🔴 Critical)* — **Indirect `Holder + Sink` Generated Secret Serialization**
   - *Source:* `getsentry/skills:secret-serialization`
   - *Check:* Whenever a credential-bearing field (`*token*`, `*secret*`, `*csrf*`, `*authorization*`, `*cookie*`) is added to a Rust `#[derive(Debug, Serialize)]` struct or TS class/object (`Holder`), block generated serialization (`#[serde(skip_serializing)]` + custom redacted `fmt::Debug` or JS `#private`) AND grep the entire repo (including unchanged files!) for wholesale `Sink` calls (`{:?}`, `serde_json::to_string`, `JSON.stringify`, `util.inspect`).
@@ -79,7 +79,7 @@ Apply all 5 checks before reporting ANY rule violation:
   - *Correct Pattern:* `await context.secrets.store('antigravitySwitcher.customSecret', secret);`
 - **`SEC-005`** *(🔴 Critical)* — **Weak Webview CSP, Broad `localResourceRoots`, or `window` API Leak**
   - *Source:* `microsoft/vscode-docs:webview`
-  - *Check:* Enforce `default-src 'none'; img-src ${webview.cspSource} https: data:; font-src ${webview.cspSource}; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';` with a fresh 128-bit+ cryptographic `nonce` per render, minimal `localResourceRoots` (`dist`, `media`), and closure-private `acquireVsCodeApi()`.
+  - *Check:* Enforce `default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} data:; font-src ${webview.cspSource};` with a fresh 128-bit+ cryptographic `nonce` per render, zero external `http:`/`https:` origins, minimal `localResourceRoots` (`dist`, `media`), and closure-private `acquireVsCodeApi()`.
   - *Anti-Pattern:* `script-src 'unsafe-inline'` or `window.vscode = acquireVsCodeApi()`.
   - *Correct Pattern:* `const nonce = crypto.randomBytes(16).toString('base64');` and IIFE-scoped `const vscode = acquireVsCodeApi();`.
 - **`SEC-006`** *(🔴 Critical)* — **DOM XSS or Trusted `MarkdownString` Injection**
@@ -104,7 +104,7 @@ Apply all 5 checks before reporting ANY rule violation:
   - *Correct Pattern:* Drop `MutexGuard` inside a tight synchronous block before `.await`, and rely on `Drop` for `AdvisoryLock` release.
 - **`CON-002`** *(🟠 High)* — **Blocking Disk, Lock, SQLite, Keyring, or `sysinfo` I/O on Tokio Worker Threads**
   - *Source:* `trailofbits/skills:rust-review` (`ASYNCBLOCK`) & `microsoft/rust-guidelines (M-YIELD-POINTS)`
-  - *Check:* Never invoke `Vault::acquire_lock` (`std::thread::sleep`), `rusqlite::Connection`, `sysinfo::System` process scans, or OS Keyring FFI directly inside `async fn` tasks without `tokio::task::spawn_blocking`.
+  - *Check:* Never invoke `Vault::acquire_advisory_lock` (`std::thread::sleep`), `rusqlite::Connection`, `sysinfo::System` process scans, or OS Keyring FFI directly inside `async fn` tasks without `tokio::task::spawn_blocking`.
   - *Anti-Pattern:* Calling `rusqlite::Connection::open(...)` or `sysinfo::System::new_all()` synchronously on an async Tokio future.
   - *Correct Pattern:* `tokio::task::spawn_blocking(move || read_summary_db(&db_path)).await.map_err(|e| e.to_string())??`
 - **`CON-003`** *(🔴 Critical)* — **Inherited Stdio Pipe Handles Blocking Sidecar IPC on Detached Subprocess Spawn**
@@ -119,14 +119,14 @@ Apply all 5 checks before reporting ANY rule violation:
   - *Correct Pattern:* Bind `127.0.0.1:0`, verify exact `state` + PKCE `S256` verifier, and close the listener immediately on completion/timeout.
 - **`CON-005`** *(🟠 High)* — **Configuration Cliff, Zero/Negative Numeric Bypass, or Stale Peer-Signal Replay**
   - *Source:* `trailofbits/skills:sharp-edges` (Categories 2 & 4: Dangerous Defaults & Configuration Cliffs)
-  - *Check:* Probe `0`, `""`, negative, and extreme config/signal inputs (`quotaAlertThreshold`, `autoSwitchThreshold`, `pollIntervalSeconds < 30`, IPC timeouts, and `.reconnect-peers.json` TTL / nonce deduplication): clamp/validate at the reader boundary so invalid values or stale peer files never trigger tight loops or repeated `antigravity.reconnect` storms.
+  - *Check:* Probe `0`, `""`, negative, and extreme config/signal inputs (`quotaAlertThreshold`, `pollIntervalSeconds < 30` across both `ConfigStore` and Webview `isValidWebviewMessage` `setPollInterval >= 30_000ms`, IPC timeouts, and `.reconnect-peers.json` TTL / clock-skew / nonce deduplication): clamp/validate identically at every reader boundary so invalid values or stale peer files never trigger tight loops or repeated `antigravity.reconnect` storms.
   - *Anti-Pattern:* Passing unclamped `pollIntervalSeconds = 0` to `setInterval` or re-firing `antigravity.reconnect` on an already-processed `.reconnect-peers.json` event.
   - *Correct Pattern:* Clamp numeric thresholds/intervals to safe bounds and enforce short TTL + event-ID deduplication in `ExternalSyncWatcher`.
-- **`CON-006`** *(🟠 High)* — **Cross-IDE Cascade Hijacking During Multi-Host Resume Checkpointing**
-  - *Source:* `getsentry/skills:find-bugs` (Concurrency & State Machine) & Multi-IDE Resume Invariant (`switcher/cascade_resume.rs`)
-  - *Check:* When 2+ open IDEs own active `CASCADE_RUN_STATUS_RUNNING` cascades during an in-place hot-reconnect, partition `running_cascade_ids` strictly per `host_root_pid` and stagger resume checkpoint stamping (`agyhub_summaries_proto.pb` & `conversation_summaries.db`) per host so one reconnecting IDE never hijacks another open IDE's running trajectory.
-  - *Anti-Pattern:* Marking all running cascades globally as `RUNNING` at once while multiple open IDE hosts reconnect concurrently.
-  - *Correct Pattern:* Partition running trajectories by `host_root_pid` and coordinate staggered per-host checkpoint handoff across the active host and `.reconnect-peers.json` peers.
+- **`CON-006`** *(🟠 High)* — **Cross-Window Cascade Hijacking During Multi-Window Resume Checkpointing**
+  - *Source:* `getsentry/skills:find-bugs` (Concurrency & State Machine) & Multi-Window Resume Invariant (`switcher/cascade_resume.rs`)
+  - *Check:* Because multiple open VS Code / Antigravity IDE project windows can share a single top-level Electron `host_root_pid`, when 2+ open windows own active `CASCADE_RUN_STATUS_RUNNING` cascades during an in-place hot-reconnect, partition `running_cascade_ids` strictly per `window_host_pid` and stagger resume checkpoint stamping (`agyhub_summaries_proto.pb` & `conversation_summaries.db`) per window so one reconnecting window never hijacks another open window's running trajectory.
+  - *Anti-Pattern:* Partitioning by shared Electron `host_root_pid` or marking all running cascades globally as `RUNNING` at once while multiple open windows reconnect concurrently.
+  - *Correct Pattern:* Partition running trajectories strictly by `window_host_pid` and coordinate staggered per-window checkpoint handoff across the initiator window and `.reconnect-peers.json` peer windows.
 
 ---
 
@@ -135,23 +135,23 @@ Apply all 5 checks before reporting ANY rule violation:
 - **`SWT-001`** *(🔴 Critical)* — **Closing IDE/Desktop Windows on Switch or Auto-Launching Stopped Applications**
   - *Source:* Core Switcher Invariants #1, #2 & #3
   - *Check:* Account switching must NEVER close or quit VS Code, VS Code fork, Antigravity IDE, or standalone Antigravity Desktop (`AG App`) windows (`workbench.action.quit` / application window termination is forbidden), and stopped clients (`ide`, `classic`, `agy`) must receive silent credential writes (`mode: "credentials_only"`) and NEVER be spawned.
-  - *Anti-Pattern:* Quitting IDE/Desktop windows on switch or launching Antigravity IDE/Desktop when `was_running == false`.
-  - *Correct Pattern:* Run per-window Adaptive Switch (`Case 1` active hot-reconnect / `Case 2` idle `GetAuthStatus` in-place) for open IDEs, non-closing child `language_server` `hot_switch` for running standalone `classic` Desktop, and keep stopped clients closed (`credentials_only`).
+  - *Anti-Pattern:* Quitting IDE/Desktop windows on switch or launching Antigravity IDE/Desktop/`agy` when `was_running == false`.
+  - *Correct Pattern:* Run per-window Adaptive Switch (`Case 1` active hot-reconnect / `Case 2` idle `GetAuthStatus` in-place) for open IDEs, `AG App` (`v2.42+`, exit-code `42` on `Case 1`), and live `agy` CLI `Shared Server` (`cli-server.json`), while keeping stopped clients closed (`credentials_only`).
 - **`SWT-002`** *(🔴 Critical)* — **Calling `GetAuthStatus` / `/Restart` RPC on an Active-Thread Hub or Restarting Idle Windows Unnecessarily**
-  - *Source:* Core Switcher Invariant #2 & `trailofbits/skills:sharp-edges` (Pit of Success)
-  - *Check:* On both manual switch and Auto-Switch, partition open IDE windows by `window_host_pid`, write Keyring (`Unified` + `Standard`) + `~/.gemini/*`, switch **idle windows (`Case 2`, `0` running cascades)** in-place via `GetAuthStatus` (`0` kills, `initiator_reconnect_required = false`), and hot-reconnect **only active-thread windows (`Case 1`, `>= 1` running cascades)** by directly terminating their child `agy --hub` subprocesses, guarding staggered `RUNNING` resume checkpoints across `agyhub_summaries_proto.pb` and `conversation_summaries.db`, and signalling `antigravity.reconnect` — **NEVER** call `GetAuthStatus` or `/Restart` RPC on an active-thread hub (which cancels running turns and wipes `workspaceState["lastConversationId"]`).
-  - *Anti-Pattern:* Calling `GetAuthStatus` / `/Restart` on a window with active `RUNNING` cascades, or restarting `Case 2` idle windows unnecessarily.
-  - *Correct Pattern:* Partition per `window_host_pid` into `Case 2` (idle `GetAuthStatus` in-place) vs `Case 1` (direct child hub recycle + guarded staggered checkpoints + scoped `antigravity.reconnect`).
-- **`SWT-003`** *(🔴 Critical)* — **Unscoped Process Kill Across IDE or Desktop Hosts**
+  - *Source:* Core Switcher Invariants #2 & #3 & `trailofbits/skills:sharp-edges` (Pit of Success)
+  - *Check:* On both manual switch and Auto-Switch, partition open IDE windows (`HubHostKind::IdeWindow`) and `AG App` (`HubHostKind::DesktopApp`) by `window_host_pid`, write Keyring (`Unified` + `Standard`) + `~/.gemini/*` (including per-slot `*-unified-session` markers), switch **idle hosts (`Case 2`, `0` running cascades)** in-place via `GetAuthStatus` (`0` kills, `initiator_reconnect_required = false`), and hot-reconnect **only active-thread hosts (`Case 1`, `>= 1` running cascades)** by directly terminating their child `agy --hub` / `language_server` (passing self-restart exit code `42` for `DesktopApp` and skipping redundant `DesktopClientAdapter` double-kills) or `agy server` (`cli-server.json` -> `jetbox_summaries_proto.pb`), guarding staggered `RUNNING` resume checkpoints, and signalling IDE `antigravity.reconnect` strictly for `IdeWindow` hosts — **NEVER** call `GetAuthStatus` or `/Restart` RPC on an active-thread hub (which cancels running turns and wipes `workspaceState["lastConversationId"]`).
+  - *Anti-Pattern:* Calling `GetAuthStatus` / `/Restart` on a host with active `RUNNING` cascades, double-killing `AG App`'s respawned `language_server`, or restarting `Case 2` idle hosts unnecessarily.
+  - *Correct Pattern:* Partition per `window_host_pid` into `Case 2` (idle `GetAuthStatus` in-place) vs `Case 1` (direct child daemon recycle + guarded staggered checkpoints + scoped IDE `antigravity.reconnect`).
+- **`SWT-003`** *(🔴 Critical)* — **Unscoped Process Kill Across IDE, Desktop, or CLI Hosts**
   - *Source:* Core Switcher Invariants #2 & #3
-  - *Check:* `Case 1` Hub Hot-Reconnect, legacy `<= 2.5` IDE Hot-Switch, and standalone Desktop (`classic`) `hot_switch` may terminate **only** verified child `agy --hub` / `language_server` PIDs from `hub_*.json` + a single `sysinfo` snapshot (scoped to the target `window_host_pid` / Desktop `root_pid` and skipping ancestor PIDs of the current sidecar).
-  - *Anti-Pattern:* Killing processes by substring `"code"` / `"antigravity"` or terminating sibling idle windows' `agy --hub` processes.
-  - *Correct Pattern:* Verify daemon/parent-child PID tree via `hub_*.json` + `sysinfo` per `window_host_pid` / Desktop `root_pid` and skip sidecar ancestors.
+  - *Check:* `Case 1` Hub Hot-Reconnect, `cli_server` hot-restart, legacy `<= 2.5` IDE Hot-Switch, and standalone Desktop (`classic`) `hot_switch` may terminate **only** verified child `agy --hub` / `language_server` / `agy server` PIDs from `hub_*.json` / `cli-server.json` + a single `sysinfo` snapshot (scoped to the target `window_host_pid` / Desktop `root_pid`, pre-verifying `exePath` before CLI server restart, and skipping ancestor PIDs of the current sidecar).
+  - *Anti-Pattern:* Killing processes by substring `"code"` / `"antigravity"` / `"agy"` or terminating sibling idle windows' `agy --hub` processes or interactive user CLI TUI shells.
+  - *Correct Pattern:* Verify daemon/parent-child PID tree via `hub_*.json` / `cli-server.json` + `sysinfo` per `window_host_pid` / Desktop `root_pid` and skip sidecar ancestors.
 - **`SWT-004`** *(🔴 Critical)* — **Fail-Open Auto-Switch or WSL `/proc` Guard**
   - *Source:* `trailofbits/skills:insecure-defaults` (`fail-open-security.md`)
-  - *Check:* `--auto` switches must **fail closed** when any standalone `agy` CLI runs on host or WSL, when WSL `/proc` probing errors or times out (`Unverifiable`), or during the 60s cooldown.
-  - *Anti-Pattern:* `if check_wsl_agy().unwrap_or(false) { return; }` *(silently switches when probe fails!)*.
-  - *Correct Pattern:* Treat `Err(_)` / `Unverifiable` identically to active `agy` detection and abort auto-switch.
+  - *Check:* `--auto` switches must **fail closed** when any unmanaged `agy --no-server` / embedded standalone CLI runs on host or WSL (allowing only CLI sessions backed by a live `cli-server.json` Shared Server without `--no-server`), when WSL `/proc` probing errors or times out (`Unverifiable`), or during the 60s cooldown.
+  - *Anti-Pattern:* `if check_wsl_agy().unwrap_or(false) { return; }` *(silently switches when probe fails!)* or auto-switching while `agy --no-server` is running.
+  - *Correct Pattern:* Treat `Err(_)` / `Unverifiable` identically to active unmanaged `agy` detection and abort auto-switch.
 - **`SWT-005`** *(🟠 High)* — **Missing Single-Flight Concurrency Guard in Extension Host**
   - *Source:* `microsoft/vscode:.github/skills/memory-leak-audit` & `getsentry/skills:find-bugs` (TOCTOU)
   - *Check:* Guard `switchAccount` and quota refresh loops with a single-flight lock so rapid double-clicks cannot spawn racing sidecar Keyring writes or overlapping Hub hot-reconnects.
@@ -166,20 +166,20 @@ Apply all 5 checks before reporting ANY rule violation:
   - *Source:* `trailofbits/skills:rust-review` (`PATHJOIN`), `trailofbits/skills:sharp-edges` & `zeroize-audit`
   - *Check:* Encrypt every token with `agsv3:` HKDF-SHA256 + AES-256-GCM (profile-bound AAD) + fresh 96-bit `OsRng` nonce; validate `account_id` (`ensure_safe_identifier`) **before** `Path::join` (in Rust, `base.join("/abs")` or `C:\...` replaces `base` completely!); write via `.<name>.tmp.<uuid>` (`0o600` Unix) + `fs::rename`.
   - *Anti-Pattern:* `let path = self.root.join("accounts").join(format!("{}.json", raw_id));` without strict ASCII ID validation.
-  - *Correct Pattern:* Call `validate_account_id(id)?` (alphanumeric + `-`/`_` only), encrypt with `OsRng` nonce, and `atomic_write_restricted`.
+  - *Correct Pattern:* Call `ensure_safe_identifier(id, "account_id")?` (alphanumeric + `-`/`_` only), encrypt with `OsRng` nonce, and `write_atomic_private`.
 - **`VLT-002`** *(🔴 Critical)* — **Unlocked Vault Write, TOCTOU, or Deleted-Account Resurrection**
   - *Source:* `trailofbits/skills:rust-review` (`TOCTOU`)
-  - *Check:* Hold `.vault.lock` (`VaultLockGuard`) across read-modify-write index/account updates, and verify account existence + `suppressed_fingerprints` **inside the lock** on `quota` saves and `capture --auto`.
-  - *Anti-Pattern:* Checking `vault.account_exists(id)` before an async HTTP quota call and saving afterward without re-verifying under `.vault.lock`.
-  - *Correct Pattern:* Re-check `index.account_ids` and `suppressed_fingerprints` while holding `VaultLockGuard`.
-- **`VLT-003`** *(🔴 Critical)* — **Live-IDE `state.vscdb` Mutation, Missing `.vscdb.backup`, or Missing History/ToS Sync**
+  - *Check:* Hold `.vault.lock` (`AdvisoryLock`) across read-modify-write manifest/profile updates, and verify profile existence + `manifest.tombstone_digests` (`vault.suppressed_fingerprints()`) **inside the lock** on `quota` saves and `capture --auto`.
+  - *Anti-Pattern:* Checking `vault.get_account(id).is_ok()` before an async HTTP quota call and saving afterward without re-verifying under `.vault.lock`.
+  - *Correct Pattern:* Re-check `manifest.profile_ids` and `manifest.tombstone_digests` while holding `AdvisoryLock`.
+- **`VLT-003`** *(🔴 Critical)* — **Live-IDE `state.vscdb` Mutation, Read-Write Fallback on Read-Only SQLite Probe, Missing `.vscdb.backup`, or Missing History/ToS Sync**
   - *Source:* `getsentry/skills:security-review` (`injection.md`) & Core Switcher Invariant #4
-  - *Check:* Mutate `state.vscdb` (`stage_profile_in_vscdb`, `sync_offline_onboarding_stores`) **strictly while the target client is closed** (`!running` -> `credentials_only`), never while an IDE or Desktop client holds `state.vscdb` in RAM; copy `.vscdb.backup` prior to opening write connection, set `busy_timeout(2000ms)`, use `IMMEDIATE` transactions + parameterized SQL (`?1`), update `prost` Protobuf OAuth keys, delete stale `jetskiStateSync.agentManagerInitState`, sync onboarding/ToS keys, and open `conversation_summaries.db` with `SQLITE_OPEN_READ_ONLY` during `conv-catalog` inspection.
+  - *Check:* Mutate `state.vscdb` (`stage_profile_in_vscdb`, `sync_offline_onboarding_stores`) **strictly while the target client is closed** (`!running` -> `credentials_only`), never while an IDE or Desktop client holds `state.vscdb` in RAM; copy `.vscdb.backup` prior to opening write connection (without overwriting `.vscdb.backup` on no-op onboarding syncs), set `busy_timeout(2000ms)`, use `IMMEDIATE` transactions + parameterized SQL (`?1`), update `prost` Protobuf OAuth keys, delete stale `jetskiStateSync.agentManagerInitState`, sync onboarding/ToS keys, and open **every** read-only SQLite probe (`conv-catalog` on `conversation_summaries.db`, `open_vscdb_readonly` on live `state.vscdb`, and `cascade_resume::read_authoritative_trajectory_meta` on `conversations/<id>.db`) strictly with `SQLITE_OPEN_READ_ONLY` (zero read-write `Connection::open` fallback!).
   - *Anti-Pattern:* Mutating `state.vscdb` of a running IDE, omitting `.vscdb.backup` / `busy_timeout`, or opening `conversation_summaries.db` read-write during `conv-catalog`.
   - *Correct Pattern:* Mutate `state.vscdb` strictly offline with `.vscdb.backup`, `busy_timeout(2000ms)`, `IMMEDIATE` transactions, parameterized SQL, and `OpenFlags::SQLITE_OPEN_READ_ONLY` for read queries.
 - **`VLT-004`** *(🔴 Critical)* — **`compositeTokenStorage` Unified `2.40+` vs. Standard Slot Contamination**
   - *Source:* Keyring Grant Invariant (`core/src/targets/keyring_store.rs`)
-  - *Check:* Enforce strict slot-to-client isolation (`agy 1.6.5+`): `gemini:antigravity-unified` is hard-bound to `884354919052-...` whenever `"token"` is non-null, while `gemini:antigravity` is hard-bound to `1071006060591-...`; switching to a Standard-only account MUST write `{"token": null, "aicode_scope_sign_out_attempted_at": ...}` to `gemini:antigravity-unified` (plus `~/.gemini` & WSL unified fallback files) and remove `antigravity-unified-session`.
+  - *Check:* Enforce strict slot-to-client isolation (`agy 1.6.5+`): `gemini:antigravity-unified` is hard-bound to `884354919052-...` whenever `"token"` is non-null, while `gemini:antigravity` is hard-bound to `1071006060591-...`; switching to a Standard-only account MUST write `{"token": null, "aicode_scope_sign_out_attempted_at": ...}` to `gemini:antigravity-unified` (plus `~/.gemini` & WSL unified fallback files) and remove all 4 `*-unified-session` markers.
   - *Anti-Pattern:* Writing a Standard (`1071006060591-...`) grant into `gemini:antigravity-unified` or leaving a stale Unified session file active.
   - *Correct Pattern:* Bind each keyring slot strictly to its matching OAuth client ID and null out the unused slot across OS Keyring, `~/.gemini/*`, and WSL fallback files.
 - **`VLT-005`** *(🔴 Critical / 🟠 High)* — **Double-Lock (`DLOCK`) via `MutexGuard` Scrutinee Scope or `ABBA` Cycle**
@@ -242,11 +242,11 @@ Apply all 5 checks before reporting ANY rule violation:
   - *Check:* Strictly `2` top-level sidebar tabs (`Accounts` & `Activity`), compact 1-row Auto-Switch control pod, `1` `StatusBarItem` (`Auto-Switch · Clients` hover footer), zero Webview Settings/wizards, and `scrollWidth <= clientWidth` at `240px` (never `overflow-x: auto` on tabs/cards).
   - *Anti-Pattern:* Adding a 3rd sidebar tab or fixed-width toolbar causing horizontal scroll at `240px`.
   - *Correct Pattern:* Keep 2 segmented tabs and collapse secondary details via `@container (max-width: 260px)` / `<details>`.
-- **`UIX-002`** *(🟠 High)* — **Hardcoded Color Literals, Inline `style=`, or Color-Noise Regression**
+- **`UIX-002`** *(🟠 High)* — **Hardcoded Color Literals, Inline `style=`, Color-Noise, or Cross-Card Visual-State Modifier Drift**
   - *Source:* `microsoft/vscode:.github/skills/ux-theming` & `docs/architecture/ui-design-system.md`
-  - *Check:* Zero `#hex`, `rgb()`, `hsl()`, or `style="..."` in Webview TS/CSS; preserve *Quiet Operate Minimalism* (`92%` `--vscode-*` neutrals, monochrome tier pills & healthy meters, color-by-exception only).
-  - *Anti-Pattern:* `color: #3fb950` or `<div class="bar" style="width:${pct}%">`.
-  - *Correct Pattern:* Use `var(--vscode-*)` tokens and CSP-clean SVG/class-driven presentation without inline `style=`.
+  - *Check:* Zero `#hex`, `rgb()`, `hsl()`, or `style="..."` in Webview TS/CSS; preserve *Quiet Operate Minimalism & v2.3 Soft Semantic Colors* (`92%` `--vscode-*` neutrals paired with `var(--vscode-charts-*)` + `color-mix()` token-derived pastel tier pills flattened in HC, Gemini blue vs Claude orange pool meters, and amber/coral exception overrides); and keep `.is-*` state modifier classes and indicator modifier classes (`M4`) symmetric across Primary and Secondary card/panel views so degraded entities never retain healthy visual indicators.
+  - *Anti-Pattern:* `color: #3fb950`, `<div class="bar" style="width:${pct}%">`, or applying error/degraded modifier classes on one view variant while omitting them on a sibling variant rendering the same entity state.
+  - *Correct Pattern:* Use `var(--vscode-*)` tokens, CSP-clean SVG/class-driven presentation without inline `style=`, and symmetric `.is-*` state modifiers across all surfaces rendering the same entity state.
 - **`UIX-003`** *(🟠 High)* — **High Contrast Border or `:focus-visible` Precedence Defect**
   - *Source:* `microsoft/vscode:.github/skills/{ux-theming,accessibility}`
   - *Check:* In `.vscode-high-contrast` / `.vscode-high-contrast-light`, remove `box-shadow`, render `1px solid var(--vscode-contrastBorder)`, and keep `:focus-visible` (`var(--vscode-focusBorder)`) winning over `:hover` and expanded outlines.
@@ -308,7 +308,7 @@ Apply all 5 checks before reporting ANY rule violation:
 
 ---
 
-## Category 9: Unit Test Adequacy, Anti-Sabotage & Fake-Green Detection (`TST-001` to `TST-005`)
+## Category 9: Unit & Playwright E2E Adequacy, Anti-Sabotage, Fake-Green & Hybrid Seam Detection (`TST-001` to `TST-007`)
 
 - **`TST-001`** *(🟠 High)* — **Diff-to-UT Blind Spot (Untested Production Logic or Error Branches)**
   - *Source:* `getsentry/skills:code-review`, `obra/superpowers:test-driven-development` & Repo Post-Code UT Policy
@@ -317,21 +317,36 @@ Apply all 5 checks before reporting ANY rule violation:
   - *Correct Pattern:* Pair every new/changed production branch with deterministic happy, error, and boundary unit tests in `core/` or `extension/test/run-qa.mjs`.
 - **`TST-002`** *(🔴 Critical)* — **Assertion Sabotage, Silent Test Deletion, or Invariant Weakening**
   - *Source:* `trailofbits/skills:differential-review` & `obra/superpowers:verification-before-completion`
-  - *Check:* Inspect all removed (`-`) lines inside test files (`#[cfg(test)]`, `core/tests/**`, `extension/test/**`). Reject any PR that deletes failing tests, adds `#[ignore]` / `.skip`, downgrades exact assertions (`assert_eq!(actual, expected)`) to vacuous checks (`assert!(res.is_ok())`, `let _ = ...`), widens layout overflow tolerances, or removes security/redaction assertions to force a green build without an explicit, justified specification change.
-  - *Anti-Pattern:* Replacing `assert_eq!(report.mode, "hot_switch_in_place")` with `assert!(!report.mode.is_empty())` after breaking `Case 2` idle switching.
-  - *Correct Pattern:* Preserve or tighten existing assertion specificity when migrating tests for intentional contract updates, and fix production code when invariant tests fail.
-- **`TST-003`** *(🔴 Critical / 🟠 High)* — **Tautological / "Fake-Green" Unit Test Failing Cross-Branch Verification**
+  - *Check:* Inspect all removed (`-`) lines inside **all** test suites (`#[cfg(test)]`, `core/tests/**`, `extension/test/**`, and `extension/e2e/**`). Reject any PR that deletes failing tests, adds `#[ignore]` / `.skip` / untracked `.fixme`, downgrades exact assertions (`assert_eq!(actual, expected)`, `toHaveText(...)`) to vacuous checks (`assert!(res.is_ok())`, `.toBeVisible()`-only, `let _ = ...`), widens layout overflow tolerances, or removes security/redaction assertions to force a green build without an explicit, justified specification change.
+  - *Anti-Pattern:* Replacing `assert_eq!(report.mode, "hot_switch_in_place")` with `assert!(!report.mode.is_empty())` or adding `test.skip(...)` in `extension/e2e/specs/` after breaking `Case 2` idle switching.
+  - *Correct Pattern:* Preserve or tighten existing assertion specificity across Rust UTs, `run-qa.mjs`, and Playwright E2E specs when migrating tests for intentional contract updates, and fix production code when invariant tests fail.
+- **`TST-003`** *(🔴 Critical / 🟠 High)* — **Tautological / "Fake-Green" Unit or E2E Test Failing Cross-Branch Verification**
   - *Source:* `trailofbits/skills:post-patch-validation` & `microsoft/rust-guidelines (M-TAUTOLOGICAL-TESTS)`
-  - *Check:* A PR's new unit or regression test MUST be falsifiable against the production change it claims to verify. Flag `🔴 Critical` when a bugfix UT still **PASSES** when executed against `$wtBase` (`origin/<baseRefName>`) or when the PR's production fix is reverted/inverted, or `🟠 High` when a test mocks the exact function under test and asserts the mock's hardcoded output.
-  - *Anti-Pattern:* Writing a "regression test" that exercises an unrelated helper or mocks `coreClient.switchAccount` and passes identically on `origin/develop` without the fix.
-  - *Correct Pattern:* Verify the new UT fails (`RED`) without the production change and passes (`GREEN`) with the production change.
-- **`TST-004`** *(🟠 High)* — **Host-Polluting, Live-Network, or Flaky Timing-Dependent Unit Test**
+  - *Check:* A PR's new unit, integration, or Playwright E2E regression test MUST be falsifiable against the production change it claims to verify. Flag `🔴 Critical` when a bugfix UT or bugfix Playwright E2E test still **PASSES** when executed against `$wtBase` (`origin/<baseRefName>`) or when the PR's production fix is reverted/inverted, or `🟠 High` when a test mocks the exact function under test and asserts the mock's hardcoded output.
+  - *Anti-Pattern:* Writing a "regression test" (in UT or E2E) that exercises an unrelated helper, asserts coarse `>= 0` bounds, or mocks `coreClient.switchAccount` and passes identically on `origin/develop` without the fix.
+  - *Correct Pattern:* Verify every new bugfix UT and Playwright E2E spec fails (`RED`) without the production change and passes (`GREEN`) with the production change.
+- **`TST-004`** *(🟠 High)* — **Host-Polluting, Live-Network, Singleton-Leaking, or Flaky Timing-Dependent Test**
   - *Source:* `trailofbits/skills:harness-writing` & `microsoft/vscode:.github/skills/validate-ui-scenario`
-  - *Check:* Unit and integration tests MUST NEVER read/write the developer's real `~/.antigravity-switcher/`, live client `state.vscdb`, real OS Keyring slots (outside isolated CI ephemeral keychains/mock backends), or live internet endpoints (`googleapis.com`), and must avoid brittle unguarded wall-clock `sleep()` races where deterministic signals/barriers exist.
-  - *Anti-Pattern:* Calling `Vault::open_default()` in a `#[test]` without isolating `AG_SWITCHER_VAULT_DIR` / `Vault::open_at(temp.path())`.
-  - *Correct Pattern:* Isolate every test inside `tempfile::tempdir()` / `os.tmpdir()` and bind mock HTTP servers strictly to `127.0.0.1:0`.
-- **`TST-005`** *(🟡 Medium)* — **Single-Input Happy-Path UT Missing Boundary, UTF-8, or Cross-OS Path Variants**
+  - *Check:* Unit, integration, and sandboxed Playwright E2E tests (outside secret-gated `06-live-google-free-accounts.e2e.ts`) MUST NEVER read/write the developer's real `~/.antigravity-switcher/`, live client `state.vscdb`, real OS Keyring slots, or live internet endpoints (`googleapis.com` **or** Extension Host `fetch()` calls such as `litellmPricing.ts` hitting `raw.githubusercontent.com`), must reset module-level singleton caches (`litellmPricing`, `cachedDiagFlag`) between unit tests, and must avoid brittle unguarded wall-clock `sleep()` races where deterministic signals/barriers exist.
+  - *Anti-Pattern:* Calling `Vault::open_default()` without sandbox isolation, allowing `initPricingCatalog()` to `fetch()` live GitHub inside `AG_SWITCHER_SANDBOX_ROOT`, or leaking a populated `litellmPricing` singleton into downstream `ActivityService` unit tests.
+  - *Correct Pattern:* Isolate every test inside `tempfile::tempdir()` / `AG_SWITCHER_SANDBOX_ROOT`, disable or loopback-route all Rust and Extension Host network calls, and reset module singletons between tests.
+- **`TST-005`** *(🟡 Medium)* — **Single-Input Happy-Path Test Missing Boundary, Non-Preset Setting, UTF-8, or Cross-OS Variants**
   - *Source:* `trailofbits/skills:property-based-testing` & `qaskills:boundary-value-analysis`
-  - *Check:* Tests for numeric thresholds, caps, parsers, path builders, or string slicers should exercise exact boundaries (`0`, `threshold`, `max`, empty, multi-byte UTF-8 CJK/RTL/emoji, spaces/Windows paths) or `proptest` invariants rather than a single benign ASCII value.
-  - *Anti-Pattern:* Testing `quotaAlertThreshold = 5` only with `quota = 80%` and `quota = 0%`, missing exact `5%` and `6%` boundaries.
-  - *Correct Pattern:* Assert `4.9%`, `5.0%` (triggers), and `5.1%` (does not trigger) or cover invariants with `proptest`.
+  - *Check:* Tests for numeric thresholds, caps, settings controls, parsers, path builders, or string slicers should exercise exact boundaries (`0`, `threshold +/- 0.1%`, `max`, negative/`NaN`/`Infinity`, valid non-preset settings like `pollIntervalSeconds = 600` or `quotaAlertThreshold = 35`, empty, multi-byte UTF-8 CJK/RTL/emoji, spaces/Windows paths) or `proptest` invariants rather than a single benign preset value.
+  - *Anti-Pattern:* Testing `quotaAlertThreshold = 5` only with preset `80%` and `0%`, missing exact `5%`/`6%` boundaries and non-preset `35%` UI rendering.
+  - *Correct Pattern:* Assert `4.9%`, `5.0%` (triggers), `5.1%` (does not trigger), and non-preset setting values, or cover invariants with `proptest`.
+- **`TST-006`** *(🟠 High)* — **Hybrid Seam, Incomplete Coupled State-Tuple, Producer/Consumer Drift, Dual-Source State Split, or Multi-Entry-Point Blind Spot**
+  - *Source:* `trailofbits/skills:{differential-review,post-patch-validation}` & `microsoft/vscode:.github/skills/{code-review,validate-ui-scenario}`
+  - *Check:* Audit the full **Transitive Seam Closure (`M1–M4`)** across `Upstream Wire <-> core/src/* <-> protocol.rs <-> types.ts <-> SwitcherController/ActivityService <-> ViewBuilders <-> Renderers` and flag when: (1) **Coupled State-Tuple Drift (`M1`):** a refresh, OAuth upsert, archive import/merge, or recovery mutator updates top-level flags without clearing coupled nested snapshot flags (or drops prior durable `subscription_tier` when upstream discovery fails); (2) **Cross-Boundary Error/DTO Drift (`M2`):** any DTO field or per-item error (`validation_url`, `forbidden_reason`, `fetchAvailableModels` fallback quotas, `QuotaRefreshReport.results[].error`) is dropped across a hop, or a TypeScript error classifier diverges from exact Rust `format!`/`#[error]` strings; (3) **Branch, In-Flight & Wrapper Asymmetry (`M3`):** controller logic short-circuits `rec.should_switch`, shows misleading low-quota copy on the `else (!enabled)` branch when an account is actually blocked/unhealthy, drops setting/state events arriving while an async check is `inFlight` (missing `pending` re-evaluation + post-`await` config re-read), skips `60s` cooldown arming, omits `ExternalSyncWatcher` suppression around vault-mutating sidecar calls, or writes temp files without a monotonic sequence counter; or (4) **Dual-Source / Entry-Point Drift:** UI reads fresher RAM state while policy reads stale disk state (or remote catalog overrides user `modelPricing`), or an action/setting skips validation from `onDidChangeConfiguration`, QuickPick, `view/title`, `webview/context`, or `ExternalSyncWatcher`.
+  - *Anti-Pattern:* Returning `should_switch: true` for `active_unhealthy` in Rust `policy/mod.rs` while `switcherController.ts` returns early on `rec.active_pct > cfg.threshold`, clearing top-level entity flags without resetting nested snapshot error fields, matching assumed HTTP error substrings that differ from the sidecar's formatted error literal, or returning early from an `inFlight` async guard without queuing a pending re-evaluation.
+  - *Correct Pattern:* Verify `M1–M4` across all sibling mutators, producer/consumer literals, `if/else` + `inFlight` + watcher-suppression wrappers, and entry points **before** locking in full-loop Trigger -> Controller -> real `ag-switcher-core` tests.
+- **`TST-007`** *(🟠 High)* — **Missing Playwright Real-IDE E2E Coverage, CLI-Bypass/Visibility-Only Test, Surface-Parity Blind Spot, Open-Loop Error Test, or Toy Upstream Mock**
+  - *Source:* `microsoft/vscode:.github/skills/validate-ui-scenario`, `cline/cline:apps/vscode/src/test/e2e`, `trailofbits/skills:post-patch-validation` & Repo 3-OS Playwright E2E Policy (`ag-switcher-e2e-testing`)
+  - *Check:* Every PR adding or modifying a user-facing UI surface (`Accounts` / `Activity` Sidebar, Control Pod, `Activity & Cost Explorer`, Status Bar, SVG Hover, QuickPick, menus, notifications, or native modals), contributed command, configuration setting, degraded/error account state, recovery CTA, `ExternalSyncWatcher` behavior, or switching / Auto-Switch / Hub hot-reconnect flow MUST add or update a deterministic Real-IDE Playwright E2E spec under `extension/e2e/specs/` (`AG_SWITCHER_SANDBOX_ROOT`) satisfying all 5 E2E completeness gates:
+    1. **Click-and-Outcome & No-CLI-Bypass:** Must click the real UI control or execute the real VS Code command and verify the end-state transition (asserting `.toBeVisible()` alone or calling `invokeCoreCliJson` in place of `exportBackup`/`importBackup`/`captureCurrent`/`addAccountOAuth`/`addAccountChannel` counts as `0%` E2E coverage).
+    2. **Multi-Surface Parity (`Hero`, `Standby`, `Activity`, `Explorer`, `StatusBar`, `Hover SVG`, `QuickPick`):** Asserts account states, badges, and error messages across **Active (`Hero`, wide & narrow) and Non-Active (`Standby`) cards plus `StatusBar`, `Hover SVG`, and `QuickPick`**, and verifies `Activity` states (`Scanning`, `Error + Retry`, `Zero-Activity Empty` across `24h`/`7d`/`30d`/`all`, `Populated + +N`, `Singleton Reveal`) across Sidebar & Explorer.
+    3. **Closed-Loop Recovery Verification:** Rejects open-loop error tests that stop once a red badge/flag appears; requires clicking the recovery CTA (`[Verify]`/`reauth-account`, `[Save]`, `[✕]`, `[Retry]`), verifying the exact side-effect (`openExternal(validation_url)` vs OAuth login), and confirming a subsequent refresh clears the error without an infinite `403` loop.
+    4. **Authentic Upstream Wire Schemas & `.wire`/Runtime Audits:** Rejects simplified one-line mock error strings (`{"error":{"message":"..."}}`) when upstream Google CloudCode / OAuth responses carry structured metadata (`error.details[].metadata.validation_url`, `TOS_VIOLATION`, `400 invalid_grant`, `503` -> `fetchAvailableModels`), and inspects `<sandbox>/keyring/*.wire` (`VLT-004`) and `<sandbox>/runtime-state.json` (`classic` `hot_switch`, WSL fail-closed).
+    5. **Pre-Push & Workflow Hygiene:** Keep `npm run typecheck:e2e` wired into `scripts/verify-pre-push.mjs` and pass 3-OS CI E2E evidence (`windows-latest`, `ubuntu-latest`, `macos-15`).
+  - *Anti-Pattern:* Testing `exportBackup` in E2E via `invokeCoreCliJson`, asserting `[data-action="add-account"]` `.toBeVisible()` without clicking, or testing a toy `403` string only on Hero Card without clicking `[Verify]` or checking `Standby Card` / `StatusBar` / `QuickPick`.
+  - *Correct Pattern:* Serve authentic upstream wire payloads in `MockGoogleCloudServer`, drive real clicks/commands across all affected surfaces, verify closed-loop CTA recovery + post-refresh resolution in `extension/e2e/specs/`, and pass `cd extension && npm run typecheck:e2e && npm run test:e2e` across 3-OS CI.

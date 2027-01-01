@@ -149,7 +149,7 @@ export class ActivityExplorerPanel implements vscode.Disposable {
   <link rel="stylesheet" href="${explorerStyleUri.toString()}" />
   <title>${ActivityExplorerPanel.title}</title>
 </head>
-<body data-surface="explorer">
+<body data-surface="explorer" data-vscode-context="{&quot;preventDefaultContextMenuItems&quot;:true}">
   <div id="app" class="ag-root"></div>
   <div id="srStatus" class="sr-only" role="status" aria-live="polite"></div>
   <script nonce="${nonce}" src="${scriptUri.toString()}"></script>

@@ -1,7 +1,7 @@
 use crate::codec;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use uuid::Uuid;
 
 const SUMMARIES_PROTO_FILE: &str = "agyhub_summaries_proto.pb";
+pub const CLI_SUMMARIES_PROTO_FILE: &str = "jetbox_summaries_proto.pb";
 const SUMMARIES_SQLITE_FILE: &str = "conversation_summaries.db";
 const CONVERSATIONS_DIR: &str = "conversations";
 const DAEMON_DIR: &str = "daemon";
@@ -25,7 +26,11 @@ const EXECUTOR_TERMINATION_REASON_USER_CANCELED: u64 = 2;
 const EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL: u64 = 4;
 
 fn default_antigravity_data_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity"))
+    crate::targets::keyring_store::resolve_gemini_root_dir().map(|g| g.join("antigravity"))
+}
+
+fn default_antigravity_cli_data_dir() -> Option<PathBuf> {
+    crate::targets::keyring_store::resolve_gemini_root_dir().map(|g| g.join("antigravity-cli"))
 }
 
 /// Strictly accept canonical UUID-like or safe ASCII cascade identifiers (`[a-zA-Z0-9_-]{1,128}`)
@@ -219,7 +224,11 @@ fn read_authoritative_trajectory_meta(ag_dir: &Path, cascade_id: &str) -> Option
     if !db_file.exists() {
         return None;
     }
-    let conn = Connection::open(db_file).ok()?;
+    let conn = Connection::open_with_flags(
+        db_file,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
     let _ = conn.busy_timeout(Duration::from_millis(500));
     let traj_id: Option<String> = conn
         .query_row(
@@ -460,6 +469,38 @@ pub fn preserve_interrupted_cascades_in_dir(
     apply_staggered_cascade_checkpoint_in_dir(ag_dir, cascade_ids, &[])
 }
 
+/// Preserve active `RUNNING` conversations in `~/.gemini/antigravity-cli/` (`conversation_summaries.db`
+/// and `jetbox_summaries_proto.pb`, plus `agyhub_summaries_proto.pb` if present) right before the
+/// shared local CLI server (`agy server`) restarts so `collectInterruptedConversationsLocked`
+/// resumes in-flight CLI turns automatically on the new account.
+pub fn preserve_cli_interrupted_cascades(cascade_ids: &[String]) -> Result<usize, String> {
+    let Some(cli_dir) = default_antigravity_cli_data_dir() else {
+        return Ok(0);
+    };
+    preserve_cli_interrupted_cascades_in_dir(&cli_dir, cascade_ids)
+}
+
+pub fn preserve_cli_interrupted_cascades_in_dir(
+    cli_dir: &Path,
+    cascade_ids: &[String],
+) -> Result<usize, String> {
+    let count = apply_staggered_cascade_checkpoint_in_dir_with_proto(
+        cli_dir,
+        CLI_SUMMARIES_PROTO_FILE,
+        cascade_ids,
+        &[],
+    )?;
+    if cli_dir.join(SUMMARIES_PROTO_FILE).exists() {
+        let _ = apply_staggered_cascade_checkpoint_in_dir_with_proto(
+            cli_dir,
+            SUMMARIES_PROTO_FILE,
+            cascade_ids,
+            &[],
+        );
+    }
+    Ok(count)
+}
+
 /// Atomically stamp `active_ids` as `CASCADE_RUN_STATUS_RUNNING` (`not_fully_idle = true`) while
 /// temporarily holding `demoted_idle_ids` at `CASCADE_RUN_STATUS_IDLE` (`not_fully_idle = false`)
 /// across both `conversation_summaries.db` and `agyhub_summaries_proto.pb`.
@@ -480,6 +521,108 @@ pub fn apply_staggered_cascade_checkpoint(
 
 pub fn apply_staggered_cascade_checkpoint_in_dir(
     ag_dir: &Path,
+    active_ids: &[String],
+    demoted_idle_ids: &[String],
+) -> Result<usize, String> {
+    apply_staggered_cascade_checkpoint_in_dir_with_proto(
+        ag_dir,
+        SUMMARIES_PROTO_FILE,
+        active_ids,
+        demoted_idle_ids,
+    )
+}
+
+struct SqliteStaggeredBlobs {
+    patched: Vec<(String, Vec<u8>)>,
+    demoted: Vec<(String, Vec<u8>)>,
+}
+
+fn apply_sqlite_staggered_updates(
+    ag_dir: &Path,
+    sqlite_path: &Path,
+    valid_ids: &[String],
+    valid_demoted: &[String],
+) -> Result<SqliteStaggeredBlobs, rusqlite::Error> {
+    let mut conn = Connection::open_with_flags(
+        sqlite_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_millis(2_000))?;
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut pending_demoted: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pending_patched: Vec<(String, Vec<u8>)> = Vec::new();
+
+    // Demote sibling cascades FIRST, then promote active cascades within a single IMMEDIATE
+    // transaction so no concurrent hub reader can ever observe both windows marked RUNNING.
+    for cid in valid_demoted {
+        let row: Option<Option<Vec<u8>>> = tx
+            .query_row(
+                "SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ?1",
+                params![cid],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(raw_opt) = row {
+            if let Some(ref blob) = raw_opt.filter(|b| !b.is_empty()) {
+                if let Ok(idle_blob) = patch_summary_proto_as_temporarily_idle(blob) {
+                    tx.execute(
+                        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, killed = 0, raw_summary = ?1 WHERE conversation_id = ?2",
+                        params![&idle_blob, cid],
+                    )?;
+                    pending_demoted.push((cid.clone(), idle_blob));
+                    continue;
+                }
+            }
+            tx.execute(
+                "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, killed = 0 WHERE conversation_id = ?1",
+                params![cid],
+            )?;
+        }
+    }
+
+    for cid in valid_ids {
+        let row: Option<(String, i64, Option<Vec<u8>>)> = tx
+            .query_row(
+                "SELECT title, step_count, raw_summary FROM conversation_summaries WHERE conversation_id = ?1",
+                params![cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        if let Some((title, step_count, raw_opt)) = row {
+            let auth_meta = read_authoritative_trajectory_meta(ag_dir, cid);
+            let auth_tid = auth_meta.as_ref().map(|(t, _)| t.as_str());
+            let auth_steps = auth_meta.as_ref().map(|(_, s)| *s).or(Some(step_count));
+            let effective_steps = auth_steps.unwrap_or(step_count);
+            let fallback_tid = auth_tid.unwrap_or(cid);
+            let patched_blob = match raw_opt {
+                Some(ref blob) if !blob.is_empty() => {
+                    patch_summary_proto_with_meta(blob, auth_tid, auth_steps).unwrap_or_else(|_| {
+                        build_minimal_summary_proto(fallback_tid, &title, effective_steps)
+                    })
+                }
+                _ => build_minimal_summary_proto(fallback_tid, &title, effective_steps),
+            };
+            tx.execute(
+                "UPDATE conversation_summaries SET step_count = ?1, status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1, killed = 0, raw_summary = ?2 WHERE conversation_id = ?3",
+                params![effective_steps, &patched_blob, cid],
+            )?;
+            pending_patched.push((cid.clone(), patched_blob));
+        }
+    }
+
+    tx.commit()?;
+    Ok(SqliteStaggeredBlobs {
+        patched: pending_patched,
+        demoted: pending_demoted,
+    })
+}
+
+pub fn apply_staggered_cascade_checkpoint_in_dir_with_proto(
+    ag_dir: &Path,
+    proto_file_name: &str,
     active_ids: &[String],
     demoted_idle_ids: &[String],
 ) -> Result<usize, String> {
@@ -508,88 +651,34 @@ pub fn apply_staggered_cascade_checkpoint_in_dir(
         return Ok(0);
     }
 
-    // 1. Update `conversation_summaries.db` (if present) and collect patched `raw_summary` blobs
-    //    keyed by `cascade_id` so `agyhub_summaries_proto.pb` stays 100% consistent with SQLite.
+    // 1. Update `conversation_summaries.db` (if present) inside a single IMMEDIATE transaction
+    //    (demotions first, then promotions) and record patched blobs ONLY after commit succeeds
+    //    so `agyhub_summaries_proto.pb` stays consistent with committed SQLite state.
     let mut patched_from_sqlite: Vec<(String, Vec<u8>)> = Vec::new();
     let mut demoted_from_sqlite: Vec<(String, Vec<u8>)> = Vec::new();
     let sqlite_path = ag_dir.join(SUMMARIES_SQLITE_FILE);
     if sqlite_path.exists() {
-        if let Ok(conn) = Connection::open(&sqlite_path) {
-            let _ = conn.busy_timeout(Duration::from_millis(2_000));
-            for cid in &valid_ids {
-                let row: Option<(String, i64, Option<Vec<u8>>)> = conn
-                    .query_row(
-                        "SELECT title, step_count, raw_summary FROM conversation_summaries WHERE conversation_id = ?",
-                        params![cid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten();
-
-                if let Some((title, step_count, raw_opt)) = row {
-                    let auth_meta = read_authoritative_trajectory_meta(ag_dir, cid);
-                    let auth_tid = auth_meta.as_ref().map(|(t, _)| t.as_str());
-                    let auth_steps = auth_meta.as_ref().map(|(_, s)| *s).or(Some(step_count));
-                    let effective_steps = auth_steps.unwrap_or(step_count);
-                    let fallback_tid = auth_tid.unwrap_or(cid);
-                    let patched_blob = match raw_opt {
-                        Some(ref blob) if !blob.is_empty() => {
-                            patch_summary_proto_with_meta(blob, auth_tid, auth_steps)
-                                .unwrap_or_else(|_| {
-                                    build_minimal_summary_proto(
-                                        fallback_tid,
-                                        &title,
-                                        effective_steps,
-                                    )
-                                })
-                        }
-                        _ => build_minimal_summary_proto(fallback_tid, &title, effective_steps),
-                    };
-                    let _ = conn.execute(
-                        "UPDATE conversation_summaries SET step_count = ?, status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1, killed = 0, raw_summary = ? WHERE conversation_id = ?",
-                        params![effective_steps, &patched_blob, cid],
-                    );
-                    patched_from_sqlite.push((cid.clone(), patched_blob));
-                }
+        match apply_sqlite_staggered_updates(ag_dir, &sqlite_path, &valid_ids, &valid_demoted) {
+            Ok(blobs) => {
+                patched_from_sqlite = blobs.patched;
+                demoted_from_sqlite = blobs.demoted;
             }
-
-            for cid in &valid_demoted {
-                let row: Option<Option<Vec<u8>>> = conn
-                    .query_row(
-                        "SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ?",
-                        params![cid],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten();
-
-                if let Some(raw_opt) = row {
-                    if let Some(ref blob) = raw_opt.filter(|b| !b.is_empty()) {
-                        if let Ok(idle_blob) = patch_summary_proto_as_temporarily_idle(blob) {
-                            let _ = conn.execute(
-                                "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, killed = 0, raw_summary = ? WHERE conversation_id = ?",
-                                params![&idle_blob, cid],
-                            );
-                            demoted_from_sqlite.push((cid.clone(), idle_blob));
-                            continue;
-                        }
-                    }
-                    let _ = conn.execute(
-                        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, killed = 0 WHERE conversation_id = ?",
-                        params![cid],
-                    );
-                }
+            Err(err) => {
+                tracing::warn!(
+                    path = %sqlite_path.display(),
+                    error = %err,
+                    "Failed applying staggered cascade checkpoint to conversation_summaries.db"
+                );
             }
         }
     }
 
-    // 2. Patch (or create if SQLite had the summary) `agyhub_summaries_proto.pb`, which
-    //    `jetbox_summaries_store.collectInterruptedConversationsLocked` reads on `--hub` startup.
-    let pb_path = ag_dir.join(SUMMARIES_PROTO_FILE);
+    // 2. Patch (or create if SQLite had the summary) the target summaries protobuf file
+    //    (`agyhub_summaries_proto.pb` or `jetbox_summaries_proto.pb`), which
+    //    `jetbox_summaries_store.collectInterruptedConversationsLocked` reads on startup.
+    let pb_path = ag_dir.join(proto_file_name);
     let existing_pb = if pb_path.exists() {
-        fs::read(&pb_path).map_err(|e| format!("Failed reading {}: {}", SUMMARIES_PROTO_FILE, e))?
+        fs::read(&pb_path).map_err(|e| format!("Failed reading {}: {}", proto_file_name, e))?
     } else {
         Vec::new()
     };
@@ -682,7 +771,10 @@ pub fn apply_staggered_cascade_checkpoint_in_dir(
                 out_pb.extend_from_slice(&encode_summaries_map_entry(cid, sql_blob));
                 patched_in_pb.insert(cid.clone());
             } else if conversation_file_mtime_secs(ag_dir, cid).is_some() {
-                let minimal = build_minimal_summary_proto(cid, "", 0);
+                let auth_meta = read_authoritative_trajectory_meta(ag_dir, cid);
+                let auth_tid = auth_meta.as_ref().map(|(t, _)| t.as_str()).unwrap_or(cid);
+                let auth_steps = auth_meta.as_ref().map(|(_, s)| *s).unwrap_or(0);
+                let minimal = build_minimal_summary_proto(auth_tid, "", auth_steps);
                 out_pb.extend_from_slice(&encode_summaries_map_entry(cid, &minimal));
                 patched_in_pb.insert(cid.clone());
             }
@@ -732,40 +824,58 @@ pub fn snapshot_hub_discovery_files_in_dir(ag_dir: &Path) -> HashSet<String> {
         .collect()
 }
 
-fn summary_proto_has_active_running_flags(raw: &[u8]) -> bool {
+fn parse_summary_proto_flags(raw: &[u8]) -> Option<(bool, bool, bool)> {
     let mut offset = 0usize;
     let mut is_running = false;
     let mut not_fully_idle = false;
+    let mut killed = false;
 
     while offset < raw.len() {
-        let Ok((tag, after_tag)) = read_varint_checked(raw, offset) else {
-            return false;
-        };
+        let (tag, after_tag) = read_varint_checked(raw, offset).ok()?;
         let wire_type = (tag & 7) as u8;
         let field_num = u32::try_from(tag >> 3).unwrap_or(u32::MAX);
-        let Ok(field_end) = skip_field_checked(raw, after_tag, wire_type) else {
-            return false;
-        };
+        let field_end = skip_field_checked(raw, after_tag, wire_type).ok()?;
         if wire_type == 0 {
-            if let Ok((v, _)) = read_varint_checked(raw, after_tag) {
-                if field_num == 5 && v == CASCADE_RUN_STATUS_RUNNING {
-                    is_running = true;
-                } else if field_num == 21 && v != 0 {
-                    not_fully_idle = true;
-                }
+            let (v, _) = read_varint_checked(raw, after_tag).ok()?;
+            match field_num {
+                5 => is_running = v == CASCADE_RUN_STATUS_RUNNING,
+                21 => not_fully_idle = v != 0,
+                23 => killed = v != 0,
+                _ => {}
             }
         }
         offset = field_end;
     }
 
-    is_running && not_fully_idle
+    Some((is_running, not_fully_idle, killed))
+}
+
+fn summary_proto_has_active_running_flags(raw: &[u8]) -> bool {
+    parse_summary_proto_flags(raw)
+        .is_some_and(|(is_running, not_fully_idle, killed)| is_running && not_fully_idle && !killed)
+}
+
+fn summary_proto_has_any_active_flag(raw: &[u8]) -> bool {
+    match parse_summary_proto_flags(raw) {
+        Some((is_running, not_fully_idle, _killed)) => is_running || not_fully_idle,
+        None => true,
+    }
 }
 
 /// Fast check verifying whether every target `cascade_id` in `agyhub_summaries_proto.pb` still
-/// carries `status = RUNNING (2)` and `not_fully_idle = true` (i.e. was NOT overwritten back to
-/// `IDLE` by a sibling open IDE's `agy --hub` periodic flush while the restarted IDE is booting).
+/// carries `status = RUNNING (2)`, `not_fully_idle = true`, and `killed = false` (i.e. was NOT
+/// overwritten back to `IDLE` by a sibling open IDE's `agy --hub` periodic flush while the
+/// restarted IDE is booting).
 pub fn all_cascades_marked_running_in_pb(ag_dir: &Path, cascade_ids: &[String]) -> bool {
-    let pb_path = ag_dir.join(SUMMARIES_PROTO_FILE);
+    all_cascades_marked_running_in_proto_file(ag_dir, SUMMARIES_PROTO_FILE, cascade_ids)
+}
+
+pub fn all_cascades_marked_running_in_proto_file(
+    ag_dir: &Path,
+    proto_file_name: &str,
+    cascade_ids: &[String],
+) -> bool {
+    let pb_path = ag_dir.join(proto_file_name);
     let Ok(pb) = fs::read(pb_path) else {
         return false;
     };
@@ -779,7 +889,7 @@ pub fn all_cascades_marked_running_in_pb(ag_dir: &Path, cascade_ids: &[String]) 
         return true;
     }
 
-    let mut verified: HashSet<String> = HashSet::new();
+    let mut state_by_key: HashMap<String, bool> = HashMap::new();
     let mut offset = 0usize;
     while offset < pb.len() {
         let Ok((tag, after_tag)) = read_varint_checked(&pb, offset) else {
@@ -792,31 +902,36 @@ pub fn all_cascades_marked_running_in_pb(ag_dir: &Path, cascade_ids: &[String]) 
         };
 
         if field_num == 1 && wire_type == 2 {
-            if let Ok((len_u64, content_start)) = read_varint_checked(&pb, after_tag) {
-                if let Ok(len) = usize::try_from(len_u64) {
-                    if let Some(end) = content_start.checked_add(len) {
-                        if let Some(entry_bytes) = pb.get(content_start..end) {
-                            if let Ok((key, val)) = parse_map_entry_string_bytes(entry_bytes) {
-                                if targets.contains(key.as_str())
-                                    && summary_proto_has_active_running_flags(&val)
-                                {
-                                    verified.insert(key);
-                                }
-                            }
-                        }
-                    }
-                }
+            let Ok((len_u64, content_start)) = read_varint_checked(&pb, after_tag) else {
+                return false;
+            };
+            let Ok(len) = usize::try_from(len_u64) else {
+                return false;
+            };
+            let Some(end) = content_start.checked_add(len) else {
+                return false;
+            };
+            let Some(entry_bytes) = pb.get(content_start..end) else {
+                return false;
+            };
+            let Ok((key, val)) = parse_map_entry_string_bytes(entry_bytes) else {
+                return false;
+            };
+            if targets.contains(key.as_str()) {
+                state_by_key.insert(key, summary_proto_has_active_running_flags(&val));
             }
         }
         offset = field_end;
     }
 
-    verified.len() == targets.len()
+    targets
+        .iter()
+        .all(|t| state_by_key.get(*t).copied().unwrap_or(false))
 }
 
 /// Fast check verifying that NONE of `demoted_ids` in `agyhub_summaries_proto.pb` carries active
-/// `RUNNING` flags (preventing an already-booted IDE's periodic flush from re-exposing its cascade
-/// as `RUNNING` while the next IDE in a staggered multi-IDE relaunch is booting).
+/// `RUNNING` or `not_fully_idle` flags (preventing an already-booted IDE's periodic flush from
+/// re-exposing its cascade as active while the next IDE in a staggered multi-IDE relaunch is booting).
 pub fn no_cascades_marked_running_in_pb(ag_dir: &Path, demoted_ids: &[String]) -> bool {
     let demoted: HashSet<&str> = demoted_ids
         .iter()
@@ -832,6 +947,7 @@ pub fn no_cascades_marked_running_in_pb(ag_dir: &Path, demoted_ids: &[String]) -
         return true;
     };
 
+    let mut active_by_key: HashMap<String, bool> = HashMap::new();
     let mut offset = 0usize;
     while offset < pb.len() {
         let Ok((tag, after_tag)) = read_varint_checked(&pb, offset) else {
@@ -844,26 +960,29 @@ pub fn no_cascades_marked_running_in_pb(ag_dir: &Path, demoted_ids: &[String]) -
         };
 
         if field_num == 1 && wire_type == 2 {
-            if let Ok((len_u64, content_start)) = read_varint_checked(&pb, after_tag) {
-                if let Ok(len) = usize::try_from(len_u64) {
-                    if let Some(end) = content_start.checked_add(len) {
-                        if let Some(entry_bytes) = pb.get(content_start..end) {
-                            if let Ok((key, val)) = parse_map_entry_string_bytes(entry_bytes) {
-                                if demoted.contains(key.as_str())
-                                    && summary_proto_has_active_running_flags(&val)
-                                {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                }
+            let Ok((len_u64, content_start)) = read_varint_checked(&pb, after_tag) else {
+                return false;
+            };
+            let Ok(len) = usize::try_from(len_u64) else {
+                return false;
+            };
+            let Some(end) = content_start.checked_add(len) else {
+                return false;
+            };
+            let Some(entry_bytes) = pb.get(content_start..end) else {
+                return false;
+            };
+            let Ok((key, val)) = parse_map_entry_string_bytes(entry_bytes) else {
+                return false;
+            };
+            if demoted.contains(key.as_str()) {
+                active_by_key.insert(key, summary_proto_has_any_active_flag(&val));
             }
         }
         offset = field_end;
     }
 
-    true
+    !active_by_key.values().any(|&has_active| has_active)
 }
 
 /// Verify that every target `cascade_id` present in `conversation_summaries.db` still carries
@@ -984,7 +1103,7 @@ pub fn no_cascades_marked_running_in_sqlite(ag_dir: &Path, demoted_ids: &[String
                     return false;
                 }
                 if let Some(blob) = row.raw_summary.filter(|b| !b.is_empty()) {
-                    if summary_proto_has_active_running_flags(&blob) {
+                    if summary_proto_has_any_active_flag(&blob) {
                         return false;
                     }
                 }
@@ -1595,5 +1714,398 @@ mod tests {
             ag_dir,
             &[peer_cid.to_string()]
         ));
+    }
+
+    #[test]
+    fn preserve_cli_interrupted_cascades_in_dir_patches_jetbox_summaries_proto_and_sqlite() {
+        let tmp = TempDir::new().unwrap();
+        let cli_dir = tmp.path();
+        let conv_dir = cli_dir.join(CONVERSATIONS_DIR);
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let cli_cid = "c11c11c1-2222-4444-8888-99990000aaaa";
+        fs::write(conv_dir.join(format!("{}.db", cli_cid)), b"cli-conv-db").unwrap();
+
+        let sql_path = cli_dir.join(SUMMARIES_SQLITE_FILE);
+        let conn = Connection::open(&sql_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                killed NUMERIC NOT NULL DEFAULT 0,
+                raw_summary BLOB
+            );",
+        )
+        .unwrap();
+
+        let mut idle_blob = codec::encode_string_tag(1, "Active agy CLI Turn");
+        idle_blob.extend_from_slice(&codec::encode_varint_tag(2, 14));
+        idle_blob.extend_from_slice(&codec::encode_string_tag(4, cli_cid));
+        idle_blob.extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_IDLE));
+        idle_blob.extend_from_slice(&codec::encode_varint_tag(
+            28,
+            EXECUTOR_TERMINATION_REASON_USER_CANCELED,
+        ));
+
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Active agy CLI Turn', 14, 'CASCADE_RUN_STATUS_IDLE', 0, 0, ?2)",
+            params![cli_cid, &idle_blob],
+        )
+        .unwrap();
+        drop(conn);
+
+        let initial_jb = encode_summaries_map_entry(cli_cid, &idle_blob);
+        fs::write(cli_dir.join(CLI_SUMMARIES_PROTO_FILE), &initial_jb).unwrap();
+
+        let count =
+            preserve_cli_interrupted_cascades_in_dir(cli_dir, &[cli_cid.to_string()]).unwrap();
+        assert_eq!(count, 1);
+        assert!(all_cascades_marked_running_in_proto_file(
+            cli_dir,
+            CLI_SUMMARIES_PROTO_FILE,
+            &[cli_cid.to_string()]
+        ));
+        assert!(all_cascades_marked_running_in_sqlite(
+            cli_dir,
+            &[cli_cid.to_string()]
+        ));
+    }
+
+    #[test]
+    fn sqlite_staggered_updates_run_demotions_before_promotions_atomically_and_rollback_on_error() {
+        let tmp = TempDir::new().unwrap();
+        let ag_dir = tmp.path();
+        let conv_dir = ag_dir.join(CONVERSATIONS_DIR);
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let active_cid = "aaaa0001-2222-3333-4444-555555555555";
+        let demoted_cid = "bbbb0002-2222-3333-4444-555555555555";
+        fs::write(conv_dir.join(format!("{}.db", active_cid)), b"a").unwrap();
+        fs::write(conv_dir.join(format!("{}.db", demoted_cid)), b"b").unwrap();
+
+        let sql_path = ag_dir.join(SUMMARIES_SQLITE_FILE);
+        let conn = Connection::open(&sql_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                killed NUMERIC NOT NULL DEFAULT 0,
+                raw_summary BLOB
+            );
+            CREATE TABLE update_audit (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                new_status TEXT NOT NULL
+            );
+            CREATE TRIGGER trg_audit_order
+            AFTER UPDATE ON conversation_summaries
+            BEGIN
+                INSERT INTO update_audit (conversation_id, new_status)
+                VALUES (NEW.conversation_id, NEW.status);
+            END;",
+        )
+        .unwrap();
+
+        let mut active_idle_blob = codec::encode_string_tag(1, "Active Thread");
+        active_idle_blob.extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_IDLE));
+        let mut demoted_running_blob = codec::encode_string_tag(1, "Demoted Thread");
+        demoted_running_blob
+            .extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING));
+        demoted_running_blob.extend_from_slice(&codec::encode_varint_tag(21, 1));
+
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Active Thread', 10, 'CASCADE_RUN_STATUS_IDLE', 0, 0, ?2)",
+            params![active_cid, &active_idle_blob],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Demoted Thread', 20, 'CASCADE_RUN_STATUS_RUNNING', 1, 0, ?2)",
+            params![demoted_cid, &demoted_running_blob],
+        )
+        .unwrap();
+
+        // 1. Simulate failure during promotion AFTER demotion -> single IMMEDIATE tx MUST roll back demotion!
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER trg_fail_promotion
+             BEFORE UPDATE ON conversation_summaries
+             WHEN NEW.conversation_id = '{}'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated promotion write failure');
+             END;",
+            active_cid
+        ))
+        .unwrap();
+        drop(conn);
+
+        let mut initial_pb = encode_summaries_map_entry(active_cid, &active_idle_blob);
+        initial_pb.extend_from_slice(&encode_summaries_map_entry(
+            demoted_cid,
+            &demoted_running_blob,
+        ));
+        fs::write(ag_dir.join(SUMMARIES_PROTO_FILE), &initial_pb).unwrap();
+
+        let _ = apply_staggered_cascade_checkpoint_in_dir(
+            ag_dir,
+            &[active_cid.to_string()],
+            &[demoted_cid.to_string()],
+        )
+        .unwrap();
+
+        // Because promotion aborted, the earlier demotion MUST have been rolled back in SQLite!
+        let conn = Connection::open(&sql_path).unwrap();
+        let (dem_status, dem_nfi): (String, i64) = conn
+            .query_row(
+                "SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?1",
+                params![demoted_cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let audit_rows_after_abort: i64 = conn
+            .query_row("SELECT COUNT(*) FROM update_audit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dem_status, "CASCADE_RUN_STATUS_RUNNING");
+        assert_eq!(dem_nfi, 1);
+        assert_eq!(audit_rows_after_abort, 0);
+
+        // 2. Drop fault trigger and hold brief EXCLUSIVE lock on another thread to test busy_timeout + order!
+        conn.execute_batch("DROP TRIGGER trg_fail_promotion;")
+            .unwrap();
+        drop(conn);
+
+        let lock_path = sql_path.clone();
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let locker = thread::spawn(move || {
+            let c = Connection::open(&lock_path).unwrap();
+            c.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+            tx_locked.send(()).unwrap();
+            thread::sleep(Duration::from_millis(120));
+            c.execute_batch("COMMIT;").unwrap();
+        });
+        rx_locked.recv().unwrap();
+
+        apply_staggered_cascade_checkpoint_in_dir(
+            ag_dir,
+            &[active_cid.to_string()],
+            &[demoted_cid.to_string()],
+        )
+        .unwrap();
+        locker.join().unwrap();
+
+        // Verify demotion ran strictly BEFORE promotion in the committed transaction
+        let conn = Connection::open(&sql_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT conversation_id, new_status FROM update_audit ORDER BY seq ASC")
+            .unwrap();
+        let events: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                (
+                    demoted_cid.to_string(),
+                    "CASCADE_RUN_STATUS_IDLE".to_string()
+                ),
+                (
+                    active_cid.to_string(),
+                    "CASCADE_RUN_STATUS_RUNNING".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn summary_proto_flag_verifiers_honor_last_tag_wins_killed_field_and_any_active_flag() {
+        // 1. Scalar last-tag-wins + field 23 (killed)
+        let mut running_then_idle = codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING);
+        running_then_idle.extend_from_slice(&codec::encode_varint_tag(21, 1));
+        running_then_idle.extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_IDLE));
+        assert!(!summary_proto_has_active_running_flags(&running_then_idle));
+        // Still has not_fully_idle=1 -> any_active_flag MUST be true!
+        assert!(summary_proto_has_any_active_flag(&running_then_idle));
+
+        let mut running_then_nfi_cleared = codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING);
+        running_then_nfi_cleared.extend_from_slice(&codec::encode_varint_tag(21, 1));
+        running_then_nfi_cleared.extend_from_slice(&codec::encode_varint_tag(21, 0));
+        assert!(!summary_proto_has_active_running_flags(
+            &running_then_nfi_cleared
+        ));
+        // Still has status=RUNNING -> any_active_flag MUST be true!
+        assert!(summary_proto_has_any_active_flag(&running_then_nfi_cleared));
+
+        let mut both_cleared = running_then_idle.clone();
+        both_cleared.extend_from_slice(&codec::encode_varint_tag(21, 0));
+        assert!(!summary_proto_has_active_running_flags(&both_cleared));
+        assert!(!summary_proto_has_any_active_flag(&both_cleared));
+
+        let mut killed_active = codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING);
+        killed_active.extend_from_slice(&codec::encode_varint_tag(21, 1));
+        killed_active.extend_from_slice(&codec::encode_varint_tag(23, 1));
+        assert!(!summary_proto_has_active_running_flags(&killed_active));
+
+        let mut killed_then_unkilled = killed_active.clone();
+        killed_then_unkilled.extend_from_slice(&codec::encode_varint_tag(23, 0));
+        assert!(summary_proto_has_active_running_flags(
+            &killed_then_unkilled
+        ));
+
+        // 2. Map-level last-entry-wins in `all_cascades_marked_running_in_pb` and `no_cascades_marked_running_in_pb`
+        let tmp = TempDir::new().unwrap();
+        let ag_dir = tmp.path();
+        let cid = "cccc0003-2222-3333-4444-555555555555";
+
+        let mut full_running = codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING);
+        full_running.extend_from_slice(&codec::encode_varint_tag(21, 1));
+        let running_only = codec::encode_varint_tag(5, CASCADE_RUN_STATUS_RUNNING);
+        let nfi_only = codec::encode_varint_tag(21, 1);
+        let clean_idle = codec::encode_varint_tag(5, CASCADE_RUN_STATUS_IDLE);
+
+        // Duplicate map key: RUNNING first, IDLE second -> last-entry-wins = IDLE
+        let mut pb_run_then_idle = encode_summaries_map_entry(cid, &full_running);
+        pb_run_then_idle.extend_from_slice(&encode_summaries_map_entry(cid, &clean_idle));
+        fs::write(ag_dir.join(SUMMARIES_PROTO_FILE), &pb_run_then_idle).unwrap();
+        assert!(!all_cascades_marked_running_in_pb(ag_dir, &[cid.into()]));
+        assert!(no_cascades_marked_running_in_pb(ag_dir, &[cid.into()]));
+
+        // Duplicate map key: IDLE first, RUNNING+NFI second -> last-entry-wins = RUNNING+NFI
+        let mut pb_idle_then_run = encode_summaries_map_entry(cid, &clean_idle);
+        pb_idle_then_run.extend_from_slice(&encode_summaries_map_entry(cid, &full_running));
+        fs::write(ag_dir.join(SUMMARIES_PROTO_FILE), &pb_idle_then_run).unwrap();
+        assert!(all_cascades_marked_running_in_pb(ag_dir, &[cid.into()]));
+        assert!(!no_cascades_marked_running_in_pb(ag_dir, &[cid.into()]));
+
+        // Partial active flags (status=RUNNING alone OR not_fully_idle=1 alone) MUST fail `no_cascades_marked_running_in_pb`
+        fs::write(
+            ag_dir.join(SUMMARIES_PROTO_FILE),
+            encode_summaries_map_entry(cid, &running_only),
+        )
+        .unwrap();
+        assert!(!no_cascades_marked_running_in_pb(ag_dir, &[cid.into()]));
+
+        fs::write(
+            ag_dir.join(SUMMARIES_PROTO_FILE),
+            encode_summaries_map_entry(cid, &nfi_only),
+        )
+        .unwrap();
+        assert!(!no_cascades_marked_running_in_pb(ag_dir, &[cid.into()]));
+    }
+
+    #[test]
+    fn minimal_summary_fallback_uses_authoritative_trajectory_id_and_steps_from_conversation_db() {
+        let tmp = TempDir::new().unwrap();
+        let ag_dir = tmp.path();
+        let conv_dir = ag_dir.join(CONVERSATIONS_DIR);
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let cid = "dddd0004-2222-3333-4444-555555555555";
+        let real_traj_id = "99998888-7777-6666-5555-444433332222";
+        let traj_db = conv_dir.join(format!("{}.db", cid));
+        let conn = Connection::open(&traj_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO trajectory_meta VALUES (?1, ?2)",
+            params![real_traj_id, cid],
+        )
+        .unwrap();
+        for idx in 0..19 {
+            conn.execute("INSERT INTO steps VALUES (?1)", params![idx])
+                .unwrap();
+        }
+        drop(conn);
+
+        // No `conversation_summaries.db` and no pre-existing `.pb` entry -> triggers minimal fallback!
+        let count = preserve_interrupted_cascades_in_dir(ag_dir, &[cid.to_string()]).unwrap();
+        assert_eq!(count, 1);
+        assert!(all_cascades_marked_running_in_pb(
+            ag_dir,
+            &[cid.to_string()]
+        ));
+
+        let written_pb = fs::read(ag_dir.join(SUMMARIES_PROTO_FILE)).unwrap();
+        let entries = codec::collect_tag_bytes(&written_pb, 1);
+        assert_eq!(entries.len(), 1);
+        let (key, val) = parse_map_entry_string_bytes(&entries[0]).unwrap();
+        assert_eq!(key, cid);
+
+        let tid_bytes = codec::collect_tag_bytes(&val, 4)
+            .into_iter()
+            .next()
+            .expect("field 4 trajectory_id must exist");
+        assert_eq!(std::str::from_utf8(&tid_bytes).unwrap(), real_traj_id);
+
+        // Extract field 2 (step_count) varint
+        let mut offset = 0usize;
+        let mut step_count = None;
+        while offset < val.len() {
+            let (tag, after_tag) = read_varint_checked(&val, offset).unwrap();
+            let wt = (tag & 7) as u8;
+            let fn_num = (tag >> 3) as u32;
+            let next = skip_field_checked(&val, after_tag, wt).unwrap();
+            if fn_num == 2 && wt == 0 {
+                let (v, _) = read_varint_checked(&val, after_tag).unwrap();
+                step_count = Some(v);
+            }
+            offset = next;
+        }
+        assert_eq!(step_count, Some(19));
+    }
+
+    #[test]
+    fn protobuf_wire_parsers_and_verifiers_reject_corrupt_truncated_and_overflowing_inputs_without_panicking(
+    ) {
+        let hostile_blobs: Vec<&[u8]> = vec![
+            &[0x80, 0x80],                                                 // unterminated varint
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02], // 10-byte overflowing varint
+            &[
+                0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01,
+            ], // 11-byte varint
+            &[0x0B],                   // unsupported wire type 3
+            &[0x0C],                   // unsupported wire type 4
+            &[0x0E],                   // unsupported wire type 6
+            &[0x0F],                   // unsupported wire type 7
+            &[0x09, 1, 2, 3],          // truncated fixed64
+            &[0x0D, 1, 2],             // truncated fixed32
+            &[0x0A, 0x50, b'a', b'b'], // truncated length-delimited
+            &[
+                0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+            ], // u64::MAX length-delimited
+        ];
+
+        let tmp = TempDir::new().unwrap();
+        let ag_dir = tmp.path();
+        let cid = "eeee0005-2222-3333-4444-555555555555";
+
+        for blob in &hostile_blobs {
+            assert!(patch_summary_proto_as_interrupted_running(blob).is_err());
+            assert!(patch_summary_proto_as_temporarily_idle(blob).is_err());
+            assert!(patch_summary_proto_with_meta(blob, Some(cid), Some(5)).is_err());
+            assert!(!summary_proto_has_active_running_flags(blob));
+            // Fail-closed for demotion check so guard detects corruption
+            assert!(summary_proto_has_any_active_flag(blob));
+
+            // Write corrupt `.pb` and verify checkpointing fails cleanly without clobbering disk bytes
+            let pb_path = ag_dir.join(SUMMARIES_PROTO_FILE);
+            fs::write(&pb_path, blob).unwrap();
+            assert!(!all_cascades_marked_running_in_pb(ag_dir, &[cid.into()]));
+            assert!(!no_cascades_marked_running_in_pb(ag_dir, &[cid.into()]));
+            assert!(apply_staggered_cascade_checkpoint_in_dir(ag_dir, &[cid.into()], &[]).is_err());
+            assert_eq!(fs::read(&pb_path).unwrap(), *blob);
+        }
+
+        // Max valid u64 varint (9x 0xFF + 0x01) decodes cleanly without overflow
+        let max_varint = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        assert_eq!(read_varint_checked(&max_varint, 0).unwrap(), (u64::MAX, 10));
     }
 }

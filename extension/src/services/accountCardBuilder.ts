@@ -175,13 +175,22 @@ function extractLiveHubFallbackPools(localData: LocalQuotaData | null): QuotaSum
 
 function resolveAccountAlert(account: AccountView): AccountAlertState {
   if (account.banned) {
-    return { isError: true, errorMessage: 'Account Suspended' };
+    return {
+      isError: true,
+      errorMessage: account.appeal_url
+        ? 'Account suspended · Appeal required'
+        : 'Account suspended by Google',
+    };
   }
   if (account.validation_blocked) {
-    return { isError: true, errorMessage: 'Validation Required · Re-auth needed' };
+    return { isError: true, errorMessage: 'Validation required · Verify Google account' };
   }
   if (account.quota?.is_forbidden) {
-    return { isError: true, errorMessage: 'Access forbidden' };
+    const reason = (account.quota.forbidden_reason ?? '').toLowerCase();
+    if (reason.includes('invalid_grant') || reason.includes('expired or revoked')) {
+      return { isError: true, errorMessage: 'Session expired · Re-authentication required' };
+    }
+    return { isError: true, errorMessage: 'Access forbidden · Re-authentication required' };
   }
   return { isError: false };
 }
@@ -308,6 +317,8 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
       errorMessage: alert.errorMessage,
       banned: account.banned,
       validationBlocked: account.validation_blocked,
+      hasValidationUrl: Boolean(account.validation_url),
+      hasAppealUrl: Boolean(account.appeal_url),
       isTransitioning,
       pendingEmail: isTransitioning ? input.pendingEmailRaw : undefined,
       isPendingTarget,

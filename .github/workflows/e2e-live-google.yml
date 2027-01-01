@@ -1,0 +1,137 @@
+name: Live Google Free-Account E2E (3-OS Sandbox)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-google-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+
+jobs:
+  live-e2e:
+    name: Live Google API E2E (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Check whether dedicated Free Google E2E secrets are configured
+        id: secrets_check
+        shell: bash
+        env:
+          T1: ${{ secrets.AG_E2E_REFRESH_TOKEN_1 }}
+          T2: ${{ secrets.AG_E2E_REFRESH_TOKEN_2 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${T1}" ] || [ -z "${T2}" ]; then
+            echo "has_tokens=false" >> "${GITHUB_OUTPUT}"
+            {
+              echo "### ⏭️ Live Google Free-Account E2E Skipped (${RUNNER_OS})"
+              echo ""
+              echo "Configure repository secrets \`AG_E2E_REFRESH_TOKEN_1\` and \`AG_E2E_REFRESH_TOKEN_2\` (plus optional \`AG_E2E_REFRESH_TOKEN_3\`) from dedicated Free Google test accounts to enable live OAuth refresh + CloudCode quota E2E."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          echo "has_tokens=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repository
+        if: steps.secrets_check.outputs.has_tokens == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js 22
+        if: steps.secrets_check.outputs.has_tokens == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Setup Rust toolchain
+        if: steps.secrets_check.outputs.has_tokens == 'true'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts
+        if: steps.secrets_check.outputs.has_tokens == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          prefix-key: live-e2e-rust-${{ matrix.os }}
+
+      - name: Cache VS Code Electron test binary
+        if: steps.secrets_check.outputs.has_tokens == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: extension/.vscode-test
+          key: vscode-test-stable-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Build ag-switcher-core & bundle extension
+        if: steps.secrets_check.outputs.has_tokens == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd core && cargo build --release)
+          mkdir -p extension/bin
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            cp core/target/release/ag-switcher-core.exe extension/bin/ag-switcher-core.exe
+          else
+            cp core/target/release/ag-switcher-core extension/bin/ag-switcher-core
+            chmod +x extension/bin/ag-switcher-core
+          fi
+          (
+            cd extension
+            npm ci --ignore-scripts
+            npm run compile -- --production
+          )
+
+      - name: Install Xvfb & Electron runtime libraries (Linux)
+        if: runner.os == 'Linux' && steps.secrets_check.outputs.has_tokens == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgbm1 libxshmfence1
+
+      - name: Run Live Google Free-Account E2E Suite (06-live-google-free-accounts.e2e.ts)
+        if: steps.secrets_check.outputs.has_tokens == 'true'
+        working-directory: extension
+        shell: bash
+        env:
+          AG_E2E_REFRESH_TOKEN_1: ${{ secrets.AG_E2E_REFRESH_TOKEN_1 }}
+          AG_E2E_REFRESH_TOKEN_2: ${{ secrets.AG_E2E_REFRESH_TOKEN_2 }}
+          AG_E2E_REFRESH_TOKEN_3: ${{ secrets.AG_E2E_REFRESH_TOKEN_3 }}
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            xvfb-run -a --server-args="-screen 0 1440x900x24" npx playwright test e2e/specs/06-live-google-free-accounts.e2e.ts
+          else
+            npx playwright test e2e/specs/06-live-google-free-accounts.e2e.ts
+          fi
+
+      - name: Publish Live Google E2E Evidence Summary
+        if: always() && steps.secrets_check.outputs.has_tokens == 'true'
+        shell: bash
+        run: node scripts/summarize-e2e-evidence.mjs --os "${RUNNER_OS}" --mode "Live Google Free Accounts"
+
+      - name: Upload Live Google E2E Evidence Artifacts
+        if: always() && steps.secrets_check.outputs.has_tokens == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-google-e2e-evidence-${{ matrix.os }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            extension/test-results/evidence/
+            extension/test-results/e2e-summary.json
+            extension/playwright-report/
+            extension/test-results/artifacts/

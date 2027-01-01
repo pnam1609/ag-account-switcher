@@ -321,7 +321,7 @@ export function renderActivityView(
     );
   }
 
-  const activeRange: ActivityRange = activity?.range ?? '7d';
+  const activeRange: ActivityRange = activity?.range ?? '24h';
   const dateLabel = activity?.dateLabel ?? '';
   parts.push(renderRangeBar(activeRange, dateLabel));
 
@@ -340,7 +340,7 @@ export function renderActivityView(
       `<button type="button" class="pill-btn" data-action="refresh">Retry</button>` +
       `</section>`,
     );
-  } else if (activity.totalTokens === 0 && activity.apiTurns === 0 && activity.buckets.length === 0) {
+  } else if (activity.totalTokens === 0 && activity.apiTurns === 0) {
     parts.push(
       `<section class="panel-card activity-placeholder">` +
       `<div class="placeholder-title">No activity in this window</div>` +

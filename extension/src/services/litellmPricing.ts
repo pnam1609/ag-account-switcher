@@ -47,12 +47,22 @@ let catalogRegistry: Map<string, ModelPricing> | null = null;
 let refreshedAtEpochMs = 0;
 let pendingRefresh: Promise<void> | null = null;
 
-/** Warm the remote rate registry during extension startup (non-fatal on failure). */
+/** Warm the remote rate registry during extension startup (non-fatal on failure; skipped in hermetic E2E sandbox). */
 export function initPricingCatalog(): Promise<void> {
+  if (process.env.AG_SWITCHER_SANDBOX_ROOT?.trim()) {
+    return Promise.resolve();
+  }
   return refreshCatalogOnce().catch((err: unknown) => {
     const detail = err instanceof Error ? err.message : String(err);
     logger.warn(`Remote catalog unavailable; bundled fallback rates remain active (${detail})`);
   });
+}
+
+/** Reset cached LiteLLM catalog state between isolated unit tests (`TST-004`). */
+export function resetPricingCatalogForTests(): void {
+  catalogRegistry = null;
+  refreshedAtEpochMs = 0;
+  pendingRefresh = null;
 }
 
 /** Look up per-token USD rates for a model identifier, or return null to fall back locally. */
@@ -83,7 +93,9 @@ export function resolveLiteLlmPricing(rawModel: string): ModelPricing | null {
 }
 
 function asFiniteNumber(candidate: unknown): number | undefined {
-  return typeof candidate === 'number' && Number.isFinite(candidate) ? candidate : undefined;
+  return typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0
+    ? candidate
+    : undefined;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
