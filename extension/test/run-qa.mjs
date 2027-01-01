@@ -5071,6 +5071,1145 @@ async function runSuiteA() {
     );
   });
 
+  // === Audit S6 Regression Tests ===
+  await test('Audit S6 (S6-01/02/03/04/16b): vaultMutationEpoch fencing, single-flight quota refresh coalescing, teardown isBusy isolation & ref-counted vault suppression', async () => {
+    const accA = {
+      id: 's6-acc-a',
+      email: 'alpha@example.com',
+      channels: ['unified'],
+      has_device_profile: true,
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      active_on: ['ide'],
+      last_used: 1_700_000_000,
+      quota: { gemini_pct: 50, claude_pct: 50, is_forbidden: false, last_updated: 1_700_000_000, groups: [] },
+    };
+    const accB = {
+      id: 's6-acc-b',
+      email: 'beta@example.com',
+      channels: ['unified'],
+      has_device_profile: true,
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      active_on: [],
+      last_used: 1_700_000_000,
+      quota: { gemini_pct: 90, claude_pct: 90, is_forbidden: false, last_updated: 1_700_000_000, groups: [] },
+    };
+
+    let activeId = 's6-acc-a';
+    let listQueue = [];
+    let quotaQueue = [];
+    let switchCount = 0;
+    let removeCount = 0;
+    const quotaTargetsSeen = [];
+
+    const makeListFor = (id) => ({
+      clients: {
+        ide: {
+          running: true,
+          active_account_id: id,
+          active_email: id === 's6-acc-a' ? accA.email : accB.email,
+        },
+        classic: { running: false },
+        agy: { running: false },
+      },
+      accounts: [
+        { ...accA, active_on: id === 's6-acc-a' ? ['ide'] : [] },
+        { ...accB, active_on: id === 's6-acc-b' ? ['ide'] : [] },
+      ],
+    });
+
+    let deferNextList = false;
+    let deferNextQuota = false;
+    const fakeCore = {
+      list: async () => {
+        if (deferNextList) {
+          deferNextList = false;
+          return new Promise((resolve, reject) => {
+            listQueue.push({ resolve, reject });
+          });
+        }
+        return makeListFor(activeId);
+      },
+      hubStatus: async () => ({ hubs: [], running_cascades: [], primary_user_status: null }),
+      refreshQuotas: async (id) => {
+        quotaTargetsSeen.push(id ?? null);
+        if (deferNextQuota) {
+          deferNextQuota = false;
+          return new Promise((resolve, reject) => {
+            quotaQueue.push({ resolve, reject });
+          });
+        }
+        return { results: [] };
+      },
+      recommendFallback: async () => ({ should_switch: false, reason: 'ok' }),
+      switchAccount: async (id) => {
+        switchCount++;
+        activeId = id;
+        return {
+          account_id: id,
+          email: id === 's6-acc-a' ? accA.email : accB.email,
+          initiator_reconnect_required: false,
+          outcomes: [{ target: 'ide', mode: 'hot_switch_in_place', detail: 'ok' }],
+        };
+      },
+      removeAccount: async (id) => {
+        removeCount++;
+        return { id, removed: true };
+      },
+      addAccountByToken: async (_tok, opts) => ({
+        created: true,
+        account: { id: 'tok-1', email: opts?.email || 'tok@example.com', channels: ['unified'] },
+      }),
+      captureCurrent: async () => ({
+        captured: [{ account_id: 'cap-1', email: 'cap@example.com', channel: 'unified', source: 'keyring', created: true }],
+        warnings: [],
+      }),
+      status: async () => ({
+        ide: { running: true, active_email: 'uncaptured@example.com', token_fingerprint: 'fp-1' },
+        classic: { running: false },
+        agy: { running: false },
+      }),
+      exportBackup: async (p) => ({ path: p, count: 2 }),
+      importBackup: async () => ({ imported: 1, merged: 0, skipped: 0, warnings: [] }),
+    };
+
+    const stateMap = new Map();
+    const cfg = new configStore.ConfigStore({
+      globalState: {
+        get: (k, d) => (stateMap.has(k) ? stateMap.get(k) : d),
+        update: async (k, v) => {
+          stateMap.set(k, v);
+        },
+      },
+    });
+    const sb = new statusBar.SwitcherStatusBar();
+    const out = ctx.mockVscode.window.createOutputChannel('S6RaceQA');
+    const sbProv = new sidebarProvider.SidebarProvider(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onCaptureCurrent: async () => {},
+      onAddAccount: async () => {},
+      onAddAccountByToken: async () => {},
+      onSwitchAccount: async () => {},
+      onReauthAccount: async () => {},
+      onAttachToken: async () => {},
+      onCopyAccountToken: async () => {},
+      onRemoveAccount: async () => {},
+      onUpdateAutoSwitch: async () => {},
+      onSetActivityRange: async () => {},
+      onOpenActivityExplorer: async () => {},
+      onSetPollInterval: async () => {},
+    });
+    const exp = new activityExplorerPanel.ActivityExplorerPanel(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onSetActivityRange: async () => {},
+    });
+    const ctrl = new switcherController.SwitcherController(
+      fakeCore,
+      cfg,
+      sb,
+      {
+        getCachedSummary: () => createDirtyActivitySummary('24h', 0),
+        getSummary: async () => createDirtyActivitySummary('24h', 0),
+        updateUserPricing: () => undefined,
+      },
+      sbProv,
+      exp,
+      out,
+    );
+
+    const suppressCalls = [];
+    const origSuppress = ctrl.externalWatcher.suppressVaultEvents.bind(ctrl.externalWatcher);
+    ctrl.externalWatcher.suppressVaultEvents = (ms) => {
+      suppressCalls.push(ms);
+      origSuppress(ms);
+    };
+    const pauseEvents = [];
+    const origSetPaused = ctrl.externalWatcher.setPaused.bind(ctrl.externalWatcher);
+    ctrl.externalWatcher.setPaused = (paused) => {
+      pauseEvents.push(paused);
+      origSetPaused(paused);
+    };
+
+    try {
+      await ctrl.refreshState(false);
+      assert.equal(ctrl.getActiveAccount()?.id, 's6-acc-a');
+
+      // 1. S6-01: Stale pre-switch refreshState(false) resolving AFTER runSwitch MUST be discarded
+      deferNextList = true;
+      const staleRefreshPromise = ctrl.refreshState(false);
+      assert.equal(listQueue.length, 1);
+
+      await ctrl.runSwitch(accB, 'all', false);
+      assert.equal(ctrl.getActiveAccount()?.id, 's6-acc-b', 'runSwitch must move active account to accB');
+
+      // Now resolve the pre-switch stale list (which still says accA is active!)
+      listQueue.shift().resolve(makeListFor('s6-acc-a'));
+      await staleRefreshPromise;
+      assert.equal(
+        ctrl.getActiveAccount()?.id,
+        's6-acc-b',
+        'S6-01: Stale pre-switch refresh must NOT revert active account back to accA',
+      );
+      assert.equal(ctrl.buildSnapshot().errorBanner, null);
+
+      // 1b. S6-01 catch guard: Stale pre-switch refresh rejecting AFTER runSwitch MUST NOT paint errorBanner
+      deferNextList = true;
+      const staleFailingRefresh = ctrl.refreshState(false);
+      assert.equal(listQueue.length, 1);
+      await ctrl.runSwitch(accA, 'all', false);
+      assert.equal(ctrl.getActiveAccount()?.id, 's6-acc-a');
+      listQueue.shift().reject(new Error('stale pre-switch list timeout'));
+      await staleFailingRefresh;
+      assert.equal(
+        ctrl.buildSnapshot().errorBanner,
+        null,
+        'S6-01: Stale pre-switch refresh error must NOT clobber post-switch snapshot with errorBanner',
+      );
+
+      // 2. S6-02: Single-flight coalescing for refreshState(true) + broader/different target chaining
+      quotaTargetsSeen.length = 0;
+      deferNextQuota = true;
+      const q1 = ctrl.refreshState(true);
+      const q2 = ctrl.refreshState(true);
+      const q3 = ctrl.refreshState(true, 's6-acc-a');
+      assert.equal(quotaTargetsSeen.length, 1, 'S6-02: Concurrent full/subset quota refreshes must coalesce into 1 sidecar call');
+      quotaQueue.shift().resolve({ results: [] });
+      await Promise.all([q1, q2, q3]);
+      assert.deepEqual(quotaTargetsSeen, [null], 'S6-02: Full refresh covers concurrent full & single-account requests');
+
+      // Single-account refresh followed by broader full refresh chains sequentially once
+      quotaTargetsSeen.length = 0;
+      deferNextQuota = true;
+      const qSingle = ctrl.refreshState(true, 's6-acc-a');
+      const qBroader = ctrl.refreshState(true);
+      const qOther = ctrl.refreshState(true, 's6-acc-b');
+      assert.deepEqual(quotaTargetsSeen, ['s6-acc-a'], 'S6-02: Follow-up broader refresh must wait until in-flight single refresh settles');
+      quotaQueue.shift().resolve({ results: [] });
+      await Promise.all([qSingle, qBroader, qOther]);
+      assert.deepEqual(
+        quotaTargetsSeen,
+        ['s6-acc-a', null],
+        'S6-02: Broader/distinct pending quota refresh must chain sequentially once as full refresh',
+      );
+
+      // 2b. S6-02 monotonic refreshApplySeq: slow older list() cannot overwrite newer applied list()
+      deferNextList = true;
+      const slowOlderList = ctrl.refreshState(false);
+      assert.equal(listQueue.length, 1);
+      // Newer quota refresh finishes list() with accB active before slowOlderList resolves
+      activeId = 's6-acc-b';
+      await ctrl.refreshState(true);
+      assert.equal(ctrl.getActiveAccount()?.id, 's6-acc-b');
+      listQueue.shift().resolve(makeListFor('s6-acc-a'));
+      await slowOlderList;
+      assert.equal(
+        ctrl.getActiveAccount()?.id,
+        's6-acc-b',
+        'S6-02: Older out-of-order list() response must NOT overwrite newer applied snapshot',
+      );
+
+      // 3. S6-03: executeSwitchLocked holds isBusy & watcher pause until AFTER teardown refreshState(false)
+      pauseEvents.length = 0;
+      switchCount = 0;
+      removeCount = 0;
+      deferNextList = true;
+      const switchAPromise = ctrl.runSwitch(accA, 'all', false);
+      // Wait for switchAccount to finish and enter teardown refreshState(false)
+      for (let i = 0; i < 40 && listQueue.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(listQueue.length, 1, 'Switch A must now be blocked in teardown refreshState(false)');
+      assert.equal(ctrl.isBusy, true, 'S6-03: isBusy must remain true during post-switch teardown refreshState(false)');
+      assert.deepEqual(pauseEvents, [true], 'S6-03: ExternalSyncWatcher must remain paused during teardown refreshState(false)');
+
+      // Concurrent switch B and removeAccount during teardown must be blocked
+      await ctrl.runSwitch(accB, 'all', false);
+      await ctrl.removeAccount(accB);
+      assert.equal(switchCount, 1, 'S6-03: Concurrent switch B must be blocked while Switch A teardown is in flight');
+      assert.equal(removeCount, 0, 'S6-03: Concurrent removeAccount must be blocked while Switch A teardown is in flight');
+
+      listQueue.shift().resolve(makeListFor('s6-acc-a'));
+      await switchAPromise;
+      assert.equal(ctrl.isBusy, false, 'S6-03: isBusy must release after teardown completes');
+      assert.deepEqual(pauseEvents, [true, false], 'S6-03: ExternalSyncWatcher must unpause strictly after teardown completes');
+
+      // 4. S6-04 + S6-R2-01: Sliding 2.5s heartbeat suppression (zero sticky 65s blind window),
+      //    nested depth tracking, renewal across >1s slow mutations & clean timer teardown on completion/dispose
+      suppressCalls.length = 0;
+      await ctrl.runVaultMutation(async () => 'fast');
+      const fastTailMs = ctrl.externalWatcher.suppressVaultUntilMs - Date.now();
+      assert.ok(
+        fastTailMs > 0 && fastTailMs <= 3_500,
+        `S6-R2-01: Fast vault mutation must leave <= 3.5s suppression tail (got ${fastTailMs}ms; must not leave sticky 65s blind window)`,
+      );
+      assert.equal(
+        ctrl.vaultSuppressionTimer,
+        undefined,
+        'S6-R2-01: vaultSuppressionTimer must be cleared immediately when fast mutation completes',
+      );
+      assert.deepEqual(suppressCalls, [2_500, 1_500]);
+
+      // Nested + slow (>1s) mutation: inner exit must NOT stop heartbeat or emit 1500ms grace,
+      // and heartbeat must renew suppressVaultUntilMs before outer resolves
+      suppressCalls.length = 0;
+      let releaseOuter;
+      const outerDone = new Promise((r) => {
+        releaseOuter = r;
+      });
+      const outerMut = ctrl.runVaultMutation(async () => {
+        await ctrl.runVaultMutation(async () => 'inner');
+        assert.ok(
+          !suppressCalls.includes(1_500),
+          'S6-04: Inner overlapping vault mutation must NOT emit 1500ms grace while outer is active',
+        );
+        assert.ok(
+          ctrl.vaultSuppressionTimer !== undefined,
+          'S6-R2-01: Heartbeat timer must remain active while outer mutation is still in flight',
+        );
+        await outerDone;
+        return 'outer';
+      });
+      const initialUntilMs = ctrl.externalWatcher.suppressVaultUntilMs;
+      // Wait for at least one real 1s sliding heartbeat renewal
+      for (let i = 0; i < 40 && ctrl.externalWatcher.suppressVaultUntilMs <= initialUntilMs; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(
+        ctrl.externalWatcher.suppressVaultUntilMs > initialUntilMs,
+        'S6-R2-01: Slow in-flight mutation must renew suppressVaultUntilMs via sliding heartbeat',
+      );
+      assert.ok(
+        suppressCalls.filter((ms) => ms === 2_500).length >= 3,
+        `S6-R2-01: Expected entry + nested + heartbeat 2500ms slices, got: ${JSON.stringify(suppressCalls)}`,
+      );
+      releaseOuter();
+      await outerMut;
+      assert.equal(ctrl.vaultSuppressionTimer, undefined, 'S6-R2-01: Heartbeat timer must clear when depth returns to 0');
+      assert.equal(suppressCalls.at(-1), 1_500, 'S6-04: Final grace 1500ms must emit once depth returns to 0');
+      const slowTailMs = ctrl.externalWatcher.suppressVaultUntilMs - Date.now();
+      assert.ok(
+        slowTailMs > 0 && slowTailMs <= 3_500,
+        `S6-R2-01: Slow mutation exit must leave <= 3.5s tail (got ${slowTailMs}ms)`,
+      );
+
+      // 4b. S6-04 + S6-16b: All vault-mutating commands in registerCommands route through runVaultMutation,
+      //     and exportBackup uses an absolute defaultUri path
+      const cmdDisps = registerCommandsMod.registerCommands(ctrl, 'pnam1609.ag-account-switcher');
+      const origShowSaveDialog = ctx.mockVscode.window.showSaveDialog;
+      try {
+        // addAccountByToken
+        suppressCalls.length = 0;
+        const epochBeforeTok = ctrl.vaultMutationEpoch;
+        ctx.setNextInputBoxResponse('1//0gValidS6Token');
+        await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.addAccountByToken');
+        assert.ok(ctrl.vaultMutationEpoch > epochBeforeTok, 'S6-01: addAccountByToken must bump vaultMutationEpoch');
+        assert.ok(suppressCalls.includes(2_500), 'S6-04: addAccountByToken must suppress vault events');
+        assert.ok(
+          ctrl.externalWatcher.suppressVaultUntilMs - Date.now() <= 3_500,
+          'S6-R2-01: addAccountByToken must not leave sticky 65s blind window',
+        );
+
+        // captureCurrent
+        suppressCalls.length = 0;
+        const epochBeforeCap = ctrl.vaultMutationEpoch;
+        await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.captureCurrent');
+        assert.ok(ctrl.vaultMutationEpoch > epochBeforeCap, 'S6-01: captureCurrent must bump vaultMutationEpoch');
+        assert.ok(suppressCalls.includes(2_500), 'S6-04: captureCurrent must suppress vault events');
+
+        // refreshAll auto-capture
+        suppressCalls.length = 0;
+        const epochBeforeRef = ctrl.vaultMutationEpoch;
+        await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.refreshAll');
+        assert.ok(ctrl.vaultMutationEpoch > epochBeforeRef, 'S6-01: refreshAll auto-capture must bump vaultMutationEpoch');
+        assert.ok(suppressCalls.includes(2_500), 'S6-04: refreshAll auto-capture must suppress vault events');
+
+        // importBackup
+        suppressCalls.length = 0;
+        const epochBeforeImp = ctrl.vaultMutationEpoch;
+        ctx.setNextOpenDialogUris([{ fsPath: path.join(os.tmpdir(), 's6-imp.json') }]);
+        await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.importBackup');
+        assert.ok(ctrl.vaultMutationEpoch > epochBeforeImp, 'S6-01: importBackup must bump vaultMutationEpoch');
+        assert.ok(suppressCalls.includes(2_500), 'S6-04: importBackup must suppress vault events');
+
+        // S6-16b: exportBackup absolute defaultUri
+        let capturedSaveOpts = null;
+        ctx.mockVscode.window.showSaveDialog = async (opts) => {
+          capturedSaveOpts = opts;
+          return undefined;
+        };
+        await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.exportBackup');
+        assert.ok(
+          capturedSaveOpts?.defaultUri?.fsPath && path.isAbsolute(capturedSaveOpts.defaultUri.fsPath),
+          `S6-16: exportBackup defaultUri must be an absolute path, got: ${capturedSaveOpts?.defaultUri?.fsPath}`,
+        );
+        assert.ok(
+          capturedSaveOpts.defaultUri.fsPath.endsWith('antigravity-accounts-backup.json'),
+          'S6-16: exportBackup defaultUri must end with antigravity-accounts-backup.json',
+        );
+      } finally {
+        ctx.mockVscode.window.showSaveDialog = origShowSaveDialog;
+        for (const d of cmdDisps) d.dispose();
+      }
+
+      // 4c. S6-R2-01 (EXT-002): dispose() clears active vaultSuppressionTimer immediately (zero timer leak)
+      let releaseDisposedMut;
+      const disposedMut = ctrl.runVaultMutation(
+        () =>
+          new Promise((r) => {
+            releaseDisposedMut = r;
+          }),
+      );
+      assert.ok(ctrl.vaultSuppressionTimer !== undefined, 'Active mutation must hold heartbeat timer before dispose');
+      ctrl.dispose();
+      assert.equal(
+        ctrl.vaultSuppressionTimer,
+        undefined,
+        'S6-R2-01: dispose() must clear active vaultSuppressionTimer immediately',
+      );
+      releaseDisposedMut();
+      await disposedMut;
+      assert.equal(ctrl.vaultSuppressionTimer, undefined);
+      assert.equal(ctrl.vaultSuppressionDepth, 0);
+    } finally {
+      ctrl.dispose();
+      sbProv.dispose();
+      exp.dispose();
+      sb.dispose();
+      out.dispose();
+    }
+  });
+
+  await test('Audit S6 (S6-05/08/13/16a/17b): Auto-Switch post-await validation, workspace path boundary, OAuth single-flight/dispose guards & externalSync guards', async () => {
+    // 1. S6-08: Workspace path normalization & `/` boundary check
+    assert.equal(switcherController.normalizeWorkspacePath('C:\\Users\\dev\\proj\\'), 'c:/users/dev/proj');
+    assert.equal(switcherController.normalizeWorkspacePath('C:\\'), 'c:/');
+    assert.equal(switcherController.normalizeWorkspacePath('/'), '/');
+    assert.equal(
+      switcherController.isWorkspacePathMatch('C:\\Users\\dev\\proj', 'C:\\Users\\dev\\proj-2'),
+      false,
+      'S6-08: Sibling workspace prefix proj vs proj-2 must NOT match',
+    );
+    assert.equal(
+      switcherController.isWorkspacePathMatch('/home/dev/proj/', '/home/dev/proj'),
+      true,
+      'S6-08: Trailing slash must normalize and match exact workspace',
+    );
+    assert.equal(
+      switcherController.isWorkspacePathMatch('/home/dev/proj', '/home/dev/proj/packages/web'),
+      true,
+      'S6-08: Nested subdirectory must match parent workspace across / boundary',
+    );
+    assert.equal(switcherController.isWorkspacePathMatch('C:\\', 'C:\\Users\\dev'), true);
+    assert.equal(switcherController.isWorkspacePathMatch('/', '/home/dev'), true);
+
+    // 2. S6-17b: pickFallbackAccountAfterDelete excludes disabled accounts
+    const activeDel = {
+      id: 'del-active',
+      email: 'active@example.com',
+      channels: ['unified'],
+      active_on: ['ide'],
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      quota: { gemini_pct: 10, claude_pct: 10, is_forbidden: false, last_updated: 1, groups: [] },
+    };
+    const disabledHigh = {
+      id: 'del-disabled',
+      email: 'a-disabled@example.com',
+      channels: ['unified'],
+      active_on: [],
+      disabled: true,
+      banned: false,
+      validation_blocked: false,
+      quota: { gemini_pct: 99, claude_pct: 99, is_forbidden: false, last_updated: 1, groups: [] },
+    };
+    const healthyLower = {
+      id: 'del-healthy',
+      email: 'z-healthy@example.com',
+      channels: ['unified'],
+      active_on: [],
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      quota: { gemini_pct: 40, claude_pct: 40, is_forbidden: false, last_updated: 1, groups: [] },
+    };
+    assert.equal(
+      switcherController.pickFallbackAccountAfterDelete([activeDel, disabledHigh, healthyLower], activeDel.id)?.id,
+      healthyLower.id,
+      'S6-17: Disabled account must rank behind healthy standby accounts on deletion fallback',
+    );
+
+    // 3. S6-05 + S6-08 (pickServerInfo) + S6-13 + S6-16a on real SwitcherController
+    const acc1 = {
+      id: 's6-as-1',
+      email: 'one@example.com',
+      channels: ['unified'],
+      has_device_profile: true,
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      active_on: ['ide'],
+      last_used: 1_700_000_000,
+      quota: { gemini_pct: 12, claude_pct: 80, is_forbidden: false, last_updated: 1_700_000_000, groups: [] },
+    };
+    const acc2 = {
+      id: 's6-as-2',
+      email: 'two@example.com',
+      channels: ['unified'],
+      has_device_profile: true,
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      active_on: [],
+      last_used: 1_700_000_000,
+      quota: { gemini_pct: 95, claude_pct: 95, is_forbidden: false, last_updated: 1_700_000_000, groups: [] },
+    };
+
+    const recSeen = [];
+    let releaseFirstRec = null;
+    let switchCount = 0;
+    let oauthStarts = 0;
+    let releaseOAuth = null;
+    let captureCount = 0;
+    const quotaIdsCalled = [];
+    let currentAccounts = [acc1, acc2];
+
+    const fakeCore = {
+      list: async () => ({
+        clients: {
+          ide: { running: true, active_account_id: acc1.id, active_email: acc1.email },
+          classic: { running: false },
+          agy: { running: false },
+        },
+        accounts: structuredClone(currentAccounts),
+      }),
+      hubStatus: async () => ({
+        hubs: [
+          { pid: 1, port: 41001, csrf_token: 'wrong-sibling', protocol: 'http', workspace_dir: `${extDir}-2`, running_cascades: 0 },
+          { pid: 2, port: 42002, csrf_token: 'right-ws', protocol: 'http', workspace_dir: `${extDir}${path.sep}`, running_cascades: 0 },
+        ],
+        running_cascades: [],
+        primary_user_status: null,
+      }),
+      refreshQuotas: async (id) => {
+        quotaIdsCalled.push(id ?? null);
+        return { results: [] };
+      },
+      recommendFallback: async (opts) => {
+        recSeen.push(opts);
+        if (recSeen.length === 1) {
+          await new Promise((r) => {
+            releaseFirstRec = r;
+          });
+          return {
+            should_switch: true,
+            active_pct: 12,
+            candidate_id: acc2.id,
+            candidate_email: acc2.email,
+            candidate_pct: 95,
+            reason: 'stale threshold 20',
+          };
+        }
+        return {
+          should_switch: opts.threshold >= 12,
+          active_pct: 12,
+          candidate_id: opts.threshold >= 12 ? acc2.id : undefined,
+          candidate_email: opts.threshold >= 12 ? acc2.email : undefined,
+          candidate_pct: 95,
+          reason: 're-evaluated',
+        };
+      },
+      switchAccount: async (id) => {
+        switchCount++;
+        return { account_id: id, email: acc2.email, initiator_reconnect_required: false, outcomes: [] };
+      },
+      startOAuthLogin: () => {
+        oauthStarts++;
+        return {
+          promise: new Promise((resolve) => {
+            releaseOAuth = resolve;
+          }),
+          submitManualInput() {},
+          cancel() {},
+        };
+      },
+      captureCurrent: async () => {
+        captureCount++;
+        return {
+          captured: [
+            { account_id: 'cap-a', email: 'a@example.com', channel: 'unified', source: 'keyring', created: true },
+            { account_id: 'cap-b', email: 'b@example.com', channel: 'unified', source: 'cli', created: true },
+          ],
+          warnings: [],
+        };
+      },
+    };
+
+    ctx.configMap.set('autoSwitchEnabled', true);
+    ctx.configMap.set('quotaAlertThreshold', 20);
+    ctx.configMap.set('autoSwitchPool', 'gemini');
+    ctx.configMap.set('autoCaptureOnStartup', true);
+
+    const cfg = new configStore.ConfigStore({
+      globalState: { get: (_k, d) => d, update: async () => undefined },
+    });
+    const sb = new statusBar.SwitcherStatusBar();
+    const out = ctx.mockVscode.window.createOutputChannel('S6GuardsQA');
+    const sbProv = new sidebarProvider.SidebarProvider(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onCaptureCurrent: async () => {},
+      onAddAccount: async () => {},
+      onAddAccountByToken: async () => {},
+      onSwitchAccount: async () => {},
+      onReauthAccount: async () => {},
+      onAttachToken: async () => {},
+      onCopyAccountToken: async () => {},
+      onRemoveAccount: async () => {},
+      onUpdateAutoSwitch: async () => {},
+      onSetActivityRange: async () => {},
+      onOpenActivityExplorer: async () => {},
+      onSetPollInterval: async () => {},
+    });
+    const exp = new activityExplorerPanel.ActivityExplorerPanel(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onSetActivityRange: async () => {},
+    });
+    const ctrl = new switcherController.SwitcherController(
+      fakeCore,
+      cfg,
+      sb,
+      {
+        getCachedSummary: () => createDirtyActivitySummary('24h', 0),
+        getSummary: async () => createDirtyActivitySummary('24h', 0),
+        updateUserPricing: () => undefined,
+      },
+      sbProv,
+      exp,
+      out,
+    );
+
+    try {
+      // S6-05: threshold lowered 20 -> 5 mid-recommendFallback invalidates stale should_switch=true and re-evaluates!
+      await ctrl.refreshState(false);
+      // Wait for first recommendFallback to pause
+      for (let i = 0; i < 40 && !releaseFirstRec; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(recSeen.length, 1);
+      assert.equal(recSeen[0].threshold, 20);
+      // Also verify S6-08 pickServerInfo picked right-ws (42002) over sibling `${extDir}-2` (41001)
+      assert.equal(ctrl.lastServerInfo?.port, 42002, 'S6-08: pickServerInfo must skip sibling prefix workspace and match exact trailing-slash workspace');
+
+      ctx.configMap.set('quotaAlertThreshold', 5);
+      releaseFirstRec();
+      for (let i = 0; i < 40 && (ctrl.autoCheckInFlight || recSeen.length < 2); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(recSeen.length, 2, 'S6-05: Changing threshold mid-await must trigger clean re-evaluation');
+      assert.equal(recSeen[1].threshold, 5);
+      assert.equal(switchCount, 0, 'S6-05: Stale threshold=20 recommendation must NOT execute switch once lowered to 5');
+
+      // S6-05 toast callback: deleting candidate before clicking toast Switch action must safely no-op
+      ctx.configMap.set('autoSwitchEnabled', false);
+      ctx.configMap.set('quotaAlertThreshold', 20);
+      ctrl.lastLowQuotaPromptAt = 0;
+      let resolveWarnToast;
+      const origShowWarn = ctx.mockVscode.window.showWarningMessage;
+      ctx.mockVscode.window.showWarningMessage = () =>
+        new Promise((r) => {
+          resolveWarnToast = r;
+        });
+      try {
+        await ctrl.refreshState(false);
+        for (let i = 0; i < 40 && !resolveWarnToast; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.ok(resolveWarnToast, 'Low-quota warning toast must be shown');
+        // Delete acc2 from vault state before user clicks the stale toast button
+        currentAccounts = [acc1];
+        await ctrl.refreshState(false);
+        resolveWarnToast(`Switch to ${acc2.email}`);
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(switchCount, 0, 'S6-05: Clicking Switch on a deleted account in a stale toast must safely no-op');
+      } finally {
+        ctx.mockVscode.window.showWarningMessage = origShowWarn;
+      }
+
+      // S6-13: Duplicate concurrent runInteractiveOAuth invokes sidecar strictly ONCE
+      const oa1 = ctrl.runInteractiveOAuth('standard');
+      const oa2 = ctrl.runInteractiveOAuth('standard');
+      await oa2;
+      assert.equal(oauthStarts, 1, 'S6-13: Duplicate concurrent runInteractiveOAuth must be ignored by single-flight guard');
+      releaseOAuth({ created: true, account: { id: 'oa-1', email: 'oa@example.com', channels: ['standard'] } });
+      await oa1;
+
+      // S6-16a: handleExternalSync skips capture when isBusy flips true mid-refreshState(false),
+      //         and refreshes ALL accounts when >1 distinct accounts are captured
+      const origRefresh = ctrl.refreshState.bind(ctrl);
+      ctrl.refreshState = async (fetchFresh, accId) => {
+        if (!fetchFresh) {
+          ctrl.isBusy = true;
+          return fakeCore.list();
+        }
+        return origRefresh(fetchFresh, accId);
+      };
+      captureCount = 0;
+      await ctrl.handleExternalSync({
+        clients: (await fakeCore.list()).clients,
+        changedTargets: ['ide'],
+        hasUncapturedActive: true,
+        vaultChanged: false,
+      });
+      assert.equal(captureCount, 0, 'S6-16: handleExternalSync must re-check isBusy after refreshState(false) before capturing');
+      ctrl.isBusy = false;
+      ctrl.refreshState = origRefresh;
+
+      quotaIdsCalled.length = 0;
+      await ctrl.handleExternalSync({
+        clients: (await fakeCore.list()).clients,
+        changedTargets: ['ide'],
+        hasUncapturedActive: true,
+        vaultChanged: false,
+      });
+      assert.equal(captureCount, 1);
+      assert.deepEqual(
+        quotaIdsCalled,
+        [null],
+        'S6-16: Capturing >1 distinct accounts must refresh all quotas (undefined) rather than only captured[0]',
+      );
+
+      // S6-13: Post-dispose timer guard in triggerAntigravityReconnect
+      const origGetExt = ctx.mockVscode.extensions.getExtension;
+      const origExecCmd = ctx.mockVscode.commands.executeCommand;
+      ctx.mockVscode.extensions.getExtension = (id) =>
+        id === 'google.google-antigravity'
+          ? { isActive: true, exports: { port: undefined } }
+          : undefined;
+      ctx.mockVscode.commands.executeCommand = async (cmd) => {
+        if (cmd === 'antigravity.reconnect') {
+          ctrl.dispose();
+        }
+        return undefined;
+      };
+      try {
+        await ctrl.handlePeerHubReconnect('dispose-race-nonce');
+        assert.equal(
+          ctrl.reconnectVerifyTimer,
+          undefined,
+          'S6-13: triggerAntigravityReconnect must NOT schedule reconnectVerifyTimer after dispose()',
+        );
+      } finally {
+        ctx.mockVscode.extensions.getExtension = origGetExt;
+        ctx.mockVscode.commands.executeCommand = origExecCmd;
+      }
+    } finally {
+      ctrl.dispose();
+      sbProv.dispose();
+      exp.dispose();
+      sb.dispose();
+      out.dispose();
+      ctx.configMap.clear();
+    }
+  });
+
+  await test('Audit S6 (S6-06/07/11/12/17a + S5-03 + S7-03): Claude/3P regex parity, duplicate pool .min() merge, partial-Hub any-pool merge, 6-literal OAuth matcher, scalar fallback & NaN/null safety', () => {
+    const future = new Date(Date.now() + 2 * 3600_000).toISOString();
+
+    // 1. S6-07 + S6-11: Claude/3P regex parity + duplicate pool .min() merge
+    const merged = cardBuilder.convertRustGroupsToSummary([
+      {
+        display_name: 'Gemini Pro',
+        buckets: [
+          { bucket_id: 'gp-5h', window: '5h', remaining_fraction: 0.8, reset_time: future },
+          { bucket_id: 'gp-7d', window: '7d', remaining_fraction: 0.9, reset_time: future },
+        ],
+      },
+      {
+        display_name: 'Gemini Flash',
+        buckets: [
+          { bucket_id: 'gf-5h', window: '5h', remaining_fraction: 0.04, reset_time: future },
+          { bucket_id: 'gf-7d', window: '7d', remaining_fraction: 0.55, reset_time: future },
+        ],
+      },
+      {
+        display_name: 'Anthropic Opus',
+        buckets: [{ bucket_id: 'op-5h', window: '5h', remaining_fraction: 0.72, reset_time: future }],
+      },
+      {
+        display_name: 'Third-Party Haiku',
+        buckets: [
+          { bucket_id: 'hk-5h', window: '5h', remaining_fraction: 0.06, reset_time: future },
+          { bucket_id: 'hk-7d', window: 'weekly', remaining_fraction: 0.41, reset_time: future },
+        ],
+      },
+    ]);
+    assert.equal(merged.length, 2, 'S6-11: Duplicate Gemini & Claude/3P groups must collapse to 2 unique pools');
+    assert.equal(merged[0].shortName, 'Gemini');
+    assert.equal(merged[0].fiveHour?.percentage, 4, 'S6-11: Merged Gemini 5h must retain lowest percentage (4%)');
+    assert.equal(merged[0].weekly?.percentage, 55, 'S6-11: Merged Gemini 7d must retain lowest percentage (55%)');
+    assert.equal(merged[1].shortName, 'Claude / 3P', 'S6-07: Anthropic / Third-Party / Opus / Haiku must classify as Claude / 3P');
+    assert.equal(merged[1].fiveHour?.percentage, 6, 'S6-11: Merged Claude/3P 5h must retain lowest percentage (6%)');
+    assert.equal(merged[1].weekly?.percentage, 41);
+
+    // 2. S6-17a: Non-finite remaining_fraction safely clamps to 0 (never NaN)
+    const nanGroups = cardBuilder.convertRustGroupsToSummary([
+      {
+        display_name: 'Gemini',
+        buckets: [
+          { bucket_id: 'g-nan', window: '5h', remaining_fraction: Number.NaN, reset_time: '' },
+          { bucket_id: 'g-inf', window: '7d', remaining_fraction: Number.POSITIVE_INFINITY, reset_time: '' },
+        ],
+      },
+    ]);
+    assert.equal(nanGroups[0].fiveHour?.percentage, 0, 'S6-17: NaN remaining_fraction must clamp to 0');
+    assert.equal(nanGroups[0].weekly?.percentage, 0, 'S6-17: Infinite remaining_fraction must clamp to 0');
+
+    // 3. S6-06 + S6-07 (live Hub): partial Hub telemetry with pool === 'any' merges complementary stored pool
+    const nowSec = Math.floor(Date.now() / 1000);
+    const partialStoredAcc = {
+      id: 'partial-1',
+      email: 'partial@example.com',
+      channels: ['unified'],
+      has_device_profile: true,
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      active_on: ['ide'],
+      last_used: nowSec,
+      quota: {
+        gemini_pct: 80,
+        claude_pct: 3,
+        last_updated: nowSec - 60,
+        is_forbidden: false,
+        groups: [
+          { display_name: 'Gemini', buckets: [{ bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.8, reset_time: '' }] },
+          { display_name: 'Claude / 3P', buckets: [{ bucket_id: 'c-5h', window: '5h', remaining_fraction: 0.03, reset_time: '' }] },
+        ],
+      },
+    };
+    const geminiOnlyHub = {
+      userStatus: {
+        email: 'partial@example.com',
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            { label: 'Gemini 3.1 Pro', quotaInfo: { remainingFraction: 0.8 } },
+          ],
+        },
+      },
+    };
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(partialStoredAcc, geminiOnlyHub, Date.now(), 'any'),
+      3,
+      'S6-06: pool="any" with Gemini-only live Hub must preserve depleted stored Claude 3% instead of returning 80%',
+    );
+
+    const sonnetOnlyHub = {
+      userStatus: {
+        email: 'partial@example.com',
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            { label: 'Sonnet 4.6', quotaInfo: { remainingFraction: 0.11 } },
+          ],
+        },
+      },
+    };
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(partialStoredAcc, sonnetOnlyHub, Date.now(), 'claude'),
+      11,
+      'S6-07: Live Hub Sonnet model without "claude" substring must match Claude / 3P pool',
+    );
+
+    // 4. S6-12: All 6 Rust terminal OAuth literals render Session expired (not Access forbidden)
+    const terminalReasons = [
+      'HTTP 400: invalid_grant',
+      'Token has been expired or revoked.',
+      'OAuth error: unauthorized_client',
+      'OAuth error: invalid_client',
+      'Token endpoint rejected grant (400): bad request',
+      'Token endpoint rejected grant (401): unauthorized',
+    ];
+    for (const reason of terminalReasons) {
+      assert.equal(cardBuilder.isTerminalOAuthRefreshReason(reason), true, `S6-12: Expected terminal OAuth match for "${reason}"`);
+      assert.equal(switcherController.looksLikeOAuthTokenRefreshFailure(reason), true);
+      const [card] = cardBuilder.buildAccountCardsFromRust({
+        list: {
+          clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } },
+          accounts: [
+            {
+              id: 'exp-1',
+              email: 'exp@example.com',
+              name: null, // S5-03 null-safety probe
+              channels: ['unified'],
+              has_device_profile: true,
+              disabled: false,
+              banned: false,
+              validation_blocked: false,
+              active_on: [],
+              last_used: nowSec,
+              quota: { is_forbidden: true, forbidden_reason: reason, last_updated: nowSec, groups: [] },
+            },
+          ],
+        },
+        localData: null,
+        localDataAt: 0,
+        activeEmailRaw: '',
+      });
+      assert.equal(card.errorMessage, 'Session expired · Re-authentication required', `S6-12: Wrong alert message for "${reason}"`);
+      assert.equal(card.name, undefined, 'S5-03: null account.name must coerce to undefined');
+      assert.deepEqual(card.quotaGroups, [], 'Forbidden empty-groups account must not synthesize scalar pools');
+    }
+    assert.equal(cardBuilder.isTerminalOAuthRefreshReason('PERMISSION_DENIED'), false);
+
+    // 5. S7-03: Scalar gemini_pct / claude_pct fallback when quota.groups is empty (before live Hub fallback)
+    const [scalarCard] = cardBuilder.buildAccountCardsFromRust({
+      list: {
+        clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } },
+        accounts: [
+          {
+            id: 'scalar-1',
+            email: 'scalar@example.com',
+            channels: ['unified'],
+            has_device_profile: true,
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            active_on: ['ide'],
+            last_used: nowSec,
+            quota: {
+              gemini_pct: 63,
+              claude_pct: 18,
+              is_forbidden: false,
+              last_updated: nowSec,
+              groups: [],
+            },
+          },
+        ],
+      },
+      localData: {
+        userStatus: {
+          email: 'scalar@example.com',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini 3.1 Pro', quotaInfo: { remainingFraction: 0.99 } }],
+          },
+        },
+      },
+      localDataAt: Date.now(),
+      activeEmailRaw: 'scalar@example.com',
+    });
+    assert.equal(scalarCard.quotaGroups?.length, 2, 'S7-03: Empty quota.groups must fall back to scalar gemini_pct & claude_pct');
+    assert.equal(scalarCard.quotaGroups?.[0].shortName, 'Gemini');
+    assert.equal(scalarCard.quotaGroups?.[0].fiveHour?.percentage, 63);
+    assert.equal(scalarCard.quotaGroups?.[1].shortName, 'Claude / 3P');
+    assert.equal(scalarCard.quotaGroups?.[1].fiveHour?.percentage, 18);
+  });
+
+  await test('Audit S6 (S6-09/10/14/15): ActivityService atomic temp cleanup, mid-flight forceScan upgrade, mixed-case pricing & LiteLLM backoff/sandbox guard', async () => {
+    // 1. S6-09 + S6-10 + S6-15 on loopback LS server
+    let metaCalls = 0;
+    const lsServer = http.createServer((req, res) => {
+      let reqBody = '';
+      req.on('data', (chunk) => {
+        reqBody += chunk.toString('utf8');
+      });
+      req.on('end', () => {
+        const parsedBody = reqBody ? JSON.parse(reqBody) : {};
+        if (req.url?.endsWith('/GetUserTrajectoryDescriptions')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ trajectoryDescriptions: [{ cascadeId: 's6-c1', title: 'S6 Convo' }] }));
+          return;
+        }
+        if (req.url?.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+          if ((parsedBody.generator_metadata_offset ?? 0) > 0) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ generatorMetadata: [] }));
+            return;
+          }
+          metaCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              generatorMetadata: [
+                {
+                  chatModel: {
+                    responseModel: 'MODEL_ANTHROPIC_CLAUDE_SONNET_4_6',
+                    chatStartMetadata: { createdAt: new Date().toISOString() },
+                    usage: {
+                      responseId: `r-${metaCalls}`,
+                      inputTokens: 1_000_000,
+                      outputTokens: 0,
+                      cacheReadTokens: 0,
+                    },
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ steps: [] }));
+      });
+    });
+
+    const lsPort = await new Promise((resolve, reject) => {
+      lsServer.listen(0, '127.0.0.1', () => {
+        const addr = lsServer.address();
+        resolve(typeof addr === 'object' && addr ? addr.port : 0);
+      });
+      lsServer.on('error', reject);
+    });
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-s6-act-'));
+    const endpoint = { port: lsPort, csrfToken: 's6-csrf', protocol: 'http' };
+    const fixedMtime = Date.now();
+    let releaseCatalog = null;
+    let holdNextCatalog = false;
+
+    const fakeCore = {
+      convCatalog: async () => {
+        if (holdNextCatalog) {
+          holdNextCatalog = false;
+          await new Promise((r) => {
+            releaseCatalog = r;
+          });
+        }
+        return { items: [{ id: 's6-c1', title: 'S6 Convo', mtime_ms: fixedMtime }] };
+      },
+    };
+
+    try {
+      litellmPricing.resetPricingCatalogForTests();
+      const actSvc = new activityService.ActivityService(fakeCore, { fsPath: tempDir });
+
+      // S6-15: Mixed-case modelPricing override must take effect (1M input @ $100/1M = $100 exact)
+      actSvc.updateUserPricing({ '  Claude-Sonnet-4.6  ': { input: 100, output: 200, cache: 10 } });
+      const firstSum = await actSvc.getSummary('7d', endpoint, false);
+      assert.equal(metaCalls, 1);
+      assert.equal(
+        firstSum.estimatedCostUsd,
+        100,
+        'S6-15: Mixed-case modelPricing override must normalize to lowercase and override bundled $3/1M rate',
+      );
+
+      // S6-10: Mid-flight forceScan=true arriving during non-forced scan MUST trigger a forced follow-up scan
+      holdNextCatalog = true;
+      const nonForcedP = actSvc.getSummary('7d', endpoint, false);
+      for (let i = 0; i < 40 && !releaseCatalog; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(releaseCatalog, 'Non-forced scan must be paused inside convCatalog');
+      const forcedP = actSvc.getSummary('7d', endpoint, true);
+      releaseCatalog();
+      await Promise.all([nonForcedP, forcedP]);
+      assert.equal(
+        metaCalls,
+        2,
+        'S6-10: forceScan=true arriving during an in-flight non-forced scan must queue and execute a forced rescan',
+      );
+
+      // S6-09: Unique temp paths leave zero orphaned .tmp files even when rename fails
+      const leftoversOk = fs.readdirSync(tempDir).filter((f) => f.includes('.tmp'));
+      assert.deepEqual(leftoversOk, [], 'S6-09: Successful atomic cache write must leave 0 .tmp files');
+
+      const failDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-s6-act-fail-'));
+      try {
+        // Blocking cache target with a directory forces fs.rename to fail reliably on all OSes
+        fs.mkdirSync(path.join(failDir, 'activity-cache-v2.json'));
+        const failingSvc = new activityService.ActivityService(fakeCore, { fsPath: failDir });
+        await failingSvc.getSummary('7d', endpoint, true);
+        const leftoversFail = fs.readdirSync(failDir).filter((f) => f.includes('.tmp'));
+        assert.deepEqual(
+          leftoversFail,
+          [],
+          'S6-09: Failed saveCache rename must unlink unique .tmp file instead of leaking orphans',
+        );
+      } finally {
+        fs.rmSync(failDir, { recursive: true, force: true, maxRetries: 3 });
+      }
+    } finally {
+      lsServer.closeAllConnections?.();
+      lsServer.close();
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+
+    // 2. S6-14: LiteLLM 15-minute failure backoff after 6h staleness & sandbox guard inside refreshCatalogOnce
+    const origFetch = globalThis.fetch;
+    const origDateNow = Date.now;
+    const prevSandboxEnv = process.env.AG_SWITCHER_SANDBOX_ROOT;
+    delete process.env.AG_SWITCHER_SANDBOX_ROOT;
+    let fakeNow = 1_750_000_000_000;
+    let fetchCalls = 0;
+    let fetchMode = 'ok';
+    try {
+      Date.now = () => fakeNow;
+      litellmPricing.resetPricingCatalogForTests();
+      globalThis.fetch = async () => {
+        fetchCalls++;
+        if (fetchMode === 'fail') {
+          return { ok: false, status: 503, json: async () => ({}) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            'vertex_ai/gemini-3.1-pro': {
+              mode: 'chat',
+              input_cost_per_token: 0.000002,
+              output_cost_per_token: 0.000012,
+            },
+          }),
+        };
+      };
+
+      await litellmPricing.initPricingCatalog();
+      assert.equal(fetchCalls, 1);
+
+      // Advance past 6-hour staleness window while offline
+      fetchMode = 'fail';
+      fakeNow += 21_600_000 + 10_000;
+      assert.ok(litellmPricing.resolveLiteLlmPricing('gemini-3.1-pro'));
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(fetchCalls, 2, 'Stale catalog past 6h should attempt one background refresh');
+
+      // Within 15-minute failure backoff: repeated lookups MUST NOT spam fetch()
+      fakeNow += 30_000;
+      for (let i = 0; i < 5; i++) {
+        litellmPricing.resolveLiteLlmPricing('gemini-3.1-pro');
+      }
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(fetchCalls, 2, 'S6-14: 15-minute failure backoff must suppress repeated failing fetches');
+
+      // Past 15-minute backoff: retries once
+      fakeNow += 900_000 + 5_000;
+      litellmPricing.resolveLiteLlmPricing('gemini-3.1-pro');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(fetchCalls, 3, 'S6-14: Catalog refresh should retry once after 15-minute backoff expires');
+
+      // With AG_SWITCHER_SANDBOX_ROOT set: refreshCatalogOnce must short-circuit with zero network fetch
+      process.env.AG_SWITCHER_SANDBOX_ROOT = path.join(os.tmpdir(), 'ag-s6-sandbox-guard');
+      fakeNow += 900_000 + 5_000;
+      litellmPricing.resolveLiteLlmPricing('gemini-3.1-pro');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(fetchCalls, 3, 'S6-14: AG_SWITCHER_SANDBOX_ROOT must block outbound fetch inside refreshCatalogOnce');
+    } finally {
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch;
+      litellmPricing.resetPricingCatalogForTests();
+      if (prevSandboxEnv === undefined) {
+        delete process.env.AG_SWITCHER_SANDBOX_ROOT;
+      } else {
+        process.env.AG_SWITCHER_SANDBOX_ROOT = prevSandboxEnv;
+      }
+    }
+  });
+
   return { cardBuilder, statusBarTooltip: ctx.mods.statusBarTooltip };
 }
 

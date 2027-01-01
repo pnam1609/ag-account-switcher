@@ -11,6 +11,7 @@ const logger = createLogger('LiteLLM');
 const CATALOG_ENDPOINT =
   'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
 const CATALOG_STALE_AFTER_MS = 21_600_000;
+const REFRESH_FAILURE_BACKOFF_MS = 900_000;
 const REQUEST_TIMEOUT_MS = 9_000;
 
 const PROVIDER_PREFIXES: readonly string[] = [
@@ -45,6 +46,7 @@ export interface ModelPricing {
 
 let catalogRegistry: Map<string, ModelPricing> | null = null;
 let refreshedAtEpochMs = 0;
+let lastRefreshAttemptMs = 0;
 let pendingRefresh: Promise<void> | null = null;
 
 /** Warm the remote rate registry during extension startup (non-fatal on failure; skipped in hermetic E2E sandbox). */
@@ -62,6 +64,7 @@ export function initPricingCatalog(): Promise<void> {
 export function resetPricingCatalogForTests(): void {
   catalogRegistry = null;
   refreshedAtEpochMs = 0;
+  lastRefreshAttemptMs = 0;
   pendingRefresh = null;
 }
 
@@ -72,7 +75,11 @@ export function resolveLiteLlmPricing(rawModel: string): ModelPricing | null {
     return null;
   }
 
-  if (Date.now() - refreshedAtEpochMs > CATALOG_STALE_AFTER_MS) {
+  const now = Date.now();
+  if (
+    now - refreshedAtEpochMs > CATALOG_STALE_AFTER_MS &&
+    now - lastRefreshAttemptMs > REFRESH_FAILURE_BACKOFF_MS
+  ) {
     void refreshCatalogOnce().catch(() => undefined);
   }
 
@@ -199,7 +206,11 @@ async function fetchRemoteCatalog(): Promise<void> {
 }
 
 function refreshCatalogOnce(): Promise<void> {
+  if (process.env.AG_SWITCHER_SANDBOX_ROOT?.trim()) {
+    return Promise.resolve();
+  }
   if (!pendingRefresh) {
+    lastRefreshAttemptMs = Date.now();
     pendingRefresh = fetchRemoteCatalog().finally(() => {
       pendingRefresh = null;
     });
