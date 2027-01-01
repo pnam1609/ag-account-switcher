@@ -12,14 +12,36 @@ import type {
   LocalQuotaData,
   QuotaGroup,
   QuotaSummaryGroup,
+  QuotaView,
   QuotaWindowBucket,
 } from '../core/types';
 import { parseUserTier } from '../utils/lsTypes';
 
-const THIRD_PARTY_RE = /3p|gpt|claude/i;
+const THIRD_PARTY_RE = /3p|third|gpt|claude|anthropic|sonnet|opus|haiku/i;
 const GEMINI_FAMILY_RE = /gemini|orchestrator|neon|carbon|helium|hydrogen/i;
 const INTERNAL_MODEL_RE = /tab_|chat_\d+/i;
 const WEEKLY_WINDOW_RE = /7d|week/i;
+
+/**
+ * Matches all 6 terminal OAuth refresh error literals emitted by Rust
+ * `core/src/telemetry/mod.rs::is_terminal_oauth_refresh_error` (plus short
+ * "expired or revoked" phrasing) so UI cards & recovery flows agree with Rust.
+ */
+export function isTerminalOAuthRefreshReason(reason?: string | null): boolean {
+  if (!reason) {
+    return false;
+  }
+  const lower = reason.toLowerCase();
+  return (
+    lower.includes('invalid_grant') ||
+    lower.includes('token has been expired or revoked') ||
+    lower.includes('expired or revoked') ||
+    lower.includes('unauthorized_client') ||
+    lower.includes('invalid_client') ||
+    lower.includes('token endpoint rejected grant (400)') ||
+    lower.includes('token endpoint rejected grant (401)')
+  );
+}
 
 interface LiveTierIdentity {
   tierName: string | null;
@@ -50,8 +72,51 @@ function normalizeEmail(raw?: string | null): string {
 }
 
 function toClampedPercent(remainingFraction: number): number {
+  if (!Number.isFinite(remainingFraction)) {
+    return 0;
+  }
   const scaled = remainingFraction * 100 + 1e-6;
   return Math.floor(Math.min(100, Math.max(0, scaled)));
+}
+
+function toClampedWholePercent(pct: number): number {
+  if (!Number.isFinite(pct)) {
+    return 0;
+  }
+  return Math.min(100, Math.max(0, Math.round(pct)));
+}
+
+function extractScalarFallbackPools(quota?: QuotaView): QuotaSummaryGroup[] {
+  if (!quota || quota.is_forbidden) {
+    return [];
+  }
+
+  const pools: QuotaSummaryGroup[] = [];
+  if (typeof quota.gemini_pct === 'number' && Number.isFinite(quota.gemini_pct)) {
+    pools.push({
+      shortName: 'Gemini',
+      name: 'Gemini Models',
+      fiveHour: {
+        bucketId: 'gemini-5h',
+        window: '5h',
+        percentage: toClampedWholePercent(quota.gemini_pct),
+        resetTime: '',
+      },
+    });
+  }
+  if (typeof quota.claude_pct === 'number' && Number.isFinite(quota.claude_pct)) {
+    pools.push({
+      shortName: 'Claude / 3P',
+      name: 'Claude and GPT models',
+      fiveHour: {
+        bucketId: '3p-5h',
+        window: '5h',
+        percentage: toClampedWholePercent(quota.claude_pct),
+        resetTime: '',
+      },
+    });
+  }
+  return pools;
 }
 
 function classifyBucketFamily(
@@ -138,7 +203,7 @@ function extractLiveHubFallbackPools(localData: LocalQuotaData | null): QuotaSum
     const percentage = toClampedPercent(fraction);
     const resetTime = cfg.quotaInfo?.resetTime ?? '';
 
-    if (/claude|gpt/i.test(signature)) {
+    if (THIRD_PARTY_RE.test(signature)) {
       thirdPartyFiveHour = retainLowestBucket(thirdPartyFiveHour, {
         bucketId: '3p-5h',
         window: '5h',
@@ -186,8 +251,7 @@ function resolveAccountAlert(account: AccountView): AccountAlertState {
     return { isError: true, errorMessage: 'Validation required · Verify Google account' };
   }
   if (account.quota?.is_forbidden) {
-    const reason = (account.quota.forbidden_reason ?? '').toLowerCase();
-    if (reason.includes('invalid_grant') || reason.includes('expired or revoked')) {
+    if (isTerminalOAuthRefreshReason(account.quota.forbidden_reason)) {
       return { isError: true, errorMessage: 'Session expired · Re-authentication required' };
     }
     return { isError: true, errorMessage: 'Access forbidden · Re-authentication required' };
@@ -214,13 +278,13 @@ function resolveCardTimestamp(
   return vaultQuotaEpochSecs ? vaultQuotaEpochSecs * 1_000 : 0;
 }
 
-/** Collapse raw sidecar quota groups into sorted Gemini-first 5h/weekly summaries. */
+/** Collapse raw sidecar quota groups into merged, sorted Gemini-first 5h/weekly summaries. */
 export function convertRustGroupsToSummary(rawGroups?: QuotaGroup[]): QuotaSummaryGroup[] {
   if (!rawGroups || rawGroups.length === 0) {
     return [];
   }
 
-  const summaries: QuotaSummaryGroup[] = [];
+  const byPool = new Map<'Gemini' | 'Claude / 3P', QuotaSummaryGroup>();
 
   for (const group of rawGroups) {
     const shortName = classifyBucketFamily(
@@ -247,16 +311,29 @@ export function convertRustGroupsToSummary(rawGroups?: QuotaGroup[]): QuotaSumma
       }
     }
 
-    if (fiveHour || weekly) {
-      summaries.push({
+    if (!fiveHour && !weekly) {
+      continue;
+    }
+
+    const existing = byPool.get(shortName);
+    if (!existing) {
+      byPool.set(shortName, {
         weekly,
         fiveHour,
         shortName,
         name: group.display_name,
       });
+    } else {
+      if (fiveHour) {
+        existing.fiveHour = retainLowestBucket(existing.fiveHour, fiveHour);
+      }
+      if (weekly) {
+        existing.weekly = retainLowestBucket(existing.weekly, weekly);
+      }
     }
   }
 
+  const summaries = Array.from(byPool.values());
   summaries.sort((left, right) => {
     const leftWeight = THIRD_PARTY_RE.test(left.shortName) ? 1 : 0;
     const rightWeight = THIRD_PARTY_RE.test(right.shortName) ? 1 : 0;
@@ -292,8 +369,16 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
       : account.active_on.length > 0;
 
     const storedPools = convertRustGroupsToSummary(account.quota?.groups);
+    const scalarPools =
+      storedPools.length === 0 ? extractScalarFallbackPools(account.quota) : [];
     const quotaGroups =
-      storedPools.length > 0 ? storedPools : isHubMatch ? fallbackPools : [];
+      storedPools.length > 0
+        ? storedPools
+        : scalarPools.length > 0
+          ? scalarPools
+          : isHubMatch
+            ? fallbackPools
+            : [];
 
     const alert = resolveAccountAlert(account);
     const isTransitioning = isActive && pendingEmail.length > 0 && pendingEmail !== emailNorm;
@@ -308,7 +393,7 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
       tierName: tierIdentity.tierName || account.quota?.subscription_tier || null,
       id: account.id,
       email: account.email,
-      name: account.name,
+      name: account.name ?? undefined,
       trackingId: account.id,
       isActive,
       isLocal: isHubMatch,
@@ -392,8 +477,28 @@ export function resolveLiveActivePoolPct(
   if (pool === 'claude') {
     return claudePct;
   }
-  if (geminiPct !== undefined && claudePct !== undefined) {
-    return Math.min(geminiPct, claudePct);
+
+  const storedPools = convertRustGroupsToSummary(account.quota?.groups);
+  const storedGeminiPct =
+    storedPools.find((g) => g.shortName === 'Gemini')?.fiveHour?.percentage ??
+    (!account.quota?.is_forbidden &&
+    typeof account.quota?.gemini_pct === 'number' &&
+    Number.isFinite(account.quota.gemini_pct)
+      ? toClampedWholePercent(account.quota.gemini_pct)
+      : undefined);
+  const storedClaudePct =
+    storedPools.find((g) => g.shortName === 'Claude / 3P')?.fiveHour?.percentage ??
+    (!account.quota?.is_forbidden &&
+    typeof account.quota?.claude_pct === 'number' &&
+    Number.isFinite(account.quota.claude_pct)
+      ? toClampedWholePercent(account.quota.claude_pct)
+      : undefined);
+
+  const effectiveGemini = geminiPct ?? storedGeminiPct;
+  const effectiveClaude = claudePct ?? storedClaudePct;
+
+  if (effectiveGemini !== undefined && effectiveClaude !== undefined) {
+    return Math.min(effectiveGemini, effectiveClaude);
   }
-  return geminiPct ?? claudePct;
+  return effectiveGemini ?? effectiveClaude;
 }
