@@ -351,8 +351,7 @@ function handleClick(event: MouseEvent): void {
       const accountId = actionEl.dataset.id;
       if (accountId) {
         if (store.openCardMenuId) {
-          store.openCardMenuId = null;
-          renderApp();
+          setOpenCardMenu(null, true);
         }
         postToHost({ type: 'copyAccountToken', accountId });
         announceStatus('Copying account refresh token…');
@@ -385,8 +384,7 @@ function handleClick(event: MouseEvent): void {
       const accountId = actionEl.dataset.id;
       if (accountId) {
         if (store.openCardMenuId) {
-          store.openCardMenuId = null;
-          renderApp();
+          setOpenCardMenu(null, true);
         }
         postToHost({ type: 'removeAccount', accountId });
       }

@@ -326,4 +326,65 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context
     ]);
     await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(gamma.email);
   });
+
+  e2e('handles QuickPick inline [🗑] delete button and argumentless Command Palette copy/delete pickers', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha, beta, gamma] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
+
+    const qpWidget = page.locator('.quick-input-widget');
+    const dialog = page.locator('.monaco-dialog-box');
+
+    // 1. Open QuickPick -> hover Gamma row -> click inline `$(trash)` Delete Account button -> confirm modal
+    void wb.executeCommand('antigravitySwitcher.openQuickPick');
+    await expect(qpWidget).toBeVisible();
+    const gammaRow = qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: gamma.email })
+      .first();
+    await gammaRow.hover();
+    const deleteBtn = gammaRow
+      .locator(
+        '.monaco-action-bar .action-label[aria-label="Delete Account"], .monaco-action-bar .action-label[title="Delete Account"]',
+      )
+      .first();
+    await expect(deleteBtn).toBeVisible();
+    await deleteBtn.click();
+
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText(gamma.email);
+    await dialog.locator('.monaco-button').filter({ hasText: /^Delete$/ }).click();
+    await expect(sidebar.locator('[data-account-id="acc-gamma"]')).toHaveCount(0);
+
+    // 2. Argumentless Command Palette `copyAccountToken` opens QuickPick -> select Beta -> copies refresh token
+    const cpCopyPromise = wb.executeCommand('antigravitySwitcher.copyAccountToken');
+    await expect(qpWidget).toBeVisible();
+    await qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: beta.email })
+      .first()
+      .click();
+    await cpCopyPromise;
+    await expect.poll(() => wb.readSandboxClipboard()).toBe(beta.refreshToken);
+
+    // 3. Argumentless Command Palette `removeAccount` on ACTIVE Alpha -> modal names fallback Beta -> auto-switches to Beta
+    const cpRemovePromise = wb.executeCommand('antigravitySwitcher.removeAccount');
+    await expect(qpWidget).toBeVisible();
+    await qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: alpha.email })
+      .first()
+      .click();
+
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText(alpha.email);
+    await expect(dialog).toContainText(beta.email);
+    await dialog.locator('.monaco-button').filter({ hasText: /^Delete$/ }).click();
+    await cpRemovePromise;
+    await expect(sidebar.locator('[data-account-id="acc-alpha"]')).toHaveCount(0);
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+  });
 });

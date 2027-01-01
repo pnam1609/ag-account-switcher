@@ -17,8 +17,16 @@ export function registerCommands(
     arg: unknown,
     placeHolder: string,
   ): Promise<AccountView | undefined> => {
-    const direct = resolveAccount(arg);
-    if (direct) return direct;
+    const explicitId = resolveAccountIdFromCommandArg(arg);
+    if (explicitId) {
+      const direct = ctrl.findAccount(explicitId);
+      if (direct) return direct;
+      if (!ctrl.getLastList()) {
+        await ctrl.refreshState(false);
+        return ctrl.findAccount(explicitId);
+      }
+      return undefined;
+    }
     const state = ctrl.getLastList() ?? (await ctrl.refreshState(false));
     if (!state || state.accounts.length === 0) {
       void vscode.window.showInformationMessage('No saved accounts available.');

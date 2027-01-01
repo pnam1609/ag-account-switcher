@@ -334,6 +334,14 @@ export class SwitcherController implements vscode.Disposable {
     }
 
     this.isBusy = true;
+    await this.executeSwitchLocked(account, target, isAuto);
+  }
+
+  private async executeSwitchLocked(
+    account: AccountView,
+    target: SwitchTarget,
+    isAuto: boolean,
+  ): Promise<void> {
     this.switchingAccountId = account.id;
     this.pendingSwitchEmail = account.email;
     this.reconnectHandledDuringSwitch = false;
@@ -461,13 +469,16 @@ export class SwitcherController implements vscode.Disposable {
     account: AccountView,
     fallbackAccount?: AccountView,
   ): Promise<void> {
-    if (fallbackAccount && this.isBusy) {
+    if (this.isBusy) {
       void vscode.window.showWarningMessage(
-        'An account switch is already in progress. Try removing the active account again once it completes.',
+        fallbackAccount
+          ? 'An account switch is already in progress. Try removing the active account again once it completes.'
+          : 'An account operation is already in progress. Please try again in a moment.',
       );
       return;
     }
 
+    this.isBusy = true;
     this.externalWatcher.setPaused(true);
     this.vaultMutationEpoch++;
     if (
@@ -478,11 +489,13 @@ export class SwitcherController implements vscode.Disposable {
       this.lastLocalDataAt = 0;
       this.statusBar.setLocalData(null);
     }
+    let delegatedToSwitch = false;
     try {
       await this.core.removeAccount(account.id);
       await this.config.saveMuteMap(withoutMutedAccount(this.config.getMuteMap(), account.id));
       if (fallbackAccount) {
-        await this.runSwitch(fallbackAccount, 'all', false);
+        delegatedToSwitch = true;
+        await this.executeSwitchLocked(fallbackAccount, 'all', false);
       } else {
         const refreshed = await this.refreshState(false);
         if (refreshed) {
@@ -491,7 +504,11 @@ export class SwitcherController implements vscode.Disposable {
       }
     } catch (err) {
       this.handleCommandError('Remove account failed', err);
+      if (!delegatedToSwitch) {
+        await this.refreshState(false);
+      }
     } finally {
+      this.isBusy = false;
       this.externalWatcher.setPaused(false);
     }
   }

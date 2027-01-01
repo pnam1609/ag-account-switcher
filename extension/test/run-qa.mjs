@@ -3575,6 +3575,8 @@ async function runSuiteA() {
     );
 
     let fakeAccounts = [sampleAcc];
+    let hydrated = true;
+    let refreshStateCalls = 0;
     const calls = {
       switched: [],
       removed: [],
@@ -3623,8 +3625,11 @@ async function runSuiteA() {
           return { imported: 1, merged: 0, skipped: 0, warnings: [] };
         },
       },
-      getLastList: () => ({ clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: fakeAccounts }),
-      findAccount: (id) => fakeAccounts.find((a) => a.id === id),
+      getLastList: () =>
+        hydrated
+          ? { clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: fakeAccounts }
+          : null,
+      findAccount: (id) => (hydrated ? fakeAccounts.find((a) => a.id === id) : undefined),
       isAccountActive: (acc) => acc.active_on.length > 0,
       getFallbackAccountForDeletion: (id) =>
         switcherController.pickFallbackAccountAfterDelete(fakeAccounts, id),
@@ -3637,7 +3642,11 @@ async function runSuiteA() {
       verifyOrReauthAccount: async (accId) => {
         calls.oauth.push({ ch: 'verify', accId });
       },
-      refreshState: async () => ({ clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: fakeAccounts }),
+      refreshState: async () => {
+        refreshStateCalls++;
+        hydrated = true;
+        return { clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: fakeAccounts };
+      },
       refreshActivity: async () => undefined,
       maybePromptWindowReloadAfterUpgrade: () => undefined,
       removeAccount: async (acc, fallback) => {
@@ -3727,6 +3736,60 @@ async function runSuiteA() {
         `Deleting sole active account must warn no other saved accounts remain (got: ${ctx.warningPrompts[0].message})`,
       );
       assert.deepEqual(calls.removed[2], { id: activeAcc.id, fallbackId: undefined });
+      // 3b-ii. Command Palette argumentless `removeAccount` & `copyAccountToken` + explicit unhydrated/stale ID handling (`CQL-002`, `TST-001`)
+      fakeAccounts = [];
+      ctx.infoMessages.length = 0;
+      ctx.quickPickInvocations.length = 0;
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount');
+      assert.ok(ctx.infoMessages.some((m) => /no saved accounts/i.test(m)), 'Empty vault argumentless remove must inform user');
+      assert.equal(ctx.quickPickInvocations.length, 0, 'Empty vault must not open QuickPick');
+      assert.equal(calls.removed.length, 3);
+
+      fakeAccounts = [activeAcc, bestFallbackAcc];
+      ctx.quickPickInvocations.length = 0;
+      ctx.setNextQuickPickSelection((items) => items.find((i) => i.label === bestFallbackAcc.email));
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.copyAccountToken');
+      assert.equal(ctx.quickPickInvocations.length, 1);
+      assert.ok(ctx.quickPickInvocations[0].items.some((i) => /Active/.test(i.description)));
+      assert.ok(ctx.quickPickInvocations[0].items.some((i) => /Standby/.test(i.description)));
+      assert.equal(calls.copied.at(-1), bestFallbackAcc.id);
+
+      ctx.quickPickInvocations.length = 0;
+      ctx.setNextQuickPickSelection(() => undefined);
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount');
+      assert.equal(ctx.quickPickInvocations.length, 1);
+      assert.equal(calls.removed.length, 3, 'Canceling Command Palette picker must not delete');
+
+      ctx.setNextQuickPickSelection((items) => items.find((i) => i.label === bestFallbackAcc.email));
+      ctx.setNextWarningResponse('Delete');
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount');
+      assert.deepEqual(calls.removed[3], { id: bestFallbackAcc.id, fallbackId: undefined });
+
+      // Explicit `{ accountId }` before `lastList` hydrates must refresh & resolve directly without QuickPick
+      hydrated = false;
+      refreshStateCalls = 0;
+      ctx.quickPickInvocations.length = 0;
+      ctx.setNextWarningResponse('Delete');
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount', { accountId: bestFallbackAcc.id });
+      assert.equal(refreshStateCalls, 1, 'Unhydrated explicit accountId must hydrate once');
+      assert.equal(ctx.quickPickInvocations.length, 0, 'Unhydrated explicit accountId must NOT open QuickPick');
+      assert.deepEqual(calls.removed[4], { id: bestFallbackAcc.id, fallbackId: undefined });
+
+      // Explicit stale/missing `{ accountId }` when hydrated must return safely without QuickPick
+      ctx.quickPickInvocations.length = 0;
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount', { accountId: 'stale-missing-id' });
+      assert.equal(ctx.quickPickInvocations.length, 0, 'Stale explicit accountId must NOT open QuickPick');
+      assert.equal(calls.removed.length, 5, 'Stale explicit accountId must NOT delete anything');
+
+      // 3b-iii. `openQuickPick` forwards inline `$(trash)` button (`action: 'remove'`) to `removeAccount`
+      ctx.setNextQuickPickDriver((qp) => {
+        const target = qp.items.find((i) => i.account?.id === bestFallbackAcc.id);
+        qp.fireTriggerItemButton(target, target.buttons[1]);
+      });
+      ctx.setNextWarningResponse('Delete');
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.openQuickPick');
+      assert.deepEqual(calls.removed[5], { id: bestFallbackAcc.id, fallbackId: undefined });
+
       fakeAccounts = [sampleAcc];
 
       // 3c. `switchAccount`, `switchAccountTarget`, `copyAccountToken`, `addAccountChannel`, `captureCurrent`, `exportBackup`, `importBackup`, `openActivityExplorer`, `openSettings`
@@ -3739,7 +3802,7 @@ async function runSuiteA() {
       ]);
 
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.copyAccountToken', sampleAcc.id);
-      assert.deepEqual(calls.copied, ['cmd-acc-01']);
+      assert.deepEqual(calls.copied, [bestFallbackAcc.id, 'cmd-acc-01']);
 
       ctx.setNextQuickPickSelection((items) => items.find((i) => i.id === 'gcp'));
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.addAccountChannel', sampleAcc.id);
@@ -3770,6 +3833,119 @@ async function runSuiteA() {
       for (const d of cmdDisposables) d.dispose();
     }
     assert.equal(ctx.registeredCommands.size, 0, 'Disposing command registrations must clear all command handlers');
+
+    // 3d. Real `SwitcherController.removeAccount` single-flight guard & atomic fallback switch (`SWT-005`, `TST-001`)
+    let resolveRemoveDeferred;
+    const removeDeferred = new Promise((resolve) => {
+      resolveRemoveDeferred = resolve;
+    });
+    const ctrlRemoveCalls = [];
+    const ctrlSwitchCalls = [];
+    let ctrlListCalls = 0;
+    const ctrlAccounts = [
+      { ...activeAcc, quota: { gemini_pct: 40, claude_pct: 40, is_forbidden: false, groups: [] } },
+      { ...bestFallbackAcc },
+      { ...lowHealthyAcc },
+    ];
+    let currentCtrlAccounts = [...ctrlAccounts];
+    const raceCore = {
+      list: async () => {
+        ctrlListCalls++;
+        return {
+          clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } },
+          accounts: currentCtrlAccounts,
+        };
+      },
+      hubStatus: async () => ({ primary_user_status: null, hubs: [] }),
+      refreshQuotas: async () => ({ results: [] }),
+      recommendFallback: async () => ({ should_switch: false, active_pct: null, candidate: null, reason: '' }),
+      removeAccount: async (id) => {
+        ctrlRemoveCalls.push(id);
+        await removeDeferred;
+        currentCtrlAccounts = currentCtrlAccounts.filter((a) => a.id !== id);
+        return { id, removed: true };
+      },
+      switchAccount: async (id, target) => {
+        ctrlSwitchCalls.push({ id, target });
+        const acc = currentCtrlAccounts.find((a) => a.id === id) ?? bestFallbackAcc;
+        currentCtrlAccounts = currentCtrlAccounts.map((a) => ({
+          ...a,
+          active_on: a.id === id ? ['ide'] : [],
+        }));
+        return {
+          id: acc.id,
+          email: acc.email,
+          outcomes: [{ target: 'ide', mode: 'credentials_only' }],
+        };
+      },
+    };
+    const raceSb = new statusBar.SwitcherStatusBar();
+    const raceOut = ctx.mockVscode.window.createOutputChannel('RemoveRaceQA');
+    const raceSidebar = new sidebarProvider.SidebarProvider(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onCaptureCurrent: async () => {},
+      onAddAccount: async () => {},
+      onAddAccountByToken: async () => {},
+      onSwitchAccount: async () => {},
+      onReauthAccount: async () => {},
+      onAttachToken: async () => {},
+      onCopyAccountToken: async () => {},
+      onRemoveAccount: async () => {},
+      onUpdateAutoSwitch: async () => {},
+      onSetActivityRange: async () => {},
+      onOpenActivityExplorer: async () => {},
+      onSetPollInterval: async () => {},
+    });
+    const raceExp = new activityExplorerPanel.ActivityExplorerPanel(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onSetActivityRange: async () => {},
+    });
+    const raceCtrl = new switcherController.SwitcherController(
+      raceCore,
+      cfgStore,
+      raceSb,
+      {
+        getCachedSummary: () => createDirtyActivitySummary('24h', 0),
+        getSummary: async () => createDirtyActivitySummary('24h', 0),
+        updateUserPricing: () => undefined,
+      },
+      raceSidebar,
+      raceExp,
+      raceOut,
+    );
+    try {
+      await raceCtrl.refreshState(false);
+      assert.equal(raceCtrl.isAccountActive(ctrlAccounts[0]), true, 'isAccountActive must return true for active account');
+      assert.equal(raceCtrl.isAccountActive(ctrlAccounts[1]), false, 'isAccountActive must return false for standby account');
+
+      const listCallsBefore = ctrlListCalls;
+      ctx.warningPrompts.length = 0;
+      const removePromise = raceCtrl.removeAccount(ctrlAccounts[0], ctrlAccounts[1]);
+      // Wait one microtask tick so `removeAccount` enters `await core.removeAccount(...)`
+      await Promise.resolve();
+
+      // Concurrent `runSwitch` and `removeAccount` while deletion is in-flight MUST be blocked by single-flight `isBusy`
+      await raceCtrl.runSwitch(ctrlAccounts[2], 'all', false);
+      await raceCtrl.removeAccount(ctrlAccounts[2]);
+      assert.equal(ctrlSwitchCalls.length, 0, 'Concurrent runSwitch during removeAccount must be blocked by isBusy');
+      assert.equal(ctrlRemoveCalls.length, 1, 'Concurrent removeAccount must be blocked by isBusy');
+      assert.ok(ctx.warningPrompts.some((p) => /already in progress/i.test(p.message)));
+
+      resolveRemoveDeferred();
+      await removePromise;
+
+      assert.deepEqual(ctrlSwitchCalls, [{ id: ctrlAccounts[1].id, target: 'all' }], 'Fallback switch must execute atomically once deletion resolves');
+      assert.ok(ctrlListCalls > listCallsBefore, 'removeAccount + fallback switch must call refreshState(false)');
+      assert.equal(raceCtrl.isBusy, false, 'isBusy lock must be released after delete + fallback switch complete');
+    } finally {
+      raceCtrl.dispose();
+      raceSidebar.dispose();
+      raceExp.dispose();
+      raceSb.dispose();
+      raceOut.dispose();
+    }
 
     // 4. Full `extension.ts` `activate()` & `deactivate()` lifecycle smoke test on isolated temp vault & gemini dir
     const prevVault = process.env.AG_SWITCHER_VAULT_DIR;
@@ -5060,6 +5236,10 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         heroMenuEl?.querySelector('[data-action="copy-account-token"]')?.click();
         const heroCopyMsgs = [...window.__postedMessages];
         const heroMenuClosedAfterCopy = Boolean(document.querySelector('.hero-card .card-menu.hidden'));
+        const heroFocusAfterCopyIsMoreBtn = Boolean(
+          document.activeElement?.closest('.hero-card') &&
+            document.activeElement?.classList?.contains('card-more-btn'),
+        );
 
         const standbyHdrText = document.querySelector('.standby-section .section-hdr')?.textContent || '';
         const card1 = document.querySelector('.standby-card[data-account-id="dup-01"]');
@@ -5074,6 +5254,10 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         document.querySelector('.standby-card[data-account-id="dup-01"] .card-more-btn').click();
         document.querySelector('.standby-card[data-account-id="dup-01"] .card-menu [data-action="remove-account"]').click();
         const standbyDeleteMsgs = [...window.__postedMessages];
+        const standbyFocusAfterDeleteIsMoreBtn = Boolean(
+          document.activeElement?.closest('.standby-card[data-account-id="dup-01"]') &&
+            document.activeElement?.classList?.contains('card-more-btn'),
+        );
         const expandedAfterMenuClick = document.querySelector('.standby-card[data-account-id="dup-01"] .standby-toggle-btn').getAttribute('aria-expanded');
 
         return {
@@ -5103,6 +5287,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
           heroMenuInsideViewport: Boolean(heroMenuRect && heroMenuRect.left >= 0 && heroMenuRect.right <= window.innerWidth + 0.5),
           heroCopyMsgs,
           heroMenuClosedAfterCopy,
+          heroFocusAfterCopyIsMoreBtn,
           has5hRemainingHint: /5h\s+remaining/i.test(standbyHdrText),
           standbyOrderTierSwapMore: tierR.right <= swapR.left + 1 && swapR.right <= moreR.left + 1,
           card1CollapsedRows: card1RowsCollapsed.length,
@@ -5110,6 +5295,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
           card1CollapsedWins: card1RowsCollapsed.map(r => r.querySelector('.meter-win')?.textContent?.trim()),
           card2EmptyResetFallback: card2Resets[1],
           standbyDeleteMsgs,
+          standbyFocusAfterDeleteIsMoreBtn,
           expandedAfterMenuClick,
         };
       })()`);
@@ -5135,6 +5321,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.deepEqual(v21.heroMenuLabels, ['Copy Refresh Token', 'Delete Account']);
       assert.deepEqual(v21.heroCopyMsgs, [{ type: 'copyAccountToken', accountId: 'acc-long-01' }]);
       assert.equal(v21.heroMenuClosedAfterCopy, true, 'Card [⋯] menu must close after clicking Copy Refresh Token');
+      assert.equal(v21.heroFocusAfterCopyIsMoreBtn, true, 'Clicking Copy Refresh Token inside Hero [⋯] menu must restore focus to .card-more-btn');
       assert.equal(v21.has5hRemainingHint, false, 'STANDBY header must NOT show "5h remaining"');
       assert.equal(v21.standbyOrderTierSwapMore, true, 'Standby header order must be [Tier] [⇄] [⋯]');
       assert.equal(v21.card1CollapsedRows, 2, 'Collapsed Standby card must display Gemini 5h + 7d rows');
@@ -5142,6 +5329,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.deepEqual(v21.card1CollapsedWins, ['5h', '7d']);
       assert.equal(v21.card2EmptyResetFallback, '—', 'Missing resetTime must fall back cleanly to "—"');
       assert.deepEqual(v21.standbyDeleteMsgs, [{ type: 'removeAccount', accountId: 'dup-01' }]);
+      assert.equal(v21.standbyFocusAfterDeleteIsMoreBtn, true, 'Clicking Delete Account inside Standby [⋯] menu must restore focus to .card-more-btn');
       assert.equal(v21.expandedAfterMenuClick, 'false', 'Clicking [⋯] menu must NOT toggle Standby expansion');
 
       // Test card [⋯] menu ArrowDown navigation, Escape focus return & outside-click close
