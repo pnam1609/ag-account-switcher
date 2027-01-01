@@ -38,6 +38,7 @@ const POLL_OPTIONS: ReadonlyArray<{ ms: number; label: string }> = [
 
 const store = createInitialStore();
 const appEl = document.getElementById('app');
+let isRendering = false;
 
 interface FocusBookmark {
   id?: string;
@@ -45,6 +46,7 @@ interface FocusBookmark {
   dataId?: string;
   dataTab?: string;
   dataRange?: string;
+  dataValue?: string;
 }
 
 function captureFocusBookmark(): FocusBookmark | null {
@@ -58,6 +60,10 @@ function captureFocusBookmark(): FocusBookmark | null {
     dataId: active.dataset.id || undefined,
     dataTab: active.dataset.tab || undefined,
     dataRange: active.dataset.range || undefined,
+    dataValue:
+      active.dataset.value !== undefined && active.dataset.value !== ''
+        ? active.dataset.value
+        : undefined,
   };
 }
 
@@ -72,6 +78,7 @@ function restoreFocusBookmark(bm: FocusBookmark | null): void {
     if (bm.dataId) selector += `[data-id="${CSS.escape(bm.dataId)}"]`;
     if (bm.dataTab) selector += `[data-tab="${CSS.escape(bm.dataTab)}"]`;
     if (bm.dataRange) selector += `[data-range="${CSS.escape(bm.dataRange)}"]`;
+    if (bm.dataValue !== undefined) selector += `[data-value="${CSS.escape(bm.dataValue)}"]`;
     target = appEl.querySelector<HTMLElement>(selector);
   }
   if (target && !target.hasAttribute('disabled')) {
@@ -152,54 +159,59 @@ function renderLoadingSkeleton(): string {
 function renderApp(): void {
   if (!appEl) return;
 
-  const prevScrollTop = Math.max(
-    window.scrollY || 0,
-    document.documentElement.scrollTop || 0,
-    document.body.scrollTop || 0,
-  );
-  const focusBookmark = captureFocusBookmark();
-  const prevDetails = appEl.querySelector<HTMLDetailsElement>('details.claude-compact-fold');
-  if (prevDetails) {
-    store.claudeFoldOpen = prevDetails.open;
-  }
+  isRendering = true;
+  try {
+    const prevScrollTop = Math.max(
+      window.scrollY || 0,
+      document.documentElement.scrollTop || 0,
+      document.body.scrollTop || 0,
+    );
+    const focusBookmark = captureFocusBookmark();
+    const prevDetails = appEl.querySelector<HTMLDetailsElement>('details.claude-compact-fold');
+    if (prevDetails) {
+      store.claudeFoldOpen = prevDetails.open;
+    }
 
-  const errorHtml = renderErrorBanner(store.snapshot.errorBanner);
+    const errorHtml = renderErrorBanner(store.snapshot.errorBanner);
 
-  if (store.surface === 'explorer') {
-    appEl.innerHTML =
-      `<main class="explorer-shell">` +
-      errorHtml +
-      renderActivityView(store.snapshot.activity, 'explorer', store.snapshot.lastUpdatedMs) +
-      `</main>`;
-  } else {
-    const bodyHtml =
-      store.loading && !store.hasHydrated
-        ? renderLoadingSkeleton()
-        : store.activeTab === 'accounts'
-          ? `<div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-accounts">` +
-            renderAccountsTab(store.snapshot, {
-              openAsMenu: store.openAsMenu,
-              openCardMenuId: store.openCardMenuId,
-              claudeFoldOpen: store.claudeFoldOpen,
-              expandedStandbyIds: store.expandedStandbyIds,
-            }) +
-            `</div>`
-          : `<div id="panel-activity" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-activity">` +
-            renderActivityView(store.snapshot.activity, 'sidebar', store.snapshot.lastUpdatedMs) +
-            `</div>`;
+    if (store.surface === 'explorer') {
+      appEl.innerHTML =
+        `<main class="explorer-shell${store.loading ? ' is-loading' : ''}">` +
+        errorHtml +
+        renderActivityView(store.snapshot.activity, 'explorer', store.snapshot.lastUpdatedMs) +
+        `</main>`;
+    } else {
+      const bodyHtml =
+        store.loading && !store.hasHydrated
+          ? renderLoadingSkeleton()
+          : store.activeTab === 'accounts'
+            ? `<div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-accounts">` +
+              renderAccountsTab(store.snapshot, {
+                openAsMenu: store.openAsMenu,
+                openCardMenuId: store.openCardMenuId,
+                claudeFoldOpen: store.claudeFoldOpen,
+                expandedStandbyIds: store.expandedStandbyIds,
+              }) +
+              `</div>`
+            : `<div id="panel-activity" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-activity">` +
+              renderActivityView(store.snapshot.activity, 'sidebar', store.snapshot.lastUpdatedMs) +
+              `</div>`;
 
-    appEl.innerHTML =
-      `<div class="sidebar-shell${store.loading ? ' is-loading' : ''}">` +
-      renderSegmentedTabs(store.activeTab) +
-      errorHtml +
-      `<main class="sidebar-main">${bodyHtml}</main>` +
-      renderFooter(store.snapshot) +
-      `</div>`;
-  }
+      appEl.innerHTML =
+        `<div class="sidebar-shell${store.loading ? ' is-loading' : ''}">` +
+        renderSegmentedTabs(store.activeTab) +
+        errorHtml +
+        `<main class="sidebar-main">${bodyHtml}</main>` +
+        renderFooter(store.snapshot) +
+        `</div>`;
+    }
 
-  restoreFocusBookmark(focusBookmark);
-  if (prevScrollTop > 0) {
-    window.scrollTo(0, prevScrollTop);
+    restoreFocusBookmark(focusBookmark);
+    if (prevScrollTop > 0) {
+      window.scrollTo(0, prevScrollTop);
+    }
+  } finally {
+    isRendering = false;
   }
 }
 
@@ -254,17 +266,79 @@ function setOpenCardMenu(nextCardId: string | null, returnFocus = false): void {
   }
 }
 
+function closeAsMenuInPlace(returnFocus = false): void {
+  const prevMenu = store.openAsMenu;
+  if (!prevMenu) return;
+  store.openAsMenu = null;
+  const btnId = prevMenu === 'threshold' ? 'asThresholdBtn' : 'asPoolBtn';
+  const menuId = prevMenu === 'threshold' ? 'asThresholdMenu' : 'asPoolMenu';
+  const btn = document.getElementById(btnId);
+  const menu = document.getElementById(menuId);
+  menu?.classList.add('hidden');
+  btn?.setAttribute('aria-expanded', 'false');
+  btn?.closest('.as-dropdown')?.classList.remove('is-open');
+  if (returnFocus) {
+    btn?.focus({ preventScroll: true });
+  }
+}
+
+function closeCardMenuInPlace(returnFocus = false): void {
+  const prevCardId = store.openCardMenuId;
+  if (!prevCardId) return;
+  store.openCardMenuId = null;
+  const menu = document.getElementById(`card-menu-${prevCardId}`);
+  const btn = appEl?.querySelector<HTMLElement>(
+    `.card-more-btn[data-id="${CSS.escape(prevCardId)}"]`,
+  );
+  menu?.classList.add('hidden');
+  btn?.setAttribute('aria-expanded', 'false');
+  btn?.closest('.hero-card, .standby-card')?.classList.remove('has-open-menu');
+  if (returnFocus) {
+    btn?.focus({ preventScroll: true });
+  }
+}
+
+function handleFocusIn(event: FocusEvent): void {
+  if (isRendering) return;
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  if (store.openAsMenu) {
+    const btnId = store.openAsMenu === 'threshold' ? 'asThresholdBtn' : 'asPoolBtn';
+    const openDropdown = document.getElementById(btnId)?.closest('.as-dropdown');
+    if (!openDropdown || target.closest('.as-dropdown') !== openDropdown) {
+      closeAsMenuInPlace(false);
+    }
+  }
+  if (store.openCardMenuId) {
+    const openWrap = document
+      .getElementById(`card-menu-${store.openCardMenuId}`)
+      ?.closest('.card-menu-wrap');
+    if (!openWrap || target.closest('.card-menu-wrap') !== openWrap) {
+      closeCardMenuInPlace(false);
+    }
+  }
+}
+
 function handleClick(event: MouseEvent): void {
   const rawTarget = event.target;
   if (!(rawTarget instanceof Element)) return;
 
-  // Close Auto-Switch dropdown menu when clicking outside
-  if (store.openAsMenu && !rawTarget.closest('.as-dropdown')) {
-    setOpenAsMenu(null);
+  // Close Auto-Switch dropdown menu when clicking outside (DOM-preserving so sibling button clicks stay intact)
+  if (store.openAsMenu) {
+    const btnId = store.openAsMenu === 'threshold' ? 'asThresholdBtn' : 'asPoolBtn';
+    const openDropdown = document.getElementById(btnId)?.closest('.as-dropdown');
+    if (!openDropdown || rawTarget.closest('.as-dropdown') !== openDropdown) {
+      closeAsMenuInPlace(false);
+    }
   }
   // Close Account card overflow menu when clicking outside
-  if (store.openCardMenuId && !rawTarget.closest('.card-menu-wrap')) {
-    setOpenCardMenu(null);
+  if (store.openCardMenuId) {
+    const openWrap = document
+      .getElementById(`card-menu-${store.openCardMenuId}`)
+      ?.closest('.card-menu-wrap');
+    if (!openWrap || rawTarget.closest('.card-menu-wrap') !== openWrap) {
+      closeCardMenuInPlace(false);
+    }
   }
 
   const actionEl = rawTarget.closest<HTMLElement>('[data-action]');
@@ -463,6 +537,23 @@ function handleKeydown(event: KeyboardEvent): void {
     }
   }
 
+  if (event.key === 'Tab') {
+    if (store.openCardMenuId) {
+      const openWrap = document
+        .getElementById(`card-menu-${store.openCardMenuId}`)
+        ?.closest('.card-menu-wrap');
+      const inside = event.target instanceof Element && Boolean(openWrap?.contains(event.target));
+      closeCardMenuInPlace(inside);
+    }
+    if (store.openAsMenu) {
+      const btnId = store.openAsMenu === 'threshold' ? 'asThresholdBtn' : 'asPoolBtn';
+      const openDrop = document.getElementById(btnId)?.closest('.as-dropdown');
+      const inside = event.target instanceof Element && Boolean(openDrop?.contains(event.target));
+      closeAsMenuInPlace(inside);
+    }
+    return;
+  }
+
   const target = event.target;
   if (store.openCardMenuId && target instanceof HTMLElement && target.closest('.card-menu')) {
     const menuEl = target.closest('.card-menu');
@@ -542,7 +633,7 @@ function handleHostMessage(event: MessageEvent): void {
     case 'snapshot': {
       const incoming = msg.snapshot;
       if (!incoming) return;
-      if (incoming.errorBanner && incoming.errorBanner !== store.dismissedErrorBanner) {
+      if (!incoming.errorBanner || incoming.errorBanner !== store.dismissedErrorBanner) {
         store.dismissedErrorBanner = null;
       }
       if (
@@ -570,7 +661,7 @@ function handleHostMessage(event: MessageEvent): void {
     case 'loading': {
       store.loading = Boolean(msg.loading);
       if (store.hasHydrated) {
-        const shell = appEl?.querySelector('.sidebar-shell');
+        const shell = appEl?.querySelector('.sidebar-shell, .explorer-shell');
         shell?.classList.toggle('is-loading', store.loading);
       } else {
         renderApp();
@@ -593,6 +684,7 @@ function handleHostMessage(event: MessageEvent): void {
 // Attach delegated listeners ONCE (zero listener leaks across re-renders)
 document.addEventListener('click', handleClick);
 document.addEventListener('keydown', handleKeydown);
+document.addEventListener('focusin', handleFocusIn);
 appEl?.addEventListener('change', handleChange);
 appEl?.addEventListener(
   'toggle',

@@ -17,6 +17,10 @@ body[data-surface='explorer'] {
   padding: 20px 24px 28px;
 }
 
+.explorer-shell.is-loading {
+  opacity: 0.92;
+}
+
 .explorer-hdr {
   display: flex;
   align-items: center;

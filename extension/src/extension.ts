@@ -12,7 +12,7 @@ import { appendSafeLog, attachOutputChannel } from './utils/logger';
 
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel('AG Account Switcher');
-  attachOutputChannel(output);
+  const loggerAttachment = attachOutputChannel(output);
 
   const core = new CoreClient(context);
   const config = new ConfigStore(context);
@@ -102,6 +102,7 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   context.subscriptions.push(
+    loggerAttachment,
     output,
     statusBar,
     sidebar,

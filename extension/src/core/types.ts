@@ -275,7 +275,7 @@ export interface ActiveClientsStatus {
 
 export interface QuotaBucket {
   display_name?: string;
-  reset_time: string;
+  reset_time?: string;
   remaining_fraction: number;
   window: string;
   bucket_id: string;
@@ -298,7 +298,7 @@ export interface QuotaView {
 
 export interface AccountView {
   last_used: number;
-  quota?: QuotaView;
+  quota?: QuotaView | null;
   active_on: Array<string>;
   appeal_url?: string;
   validation_url?: string;
@@ -307,7 +307,7 @@ export interface AccountView {
   disabled: boolean;
   has_device_profile: boolean;
   channels: Array<string>;
-  name?: string;
+  name?: string | null;
   email: string;
   id: string;
 }
@@ -395,9 +395,9 @@ export interface QuotaRefreshItem {
   appeal_url?: string;
   validation_url?: string;
   error?: string;
-  subscription_tier?: string;
-  gemini_pct?: number;
-  claude_pct?: number;
+  subscription_tier?: string | null;
+  gemini_pct?: number | null;
+  claude_pct?: number | null;
   ok: boolean;
   email: string;
   account_id: string;

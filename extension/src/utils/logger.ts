@@ -65,15 +65,24 @@ function dispatchToSink(
 ): void {
   if (!sinkState.channel) return;
   if (level !== LogLevel.DIAG && level < sinkState.floor) return;
-  sinkState.channel.appendLine(formatLogEntry(scope, level, message, details));
+  const entry = formatLogEntry(scope, level, message, details);
+  sinkState.channel.appendLine(entry);
+  appendSandboxOutputLog(entry);
 }
 
 export function attachOutputChannel(
   channel: OutputSink,
   level: LogLevel = LogLevel.INFO,
-): void {
+): vscode.Disposable {
   sinkState.channel = channel;
   sinkState.floor = level;
+  return {
+    dispose: () => {
+      if (sinkState.channel === channel) {
+        sinkState.channel = null;
+      }
+    },
+  };
 }
 
 export function appendSafeLog(channel: OutputSink | null, line: string): void {

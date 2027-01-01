@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { MUTED_LOW_QUOTA_STATE_KEY } from '../constants';
+import { MUTED_LOW_QUOTA_STATE_KEY, readStrictBoolean } from '../constants';
 import type {
   AutoSwitchConfigView,
   AutoSwitchPoolMode,
@@ -35,7 +35,7 @@ export class ConfigStore {
     const pool: AutoSwitchPoolMode =
       rawPool === 'gemini' || rawPool === 'claude' || rawPool === 'any' ? rawPool : 'any';
     return {
-      enabled: Boolean(c.get<unknown>('autoSwitchEnabled', false)),
+      enabled: readStrictBoolean(c.get<unknown>('autoSwitchEnabled', false), false),
       threshold: this.getQuotaAlertThreshold(),
       pool,
     };
@@ -68,7 +68,7 @@ export class ConfigStore {
   }
 
   public getSyncWsl(): boolean {
-    return this.cfg().get<boolean>('syncWsl', true);
+    return readStrictBoolean(this.cfg().get<unknown>('syncWsl', true), true);
   }
 
   public isSyncWslEnabled(): boolean {
@@ -76,16 +76,15 @@ export class ConfigStore {
   }
 
   public getCliAutoEnableSharedServer(): boolean {
-    const raw = this.cfg().get<unknown>('cliAutoEnableSharedServer', true);
-    return typeof raw === 'boolean' ? raw : true;
+    return readStrictBoolean(this.cfg().get<unknown>('cliAutoEnableSharedServer', true), true);
   }
 
   public isAutoCaptureOnStartupEnabled(): boolean {
-    return this.cfg().get<boolean>('autoCaptureOnStartup', true);
+    return readStrictBoolean(this.cfg().get<unknown>('autoCaptureOnStartup', true), true);
   }
 
   public isLiveExternalSyncEnabled(): boolean {
-    return this.cfg().get<boolean>('liveExternalSync', true);
+    return readStrictBoolean(this.cfg().get<unknown>('liveExternalSync', true), true);
   }
 
   public getModelPricing(): ModelPricingOverrides | undefined {
