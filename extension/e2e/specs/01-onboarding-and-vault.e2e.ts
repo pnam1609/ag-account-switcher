@@ -224,7 +224,8 @@ e2e.describe('01 — Onboarding, HKDF Vault, Dirty Stress Layout & Tombstone Hyg
       alpha.email,
     );
 
-    // 1. Click [🔑] on Hero Card -> writes Alpha's refresh token strictly to <sandbox>/clipboard.txt
+    // 1. Open [⋯] menu on Hero Card -> click Copy Refresh Token -> writes Alpha's refresh token strictly to <sandbox>/clipboard.txt
+    await sidebar.locator('.hero-card [data-action="toggle-card-menu"]').click();
     await sidebar.locator('.hero-card [data-action="copy-account-token"]').click();
     await expect
       .poll(() => wb.readSandboxClipboard(), { timeout: 8_000 })
@@ -240,16 +241,18 @@ e2e.describe('01 — Onboarding, HKDF Vault, Dirty Stress Layout & Tombstone Hyg
     await exportPromise;
     expect(fs.existsSync(backupPath)).toBe(true);
 
-    // 3. Trigger Remove Account command (non-blocking because it awaits custom modal confirmation)
-    const removePromise = wb.executeCommand('antigravitySwitcher.removeAccount', {
-      accountId: 'acc-beta',
-    });
+    // 3. Open Standby [⋯] menu -> click Delete Account -> confirm modal 'Delete'
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="toggle-card-menu"]')
+      .click();
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="remove-account"]')
+      .click();
 
     const dialog = page.locator('.monaco-dialog-box');
     await expect(dialog).toBeVisible();
     await expect(dialog).toContainText(beta.email);
-    await dialog.locator('.monaco-button').filter({ hasText: /^Remove$/ }).click();
-    await removePromise;
+    await dialog.locator('.monaco-button').filter({ hasText: /^Delete$/ }).click();
 
     await expect(sidebar.locator('.standby-card')).toHaveCount(0);
     await expect(sidebar.locator('#app')).not.toContainText(beta.email);

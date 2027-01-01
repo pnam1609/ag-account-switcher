@@ -168,14 +168,6 @@
         {
           "command": "antigravitySwitcher.addAccountChannel",
           "when": "false"
-        },
-        {
-          "command": "antigravitySwitcher.removeAccount",
-          "when": "false"
-        },
-        {
-          "command": "antigravitySwitcher.copyAccountToken",
-          "when": "false"
         }
       ],
       "view/title": [
@@ -223,32 +215,32 @@
       "webview/context": [
         {
           "command": "antigravitySwitcher.switchAccount",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "when": "webviewId == antigravitySwitcher.accountsView && webviewSection == accountCard",
           "group": "1_switch@1"
         },
         {
           "command": "antigravitySwitcher.switchAccountTarget",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "when": "webviewId == antigravitySwitcher.accountsView && webviewSection == accountCard",
           "group": "1_switch@2"
         },
         {
           "command": "antigravitySwitcher.copyAccountToken",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "when": "webviewId == antigravitySwitcher.accountsView && webviewSection == accountCard",
           "group": "2_manage@0"
         },
         {
           "command": "antigravitySwitcher.addAccountChannel",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "when": "webviewId == antigravitySwitcher.accountsView && webviewSection == accountCard",
           "group": "2_manage@1"
         },
         {
           "command": "antigravitySwitcher.addAccountByToken",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "when": "webviewId == antigravitySwitcher.accountsView && webviewSection == accountCard",
           "group": "2_manage@2"
         },
         {
           "command": "antigravitySwitcher.removeAccount",
-          "when": "view == antigravitySwitcher.accountsView && webviewSection == accountCard",
+          "when": "webviewId == antigravitySwitcher.accountsView && webviewSection == accountCard",
           "group": "3_danger@1"
         }
       ]

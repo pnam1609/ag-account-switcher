@@ -79,17 +79,17 @@ Zero hardcoded UI chrome hex colors are allowed in extension CSS or TypeScript. 
 2. **Automation Pod (1-row hairline card):**
    - **`Auto-Switch` Row:** Toggle switch + 2 separated hairline micro-chips (`[≤ 5% ▾]` `[Any ▾]`, centered horizontally & vertically; both chips remain visible and operable down to `240px`).
 3. **Active Account Hero Card:**
-   - **Identity Row:** `6px` green active dot + truncated email (`min-width: 0; ellipsis`) + pastel `TierPill` (`Ultra`) + right-aligned **`[🔑]` Copy Token** icon button (`copy-account-token`, zero-leak OS clipboard piping).
+   - **Identity Row:** `6px` green active dot + flex-expanding truncated email (`min-width: 0; ellipsis`) + right-aligned pastel `TierPill` (`Ultra`) + **`[⋯]` Overflow Menu** button (`Copy Refresh Token` and `Delete Account` with verb-named modal confirmation naming the fallback account).
    - **Gemini Pool (always expanded, top):** 4-column window rows (`[🕐 5h]` / `[🕐 7d]` | track | `%` | individual reset countdown or `—`).
    - **Claude Pool (below Gemini):**
      - At `>= 261px`: Full `5h` + `7d` rows aligned identically to Gemini (with clock icons and individual reset countdowns).
      - At `<= 260px` (`@container (max-width: 260px)`): Automatically collapses into a native `<details>` disclosure (`▸ Claude   5h 85% · 7d 62%`) so the sidebar stays scannable without vertical bloat or horizontal overflow.
 4. **Standby List (`STANDBY · N`):**
-   - Each standby card displays a collapsible toggle button (`▸`/`▾` + `email` ellipsis) + monochrome `TierPill` + **`[🔑]` Copy Token** (copies directly to OS clipboard in Rust core with zero stdout/Webview leakage) + **`[⇄]` Switch** (`v2 / GhostIconButton`) on row 1.
+   - Each standby card displays a collapsible toggle button (`▸`/`▾` + `email` ellipsis) + right-aligned monochrome `TierPill` + **`[⇄]` Switch** (`v2 / GhostIconButton`) + **`[⋯]` Overflow Menu** (`Copy Refresh Token` and `Delete Account`) on row 1.
    - Collapsed by default: displays **Gemini `5h` + `7d`** rows (with clock icons and individual reset timers) so users can compare manual switch targets at a glance.
    - Expanded on click (`▾`): reveals **`Gemini`** and **`Claude`** labeled sections with full `5h` + `7d` rows and reset timers, persisting expanded state across auto-refreshes.
    - Validation-blocked / expired accounts display a coral alert icon, `[Verify]` button, and single-line copy (`Session expired · Re-authentication required`).
-   - Right-clicking any account card opens the native VS Code `webview/context` menu (`data-vscode-context`) for Switch, Switch for Specific Client, Copy Refresh Token, Add Channel, Add by Token, and Remove.
+   - Right-clicking any account card opens the native VS Code `webview/context` menu (`webviewId == antigravitySwitcher.accountsView && webviewSection == accountCard` + `data-vscode-context`) for Switch, Switch for Specific Client, Copy Refresh Token, Add Channel, Add by Token, and Remove.
 5. **Clean Footer:** `Updated 12s ago` (left) and `Auto-refresh · 1m` (right; omitted at `<= 260px`). Zero `WSL ✓` or `Zero-Interrupt` footer clutter.
 
 ### 4.2 Tab 2 — `Activity` & Full-Width `Activity & Cost Explorer`
@@ -109,7 +109,7 @@ Zero hardcoded UI chrome hex colors are allowed in extension CSS or TypeScript. 
 | **Marketplace & Explorer Tab Icon (`extension/media/icon.png`)** | `512×512` crisp Retina PNG (**MP-1 Official Aurora + Glass Twin** — Google Antigravity 4-color Aurora mesh + frosted glass standby profile on dark obsidian squircle), used for Marketplace `"icon"` and `ActivityExplorerPanel.iconPath` |
 | **Status Bar (`StatusBarItem`)** | Single right-aligned item using custom app logo font `$(ag-switcher-logo)` (`extension/media/ag-icons.woff` via `contributes.icons`): `$(ag-switcher-logo) 5h: 94% · 7d: 88%` (defaults to Gemini `5h` & `7d`, omits email for calm density; switches to `statusBarItem.warningBackground` at `<= threshold`, `statusBarItem.errorBackground` at `0%` or `Verify` when blocked, and `$(sync~spin)` while switching) |
 | **Status Bar Hover Tooltip** | Streamlined read-only `vscode.MarkdownString` (`supportThemeIcons = true`, `supportHtml = true`, `isTrusted = false`) showing active status dot + email + pastel Plan Tier pill (flat `contrastBorder` in HC), theme-synced vector SVG `5h`/`7d` progress bars using v2.3 Soft Semantic Colors (**Gemini** sky blue, **Claude / 3P** warm orange, amber warning / coral error overrides) with reset countdowns, and a compact status footer (`Auto-Switch · Clients`) |
-| **QuickPick Switcher** | Native `vscode.window.createQuickPick` (`AG Account Switcher`) with `Active`, `Standby` (sorted highest Gemini `5h`/`7d` first), and `Actions` separators, Title Case tier labels (`Ultra · G 93% / 43% · C 100%`), `$(clock)` reset timers, friendly client names (`IDE, Desktop, agy`), per-row `$(key)` Copy Refresh Token button, and `$(refresh)` / `$(gear)` title bar buttons |
+| **QuickPick Switcher** | Native `vscode.window.createQuickPick` (`AG Account Switcher`) with `Active`, `Standby` (sorted highest Gemini `5h`/`7d` first), and `Actions` separators, Title Case tier labels (`Ultra · G 93% / 43% · C 100%`), `$(clock)` reset timers, friendly client names (`IDE, Desktop, agy`), per-row `$(key)` Copy Refresh Token & `$(trash)` Delete Account buttons, and `$(refresh)` / `$(gear)` title bar buttons |
 | **View Title Toolbar** | Clean `AG Account Switcher` header (no redundant subtitle) with 4 inline Codicons (`$(add)`, `$(key)`, `$(cloud-download)`, `$(refresh)`) plus overflow `⋯` menu |
 
 ---

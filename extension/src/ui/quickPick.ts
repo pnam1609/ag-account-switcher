@@ -12,6 +12,7 @@ export type QuickPickAction =
   | { action: 'switch'; account: AccountView }
   | { action: 'reauth'; account: AccountView }
   | { action: 'copyToken'; account: AccountView }
+  | { action: 'remove'; account: AccountView }
   | { action: 'addOAuth' }
   | { action: 'addByToken' }
   | { action: 'capture' }
@@ -24,7 +25,7 @@ export interface SwitcherQuickPickItem extends vscode.QuickPickItem {
 }
 
 interface QuickPickButtonWithId extends vscode.QuickInputButton {
-  readonly id: 'copyToken' | 'refresh' | 'openSettings';
+  readonly id: 'copyToken' | 'remove' | 'refresh' | 'openSettings';
 }
 
 interface ParsedAccountEntry {
@@ -111,6 +112,7 @@ function buildAccountItem(
   entry: ParsedAccountEntry,
   alertThreshold: number,
   copyTokenButton: QuickPickButtonWithId,
+  removeAccountButton: QuickPickButtonWithId,
 ): SwitcherQuickPickItem {
   const { account: acc, isActive, isBlocked, tierLabel, g5, g7, c5, g5Reset, g7Reset } = entry;
   const isLow =
@@ -188,7 +190,7 @@ function buildAccountItem(
     label: `${icon} ${acc.email}`,
     description: descParts.join(' · '),
     detail: detailParts.length > 0 ? detailParts.join(' · ') : undefined,
-    buttons: [copyTokenButton],
+    buttons: [copyTokenButton, removeAccountButton],
     action: isBlocked ? 'reauth' : 'switch',
     account: acc,
   };
@@ -200,6 +202,7 @@ export function buildAccountQuickPickItems(
 ): SwitcherQuickPickItem[] {
   const items: SwitcherQuickPickItem[] = [];
   const copyTokenButton = createButton('copyToken', 'key', 'Copy Refresh Token');
+  const removeAccountButton = createButton('remove', 'trash', 'Delete Account');
 
   if (state && state.accounts.length > 0) {
     const parsed = state.accounts.map(parseAccountEntry);
@@ -212,7 +215,7 @@ export function buildAccountQuickPickItems(
         kind: vscode.QuickPickItemKind.Separator,
       });
       for (const entry of activeEntries) {
-        items.push(buildAccountItem(entry, alertThreshold, copyTokenButton));
+        items.push(buildAccountItem(entry, alertThreshold, copyTokenButton, removeAccountButton));
       }
     }
 
@@ -222,7 +225,7 @@ export function buildAccountQuickPickItems(
         kind: vscode.QuickPickItemKind.Separator,
       });
       for (const entry of standbyEntries) {
-        items.push(buildAccountItem(entry, alertThreshold, copyTokenButton));
+        items.push(buildAccountItem(entry, alertThreshold, copyTokenButton, removeAccountButton));
       }
     }
   }
@@ -296,7 +299,12 @@ export async function showAccountQuickPick(
           finish(undefined);
           return;
         }
-        if (picked.action === 'switch' || picked.action === 'reauth' || picked.action === 'copyToken') {
+        if (
+          picked.action === 'switch' ||
+          picked.action === 'reauth' ||
+          picked.action === 'copyToken' ||
+          picked.action === 'remove'
+        ) {
           if (!picked.account) {
             finish(undefined);
             return;
@@ -318,6 +326,8 @@ export async function showAccountQuickPick(
         const id = (event.button as Partial<QuickPickButtonWithId>).id;
         if (id === 'copyToken' && event.item.account) {
           finish({ action: 'copyToken', account: event.item.account });
+        } else if (id === 'remove' && event.item.account) {
+          finish({ action: 'remove', account: event.item.account });
         }
       }),
       qp.onDidHide(() => {

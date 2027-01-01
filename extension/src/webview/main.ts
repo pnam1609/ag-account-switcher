@@ -179,6 +179,7 @@ function renderApp(): void {
           ? `<div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-accounts">` +
             renderAccountsTab(store.snapshot, {
               openAsMenu: store.openAsMenu,
+              openCardMenuId: store.openCardMenuId,
               claudeFoldOpen: store.claudeFoldOpen,
               expandedStandbyIds: store.expandedStandbyIds,
             }) +
@@ -206,6 +207,7 @@ function switchTab(nextTab: SidebarTab, focusTab = false): void {
   if (store.surface !== 'sidebar' || store.activeTab === nextTab) return;
   store.activeTab = nextTab;
   store.openAsMenu = null;
+  store.openCardMenuId = null;
   persistStore(store);
   renderApp();
   announceStatus(nextTab === 'accounts' ? 'Accounts tab selected' : 'Activity tab selected');
@@ -218,6 +220,9 @@ function setOpenAsMenu(nextMenu: AutoSwitchMenuKind | null, returnFocus = false)
   const prevMenu = store.openAsMenu;
   if (prevMenu === nextMenu) return;
   store.openAsMenu = nextMenu;
+  if (nextMenu) {
+    store.openCardMenuId = null;
+  }
   renderApp();
   if (nextMenu) {
     const menuId = nextMenu === 'threshold' ? 'asThresholdMenu' : 'asPoolMenu';
@@ -231,6 +236,24 @@ function setOpenAsMenu(nextMenu: AutoSwitchMenuKind | null, returnFocus = false)
   }
 }
 
+function setOpenCardMenu(nextCardId: string | null, returnFocus = false): void {
+  const prevCardId = store.openCardMenuId;
+  if (prevCardId === nextCardId) return;
+  store.openCardMenuId = nextCardId;
+  if (nextCardId) {
+    store.openAsMenu = null;
+  }
+  renderApp();
+  if (nextCardId) {
+    const menuEl = document.getElementById(`card-menu-${nextCardId}`);
+    menuEl?.querySelector<HTMLElement>('.card-menu-opt')?.focus({ preventScroll: true });
+  } else if (returnFocus && prevCardId) {
+    appEl
+      ?.querySelector<HTMLElement>(`.card-more-btn[data-id="${CSS.escape(prevCardId)}"]`)
+      ?.focus({ preventScroll: true });
+  }
+}
+
 function handleClick(event: MouseEvent): void {
   const rawTarget = event.target;
   if (!(rawTarget instanceof Element)) return;
@@ -238,6 +261,10 @@ function handleClick(event: MouseEvent): void {
   // Close Auto-Switch dropdown menu when clicking outside
   if (store.openAsMenu && !rawTarget.closest('.as-dropdown')) {
     setOpenAsMenu(null);
+  }
+  // Close Account card overflow menu when clicking outside
+  if (store.openCardMenuId && !rawTarget.closest('.card-menu-wrap')) {
+    setOpenCardMenu(null);
   }
 
   const actionEl = rawTarget.closest<HTMLElement>('[data-action]');
@@ -313,9 +340,19 @@ function handleClick(event: MouseEvent): void {
       }
       break;
     }
+    case 'toggle-card-menu': {
+      const cardId = actionEl.dataset.id;
+      if (cardId) {
+        setOpenCardMenu(store.openCardMenuId === cardId ? null : cardId, true);
+      }
+      break;
+    }
     case 'copy-account-token': {
       const accountId = actionEl.dataset.id;
       if (accountId) {
+        if (store.openCardMenuId) {
+          setOpenCardMenu(null, true);
+        }
         postToHost({ type: 'copyAccountToken', accountId });
         announceStatus('Copying account refresh token…');
       }
@@ -346,6 +383,9 @@ function handleClick(event: MouseEvent): void {
     case 'remove-account': {
       const accountId = actionEl.dataset.id;
       if (accountId) {
+        if (store.openCardMenuId) {
+          setOpenCardMenu(null, true);
+        }
         postToHost({ type: 'removeAccount', accountId });
       }
       break;
@@ -411,6 +451,11 @@ function handleChange(event: Event): void {
 
 function handleKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
+    if (store.openCardMenuId) {
+      event.preventDefault();
+      setOpenCardMenu(null, true);
+      return;
+    }
     if (store.openAsMenu) {
       event.preventDefault();
       setOpenAsMenu(null, true);
@@ -419,6 +464,33 @@ function handleKeydown(event: KeyboardEvent): void {
   }
 
   const target = event.target;
+  if (store.openCardMenuId && target instanceof HTMLElement && target.closest('.card-menu')) {
+    const menuEl = target.closest('.card-menu');
+    const opts = menuEl ? Array.from(menuEl.querySelectorAll<HTMLElement>('.card-menu-opt')) : [];
+    const curIdx = opts.indexOf(target);
+    if (opts.length > 0 && curIdx !== -1) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        opts[(curIdx + 1) % opts.length]?.focus();
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        opts[(curIdx - 1 + opts.length) % opts.length]?.focus();
+        return;
+      }
+      if (event.key === 'Home') {
+        event.preventDefault();
+        opts[0]?.focus();
+        return;
+      }
+      if (event.key === 'End') {
+        event.preventDefault();
+        opts[opts.length - 1]?.focus();
+        return;
+      }
+    }
+  }
   if (store.openAsMenu && target instanceof HTMLElement && target.closest('.as-menu')) {
     const menuEl = target.closest('.as-menu');
     const opts = menuEl ? Array.from(menuEl.querySelectorAll<HTMLElement>('.as-menu-opt')) : [];
@@ -480,6 +552,13 @@ function handleHostMessage(event: MessageEvent): void {
       ) {
         store.activeTab = incoming.activeTab;
         store.lastHostRequestedTab = incoming.activeTab;
+      }
+      if (
+        store.openCardMenuId &&
+        (!Array.isArray(incoming.accountCards) ||
+          !incoming.accountCards.some((card) => card.id === store.openCardMenuId))
+      ) {
+        store.openCardMenuId = null;
       }
       store.snapshot = incoming;
       store.hasHydrated = true;

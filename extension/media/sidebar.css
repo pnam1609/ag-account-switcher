@@ -562,7 +562,7 @@ body.ag-theme-recalc {
 }
 
 .hero-email {
-  flex: 0 1 auto;
+  flex: 1 1 auto;
   font-size: 12px;
   font-weight: 600;
 }
@@ -620,11 +620,70 @@ body.ag-theme-recalc {
 }
 
 .hero-right {
-  margin-left: auto;
+  margin-left: 0;
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
-  gap: 6px;
+  gap: 4px;
+}
+
+.hero-card.has-open-menu,
+.standby-card.has-open-menu {
+  position: relative;
+  z-index: 30;
+}
+
+.card-menu-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.card-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 50;
+  min-width: 150px;
+  max-width: calc(100vw - 24px);
+  padding: 4px;
+  border-radius: 7px;
+  background: var(--vscode-menu-background, var(--vscode-dropdown-background, var(--ag-bg-card-active)));
+  border: 1px solid var(--ag-border-strong);
+  box-shadow: var(--ag-menu-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.card-menu.hidden {
+  display: none;
+}
+
+.card-menu-opt {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--vscode-menu-foreground, var(--vscode-dropdown-foreground, var(--ag-fg-primary)));
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.card-menu-opt:hover {
+  background: var(--vscode-list-hoverBackground, var(--ag-hover));
+}
+
+.card-menu-opt.is-danger {
+  color: var(--ag-error);
 }
 
 .card-divider {
@@ -961,6 +1020,7 @@ body.ag-theme-recalc {
 }
 
 .card-icon-btn:not(:disabled):hover,
+.card-more-btn[aria-expanded='true'],
 .swap-btn:not(:disabled):hover {
   color: var(--ag-fg-primary);
   background: var(--ag-hover);
@@ -1560,6 +1620,14 @@ body.ag-theme-recalc {
     gap: 3px;
   }
 
+  .hero-right {
+    gap: 3px;
+  }
+
+  .card-menu {
+    min-width: 142px;
+  }
+
   .card-icon-btn,
   .swap-btn {
     width: 22px;
@@ -1671,6 +1739,7 @@ body.vscode-high-contrast
     .seg-tabs,
     .control-pod,
     .as-menu,
+    .card-menu,
     .hero-card,
     .standby-card,
     .empty-state,
@@ -1695,6 +1764,7 @@ body.vscode-high-contrast-light
     .seg-tabs,
     .control-pod,
     .as-menu,
+    .card-menu,
     .hero-card,
     .standby-card,
     .empty-state,
@@ -1724,6 +1794,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light)
     .sw-toggle,
     .as-chip,
     .as-menu-opt,
+    .card-menu-opt,
     .icon-dismiss-btn,
     .standby-toggle-btn,
     .card-icon-btn,
@@ -1745,6 +1816,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light)
   :is(
     .seg-tab,
     .as-chip,
+    .card-more-btn,
     .standby-toggle-btn,
     .range-chip
   ):not(:disabled, [aria-disabled='true'], :focus-visible):is([aria-expanded='true'], [aria-pressed='true'], [aria-selected='true']) {

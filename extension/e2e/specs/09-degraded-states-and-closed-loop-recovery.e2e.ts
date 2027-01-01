@@ -362,9 +362,9 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     await expect(saveBtn).toBeVisible();
     await expect(saveBtn).toHaveText('Save');
 
-    // Click [Save] -> captures untracked session into Vault and transitions Hero Card to tracked S1 ([🔑] Copy Token)
+    // Click [Save] -> captures untracked session into Vault and transitions Hero Card to tracked S1 ([⋯] Overflow Menu)
     await saveBtn.click();
-    await expect(hero.locator('[data-action="copy-account-token"]')).toBeVisible();
+    await expect(hero.locator('[data-action="toggle-card-menu"]')).toBeVisible();
     await expect(hero.locator('[data-action="capture-current"]')).toHaveCount(0);
   });
 

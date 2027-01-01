@@ -40,6 +40,7 @@ export interface UiStore {
   hasHydrated: boolean;
   loading: boolean;
   openAsMenu: AutoSwitchMenuKind | null;
+  openCardMenuId: string | null;
   claudeFoldOpen: boolean;
   expandedStandbyIds: Set<string>;
   dismissedErrorBanner: string | null;
@@ -83,6 +84,7 @@ export function createInitialStore(): UiStore {
     hasHydrated: hasValidSnapshot,
     loading: !hasValidSnapshot,
     openAsMenu: null,
+    openCardMenuId: null,
     claudeFoldOpen: false,
     expandedStandbyIds: new Set<string>(),
     dismissedErrorBanner: null,
