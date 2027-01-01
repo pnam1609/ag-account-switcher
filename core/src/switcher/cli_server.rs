@@ -11,6 +11,7 @@ use crate::targets::runtime_probe;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +24,7 @@ const CLI_CASE2_ADOPT_WAIT_MS: u64 = 1_200;
 const CLI_CASE2_POLL_INTERVAL_MS: u64 = 120;
 const CLI_RESPAWN_DISCOVERY_WAIT_MS: u64 = 4_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DiscoveredCliServer {
     pub pid: u32,
     pub http_port: u16,
@@ -31,6 +32,19 @@ pub struct DiscoveredCliServer {
     pub csrf_token: String,
     pub version: Option<String>,
     pub exe_path: Option<PathBuf>,
+}
+
+impl fmt::Debug for DiscoveredCliServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveredCliServer")
+            .field("pid", &self.pid)
+            .field("http_port", &self.http_port)
+            .field("https_port", &self.https_port)
+            .field("csrf_token", &"[REDACTED]")
+            .field("version", &self.version)
+            .field("exe_path", &self.exe_path)
+            .finish()
+    }
 }
 
 impl DiscoveredCliServer {
@@ -51,7 +65,7 @@ impl DiscoveredCliServer {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct CliServerJsonDoc {
     pid: u32,
     #[serde(default)]
@@ -70,6 +84,21 @@ struct CliServerJsonDoc {
     exe_path: Option<String>,
 }
 
+impl fmt::Debug for CliServerJsonDoc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliServerJsonDoc")
+            .field("pid", &self.pid)
+            .field("port", &self.port)
+            .field("http_port", &self.http_port)
+            .field("https_port", &self.https_port)
+            .field("csrf_token", &"[REDACTED]")
+            .field("version", &self.version)
+            .field("ls_version", &self.ls_version)
+            .field("exe_path", &self.exe_path)
+            .finish()
+    }
+}
+
 fn cli_daemon_dir() -> Option<PathBuf> {
     crate::targets::keyring_store::resolve_gemini_root_dir()
         .map(|g| g.join("antigravity-cli").join("daemon"))
@@ -78,6 +107,22 @@ fn cli_daemon_dir() -> Option<PathBuf> {
 fn is_agy_binary_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == "agy" || lower == "agy.exe"
+}
+
+fn is_verified_cli_server_process(proc_name: &str, cmd: &[String], is_sandboxed: bool) -> bool {
+    let is_fake_sandbox_cli = is_sandboxed && cmd.iter().any(|a| a == "--ag-fake-cli-server");
+    if is_fake_sandbox_cli {
+        return true;
+    }
+    if !is_agy_binary_name(proc_name) {
+        return false;
+    }
+    if cmd.is_empty() {
+        return true;
+    }
+    let args = &cmd[1..];
+    runtime_probe::classify_agy_cli_args(args, false, false)
+        == runtime_probe::AgyProcessRole::CliSharedServerDaemon
 }
 
 fn parse_cli_discovery_file(path: &Path) -> Option<DiscoveredCliServer> {
@@ -156,13 +201,15 @@ pub fn discover_live_cli_server_in_dir(
             .with_cmd(UpdateKind::OnlyIfNotSet),
     );
 
+    let is_sandboxed = crate::sandbox::is_sandboxed();
     candidates.into_iter().find(|cand| {
         sys.process(Pid::from_u32(cand.pid)).is_some_and(|p| {
-            let is_fake_sandbox_cli = crate::sandbox::is_sandboxed()
-                && p.cmd()
-                    .iter()
-                    .any(|a| a.to_string_lossy() == "--ag-fake-cli-server");
-            is_agy_binary_name(&p.name().to_string_lossy()) || is_fake_sandbox_cli
+            let cmd: Vec<String> = p
+                .cmd()
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            is_verified_cli_server_process(&p.name().to_string_lossy(), &cmd, is_sandboxed)
         })
     })
 }
@@ -325,15 +372,27 @@ pub async fn hot_switch_cli_server_with_ops(
         });
     }
 
-    // Snapshot active running CLI conversations BEFORE mutating Keyring or recycling daemon
-    let running_cascade_ids: Vec<String> =
+    // Snapshot active running CLI conversations BEFORE mutating Keyring or recycling daemon.
+    // On probe error/timeout, fail safe into Case 1 (`cascade_probe_ok = false`) without calling
+    // `GetAuthStatus` on a potentially busy CLI daemon.
+    let (running_cascade_ids, cascade_probe_ok): (Vec<String>, bool) =
         match call_cli_server_rpc(&client, server, "GetAllCascadeTrajectories").await {
-            Ok(doc) => hub_rpc::extract_running_cascades(&doc, server.pid)
-                .into_iter()
-                .map(|c| c.cascade_id)
-                .filter(|cid| cascade_resume::is_valid_cascade_id(cid))
-                .collect(),
-            Err(_) => Vec::new(),
+            Ok(doc) => (
+                hub_rpc::extract_running_cascades(&doc, server.pid)
+                    .into_iter()
+                    .map(|c| c.cascade_id)
+                    .filter(|cid| cascade_resume::is_valid_cascade_id(cid))
+                    .collect(),
+                true,
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    pid = server.pid,
+                    error = %crate::utils::redact::redact_secrets(&err),
+                    "CLI GetAllCascadeTrajectories probe failed; failing safe to Case 1 hot-restart"
+                );
+                (Vec::new(), false)
+            }
         };
 
     if !shared_creds_synced {
@@ -344,7 +403,9 @@ pub async fn hot_switch_cli_server_with_ops(
     }
 
     // Case 2 (Idle `agy server`): attempt zero-restart in-place `GetAuthStatus` adoption first
-    if running_cascade_ids.is_empty()
+    // ONLY when the cascade probe succeeded and confirmed zero running conversations.
+    if cascade_probe_ok
+        && running_cascade_ids.is_empty()
         && call_cli_server_rpc(&client, server, "GetAuthStatus")
             .await
             .is_ok()
@@ -408,18 +469,31 @@ pub async fn hot_switch_cli_server_with_ops(
         };
 
         ops_recycle.respawn_cli_server(&agy_exe)?;
-        let _ = ops_recycle.wait_for_new_cli_server(
+        let respawn_confirmed = ops_recycle.wait_for_new_cli_server(
             old_pid,
             Duration::from_millis(CLI_RESPAWN_DISCOVERY_WAIT_MS),
         );
+        if !respawn_confirmed {
+            tracing::warn!(
+                old_pid,
+                wait_ms = CLI_RESPAWN_DISCOVERY_WAIT_MS,
+                "Timed out waiting for respawned agy CLI shared server discovery file"
+            );
+        }
+
+        let respawn_suffix = if respawn_confirmed {
+            ""
+        } else {
+            " (new daemon discovery still pending)"
+        };
 
         if preserved > 0 {
             Ok(ClientSwitchOutcome {
                 target: "agy".to_string(),
                 mode: "hub_reconnected".to_string(),
                 detail: format!(
-                    "Hot-restarted agy CLI shared server on {} (preserved {} active CLI conversation(s); open terminals auto-reconnect).",
-                    target_email_owned, preserved
+                    "Hot-restarted agy CLI shared server on {} (preserved {} active CLI conversation(s); open terminals auto-reconnect){}.",
+                    target_email_owned, preserved, respawn_suffix
                 ),
             })
         } else {
@@ -427,8 +501,8 @@ pub async fn hot_switch_cli_server_with_ops(
                 target: "agy".to_string(),
                 mode: "hot_switch".to_string(),
                 detail: format!(
-                    "Hot-restarted idle agy CLI shared server on {} (open terminals auto-reconnect).",
-                    target_email_owned
+                    "Hot-restarted idle agy CLI shared server on {} (open terminals auto-reconnect){}.",
+                    target_email_owned, respawn_suffix
                 ),
             })
         }
@@ -457,6 +531,21 @@ mod tests {
         adopt_on_get_auth_email: Option<&'static str>,
         running_cascade_id: Option<&'static str>,
     ) -> (u16, Arc<MockCliServerCounters>) {
+        spawn_mock_cli_server_with_fault(
+            initial_email,
+            adopt_on_get_auth_email,
+            running_cascade_id,
+            false,
+        )
+        .await
+    }
+
+    async fn spawn_mock_cli_server_with_fault(
+        initial_email: &'static str,
+        adopt_on_get_auth_email: Option<&'static str>,
+        running_cascade_id: Option<&'static str>,
+        fail_cascade_probe_500: bool,
+    ) -> (u16, Arc<MockCliServerCounters>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let counters = Arc::new(MockCliServerCounters {
@@ -474,30 +563,45 @@ mod tests {
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
-                    let body = if first_line.contains("/GetAuthStatus") {
+                    let (status_line, body) = if first_line.contains("/GetAuthStatus") {
                         c_conn.auth_calls.fetch_add(1, Ordering::SeqCst);
                         if let Some(adopted) = adopt_on_get_auth_email {
                             *em_conn.lock().unwrap() = adopted;
                         }
-                        r#"{"authResult":{"hasValidAuth":true,"unified":true}}"#.to_string()
+                        (
+                            "200 OK",
+                            r#"{"authResult":{"hasValidAuth":true,"unified":true}}"#.to_string(),
+                        )
                     } else if first_line.contains("/GetUserStatus") {
                         let em = *em_conn.lock().unwrap();
-                        format!(r#"{{"userStatus":{{"email":"{}"}}}}"#, em)
+                        (
+                            "200 OK",
+                            format!(r#"{{"userStatus":{{"email":"{}"}}}}"#, em),
+                        )
                     } else if first_line.contains("/GetAllCascadeTrajectories") {
-                        if let Some(cid) = running_cascade_id {
-                            format!(
-                                r#"{{"trajectorySummaries":{{"{}":{{"status":"CASCADE_RUN_STATUS_RUNNING","summary":"CLI coding task"}}}}}}"#,
-                                cid
+                        if fail_cascade_probe_500 {
+                            (
+                                "500 Internal Server Error",
+                                r#"{"error":"busy server probe error"}"#.to_string(),
+                            )
+                        } else if let Some(cid) = running_cascade_id {
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"trajectorySummaries":{{"{}":{{"status":"CASCADE_RUN_STATUS_RUNNING","summary":"CLI coding task"}}}}}}"#,
+                                    cid
+                                ),
                             )
                         } else {
-                            "{}".to_string()
+                            ("200 OK", "{}".to_string())
                         }
                     } else {
-                        "{}".to_string()
+                        ("200 OK", "{}".to_string())
                     };
 
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status_line,
                         body.len(),
                         body
                     );
@@ -517,6 +621,7 @@ mod tests {
         preserved_cascades: Mutex<Vec<Vec<String>>>,
         preserve_override: Option<usize>,
         respawned_exes: Mutex<Vec<PathBuf>>,
+        wait_respawn_override: Option<bool>,
     }
 
     impl CliServerSwitchOps for RecordingCliOps {
@@ -550,7 +655,7 @@ mod tests {
         }
 
         fn wait_for_new_cli_server(&self, _old_pid: u32, _max_wait: Duration) -> bool {
-            true
+            self.wait_respawn_override.unwrap_or(true)
         }
     }
 
@@ -752,5 +857,192 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out_zero.mode, "hot_switch");
+    }
+
+    #[tokio::test]
+    async fn cli_cascade_probe_http_500_fails_safe_to_case1_without_calling_get_auth_status() {
+        let (port_err, counters_err) =
+            spawn_mock_cli_server_with_fault("old@gmail.com", Some("new@gmail.com"), None, true)
+                .await;
+        let srv = DiscoveredCliServer {
+            pid: 9200,
+            http_port: port_err,
+            https_port: 0,
+            csrf_token: "csrf-err".into(),
+            version: Some("1.6.7".into()),
+            exe_path: Some(PathBuf::from("/usr/local/bin/agy")),
+        };
+        let ops = Arc::new(RecordingCliOps {
+            resolved_exe: Some(PathBuf::from("/usr/local/bin/agy")),
+            ..Default::default()
+        });
+
+        let out = hot_switch_cli_server_with_ops(
+            &srv,
+            "new@gmail.com",
+            true,
+            Duration::from_millis(150),
+            ops.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.mode, "hot_switch");
+        assert_eq!(counters_err.auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*ops.terminated_pids.lock().unwrap(), vec![9200]);
+        assert_eq!(
+            *ops.respawned_exes.lock().unwrap(),
+            vec![PathBuf::from("/usr/local/bin/agy")]
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_respawn_timeout_notes_pending_discovery_in_outcome_detail() {
+        let cid = "cli-wait-1111-2222-3333-444455556666";
+        let (port_act, _) =
+            spawn_mock_cli_server("old@gmail.com", Some("new@gmail.com"), Some(cid)).await;
+        let srv = DiscoveredCliServer {
+            pid: 9300,
+            http_port: port_act,
+            https_port: 0,
+            csrf_token: "csrf-wait".into(),
+            version: Some("1.6.7".into()),
+            exe_path: Some(PathBuf::from("/usr/local/bin/agy")),
+        };
+
+        let ops_active_pending = Arc::new(RecordingCliOps {
+            resolved_exe: Some(PathBuf::from("/usr/local/bin/agy")),
+            wait_respawn_override: Some(false),
+            ..Default::default()
+        });
+        let out_active = hot_switch_cli_server_with_ops(
+            &srv,
+            "new@gmail.com",
+            true,
+            Duration::from_millis(120),
+            ops_active_pending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_active.mode, "hub_reconnected");
+        assert!(out_active.detail.contains("discovery still pending"));
+
+        let ops_idle_pending = Arc::new(RecordingCliOps {
+            resolved_exe: Some(PathBuf::from("/usr/local/bin/agy")),
+            preserve_override: Some(0),
+            wait_respawn_override: Some(false),
+            ..Default::default()
+        });
+        let out_idle = hot_switch_cli_server_with_ops(
+            &srv,
+            "new@gmail.com",
+            true,
+            Duration::from_millis(120),
+            ops_idle_pending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_idle.mode, "hot_switch");
+        assert!(out_idle.detail.contains("discovery still pending"));
+    }
+
+    #[test]
+    fn cli_server_pid_verifier_rejects_interactive_tui_and_ide_hub_on_pid_reuse() {
+        // Legitimate shared CLI server daemons pass
+        assert!(is_verified_cli_server_process(
+            "agy.exe",
+            &["C:\\bin\\agy.exe".into(), "server".into()],
+            false
+        ));
+        assert!(is_verified_cli_server_process(
+            "agy",
+            &["/usr/local/bin/agy".into(), "server".into(), "run".into()],
+            false
+        ));
+        assert!(is_verified_cli_server_process(
+            "agy",
+            &[
+                "/usr/local/bin/agy".into(),
+                "--log-file=/home/u/.gemini/antigravity-cli/cli-server.log".into()
+            ],
+            false
+        ));
+        // OS-restricted empty cmd falls back gracefully to binary name match
+        assert!(is_verified_cli_server_process("agy", &[], false));
+        // Fake sandbox CLI accepted ONLY when sandboxed
+        assert!(is_verified_cli_server_process(
+            "node.exe",
+            &[
+                "node.exe".into(),
+                "fake-cli.js".into(),
+                "--ag-fake-cli-server".into()
+            ],
+            true
+        ));
+        assert!(!is_verified_cli_server_process(
+            "node.exe",
+            &[
+                "node.exe".into(),
+                "fake-cli.js".into(),
+                "--ag-fake-cli-server".into()
+            ],
+            false
+        ));
+
+        // Interactive TUI shells, IDE hubs, management subcommands, and other binaries MUST be rejected
+        assert!(!is_verified_cli_server_process(
+            "agy.exe",
+            &["C:\\bin\\agy.exe".into()],
+            false
+        ));
+        assert!(!is_verified_cli_server_process(
+            "agy.exe",
+            &["C:\\bin\\agy.exe".into(), "--no-server".into()],
+            false
+        ));
+        assert!(!is_verified_cli_server_process(
+            "agy.exe",
+            &["C:\\bin\\agy.exe".into(), "--hub".into()],
+            false
+        ));
+        assert!(!is_verified_cli_server_process(
+            "agy",
+            &[
+                "/usr/local/bin/agy".into(),
+                "server".into(),
+                "status".into()
+            ],
+            false
+        ));
+        assert!(!is_verified_cli_server_process(
+            "pwsh.exe",
+            &["pwsh.exe".into(), "server".into()],
+            false
+        ));
+    }
+
+    #[test]
+    fn cli_server_debug_impls_redact_csrf_token() {
+        let secret = "super-secret-cli-csrf-token-999";
+        let srv = DiscoveredCliServer {
+            pid: 4242,
+            http_port: 50768,
+            https_port: 0,
+            csrf_token: secret.into(),
+            version: Some("1.6.7".into()),
+            exe_path: Some(PathBuf::from("/usr/local/bin/agy")),
+        };
+        let dbg_srv = format!("{:?}", srv);
+        assert!(!dbg_srv.contains(secret));
+        assert!(dbg_srv.contains("[REDACTED]"));
+
+        let doc: CliServerJsonDoc = serde_json::from_str(&format!(
+            r#"{{"pid":4242,"port":50768,"csrfToken":"{}"}}"#,
+            secret
+        ))
+        .unwrap();
+        let dbg_doc = format!("{:?}", doc);
+        assert!(!dbg_doc.contains(secret));
+        assert!(dbg_doc.contains("[REDACTED]"));
     }
 }

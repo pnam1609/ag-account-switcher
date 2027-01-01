@@ -9,7 +9,8 @@ use ag_switcher_core::policy::{
 };
 use ag_switcher_core::protocol::AccountView;
 use ag_switcher_core::telemetry::{
-    extract_google_action_url, refresh_vault_quotas_with_endpoints, CloudCodeEndpoints,
+    extract_google_action_url, refresh_vault_quotas, refresh_vault_quotas_with_endpoints,
+    CloudCodeEndpoints,
 };
 use ag_switcher_core::vault::Vault;
 use std::collections::BTreeMap;
@@ -866,4 +867,676 @@ async fn suspended_preserves_tier_redacts_secrets_and_upsert_grant_clears_forbid
         .quota
         .as_ref()
         .is_some_and(|q| !q.is_forbidden && q.forbidden_reason.is_none()));
+}
+
+static LOOPBACK_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct LoopbackGoogleEnvGuard {
+    prev_sandbox: Option<String>,
+    prev_google_base: Option<String>,
+}
+
+impl LoopbackGoogleEnvGuard {
+    fn set(sandbox_root: &std::path::Path, base_url: &str) -> Self {
+        let prev_sandbox = std::env::var("AG_SWITCHER_SANDBOX_ROOT").ok();
+        let prev_google_base = std::env::var("AG_SWITCHER_TEST_GOOGLE_BASE_URL").ok();
+        std::env::set_var("AG_SWITCHER_SANDBOX_ROOT", sandbox_root);
+        std::env::set_var("AG_SWITCHER_TEST_GOOGLE_BASE_URL", base_url);
+        Self {
+            prev_sandbox,
+            prev_google_base,
+        }
+    }
+}
+
+impl Drop for LoopbackGoogleEnvGuard {
+    fn drop(&mut self) {
+        match &self.prev_sandbox {
+            Some(v) => std::env::set_var("AG_SWITCHER_SANDBOX_ROOT", v),
+            None => std::env::remove_var("AG_SWITCHER_SANDBOX_ROOT"),
+        }
+        match &self.prev_google_base {
+            Some(v) => std::env::set_var("AG_SWITCHER_TEST_GOOGLE_BASE_URL", v),
+            None => std::env::remove_var("AG_SWITCHER_TEST_GOOGLE_BASE_URL"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn telemetry_empty_groups_preserves_cached_state_on_empty_models_and_synthesizes_when_models_present(
+) {
+    let tmp = tempdir().expect("tempdir");
+    let vault = Vault::open_at(tmp.path().to_path_buf()).expect("open vault");
+
+    // 1. Account with cached quota + validation_blocked flag; empty groups + empty models must NOT clobber state
+    let (mut acc_cached, _) = vault
+        .upsert_grant(
+            Some("cached.empty@example.com"),
+            None,
+            Some("proj-cached".to_string()),
+            GrantTrack::Unified,
+            fresh_grant("cached_empty_tok"),
+            None,
+            false,
+        )
+        .expect("upsert cached")
+        .expect("profile cached");
+    acc_cached.validation_blocked = true;
+    acc_cached.validation_url =
+        Some("https://accounts.google.com/v3/signin/continue?plt=CACHED".to_string());
+    acc_cached.quota = Some(QuotaSnapshot {
+        groups: vec![QuotaGroup {
+            display_name: "Gemini".to_string(),
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-5h".to_string(),
+                window: "5h".to_string(),
+                remaining_fraction: 0.80,
+                reset_time: None,
+                display_name: None,
+            }],
+        }],
+        models: Vec::new(),
+        subscription_tier: Some("Google AI Pro".to_string()),
+        last_updated: 1_800_000_000,
+        is_forbidden: true,
+        forbidden_reason: Some("Verify required".to_string()),
+    });
+    vault.save_account(&acc_cached).expect("save cached");
+
+    // 2. Account where summary returns `{"groups": []}` and `fetchAvailableModels` returns 3P/Anthropic + Gemini models
+    let (acc_synth, _) = vault
+        .upsert_grant(
+            Some("synth.empty@example.com"),
+            None,
+            Some("proj-synth".to_string()),
+            GrantTrack::Unified,
+            fresh_grant("synth_empty_tok"),
+            None,
+            false,
+        )
+        .expect("upsert synth")
+        .expect("profile synth");
+
+    let base = spawn_cloudcode_mock(|req| {
+        if req.contains("/retrieveUserQuotaSummary") {
+            (200, r#"{"groups":[]}"#.to_string())
+        } else if req.contains("cached_empty_tok") && req.contains("/fetchAvailableModels") {
+            (200, r#"{"models":{}}"#.to_string())
+        } else if req.contains("synth_empty_tok") && req.contains("/fetchAvailableModels") {
+            (
+                200,
+                r#"{"models":{
+                    "gemini-3-flash":{"displayName":"Gemini 3 Flash","quotaInfo":{"remainingFraction":0.84}},
+                    "third-party-anthropic-model":{"displayName":"Anthropic 3P Model","quotaInfo":{"remainingFraction":0.47}}
+                }}"#
+                .to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+
+    let load_url = format!("{}/loadCodeAssist", base);
+    let sum_url = format!("{}/retrieveUserQuotaSummary", base);
+    let mod_url = format!("{}/fetchAvailableModels", base);
+    let load_arr = [load_url.as_str()];
+    let sum_arr = [sum_url.as_str()];
+    let mod_arr = [mod_url.as_str()];
+    let endpoints = CloudCodeEndpoints {
+        load: &load_arr,
+        quota_summary: &sum_arr,
+        available_models: &mod_arr,
+    };
+
+    let rep_cached = refresh_vault_quotas_with_endpoints(&vault, Some(&acc_cached.id), &endpoints)
+        .await
+        .expect("refresh cached");
+    assert!(!rep_cached.results[0].ok);
+    assert_eq!(
+        rep_cached.results[0].subscription_tier.as_deref(),
+        Some("Google AI Pro")
+    );
+    let reloaded_cached = vault.load_account(&acc_cached.id).expect("reload cached");
+    assert!(
+        reloaded_cached.validation_blocked,
+        "Empty groups + empty models must not clear validation_blocked"
+    );
+    let cached_quota = reloaded_cached.quota.expect("cached quota preserved");
+    assert!(cached_quota.is_forbidden);
+    assert_eq!(cached_quota.summary_percentages(), (None, Some(80)));
+
+    let rep_synth = refresh_vault_quotas_with_endpoints(&vault, Some(&acc_synth.id), &endpoints)
+        .await
+        .expect("refresh synth");
+    assert!(rep_synth.results[0].ok);
+    assert_eq!(rep_synth.results[0].gemini_pct, Some(84));
+    assert_eq!(rep_synth.results[0].claude_pct, Some(47));
+
+    let reloaded_synth = vault.load_account(&acc_synth.id).expect("reload synth");
+    let synth_quota = reloaded_synth.quota.expect("synthesized quota");
+    assert_eq!(
+        synth_quota.groups.len(),
+        2,
+        "Empty summary groups must synthesize Gemini + Claude/3P groups from available models"
+    );
+}
+
+#[tokio::test]
+async fn telemetry_unavailable_fallback_preserves_tier_and_persists_discovered_project_on_empty_models(
+) {
+    let tmp = tempdir().expect("tempdir");
+    let vault = Vault::open_at(tmp.path().to_path_buf()).expect("open vault");
+
+    let (mut acc_empty_503, _) = vault
+        .upsert_grant(
+            Some("tier.empty503@example.com"),
+            None,
+            None,
+            GrantTrack::Unified,
+            fresh_grant("empty_503_tok"),
+            None,
+            false,
+        )
+        .expect("upsert 1")
+        .expect("p1");
+    acc_empty_503.quota = Some(QuotaSnapshot {
+        groups: Vec::new(),
+        models: Vec::new(),
+        subscription_tier: Some("Google AI Ultra".to_string()),
+        last_updated: 1_800_000_000,
+        is_forbidden: false,
+        forbidden_reason: None,
+    });
+    vault.save_account(&acc_empty_503).expect("save 1");
+
+    let (mut acc_models_503, _) = vault
+        .upsert_grant(
+            Some("tier.models503@example.com"),
+            None,
+            None,
+            GrantTrack::Unified,
+            fresh_grant("models_503_tok"),
+            None,
+            false,
+        )
+        .expect("upsert 2")
+        .expect("p2");
+    acc_models_503.quota = Some(QuotaSnapshot {
+        groups: Vec::new(),
+        models: Vec::new(),
+        subscription_tier: Some("Google AI Ultra".to_string()),
+        last_updated: 1_800_000_000,
+        is_forbidden: false,
+        forbidden_reason: None,
+    });
+    vault.save_account(&acc_models_503).expect("save 2");
+
+    let base = spawn_cloudcode_mock(|req| {
+        if req.contains("/loadCodeAssist") {
+            // Discovers project_id without paidTier/currentTier so prior subscription_tier must be preserved
+            (
+                200,
+                r#"{"cloudaicompanionProject":"proj-discovered-503"}"#.to_string(),
+            )
+        } else if req.contains("/retrieveUserQuotaSummary") {
+            (503, r#"{"error":"outage"}"#.to_string())
+        } else if req.contains("empty_503_tok") && req.contains("/fetchAvailableModels") {
+            (200, r#"{"models":{}}"#.to_string())
+        } else if req.contains("models_503_tok") && req.contains("/fetchAvailableModels") {
+            (
+                200,
+                r#"{"models":{
+                    "gemini-3-pro":{"displayName":"Gemini 3 Pro","quotaInfo":{"remainingFraction":0.61}}
+                }}"#
+                .to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+
+    let load_url = format!("{}/loadCodeAssist", base);
+    let sum_url = format!("{}/retrieveUserQuotaSummary", base);
+    let mod_url = format!("{}/fetchAvailableModels", base);
+    let load_arr = [load_url.as_str()];
+    let sum_arr = [sum_url.as_str()];
+    let mod_arr = [mod_url.as_str()];
+    let endpoints = CloudCodeEndpoints {
+        load: &load_arr,
+        quota_summary: &sum_arr,
+        available_models: &mod_arr,
+    };
+
+    let rep_empty =
+        refresh_vault_quotas_with_endpoints(&vault, Some(&acc_empty_503.id), &endpoints)
+            .await
+            .expect("refresh empty 503");
+    assert!(!rep_empty.results[0].ok);
+    assert_eq!(
+        rep_empty.results[0].subscription_tier.as_deref(),
+        Some("Google AI Ultra"),
+        "Unavailable + empty models must preserve cached subscription_tier"
+    );
+    let reloaded_empty = vault
+        .load_account(&acc_empty_503.id)
+        .expect("reload empty 503");
+    assert_eq!(
+        reloaded_empty.project_id.as_deref(),
+        Some("proj-discovered-503"),
+        "Discovered project_id must be persisted even when fallback models are empty"
+    );
+
+    let rep_models =
+        refresh_vault_quotas_with_endpoints(&vault, Some(&acc_models_503.id), &endpoints)
+            .await
+            .expect("refresh models 503");
+    assert!(rep_models.results[0].ok);
+    assert_eq!(rep_models.results[0].gemini_pct, Some(61));
+    assert_eq!(
+        rep_models.results[0].subscription_tier.as_deref(),
+        Some("Google AI Ultra"),
+        "Unavailable -> fetchAvailableModels snapshot must preserve cached subscription_tier"
+    );
+    let reloaded_models = vault
+        .load_account(&acc_models_503.id)
+        .expect("reload models 503");
+    assert_eq!(
+        reloaded_models
+            .quota
+            .as_ref()
+            .and_then(|q| q.subscription_tier.as_deref()),
+        Some("Google AI Ultra")
+    );
+}
+
+#[tokio::test]
+async fn telemetry_selects_fresh_fallback_track_and_handles_401_forced_refresh_retry_and_revocation(
+) {
+    let _env_guard = LOOPBACK_ENV_LOCK.lock().await;
+    let tmp = tempdir().expect("tempdir");
+    let vault = Vault::open_at(tmp.path().join("vault")).expect("open vault");
+    let now = chrono::Utc::now().timestamp();
+
+    // Account 1: preferred Unified track is expired & revoked, Standard track is fresh -> must use Standard
+    let (mut acc_multitrack, _) = vault
+        .upsert_grant(
+            Some("multitrack@example.com"),
+            None,
+            Some("proj-mt".to_string()),
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: "ya29.expired_unified".to_string(),
+                refresh_token: "1//0g_revoked_unified_rt".to_string(),
+                expires_in: 3600,
+                expires_at: now - 600,
+                token_type: "Bearer".to_string(),
+                id_token: None,
+            },
+            None,
+            false,
+        )
+        .expect("upsert unified")
+        .expect("mt profile");
+    acc_multitrack
+        .grants
+        .insert(GrantTrack::Standard, fresh_grant("fresh_std_fallback"));
+    acc_multitrack.preferred_track = GrantTrack::Unified;
+    vault
+        .save_account(&acc_multitrack)
+        .expect("save multitrack");
+
+    // Account 2: unexpired access token rejected with 401 -> forced refresh succeeds -> single retry succeeds
+    let (acc_401_recover, _) = vault
+        .upsert_grant(
+            Some("recover401@example.com"),
+            None,
+            Some("proj-401-ok".to_string()),
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: "ya29.stale_401_token".to_string(),
+                refresh_token: "1//0g_recover_401_rt".to_string(),
+                expires_in: 3600,
+                expires_at: now + 3600,
+                token_type: "Bearer".to_string(),
+                id_token: None,
+            },
+            None,
+            false,
+        )
+        .expect("upsert 401 recover")
+        .expect("p2");
+
+    // Account 3: unexpired access token rejected with 401 -> forced refresh returns 400 invalid_grant -> marks forbidden
+    let (acc_401_revoked, _) = vault
+        .upsert_grant(
+            Some("revoked401@example.com"),
+            None,
+            Some("proj-401-bad".to_string()),
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: "ya29.revoked_401_token".to_string(),
+                refresh_token: "1//0g_revoked_401_rt".to_string(),
+                expires_in: 3600,
+                expires_at: now + 3600,
+                token_type: "Bearer".to_string(),
+                id_token: None,
+            },
+            None,
+            false,
+        )
+        .expect("upsert 401 revoked")
+        .expect("p3");
+
+    // Account 4: multi-track unexpired preferred Unified returns 401 and fails forced refresh,
+    // while Standard refreshes cleanly -> retry must pick newly refreshed Standard track!
+    let (mut acc_401_fallback, _) = vault
+        .upsert_grant(
+            Some("fallback401@example.com"),
+            None,
+            Some("proj-401-fb".to_string()),
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: "ya29.revoked_uni_401_fb".to_string(),
+                refresh_token: "1//0g_revoked_uni_401_fb".to_string(),
+                expires_in: 3600,
+                expires_at: now + 3600,
+                token_type: "Bearer".to_string(),
+                id_token: None,
+            },
+            None,
+            false,
+        )
+        .expect("upsert 401 fb")
+        .expect("p4");
+    acc_401_fallback.grants.insert(
+        GrantTrack::Standard,
+        OAuthGrant {
+            access_token: "ya29.old_std_401_fb".to_string(),
+            refresh_token: "1//0g_healthy_std_401_fb".to_string(),
+            expires_in: 3600,
+            expires_at: now + 3600,
+            token_type: "Bearer".to_string(),
+            id_token: None,
+        },
+    );
+    acc_401_fallback.preferred_track = GrantTrack::Unified;
+    vault.save_account(&acc_401_fallback).expect("save 401 fb");
+
+    let recover_refresh_hits = Arc::new(AtomicUsize::new(0));
+    let recover_hits_ref = Arc::clone(&recover_refresh_hits);
+
+    let base = spawn_cloudcode_mock(move |req| {
+        if req.contains("POST /token") {
+            if req.contains("1%2F%2F0g_recover_401_rt") || req.contains("1//0g_recover_401_rt") {
+                recover_hits_ref.fetch_add(1, Ordering::SeqCst);
+                return (
+                    200,
+                    r#"{"access_token":"ya29.refreshed_after_401","expires_in":3600,"token_type":"Bearer"}"#
+                        .to_string(),
+                );
+            }
+            if req.contains("1%2F%2F0g_healthy_std_401_fb") || req.contains("1//0g_healthy_std_401_fb")
+            {
+                return (
+                    200,
+                    r#"{"access_token":"ya29.refreshed_std_401_fb","expires_in":3600,"token_type":"Bearer"}"#
+                        .to_string(),
+                );
+            }
+            if req.contains("1%2F%2F0g_revoked_401_rt") || req.contains("1//0g_revoked_401_rt") {
+                return (
+                    400,
+                    r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked: 1//0g_revoked_401_rt"}"#
+                        .to_string(),
+                );
+            }
+            return (
+                400,
+                r#"{"error":"invalid_grant","error_description":"Revoked unified track"}"#
+                    .to_string(),
+            );
+        }
+
+        if req.contains("/v1internal:retrieveUserQuotaSummary") {
+            if req.contains("Bearer ya29.mock_access_fresh_std_fallback") {
+                return (
+                    200,
+                    r#"{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"g-5h","window":"5h","remainingFraction":0.93}]}]}"#
+                        .to_string(),
+                );
+            }
+            if req.contains("Bearer ya29.refreshed_std_401_fb") {
+                return (
+                    200,
+                    r#"{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"g-5h","window":"5h","remainingFraction":0.88}]}]}"#
+                        .to_string(),
+                );
+            }
+            if req.contains("Bearer ya29.stale_401_token")
+                || req.contains("Bearer ya29.revoked_401_token")
+                || req.contains("Bearer ya29.revoked_uni_401_fb")
+            {
+                return (401, r#"{"error":{"code":401,"status":"UNAUTHENTICATED"}}"#.to_string());
+            }
+            if req.contains("Bearer ya29.refreshed_after_401") {
+                return (
+                    200,
+                    r#"{"groups":[
+                        {"displayName":"Gemini","buckets":[{"bucketId":"g-5h","window":"5h","remainingFraction":0.77}]},
+                        {"displayName":"Claude / 3P","buckets":[{"bucketId":"c-5h","window":"5h","remainingFraction":0.55}]}
+                    ]}"#
+                    .to_string(),
+                );
+            }
+            return (401, r#"{"error":"unexpected token"}"#.to_string());
+        }
+
+        (404, "{}".to_string())
+    })
+    .await;
+
+    let _restore_env = LoopbackGoogleEnvGuard::set(tmp.path(), &base);
+
+    // 1. Multi-track: expired preferred Unified fails refresh, must fall back to fresh Standard
+    let rep_mt = refresh_vault_quotas(&vault, Some(&acc_multitrack.id))
+        .await
+        .expect("refresh multitrack");
+    assert!(
+        rep_mt.results[0].ok,
+        "Expected fallback to fresh Standard track, got error: {:?}",
+        rep_mt.results[0].error
+    );
+    assert_eq!(rep_mt.results[0].gemini_pct, Some(93));
+
+    // 2. 401 -> forced refresh succeeds -> single retry succeeds and persists fresh access_token
+    let rep_ok = refresh_vault_quotas(&vault, Some(&acc_401_recover.id))
+        .await
+        .expect("refresh 401 recover");
+    assert!(
+        rep_ok.results[0].ok,
+        "Expected 401 forced refresh retry to succeed, got error: {:?}",
+        rep_ok.results[0].error
+    );
+    assert_eq!(rep_ok.results[0].gemini_pct, Some(77));
+    assert_eq!(rep_ok.results[0].claude_pct, Some(55));
+    assert_eq!(
+        recover_refresh_hits.load(Ordering::SeqCst),
+        1,
+        "Forced refresh on 401 must run exactly once"
+    );
+    let reloaded_ok = vault
+        .load_account(&acc_401_recover.id)
+        .expect("reload recovered");
+    assert_eq!(
+        reloaded_ok
+            .grant(GrantTrack::Unified)
+            .map(|g| g.access_token.as_str()),
+        Some("ya29.refreshed_after_401")
+    );
+
+    // 3. 401 -> forced refresh fails with 400 invalid_grant -> persists forbidden + redacted reason
+    let rep_rev = refresh_vault_quotas(&vault, Some(&acc_401_revoked.id))
+        .await
+        .expect("refresh 401 revoked");
+    assert!(!rep_rev.results[0].ok);
+    let err_msg = rep_rev.results[0].error.as_deref().unwrap_or_default();
+    assert!(err_msg.contains("invalid_grant"));
+    assert!(!err_msg.contains("1//0g_revoked_401_rt"));
+
+    let reloaded_rev = vault
+        .load_account(&acc_401_revoked.id)
+        .expect("reload revoked");
+    let rev_quota = reloaded_rev
+        .quota
+        .as_ref()
+        .expect("revoked quota persisted");
+    assert!(rev_quota.is_forbidden);
+    let reason = rev_quota.forbidden_reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("invalid_grant"));
+    assert!(!reason.contains("1//0g_revoked_401_rt"));
+
+    // 4. 401 on preferred Unified -> forced refresh fails Unified, succeeds Standard -> retry uses Standard
+    let rep_fb = refresh_vault_quotas(&vault, Some(&acc_401_fallback.id))
+        .await
+        .expect("refresh 401 fallback");
+    assert!(
+        rep_fb.results[0].ok,
+        "Expected 401 forced refresh to switch to newly refreshed Standard track, got error: {:?}",
+        rep_fb.results[0].error
+    );
+    assert_eq!(rep_fb.results[0].gemini_pct, Some(88));
+}
+
+#[test]
+fn policy_parses_case_insensitive_model_prefix_clamps_bounds_uses_claude_7d_reserve_and_breaks_ties_deterministically(
+) {
+    // S2-07: Case-insensitive `model:` stripping & empty needle fallback to Combined
+    assert_eq!(
+        MonitoredQuotaPool::from_arg(Some("MODEL:Claude-Sonnet")),
+        MonitoredQuotaPool::NamedModel("claude-sonnet".to_string())
+    );
+    assert_eq!(
+        MonitoredQuotaPool::from_arg(Some("Model:   ")),
+        MonitoredQuotaPool::Combined
+    );
+    assert_eq!(
+        MonitoredQuotaPool::from_arg(Some("model:")),
+        MonitoredQuotaPool::Combined
+    );
+
+    // S2-07: Clamp threshold to [0, 99] and min_gain to [1, 100]
+    let act_0 = build_policy_profile("act-0", 0, 80, 80, "Pro");
+    let act_1 = build_policy_profile("act-1", 1, 80, 80, "Pro");
+    let act_99 = build_policy_profile("act-99", 99, 80, 80, "Pro");
+    let act_100 = build_policy_profile("act-100", 100, 80, 80, "Pro");
+    let stb_100 = build_policy_profile("stb-100", 100, 80, 80, "Pro");
+
+    // Negative threshold (-20) clamps to 0: active=0% switches, active=1% stays
+    assert!(
+        select_failover_candidate(
+            &[act_0, stb_100.clone()],
+            Some("act-0"),
+            &MonitoredQuotaPool::GeminiPool,
+            -20,
+            -5,
+        )
+        .should_switch
+    );
+    assert!(
+        !select_failover_candidate(
+            &[act_1, stb_100.clone()],
+            Some("act-1"),
+            &MonitoredQuotaPool::GeminiPool,
+            -20,
+            -5,
+        )
+        .should_switch
+    );
+
+    // Oversized threshold (150) clamps to 99: active=99% switches to 100% standby, active=100% stays
+    let rec_high = select_failover_candidate(
+        &[act_99, stb_100.clone()],
+        Some("act-99"),
+        &MonitoredQuotaPool::GeminiPool,
+        150,
+        1,
+    );
+    assert!(rec_high.should_switch);
+    assert_eq!(rec_high.candidate_id.as_deref(), Some("stb-100"));
+    assert!(
+        !select_failover_candidate(
+            &[act_100, stb_100],
+            Some("act-100"),
+            &MonitoredQuotaPool::GeminiPool,
+            150,
+            1,
+        )
+        .should_switch
+    );
+
+    // S2-14: NamedModel for Claude uses Claude 7d reserve (`cla_7d`), NOT Gemini 7d
+    let mut active_claude = build_policy_profile("act-cla", 50, 90, 4, "Pro");
+    let mut bad_cla_7d = build_policy_profile("bad-cla-7d", 90, 100, 85, "Pro");
+    let mut good_cla_7d = build_policy_profile("good-cla-7d", 20, 0, 70, "Pro");
+    // Attach explicit Claude 7d buckets: bad_cla_7d has 0% Claude 7d (exhausted!), good_cla_7d has 50% Claude 7d
+    for (prof, cla_7d_frac) in [
+        (&mut active_claude, 0.80),
+        (&mut bad_cla_7d, 0.0),
+        (&mut good_cla_7d, 0.50),
+    ] {
+        prof.quota.as_mut().unwrap().groups[1]
+            .buckets
+            .push(QuotaBucket {
+                bucket_id: "c-7d".to_string(),
+                window: "7d".to_string(),
+                remaining_fraction: cla_7d_frac,
+                reset_time: None,
+                display_name: None,
+            });
+    }
+    let rec_named = select_failover_candidate(
+        &[active_claude, bad_cla_7d, good_cla_7d],
+        Some("act-cla"),
+        &MonitoredQuotaPool::from_arg(Some("model:claude-sonnet")),
+        5,
+        10,
+    );
+    assert!(rec_named.should_switch);
+    assert_eq!(
+        rec_named.candidate_id.as_deref(),
+        Some("good-cla-7d"),
+        "NamedModel Claude failover must reject candidates with 0% Claude 7d reserve"
+    );
+
+    // S2-14: Deterministic alphabetical email tie-breaker regardless of slice order
+    let active_tie = build_policy_profile("act-tie", 3, 90, 90, "Pro");
+    let mut alpha = build_policy_profile("id-z", 80, 90, 85, "Pro");
+    alpha.email = "alpha@example.com".to_string();
+    let mut zeta = build_policy_profile("id-a", 80, 90, 85, "Pro");
+    zeta.email = "zeta@example.com".to_string();
+
+    let order_1 = select_failover_candidate(
+        &[active_tie.clone(), alpha.clone(), zeta.clone()],
+        Some("act-tie"),
+        &MonitoredQuotaPool::GeminiPool,
+        5,
+        10,
+    );
+    let order_2 = select_failover_candidate(
+        &[active_tie, zeta, alpha],
+        Some("act-tie"),
+        &MonitoredQuotaPool::GeminiPool,
+        5,
+        10,
+    );
+    assert_eq!(
+        order_1.candidate_email.as_deref(),
+        Some("alpha@example.com")
+    );
+    assert_eq!(
+        order_2.candidate_email.as_deref(),
+        Some("alpha@example.com")
+    );
 }

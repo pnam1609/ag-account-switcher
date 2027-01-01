@@ -2,8 +2,8 @@
 
 use crate::auth::ensure_fresh_grants;
 use crate::domain::{
-    fraction_to_pct, sanitize_google_action_url, AccountProfile, ModelQuotaEntry, QuotaBucket,
-    QuotaGroup, QuotaSnapshot,
+    fraction_to_pct, sanitize_google_action_url, AccountProfile, GrantTrack, ModelQuotaEntry,
+    OAuthGrant, QuotaBucket, QuotaGroup, QuotaSnapshot,
 };
 use crate::spec::{
     build_hub_user_agent, CLOUDCODE_LOAD_ENDPOINTS, CLOUDCODE_MODELS_ENDPOINTS,
@@ -39,6 +39,8 @@ pub struct QuotaRefreshReport {
 
 #[derive(Debug, Error)]
 enum QuotaQueryError {
+    #[error("Quota endpoint rejected access token (401 Unauthorized)")]
+    Unauthorized,
     #[error("Account requires identity verification: {reason}")]
     ValidationBlocked {
         reason: String,
@@ -131,10 +133,17 @@ pub async fn refresh_vault_quotas_with_endpoints(
         .build()
         .map_err(|e| format!("Failed creating HTTP client: {}", e))?;
 
-    let profiles = match only_account_id {
-        Some(id) => vec![vault.load_account(id)?],
-        None => vault.list_accounts()?,
-    };
+    let vault_root = vault.root().to_path_buf();
+    let only_id = only_account_id.map(str::to_string);
+    let profiles = tokio::task::spawn_blocking(move || {
+        let blocking_vault = Vault::open_at(vault_root)?;
+        match only_id.as_deref() {
+            Some(id) => Ok(vec![blocking_vault.load_account(id)?]),
+            None => blocking_vault.list_accounts(),
+        }
+    })
+    .await
+    .map_err(|e| format!("Vault read worker task failed: {}", e))??;
 
     let mut results = Vec::with_capacity(profiles.len());
     for mut profile in profiles {
@@ -145,45 +154,140 @@ pub async fn refresh_vault_quotas_with_endpoints(
     Ok(QuotaRefreshReport { results })
 }
 
+async fn persist_profile_if_exists(vault: &Vault, profile: &AccountProfile) {
+    let vault_root = vault.root().to_path_buf();
+    let snapshot = profile.clone();
+    let account_id = snapshot.id.clone();
+    match tokio::task::spawn_blocking(move || {
+        let blocking_vault = Vault::open_at(vault_root)?;
+        blocking_vault.save_account_if_exists(&snapshot)
+    })
+    .await
+    {
+        Ok(Ok(_saved)) => {}
+        Ok(Err(err)) => {
+            let safe_err = crate::utils::redact::redact_secrets(&err);
+            tracing::warn!(
+                account_id = %account_id,
+                error = %safe_err,
+                "Failed persisting refreshed account quota to vault"
+            );
+        }
+        Err(join_err) => {
+            tracing::warn!(
+                account_id = %account_id,
+                error = %join_err,
+                "Vault persistence worker task failed"
+            );
+        }
+    }
+}
+
+fn select_fresh_quota_grant(
+    profile: &AccountProfile,
+    now: i64,
+) -> Option<(GrantTrack, OAuthGrant)> {
+    let is_fresh = |g: &OAuthGrant| !g.access_token.trim().is_empty() && g.expires_at > now;
+
+    if let Some(g) = profile
+        .grants
+        .get(&profile.preferred_track)
+        .filter(|g| is_fresh(g))
+    {
+        return Some((profile.preferred_track, g.clone()));
+    }
+    for candidate in [
+        GrantTrack::Unified,
+        GrantTrack::Standard,
+        GrantTrack::EnterpriseGcp,
+    ] {
+        if candidate == profile.preferred_track {
+            continue;
+        }
+        if let Some(g) = profile.grants.get(&candidate).filter(|g| is_fresh(g)) {
+            return Some((candidate, g.clone()));
+        }
+    }
+    None
+}
+
+fn is_terminal_oauth_refresh_error(lower_err: &str) -> bool {
+    lower_err.contains("invalid_grant")
+        || lower_err.contains("token has been expired or revoked")
+        || lower_err.contains("unauthorized_client")
+        || lower_err.contains("invalid_client")
+        || lower_err.contains("token endpoint rejected grant (400)")
+        || lower_err.contains("token endpoint rejected grant (401)")
+}
+
+async fn handle_refresh_grant_error(
+    vault: &Vault,
+    profile: &mut AccountProfile,
+    refresh_err: &str,
+    profile_dirty: bool,
+) -> AccountQuotaRefreshResult {
+    let safe_err = crate::utils::redact::redact_secrets(refresh_err);
+    let lower_err = safe_err.to_ascii_lowercase();
+    if is_terminal_oauth_refresh_error(&lower_err) {
+        let now = chrono::Utc::now().timestamp();
+        profile.validation_blocked = false;
+        profile.banned = false;
+        profile.validation_url = None;
+        profile.appeal_url = None;
+        match profile.quota {
+            Some(ref mut q) => {
+                q.is_forbidden = true;
+                q.forbidden_reason = Some(safe_err.clone());
+                q.last_updated = now;
+            }
+            None => {
+                profile.quota = Some(QuotaSnapshot {
+                    groups: Vec::new(),
+                    models: Vec::new(),
+                    subscription_tier: None,
+                    last_updated: now,
+                    is_forbidden: true,
+                    forbidden_reason: Some(safe_err.clone()),
+                });
+            }
+        }
+        persist_profile_if_exists(vault, profile).await;
+    } else if profile_dirty {
+        persist_profile_if_exists(vault, profile).await;
+    }
+    AccountQuotaRefreshResult {
+        account_id: profile.id.clone(),
+        email: profile.email.clone(),
+        ok: false,
+        claude_pct: None,
+        gemini_pct: None,
+        subscription_tier: profile
+            .quota
+            .as_ref()
+            .and_then(|q| q.subscription_tier.clone()),
+        error: Some(safe_err),
+        validation_url: None,
+        appeal_url: None,
+    }
+}
+
 async fn refresh_single_profile(
     http: &reqwest::Client,
     vault: &Vault,
     profile: &mut AccountProfile,
     endpoints: &CloudCodeEndpoints<'_>,
 ) -> AccountQuotaRefreshResult {
-    if let Err(refresh_err) = ensure_fresh_grants(profile, false).await {
-        let safe_err = crate::utils::redact::redact_secrets(&refresh_err);
-        let lower_err = safe_err.to_ascii_lowercase();
-        if lower_err.contains("invalid_grant")
-            || lower_err.contains("token has been expired or revoked")
-            || lower_err.contains("unauthorized_client")
-            || lower_err.contains("invalid_client")
-            || lower_err.contains("token endpoint rejected grant (400)")
-            || lower_err.contains("token endpoint rejected grant (401)")
-        {
-            let now = chrono::Utc::now().timestamp();
-            profile.validation_blocked = false;
-            profile.banned = false;
-            profile.validation_url = None;
-            profile.appeal_url = None;
-            match profile.quota {
-                Some(ref mut q) => {
-                    q.is_forbidden = true;
-                    q.forbidden_reason = Some(safe_err.clone());
-                    q.last_updated = now;
-                }
-                None => {
-                    profile.quota = Some(QuotaSnapshot {
-                        groups: Vec::new(),
-                        models: Vec::new(),
-                        subscription_tier: None,
-                        last_updated: now,
-                        is_forbidden: true,
-                        forbidden_reason: Some(safe_err.clone()),
-                    });
-                }
-            }
-            let _ = vault.save_account_if_exists(profile);
+    let mut grants_mutated = match ensure_fresh_grants(profile, false).await {
+        Ok(mutated) => mutated,
+        Err(refresh_err) => {
+            return handle_refresh_grant_error(vault, profile, &refresh_err, false).await;
+        }
+    };
+
+    let now = chrono::Utc::now().timestamp();
+    let Some((_, mut grant)) = select_fresh_quota_grant(profile, now) else {
+        if grants_mutated {
+            persist_profile_if_exists(vault, profile).await;
         }
         return AccountQuotaRefreshResult {
             account_id: profile.id.clone(),
@@ -195,20 +299,6 @@ async fn refresh_single_profile(
                 .quota
                 .as_ref()
                 .and_then(|q| q.subscription_tier.clone()),
-            error: Some(safe_err),
-            validation_url: None,
-            appeal_url: None,
-        };
-    }
-
-    let Some((_, grant)) = profile.primary_grant().map(|(t, g)| (t, g.clone())) else {
-        return AccountQuotaRefreshResult {
-            account_id: profile.id.clone(),
-            email: profile.email.clone(),
-            ok: false,
-            claude_pct: None,
-            gemini_pct: None,
-            subscription_tier: None,
             error: Some("No active OAuth grant available".to_string()),
             validation_url: None,
             appeal_url: None,
@@ -216,49 +306,136 @@ async fn refresh_single_profile(
     };
 
     let ua = build_hub_user_agent();
-    let (discovered_proj, tier) =
+    let (mut discovered_proj, mut tier) =
         probe_code_assist_tier(http, &grant.access_token, &ua, endpoints.load).await;
     if let Some(ref pid) = discovered_proj {
         profile.project_id = Some(pid.clone());
     }
-    let effective_project = profile
+    let mut effective_project = profile
         .project_id
         .as_deref()
         .unwrap_or(CONSUMER_DEFAULT_PROJECT)
         .to_string();
 
-    let now = chrono::Utc::now().timestamp();
-    match query_grouped_summary(
+    let mut summary_res = query_grouped_summary(
         http,
         &grant.access_token,
         &ua,
         &effective_project,
         endpoints.quota_summary,
     )
-    .await
-    {
+    .await;
+
+    if matches!(summary_res, Err(QuotaQueryError::Unauthorized)) {
+        match ensure_fresh_grants(profile, true).await {
+            Ok(mutated) => {
+                grants_mutated |= mutated;
+                let retry_now = chrono::Utc::now().timestamp();
+                let Some((_, refreshed_grant)) = select_fresh_quota_grant(profile, retry_now)
+                else {
+                    if grants_mutated || discovered_proj.is_some() {
+                        persist_profile_if_exists(vault, profile).await;
+                    }
+                    return AccountQuotaRefreshResult {
+                        account_id: profile.id.clone(),
+                        email: profile.email.clone(),
+                        ok: false,
+                        claude_pct: None,
+                        gemini_pct: None,
+                        subscription_tier: tier.clone().or_else(|| {
+                            profile
+                                .quota
+                                .as_ref()
+                                .and_then(|q| q.subscription_tier.clone())
+                        }),
+                        error: Some("No active OAuth grant available".to_string()),
+                        validation_url: None,
+                        appeal_url: None,
+                    };
+                };
+                grant = refreshed_grant;
+                if discovered_proj.is_none() && tier.is_none() {
+                    let (retry_proj, retry_tier) =
+                        probe_code_assist_tier(http, &grant.access_token, &ua, endpoints.load)
+                            .await;
+                    if let Some(ref pid) = retry_proj {
+                        profile.project_id = Some(pid.clone());
+                    }
+                    discovered_proj = retry_proj;
+                    tier = retry_tier;
+                }
+                effective_project = profile
+                    .project_id
+                    .as_deref()
+                    .unwrap_or(CONSUMER_DEFAULT_PROJECT)
+                    .to_string();
+                summary_res = query_grouped_summary(
+                    http,
+                    &grant.access_token,
+                    &ua,
+                    &effective_project,
+                    endpoints.quota_summary,
+                )
+                .await;
+            }
+            Err(refresh_err) => {
+                return handle_refresh_grant_error(
+                    vault,
+                    profile,
+                    &refresh_err,
+                    grants_mutated || discovered_proj.is_some(),
+                )
+                .await;
+            }
+        }
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let profile_dirty = grants_mutated || discovered_proj.is_some();
+    let preserved_tier = tier.clone().or_else(|| {
+        profile
+            .quota
+            .as_ref()
+            .and_then(|q| q.subscription_tier.clone())
+    });
+
+    match summary_res {
         Ok(groups) => {
-            let models = if groups.is_empty() {
-                query_available_models(
+            let (effective_groups, models) = if groups.is_empty() {
+                let models = query_available_models(
                     http,
                     &grant.access_token,
                     &ua,
                     &effective_project,
                     endpoints.available_models,
                 )
-                .await
+                .await;
+                if models.is_empty() {
+                    if profile_dirty {
+                        persist_profile_if_exists(vault, profile).await;
+                    }
+                    return AccountQuotaRefreshResult {
+                        account_id: profile.id.clone(),
+                        email: profile.email.clone(),
+                        ok: false,
+                        claude_pct: None,
+                        gemini_pct: None,
+                        subscription_tier: preserved_tier,
+                        error: Some(
+                            "Cloud Code quota service returned no quota buckets".to_string(),
+                        ),
+                        validation_url: None,
+                        appeal_url: None,
+                    };
+                }
+                (synthesize_groups_from_models(&models), models)
             } else {
-                Vec::new()
+                (groups, Vec::new())
             };
             let snapshot = QuotaSnapshot {
-                groups,
+                groups: effective_groups,
                 models,
-                subscription_tier: tier.clone().or_else(|| {
-                    profile
-                        .quota
-                        .as_ref()
-                        .and_then(|q| q.subscription_tier.clone())
-                }),
+                subscription_tier: preserved_tier,
                 last_updated: now,
                 is_forbidden: false,
                 forbidden_reason: None,
@@ -270,7 +447,7 @@ async fn refresh_single_profile(
             profile.validation_url = None;
             profile.appeal_url = None;
             profile.quota = Some(snapshot);
-            let _ = vault.save_account_if_exists(profile);
+            persist_profile_if_exists(vault, profile).await;
 
             AccountQuotaRefreshResult {
                 account_id: profile.id.clone(),
@@ -313,7 +490,7 @@ async fn refresh_single_profile(
                     });
                 }
             }
-            let _ = vault.save_account_if_exists(profile);
+            persist_profile_if_exists(vault, profile).await;
             AccountQuotaRefreshResult {
                 account_id: profile.id.clone(),
                 email: profile.email.clone(),
@@ -332,12 +509,6 @@ async fn refresh_single_profile(
         }
         Err(QuotaQueryError::Suspended { reason, appeal_url }) => {
             let safe_reason = crate::utils::redact::redact_secrets(&reason);
-            let preserved_tier = tier.clone().or_else(|| {
-                profile
-                    .quota
-                    .as_ref()
-                    .and_then(|q| q.subscription_tier.clone())
-            });
             profile.banned = true;
             profile.validation_blocked = false;
             profile.validation_url = None;
@@ -350,7 +521,7 @@ async fn refresh_single_profile(
                 is_forbidden: true,
                 forbidden_reason: Some(safe_reason.clone()),
             });
-            let _ = vault.save_account_if_exists(profile);
+            persist_profile_if_exists(vault, profile).await;
             AccountQuotaRefreshResult {
                 account_id: profile.id.clone(),
                 email: profile.email.clone(),
@@ -389,7 +560,7 @@ async fn refresh_single_profile(
                     });
                 }
             }
-            let _ = vault.save_account_if_exists(profile);
+            persist_profile_if_exists(vault, profile).await;
             AccountQuotaRefreshResult {
                 account_id: profile.id.clone(),
                 email: profile.email.clone(),
@@ -406,6 +577,25 @@ async fn refresh_single_profile(
                 appeal_url: None,
             }
         }
+        Err(QuotaQueryError::Unauthorized) => {
+            if profile_dirty {
+                persist_profile_if_exists(vault, profile).await;
+            }
+            AccountQuotaRefreshResult {
+                account_id: profile.id.clone(),
+                email: profile.email.clone(),
+                ok: false,
+                claude_pct: None,
+                gemini_pct: None,
+                subscription_tier: preserved_tier,
+                error: Some(
+                    "Cloud Code quota endpoint rejected access token (HTTP 401 Unauthorized)"
+                        .to_string(),
+                ),
+                validation_url: None,
+                appeal_url: None,
+            }
+        }
         Err(QuotaQueryError::Unavailable) => {
             let models = query_available_models(
                 http,
@@ -416,13 +606,16 @@ async fn refresh_single_profile(
             )
             .await;
             if models.is_empty() {
+                if profile_dirty {
+                    persist_profile_if_exists(vault, profile).await;
+                }
                 return AccountQuotaRefreshResult {
                     account_id: profile.id.clone(),
                     email: profile.email.clone(),
                     ok: false,
                     claude_pct: None,
                     gemini_pct: None,
-                    subscription_tier: tier,
+                    subscription_tier: preserved_tier,
                     error: Some("Cloud Code quota service returned no quota buckets".to_string()),
                     validation_url: None,
                     appeal_url: None,
@@ -432,7 +625,7 @@ async fn refresh_single_profile(
             let snapshot = QuotaSnapshot {
                 groups: synthesized_groups,
                 models,
-                subscription_tier: tier,
+                subscription_tier: preserved_tier,
                 last_updated: now,
                 is_forbidden: false,
                 forbidden_reason: None,
@@ -444,7 +637,7 @@ async fn refresh_single_profile(
             profile.validation_url = None;
             profile.appeal_url = None;
             profile.quota = Some(snapshot);
-            let _ = vault.save_account_if_exists(profile);
+            persist_profile_if_exists(vault, profile).await;
             AccountQuotaRefreshResult {
                 account_id: profile.id.clone(),
                 email: profile.email.clone(),
@@ -527,6 +720,9 @@ async fn query_grouped_summary(
                 break;
             };
             let code = resp.status();
+            if code == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(QuotaQueryError::Unauthorized);
+            }
             if code == reqwest::StatusCode::FORBIDDEN {
                 let err_text = resp.text().await.unwrap_or_default();
                 let lower = err_text.to_ascii_lowercase();
@@ -618,6 +814,9 @@ fn synthesize_groups_from_models(models: &[ModelQuotaEntry]) -> Vec<QuotaGroup> 
         )
         .to_ascii_lowercase();
         if (sig.contains("claude")
+            || sig.contains("anthropic")
+            || sig.contains("3p")
+            || sig.contains("third")
             || sig.contains("sonnet")
             || sig.contains("opus")
             || sig.contains("haiku")

@@ -104,6 +104,20 @@ pub fn identify_binary_role(name: &str, exe_display: &str) -> DetectedBinaryRole
         return DetectedBinaryRole::SwitcherSidecar;
     }
 
+    let exe_stem = portable_file_stem_lower(exe_display);
+    if is_hub_or_language_server_binary(name, exe_display)
+        || matches!(
+            stem.as_str(),
+            "chrome_crashpad_handler" | "crashpad_handler" | "chrome_crashpad"
+        )
+        || matches!(
+            exe_stem.as_str(),
+            "chrome_crashpad_handler" | "crashpad_handler"
+        )
+    {
+        return DetectedBinaryRole::Other;
+    }
+
     if norm_path.contains("microsoft vs code")
         || norm_path.contains("/cursor/")
         || norm_path.contains("/windsurf/")
@@ -139,51 +153,61 @@ pub fn identify_binary_role(name: &str, exe_display: &str) -> DetectedBinaryRole
 fn is_hub_or_language_server_binary(proc_name: &str, exe_display: &str) -> bool {
     let lower_name = proc_name.to_ascii_lowercase();
     let lower_exe = exe_display.replace('\\', "/").to_ascii_lowercase();
+    let exe_name = portable_file_name(&lower_exe);
     lower_name.starts_with("language_server")
         || lower_name == "agy"
         || lower_name == "agy.exe"
-        || lower_exe.contains("language_server")
-        || lower_exe.ends_with("/agy")
-        || lower_exe.ends_with("/agy.exe")
+        || exe_name.starts_with("language_server")
+        || exe_name == "agy"
+        || exe_name == "agy.exe"
 }
 
-fn find_top_level_client_pids(sys: &System, role: DetectedBinaryRole) -> Vec<u32> {
-    let matching: HashSet<u32> = sys
-        .processes()
+fn find_top_level_client_pids_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    role: DetectedBinaryRole,
+) -> Vec<u32> {
+    let matching: HashSet<u32> = entries
         .iter()
-        .filter_map(|(pid, proc_)| {
-            let exe = proc_
-                .exe()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let args_has_subproc = proc_
-                .cmd()
-                .iter()
-                .any(|a| a.to_string_lossy().starts_with("--type="));
-            if args_has_subproc {
+        .filter_map(|entry| {
+            if entry.args.iter().any(|a| a.starts_with("--type=")) {
                 return None;
             }
-            (identify_binary_role(&proc_.name().to_string_lossy(), &exe) == role)
-                .then_some(pid.as_u32())
+            let exe = entry.exe_path.to_string_lossy();
+            (identify_binary_role(&entry.name, &exe) == role).then_some(entry.pid)
         })
         .collect();
 
-    let mut roots: Vec<u32> = matching
+    let mut roots: Vec<u32> = entries
         .iter()
-        .copied()
-        .filter(|&pid| {
-            let parent = sys
-                .process(Pid::from_u32(pid))
-                .and_then(|p| p.parent())
-                .map(|pp| pp.as_u32());
-            match parent {
-                Some(ppid) => !matching.contains(&ppid),
-                None => true,
-            }
+        .filter(|entry| matching.contains(&entry.pid))
+        .filter(|entry| match entry.ppid {
+            Some(ppid) => !matching.contains(&ppid),
+            None => true,
         })
+        .map(|entry| entry.pid)
         .collect();
     roots.sort_unstable();
     roots
+}
+
+fn find_top_level_client_pids(sys: &System, role: DetectedBinaryRole) -> Vec<u32> {
+    let entries: Vec<ProcessEntrySnapshot> = sys
+        .processes()
+        .iter()
+        .map(|(pid, proc_)| ProcessEntrySnapshot {
+            pid: pid.as_u32(),
+            ppid: proc_.parent().map(|p| p.as_u32()),
+            name: proc_.name().to_string_lossy().into_owned(),
+            exe_path: proc_.exe().map(Path::to_path_buf).unwrap_or_default(),
+            args: proc_
+                .cmd()
+                .iter()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+        })
+        .collect();
+    find_top_level_client_pids_from_entries(&entries, role)
 }
 
 pub fn is_client_running(role: DetectedBinaryRole) -> bool {
@@ -198,6 +222,29 @@ pub fn is_client_running(role: DetectedBinaryRole) -> bool {
     !find_top_level_client_pids(&sys, role).is_empty()
 }
 
+fn is_cli_server_log_path(val: &str) -> bool {
+    val == "cli-server.log" || val.ends_with("/cli-server.log") || val.ends_with("\\cli-server.log")
+}
+
+fn is_exact_hub_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "--hub"
+            | "--hub-port"
+            | "--standalone"
+            | "--subclient_type"
+            | "--lsp"
+            | "--language_server"
+            | "--language-server"
+    ) || tok.starts_with("--hub=")
+        || tok.starts_with("--hub-port=")
+        || tok.starts_with("--standalone=")
+        || tok.starts_with("--subclient_type=")
+        || tok.starts_with("--lsp=")
+        || tok.starts_with("--language_server=")
+        || tok.starts_with("--language-server=")
+}
+
 /// Pure classifier for a single `agy` process's command-line arguments (`args` excludes `argv[0]`).
 pub fn classify_agy_cli_args(
     args: &[String],
@@ -205,35 +252,100 @@ pub fn classify_agy_cli_args(
     cli_auto_start_configured: bool,
 ) -> AgyProcessRole {
     let lower_args: Vec<String> = args.iter().map(|a| a.trim().to_ascii_lowercase()).collect();
-    let joined = lower_args.join(" ");
+    let opt_end = lower_args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(lower_args.len());
+    let opt_args = &lower_args[..opt_end];
 
-    let is_ide_or_desktop_hub = [
-        "--hub",
-        "--hub-port",
-        "--standalone",
-        "--subclient_type",
-        "--lsp",
-        "language_server",
-    ]
-    .iter()
-    .any(|flag| joined.contains(flag));
-    if is_ide_or_desktop_hub {
+    // 1. Fail-closed: `--no-server` / `--no-server=*` ALWAYS forces standalone embedded mode,
+    //    even if combined with hub/server/help tokens or prompts mentioning `language_server`.
+    if opt_args
+        .iter()
+        .any(|a| a == "--no-server" || a.starts_with("--no-server="))
+    {
+        return AgyProcessRole::CliStandaloneEmbedded;
+    }
+
+    // 2. Hub / language-server daemon detection strictly via exact flag tokens or `argv[1] == "language_server"`.
+    if opt_args.iter().any(|a| is_exact_hub_flag(a))
+        || opt_args.first().is_some_and(|a| a == "language_server")
+    {
         return AgyProcessRole::IdeOrDesktopHub;
     }
 
-    let has_server_subcmd = lower_args
-        .iter()
-        .position(|a| a == "server")
-        .map(|pos| lower_args.get(pos + 1).map(String::as_str));
+    // 3. Scan option tokens strictly before `--` to find the first non-flag positional subcommand
+    //    and any explicit `--log-file=...cli-server.log` / `--server` flags.
+    let mut has_cli_server_log = false;
+    let mut explicit_shared_attach = false;
+    let mut first_pos_idx: Option<usize> = None;
+    let mut idx = 0usize;
+    while idx < opt_end {
+        let tok = opt_args[idx].as_str();
+        if tok == "--log-file" {
+            if let Some(val) = opt_args.get(idx + 1) {
+                if is_cli_server_log_path(val) {
+                    has_cli_server_log = true;
+                }
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("--log-file=") {
+            if is_cli_server_log_path(val) {
+                has_cli_server_log = true;
+            }
+            idx += 1;
+            continue;
+        }
+        if tok == "--server" || tok.starts_with("--server=") {
+            explicit_shared_attach = true;
+            idx += 1;
+            continue;
+        }
+        if matches!(
+            tok,
+            "-p" | "--prompt"
+                | "-m"
+                | "--model"
+                | "--config"
+                | "--workspace"
+                | "--cwd"
+                | "--dir"
+                | "--profile"
+                | "--file"
+                | "-f"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        if first_pos_idx.is_none() {
+            first_pos_idx = Some(idx);
+        }
+        idx += 1;
+    }
 
-    if joined.contains("cli-server.log") || matches!(has_server_subcmd, Some(Some("run") | None)) {
+    let first_pos = first_pos_idx.map(|i| opt_args[i].as_str());
+    let second_pos = first_pos_idx.and_then(|i| opt_args.get(i + 1).map(String::as_str));
+
+    if first_pos == Some("server") {
+        if matches!(second_pos, Some("start" | "stop" | "status" | "restart")) {
+            return AgyProcessRole::CliManagementCommand;
+        }
+        if matches!(second_pos, Some("run") | None) {
+            return AgyProcessRole::CliSharedServerDaemon;
+        }
+    }
+
+    if has_cli_server_log {
         return AgyProcessRole::CliSharedServerDaemon;
     }
 
-    if matches!(
-        has_server_subcmd,
-        Some(Some("start" | "stop" | "status" | "restart"))
-    ) || lower_args.first().is_some_and(|first| {
+    if opt_args.first().is_some_and(|first| {
         matches!(
             first.as_str(),
             "help" | "--help" | "-h" | "--version" | "-v"
@@ -242,16 +354,10 @@ pub fn classify_agy_cli_args(
         return AgyProcessRole::CliManagementCommand;
     }
 
-    let forces_no_server = lower_args
-        .iter()
-        .any(|a| a == "--no-server" || a.starts_with("--no-server="));
-    if forces_no_server {
-        return AgyProcessRole::CliStandaloneEmbedded;
+    if first_pos == Some("agentview") {
+        explicit_shared_attach = true;
     }
 
-    let explicit_shared_attach = lower_args
-        .iter()
-        .any(|a| a == "--server" || a.starts_with("--server=") || a == "agentview");
     if cli_shared_server_alive && (explicit_shared_attach || cli_auto_start_configured) {
         return AgyProcessRole::CliSharedServerClient;
     }
@@ -461,19 +567,41 @@ pub fn spawn_agy_cli_server_start(agy_exe: &Path) -> Result<(), String> {
             cmd.process_group(0);
         }
 
-        let status = cmd.status().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             format!(
                 "Failed starting agy shared CLI server ({:?}): {}",
                 agy_exe, e
             )
         })?;
-        if !status.success() {
-            return Err(format!(
-                "agy server start exited with non-zero status {:?}",
-                status.code()
-            ));
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return Err(format!(
+                            "agy server start exited with non-zero status {:?}",
+                            status.code()
+                        ));
+                    }
+                    return Ok(());
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        // The launcher may still be initializing its detached background daemon;
+                        // let `wait_for_new_cli_server` poll `cli-server.json` without hanging IPC.
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Failed waiting for agy server start ({:?}): {}",
+                        agy_exe, e
+                    ));
+                }
+            }
         }
-        Ok(())
     }
 }
 
@@ -658,7 +786,10 @@ fn read_binary_version(_exe_path: &Path) -> Option<String> {
     None
 }
 
-fn collect_descendant_hub_pids(sys: &System, root_pids: &[u32]) -> Vec<u32> {
+fn collect_descendant_hub_pids_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    root_pids: &[u32],
+) -> Vec<u32> {
     if root_pids.is_empty() {
         return Vec::new();
     }
@@ -667,43 +798,43 @@ fn collect_descendant_hub_pids(sys: &System, root_pids: &[u32]) -> Vec<u32> {
     let mut children = Vec::new();
 
     while let Some(curr) = stack.pop() {
-        for (pid, proc_) in sys.processes() {
-            if proc_.parent().map(|p| p.as_u32()) == Some(curr) {
-                let child_u32 = pid.as_u32();
-                if visited.insert(child_u32) {
-                    children.push(child_u32);
-                    stack.push(child_u32);
-                }
+        for entry in entries {
+            if entry.ppid == Some(curr) && visited.insert(entry.pid) {
+                children.push(entry.pid);
+                stack.push(entry.pid);
             }
         }
     }
 
-    children
+    let mut hubs: Vec<u32> = children
         .into_iter()
         .filter(|&pid| {
-            sys.process(Pid::from_u32(pid)).is_some_and(|p| {
-                let exe = p
-                    .exe()
-                    .map(|e| e.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                is_hub_or_language_server_binary(&p.name().to_string_lossy(), &exe)
+            entries.iter().find(|e| e.pid == pid).is_some_and(|e| {
+                let exe = e.exe_path.to_string_lossy();
+                is_hub_or_language_server_binary(&e.name, &exe)
             })
         })
-        .collect()
+        .collect();
+    hubs.sort_unstable();
+    hubs
 }
 
-fn kill_process_tree(pid: u32) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .creation_flags(WIN_CREATE_NO_WINDOW)
-            .output();
+fn collect_descendant_hub_pids(sys: &System, root_pids: &[u32]) -> Vec<u32> {
+    if root_pids.is_empty() {
+        return Vec::new();
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
-    }
+    let entries: Vec<ProcessEntrySnapshot> = sys
+        .processes()
+        .iter()
+        .map(|(pid, proc_)| ProcessEntrySnapshot {
+            pid: pid.as_u32(),
+            ppid: proc_.parent().map(|p| p.as_u32()),
+            name: proc_.name().to_string_lossy().into_owned(),
+            exe_path: proc_.exe().map(Path::to_path_buf).unwrap_or_default(),
+            args: Vec::new(),
+        })
+        .collect();
+    collect_descendant_hub_pids_from_entries(&entries, root_pids)
 }
 
 pub fn terminate_client_language_servers(role: DetectedBinaryRole) -> Vec<u32> {
@@ -726,9 +857,7 @@ pub fn terminate_client_language_servers(role: DetectedBinaryRole) -> Vec<u32> {
         0
     };
     for &pid in &pids {
-        if !force_terminate_pid_with_exit_code(pid, exit_code) {
-            kill_process_tree(pid);
-        }
+        let _ = force_terminate_pid_with_exit_code(pid, exit_code);
     }
     pids
 }
@@ -775,12 +904,29 @@ pub fn is_ancestor_pid(sys: &System, possible_ancestor: u32, mut leaf_pid: u32) 
     false
 }
 
-/// Pure ancestor & host-binary safety check ensuring `force_terminate_pid` never terminates
-/// `ag-switcher-core`, any ancestor process in its chain, or a supported IDE host executable.
-pub fn should_allow_force_terminate_from_entries(
+fn is_allowed_force_terminate_target(
+    name: &str,
+    exe_display: &str,
+    args: &[String],
+    sandboxed: bool,
+) -> bool {
+    if is_supported_ide_host_executable(name, Path::new(exe_display)) {
+        return false;
+    }
+    if is_hub_or_language_server_binary(name, exe_display) {
+        return true;
+    }
+    sandboxed
+        && args
+            .iter()
+            .any(|a| a == "--ag-fake-hub" || a == "--ag-fake-cli-server")
+}
+
+fn should_allow_force_terminate_from_entries_with_sandbox(
     entries: &[ProcessEntrySnapshot],
     target_pid: u32,
     self_pid: u32,
+    sandboxed: bool,
 ) -> bool {
     if target_pid == 0 || target_pid == self_pid {
         return false;
@@ -802,13 +948,27 @@ pub fn should_allow_force_terminate_from_entries(
         curr = ppid;
     }
 
-    if let Some(target) = lookup(target_pid) {
-        if is_supported_ide_host_executable(&target.name, &target.exe_path) {
-            return false;
-        }
-    }
+    let Some(target) = lookup(target_pid) else {
+        return false;
+    };
+    let exe_display = target.exe_path.to_string_lossy();
+    is_allowed_force_terminate_target(&target.name, &exe_display, &target.args, sandboxed)
+}
 
-    true
+/// Pure ancestor & positive hub-binary allowlist check ensuring `force_terminate_pid` NEVER
+/// terminates `ag-switcher-core`, any ancestor process in its chain, missing PIDs, IDE hosts,
+/// or unrelated processes (only verified `agy` / `language_server` or sandbox fake daemons).
+pub fn should_allow_force_terminate_from_entries(
+    entries: &[ProcessEntrySnapshot],
+    target_pid: u32,
+    self_pid: u32,
+) -> bool {
+    should_allow_force_terminate_from_entries_with_sandbox(
+        entries,
+        target_pid,
+        self_pid,
+        crate::sandbox::is_sandboxed(),
+    )
 }
 
 /// Force-terminate a specific child `agy --hub` / `language_server` process PID without touching
@@ -825,7 +985,17 @@ pub fn force_terminate_pid_with_exit_code(pid: u32, exit_code: u32) -> bool {
         return false;
     }
 
-    let sys = capture_system_exe_only();
+    let sandboxed = crate::sandbox::is_sandboxed();
+    let mut sys = capture_system_exe_only();
+    if sandboxed {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+            ProcessRefreshKind::new()
+                .with_exe(UpdateKind::OnlyIfNotSet)
+                .with_cmd(UpdateKind::Always),
+        );
+    }
+
     if is_ancestor_pid(&sys, pid, self_pid) {
         tracing::warn!(
             pid,
@@ -834,15 +1004,29 @@ pub fn force_terminate_pid_with_exit_code(pid: u32, exit_code: u32) -> bool {
         );
         return false;
     }
-    if let Some(proc_) = sys.process(Pid::from_u32(pid)) {
-        let exe_path = proc_.exe().unwrap_or_else(|| Path::new(""));
-        if is_supported_ide_host_executable(&proc_.name().to_string_lossy(), exe_path) {
-            tracing::warn!(
-                pid,
-                "Refusing to force-terminate supported IDE host executable"
-            );
-            return false;
-        }
+
+    let Some(proc_) = sys.process(Pid::from_u32(pid)) else {
+        tracing::warn!(
+            pid,
+            "Refusing to force-terminate missing or already-exited PID"
+        );
+        return false;
+    };
+    let proc_name = proc_.name().to_string_lossy();
+    let exe_path = proc_.exe().unwrap_or_else(|| Path::new(""));
+    let exe_display = exe_path.to_string_lossy();
+    let proc_args: Vec<String> = proc_
+        .cmd()
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if !is_allowed_force_terminate_target(&proc_name, &exe_display, &proc_args, sandboxed) {
+        tracing::warn!(
+            pid,
+            proc_name = %proc_name,
+            "Refusing to force-terminate non-hub/non-language-server process"
+        );
+        return false;
     }
 
     #[cfg(target_os = "windows")]
@@ -860,7 +1044,7 @@ pub fn force_terminate_pid_with_exit_code(pid: u32, exit_code: u32) -> bool {
                     .args(["/F", "/PID", &pid.to_string()])
                     .creation_flags(WIN_CREATE_NO_WINDOW)
                     .output()
-                    .is_ok();
+                    .is_ok_and(|o| o.status.success());
             }
             let terminated = TerminateProcess(handle, exit_code) != 0;
             if terminated {
@@ -880,7 +1064,7 @@ pub fn force_terminate_pid_with_exit_code(pid: u32, exit_code: u32) -> bool {
         let ok = Command::new("kill")
             .args(["-9", &pid.to_string()])
             .output()
-            .is_ok();
+            .is_ok_and(|o| o.status.success());
         if ok {
             let deadline = Instant::now() + Duration::from_millis(1_500);
             let mut check_sys = System::new();
@@ -896,71 +1080,6 @@ pub fn force_terminate_pid_with_exit_code(pid: u32, exit_code: u32) -> bool {
             }
         }
         ok
-    }
-}
-
-/// Shut down a sibling Antigravity client gracefully first, falling back to process-tree termination if stuck.
-/// Never self-terminates an ancestor of the running `ag-switcher-core` process.
-pub fn shutdown_sibling_client(role: DetectedBinaryRole, budget_secs: u64) -> Result<(), String> {
-    let sys = capture_system_full();
-    let self_pid = std::process::id();
-    let roots = find_top_level_client_pids(&sys, role);
-    if roots.is_empty() {
-        return Ok(());
-    }
-    if roots.iter().any(|&r| is_ancestor_pid(&sys, r, self_pid)) {
-        return Err(
-            "Refusing to terminate ancestor process of running ag-switcher-core sidecar."
-                .to_string(),
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        for pid in &roots {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string()])
-                .creation_flags(WIN_CREATE_NO_WINDOW)
-                .output();
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        for pid in &roots {
-            let _ = Command::new("kill")
-                .args(["-15", &pid.to_string()])
-                .output();
-        }
-    }
-
-    let soft_wait = Duration::from_secs(((budget_secs * 6) / 10).clamp(2, 8));
-    let soft_deadline = Instant::now() + soft_wait;
-    while Instant::now() < soft_deadline {
-        if !is_client_running(role) {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-
-    let sys_retry = capture_system_full();
-    for pid in find_top_level_client_pids(&sys_retry, role) {
-        if !is_ancestor_pid(&sys_retry, pid, self_pid) {
-            kill_process_tree(pid);
-        }
-    }
-
-    let hard_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < hard_deadline {
-        if !is_client_running(role) {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(150));
-    }
-
-    if is_client_running(role) {
-        Err("Timed out waiting for sibling Antigravity client to exit".to_string())
-    } else {
-        Ok(())
     }
 }
 
@@ -1035,6 +1154,7 @@ pub fn start_executable_detached(exe: &Path, args: &[String]) -> Result<(), Stri
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
+                .process_group(0)
                 .spawn()
                 .map(|_| ())
                 .map_err(|e| format!("Failed launching {:?}: {}", exe, e));
@@ -1049,6 +1169,7 @@ pub fn start_executable_detached(exe: &Path, args: &[String]) -> Result<(), Stri
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("Failed launching {:?}: {}", exe, e))
@@ -1103,19 +1224,6 @@ pub fn start_executable_detached(exe: &Path, args: &[String]) -> Result<(), Stri
             .map(|_| ())
             .map_err(|e| format!("Failed launching {:?}: {}", exe, e))
     }
-}
-
-pub fn relaunch_client(
-    role: DetectedBinaryRole,
-    preferred_exe: Option<&Path>,
-    args: &[String],
-) -> Result<(), String> {
-    let exe = preferred_exe
-        .filter(|p| p.exists())
-        .map(Path::to_path_buf)
-        .or_else(|| locate_default_client_binary(role))
-        .ok_or_else(|| "Unable to locate Antigravity client executable".to_string())?;
-    start_executable_detached(&exe, args)
 }
 
 // ---------------------------------------------------------------------------
@@ -1364,11 +1472,23 @@ pub fn detect_running_editor_storage_folders() -> (HashSet<&'static str>, bool) 
     if let Some(st) = crate::sandbox::read_runtime_state() {
         let mut folders = HashSet::new();
         if st.ide_running {
-            folders.insert("Antigravity IDE");
-            folders.insert("Code");
+            for alias in [
+                "Antigravity IDE",
+                "antigravity-ide",
+                "AntigravityIDE",
+                "antigravity_ide",
+                "Code",
+                "Code - Insiders",
+                "VSCodium",
+                "Cursor",
+                "Windsurf",
+            ] {
+                folders.insert(alias);
+            }
         }
         if st.classic_running {
             folders.insert("Antigravity");
+            folders.insert("antigravity");
         }
         let any_open = !folders.is_empty();
         return (folders, any_open);
@@ -2262,5 +2382,257 @@ mod tests {
             "unexpected error for failing launcher: {}",
             err
         );
+    }
+
+    #[test]
+    fn classify_agy_cli_args_resists_no_server_bypass_and_prompt_substring_spoofing() {
+        // 1. `--no-server` / `--no-server=true` ALWAYS wins over hub/server/help tokens
+        assert_eq!(
+            classify_agy_cli_args(
+                &[
+                    "--no-server".into(),
+                    "--hub".into(),
+                    "--prompt".into(),
+                    "debug language_server".into()
+                ],
+                true,
+                true
+            ),
+            AgyProcessRole::CliStandaloneEmbedded
+        );
+        assert_eq!(
+            classify_agy_cli_args(
+                &["--no-server=true".into(), "-h".into(), "server".into()],
+                true,
+                true
+            ),
+            AgyProcessRole::CliStandaloneEmbedded
+        );
+
+        // 2. Prompt text mentioning `language_server`, `--hub`, `-h`, or trailing `server`
+        //    must NEVER exempt a standalone session!
+        assert_eq!(
+            classify_agy_cli_args(
+                &["--prompt".into(), "fix language_server crash".into()],
+                false,
+                false
+            ),
+            AgyProcessRole::CliStandaloneEmbedded
+        );
+        assert_eq!(
+            classify_agy_cli_args(
+                &["explain".into(), "language_server".into(), "server".into()],
+                false,
+                false
+            ),
+            AgyProcessRole::CliStandaloneEmbedded
+        );
+        assert_eq!(
+            classify_agy_cli_args(
+                &["run".into(), "--".into(), "--hub".into(), "server".into()],
+                false,
+                false
+            ),
+            AgyProcessRole::CliStandaloneEmbedded
+        );
+        assert_eq!(
+            classify_agy_cli_args(
+                &["ask".into(), "how to start server run".into()],
+                false,
+                false
+            ),
+            AgyProcessRole::CliStandaloneEmbedded
+        );
+        assert_eq!(
+            classify_agy_cli_args(&["chat".into(), "-h".into()], false, false),
+            AgyProcessRole::CliStandaloneEmbedded
+        );
+
+        // 3. Legitimate positional `server` subcommand still recognized even after flags
+        assert_eq!(
+            classify_agy_cli_args(
+                &["--verbose".into(), "server".into(), "run".into()],
+                false,
+                false
+            ),
+            AgyProcessRole::CliSharedServerDaemon
+        );
+        assert_eq!(
+            classify_agy_cli_args(
+                &["--verbose".into(), "server".into(), "restart".into()],
+                false,
+                false
+            ),
+            AgyProcessRole::CliManagementCommand
+        );
+        assert_eq!(
+            classify_agy_cli_args(&["language_server".into()], false, false),
+            AgyProcessRole::IdeOrDesktopHub
+        );
+    }
+
+    #[test]
+    fn identify_binary_role_excludes_bundled_hubs_and_crashpad_so_descendant_hub_scan_finds_them() {
+        // Bundled `agy.exe`, macOS `language_server_darwin_arm64`, and crashpad helpers MUST be Other
+        assert_eq!(
+            identify_binary_role(
+                "agy.exe",
+                r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\resources\app\extensions\antigravity\bin\agy.exe"
+            ),
+            DetectedBinaryRole::Other
+        );
+        assert_eq!(
+            identify_binary_role(
+                "language_server_darwin_arm64",
+                "/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_darwin_arm64"
+            ),
+            DetectedBinaryRole::Other
+        );
+        assert_eq!(
+            identify_binary_role(
+                "chrome_crashpad_handler.exe",
+                r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\chrome_crashpad_handler.exe"
+            ),
+            DetectedBinaryRole::Other
+        );
+        assert_eq!(
+            identify_binary_role(
+                "crashpad_handler",
+                "/Applications/Antigravity.app/Contents/Frameworks/crashpad_handler"
+            ),
+            DetectedBinaryRole::Other
+        );
+
+        // Verify `find_top_level_client_pids_from_entries` + `collect_descendant_hub_pids_from_entries`
+        // identifies only the IDE/Desktop root and collects bundled hub descendants.
+        let entries = vec![
+            ProcessEntrySnapshot {
+                pid: 2000,
+                ppid: Some(4),
+                name: "Antigravity IDE.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+                ),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 2010,
+                ppid: Some(2000),
+                name: "chrome_crashpad_handler.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\chrome_crashpad_handler.exe",
+                ),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 2050,
+                ppid: Some(2000),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\resources\app\extensions\antigravity\bin\agy.exe",
+                ),
+                args: vec!["--hub".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 3000,
+                ppid: Some(1),
+                name: "Antigravity".into(),
+                exe_path: PathBuf::from("/Applications/Antigravity.app/Contents/MacOS/Antigravity"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 3050,
+                ppid: Some(3000),
+                name: "language_server_darwin_arm64".into(),
+                exe_path: PathBuf::from(
+                    "/Applications/Antigravity.app/Contents/Resources/app/bin/language_server_darwin_arm64",
+                ),
+                args: vec!["--standalone".into()],
+            },
+        ];
+
+        let ide_roots =
+            find_top_level_client_pids_from_entries(&entries, DetectedBinaryRole::AntigravityIde);
+        assert_eq!(ide_roots, vec![2000]);
+        assert_eq!(
+            collect_descendant_hub_pids_from_entries(&entries, &ide_roots),
+            vec![2050]
+        );
+
+        let desktop_roots =
+            find_top_level_client_pids_from_entries(&entries, DetectedBinaryRole::DesktopApp);
+        assert_eq!(desktop_roots, vec![3000]);
+        assert_eq!(
+            collect_descendant_hub_pids_from_entries(&entries, &desktop_roots),
+            vec![3050]
+        );
+    }
+
+    #[test]
+    fn force_terminate_requires_positive_hub_binary_or_sandbox_fake_daemon_match() {
+        let entries = vec![
+            ProcessEntrySnapshot {
+                pid: 1200,
+                ppid: Some(1000),
+                name: "ag-switcher-core.exe".into(),
+                exe_path: PathBuf::from(r"C:\bin\ag-switcher-core.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 2001,
+                ppid: Some(4),
+                name: "notepad.exe".into(),
+                exe_path: PathBuf::from(r"C:\Windows\System32\notepad.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 2002,
+                ppid: Some(4),
+                name: "node.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
+                args: vec!["fake-agy-hub.mjs".into(), "--ag-fake-hub".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 2003,
+                ppid: Some(4),
+                name: "node.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
+                args: vec!["fake-cli-server.mjs".into(), "--ag-fake-cli-server".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 2004,
+                ppid: Some(4),
+                name: "language_server_windows_x64.exe".into(),
+                exe_path: PathBuf::from(r"C:\Antigravity\bin\language_server_windows_x64.exe"),
+                args: vec![],
+            },
+        ];
+
+        // Missing PID and unrelated processes (notepad, non-sandbox node) MUST be rejected!
+        assert!(!should_allow_force_terminate_from_entries_with_sandbox(
+            &entries, 9999, 1200, false
+        ));
+        assert!(!should_allow_force_terminate_from_entries_with_sandbox(
+            &entries, 2001, 1200, false
+        ));
+        assert!(!should_allow_force_terminate_from_entries_with_sandbox(
+            &entries, 2002, 1200, false
+        ));
+        assert!(!should_allow_force_terminate_from_entries_with_sandbox(
+            &entries, 2003, 1200, false
+        ));
+
+        // Real language_server allowed everywhere; sandbox fake daemons allowed ONLY when sandboxed.
+        assert!(should_allow_force_terminate_from_entries_with_sandbox(
+            &entries, 2004, 1200, false
+        ));
+        assert!(should_allow_force_terminate_from_entries_with_sandbox(
+            &entries, 2002, 1200, true
+        ));
+        assert!(should_allow_force_terminate_from_entries_with_sandbox(
+            &entries, 2003, 1200, true
+        ));
+        // Non-existent live PID returns false cleanly without invoking kill/taskkill.
+        assert!(!force_terminate_pid(u32::MAX));
     }
 }
