@@ -2,7 +2,7 @@
   "name": "ag-account-switcher",
   "displayName": "AG Account Switcher — Auto-Switch for Antigravity",
   "description": "Switch Antigravity accounts mid-chat without breaking active AI threads or closing windows. Auto-switch on low quota + token/cost tracker (IDE, Desktop & CLI).",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "publisher": "pnam1609",
   "icon": "media/icon.png",
   "license": "MIT",
