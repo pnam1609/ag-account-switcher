@@ -19,8 +19,33 @@ const HKDF_SALT: &[u8] = b"ag-account-switcher.vault.salt.v3";
 const HKDF_INFO: &[u8] = b"ag-account-switcher.vault.aead.v3";
 const NONCE_BYTES: usize = 12;
 
+fn resolve_machine_uid() -> String {
+    match machine_uid::get() {
+        Ok(uid) if !uid.trim().is_empty() => uid,
+        Ok(_) => {
+            static WARN_EMPTY_UID: std::sync::Once = std::sync::Once::new();
+            WARN_EMPTY_UID.call_once(|| {
+                tracing::warn!(
+                    "machine_uid::get() returned an empty identifier; falling back to local workstation vault seed"
+                );
+            });
+            "ag-local-workstation-seed".to_string()
+        }
+        Err(err) => {
+            static WARN_MISSING_UID: std::sync::Once = std::sync::Once::new();
+            WARN_MISSING_UID.call_once(|| {
+                tracing::warn!(
+                    error = %err,
+                    "machine_uid::get() failed; falling back to local workstation vault seed"
+                );
+            });
+            "ag-local-workstation-seed".to_string()
+        }
+    }
+}
+
 fn derive_aead_key() -> Result<[u8; 32], String> {
-    let hw_id = machine_uid::get().unwrap_or_else(|_| "ag-local-workstation-seed".to_string());
+    let hw_id = resolve_machine_uid();
     let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), hw_id.as_bytes());
     let mut okm = [0u8; 32];
     hk.expand(HKDF_INFO, &mut okm)
@@ -54,7 +79,7 @@ fn open_legacy_v1_secret(legacy_body: &str) -> Result<String, String> {
     }
     let ct_bytes = decode_legacy_b64(ct_b64, "ciphertext")?;
 
-    let primary_hw = machine_uid::get().unwrap_or_else(|_| "ag-local-workstation-seed".to_string());
+    let primary_hw = resolve_machine_uid();
     for candidate_hw in [primary_hw.as_str(), "fallback-local-machine-id"] {
         let key = derive_legacy_v1_key(candidate_hw);
         let aead = Aes256Gcm::new(&key.into());
@@ -84,7 +109,16 @@ pub fn is_cipher_envelope(raw: &str) -> bool {
 
 /// Seal a secret string using AES-256-GCM bound to `associated_context` (`profile_id`).
 pub fn seal_secret(plaintext: &str, associated_context: &str) -> Result<String, String> {
-    if plaintext.is_empty() || is_sealed(plaintext) {
+    if plaintext.is_empty() {
+        return Ok(String::new());
+    }
+    if is_sealed(plaintext) {
+        open_secret(plaintext, associated_context).map_err(|e| {
+            format!(
+                "Cannot reuse sealed vault secret with mismatched or invalid associated context: {}",
+                e
+            )
+        })?;
         return Ok(plaintext.to_string());
     }
 
@@ -229,5 +263,21 @@ mod tests {
             open_secret(&legacy, "profile-alpha").unwrap(),
             "1//0g_legacy_v1_token"
         );
+    }
+
+    #[test]
+    fn seal_secret_verifies_associated_context_for_already_sealed_input() {
+        let sealed = seal_secret("1//0g_aad_bound_secret", "profile-alpha").unwrap();
+
+        // Re-sealing with matching AAD is idempotent
+        assert_eq!(seal_secret(&sealed, "profile-alpha").unwrap(), sealed);
+
+        // Re-sealing with mismatched AAD MUST fail closed
+        let err = seal_secret(&sealed, "profile-beta").unwrap_err();
+        assert!(err.contains("mismatched or invalid associated context"));
+
+        // Malformed `agsv3:` envelope MUST also fail closed
+        let corrupt_err = seal_secret("agsv3:!!!corrupt!!!", "profile-alpha").unwrap_err();
+        assert!(corrupt_err.contains("mismatched or invalid associated context"));
     }
 }

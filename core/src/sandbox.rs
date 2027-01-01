@@ -131,12 +131,22 @@ pub fn parse_loopback_base_url(raw: &str, sandbox_active: bool) -> Option<String
         return None;
     }
     let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.contains('@') {
+        return None;
+    }
     let parsed = Url::parse(trimmed).ok()?;
     if parsed.scheme() != "http" {
         return None;
     }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
     match parsed.host_str()? {
-        "127.0.0.1" | "localhost" => Some(trimmed.to_string()),
+        "127.0.0.1" | "localhost" => Some(parsed.as_str().trim_end_matches('/').to_string()),
         _ => None,
     }
 }
@@ -226,5 +236,21 @@ mod tests {
             None,
             "Must reject LAN IPs"
         );
+        for hostile in [
+            "http://user:pass@127.0.0.1:8080",
+            "http://user@localhost:8080",
+            "http://@127.0.0.1:8080",
+            "http://127.0.0.1:8080?x=1",
+            "http://localhost:8080?",
+            "http://127.0.0.1:8080#frag",
+            "http://localhost:8080#",
+        ] {
+            assert_eq!(
+                parse_loopback_base_url(hostile, true),
+                None,
+                "Must reject userinfo/query/fragment URL: {}",
+                hostile
+            );
+        }
     }
 }
