@@ -1,17 +1,50 @@
 # AG Account Switcher — Auto-Switch for Antigravity
 
-Lightweight **Zero-Interrupt** multi-account switcher, proactive **Auto-Switch**, and **Activity & Cost Explorer** for **VS Code** and **Antigravity IDE** — powered by a lean cross-platform Rust sidecar.
+**Switch Antigravity accounts mid-conversation without closing windows, killing terminals, or breaking active AI chats.**  
+Works across **VS Code, Antigravity IDE, Antigravity Desktop (`AG App`), and `agy` CLI** (Windows + WSL2, macOS, Linux) — with automatic low-quota failover and a built-in token/cost explorer.
 
-![AG Account Switcher — 2-Tab Minimal Sidebar (Dark & Light Themes)](https://raw.githubusercontent.com/pnam1609/ag-account-switcher/main/docs/images/marketplace-hero-2tab.png)
+*100% Open Source (MIT) · Local Encrypted Vault (HKDF + AES-256-GCM) · Zero Cloud Servers · `0 MB` Idle Sidecar RAM*
+
+![AG Account Switcher — Zero-Interrupt Mid-Chat Switch & Active-Thread Auto-Resume Demo](https://raw.githubusercontent.com/pnam1609/ag-account-switcher/main/docs/images/demo-zero-interrupt-switch.gif)
+
+*Switching accounts mid-task in Antigravity IDE: 0 window closes, live terminal PID untouched, active thread auto-resumes right where it left off.*
 
 ---
 
-## Why AG Account Switcher?
+## What Makes It Different
 
+| Scenario | Typical Account Switchers | AG Account Switcher |
+| :--- | :--- | :--- |
+| **Switching during an active AI chat** | Aborts/breaks the running thread or forces a reload | **Hot-reconnects in 1–2s and auto-resumes the active turn** |
+| **Open editor windows, terminals & debuggers** | Closes or restarts editor windows | **Zero window closes** — terminals, tasks & debug sessions stay untouched |
+| **Switching while IDE is idle** | Restarts the extension or language server | **Instant in-place switch (`< 300ms`, 0 restarts)** |
+| **Desktop (`AG App`), `agy` CLI & WSL2** | IDE-only or requires manual restarts | **Zero-interrupt sync + auto-resume** across IDE, Desktop, CLI & WSL2 |
+| **Stopped apps** | May unexpectedly launch closed apps | **Silent credential update** — stopped apps stay closed |
+| **Token storage & footprint** | Plaintext JSON or background daemon | **HKDF + AES-256-GCM local vault + OS Keyring**, `0 MB` idle Rust core |
+
+---
+
+## Key Features
+
+- **Zero-Interrupt Switching & Active-Chat Auto-Resume (IDE, `AG App` & `agy` CLI)**:
+  - **VS Code & Antigravity IDE:** Switches accounts across all open windows without closing editors or interrupting terminals, tasks, or debug sessions. Idle windows switch silently in-place (`< 300ms`, `0` restarts), while active AI threads hot-reconnect in `1–2s` and continue streaming on the new account.
+  - **Antigravity Desktop (`AG App`) & `agy` CLI:** Open Desktop (`v2.42+`) windows and shared-server `agy` CLI sessions stay open and auto-resume active turns — while stopped apps receive silent credential updates without launching.
+
+  <details>
+  <summary>How Zero-Interrupt Switching Works Under the Hood</summary>
+
+  - **Idle instances (`Case 2`):** Switched silently in-place via `GetAuthStatus` (`0` hub kills, `0` extension restarts).
+  - **Active-thread IDE windows (`Case 1`):** Recycles only that window's child `agy --hub` daemon, stamps staggered resume checkpoints via `cascade_resume.rs` across `agyhub_summaries_proto.pb` & `conversation_summaries.db`, and triggers `antigravity.reconnect` at `0ms` backoff.
+  - **Antigravity Desktop (`AG App` `v2.42+`):** Hot-restarts active child `language_server` instances using self-restart exit code `42` (`0ms` respawn, `0` crash-counter increments) with staggered resume checkpoints so `AG App` continues right inside `/c/<id>`.
+  - **`agy` CLI (`Shared Server`):** Hot-switches `agy server` daemons (`cli-server.json`) with checkpoints across `jetbox_summaries_proto.pb` & `conversation_summaries.db` so open terminal TUIs reconnect and keep streaming.
+  </details>
+
+- **Proactive Auto-Switch on Low Quota**: Rotates automatically to your healthiest standby account when remaining `5h` quota drops to or below your threshold (`0–50%`, monitoring `any`, `gemini`, or `claude`). Seamlessly continues active IDE, `AG App`, and shared-server `agy` CLI turns while failing closed on unmanaged standalone `agy --no-server` sessions (with a 60s cooldown).
 - **Minimalist 2-Tab Sidebar (`Accounts` & `Activity`)**: Distraction-free UI built exclusively with VS Code semantic & chart tokens (`Dark Modern`, `Light Modern`, `High Contrast Dark`, `High Contrast Light` — Gemini sky blue, Claude warm orange, right-aligned pastel tier pills, and compact `[⋯]` card overflow menus for `Add OAuth Channel` (`Unified 2.40+ · Enterprise`), `Copy Refresh Token` & `Delete Account`) and responsive down to `240px`.
+
+![AG Account Switcher — 2-Tab Minimal Sidebar (Dark & Light Themes)](https://raw.githubusercontent.com/pnam1609/ag-account-switcher/main/docs/images/marketplace-hero-2tab.png)
+
 - **Glanceable Status Bar & Hover Tooltip**: Compact email-free Status Bar showing the custom app logo and Gemini `5h · 7d` quota (`5h: 94% · 7d: 88%`), with a streamlined read-only hover card displaying active email, tier badge, 4-theme `5h`/`7d` progress bars for **Gemini** and **Claude / 3P**, reset countdowns, and live runtime summary.
-- **Per-Window Adaptive Switch & Active-Chat Auto-Resume (IDE, `AG App` & `agy` CLI)**: Switches accounts across open `VS Code`, VS Code forks, `Antigravity IDE`, standalone `Antigravity Desktop` (`AG App` `v2.42+`), and `agy` CLI (`Shared Server` mode) without closing windows or interrupting terminals, tasks, or debug sessions. Idle instances (**Case 2**) switch silently in-place via `GetAuthStatus` (`< 300ms`, `0` restarts), while active-thread instances (**Case 1**) hot-reconnect their child Hub / `language_server` (exit code `42` `0ms` respawn on `AG App`) / `agy server` daemon in `1–2s` and automatically resume in-progress AI turns across all open windows and terminals — while stopped apps stay closed.
-- **Proactive Auto-Switch on Low Quota**: Rotates automatically to your healthiest standby account when remaining `5h` quota drops to or below your threshold (`0–50%`), seamlessly continuing active IDE, `AG App`, and shared-server `agy` CLI turns while failing closed on unmanaged standalone `agy --no-server` sessions.
 - **Activity & Cost Explorer**: Track token consumption, cache hit ratio, daily rhythm charts, model-family breakdown, and estimated spend over `24h`, `7d`, `30d`, or `All`.
 
 ![Activity & Cost Explorer Panel](https://raw.githubusercontent.com/pnam1609/ag-account-switcher/main/docs/images/marketplace-activity-explorer.png)
@@ -21,26 +54,31 @@ Lightweight **Zero-Interrupt** multi-account switcher, proactive **Auto-Switch**
 ## Quick Start
 
 ### 1. Capture or Add Your Accounts
-- Open the **Antigravity Switcher** icon in the Activity Bar.
+- Open the **AG Account Switcher** icon in the Activity Bar.
 - Click **Capture Current Account** to import your already signed-in Antigravity IDE / Desktop / Keyring session into the encrypted local vault (`~/.antigravity-switcher/`), **or** click **`+` Add Account (Google OAuth)** to sign in with additional accounts.
-- You can also add credentials by refresh token (`Add Account by Token…`) or restore a portable archive (`Import Account Backup…`).
+- You can also import a refresh token (`Add Account by Token…`) or restore a backup (`Import Account Backup…`).
 
 ### 2. Switch in 1 Click or Enable Auto-Switch
-- Click the **`⇄`** switch button on any standby account card — or click the Status Bar item (`5h: 94% · 7d: 88%`, hover for full Gemini & Claude progress bars and active account email) to open the native QuickPick switcher. Idle editor windows adopt the new account silently in-place (`0` extension restarts), while windows running an active AI task reconnect in `1–2s` and continue the chat turn automatically without touching your open terminals.
-- Toggle **Auto-Switch** in the Automation Pod to rotate automatically when quota falls to `≤ 5%` (configurable in Settings), switching idle windows silently in-place and automatically resuming any active AI chat turns on the new account.
+- Click **`⇄`** on any standby account card — or click the Status Bar item (`5h: 94% · 7d: 88%`) to open QuickPick. Idle editor windows adopt the new account silently in-place (`0` restarts); windows running an active AI task reconnect in `1–2s` and continue the turn automatically without touching your terminals.
+- Toggle **Auto-Switch** in the Automation Pod to rotate automatically when quota drops to `≤ 5%` (configurable in Settings).
 
-### 3. Zero-Interrupt `agy` CLI Terminal Sessions (`Shared Server` Mode)
-- Out of the box (`antigravitySwitcher.cliAutoEnableSharedServer: true`), the extension configures `"sharedServer": "auto-start"` in `~/.gemini/antigravity-cli/settings.json` (only when `sharedServer` is not already set) so open `agy` terminal sessions attach to `agy server`, auto-reconnect on switch, and resume in-progress CLI turns without exiting to your shell prompt. *(If an `agy` terminal was already running before installing the extension, start a new `agy` session once for `auto-start` to apply.)*
-- To configure or toggle manually at any time:
-  - **Inside `agy` CLI:** Run `agy` -> type `/config` -> set **`Shared Server`** -> **`auto-start`**.
-  - **macOS / Linux / WSL2 one-liner:**
-    ```bash
-    python3 -c 'import json,os; p=os.path.expanduser("~/.gemini/antigravity-cli/settings.json"); os.makedirs(os.path.dirname(p),exist_ok=True); d=json.load(open(p)) if os.path.exists(p) else {}; d["sharedServer"]="auto-start"; json.dump(d,open(p,"w"),indent=2)'
-    ```
-  - **Windows PowerShell one-liner:**
-    ```powershell
-    $p="$HOME\.gemini\antigravity-cli\settings.json"; New-Item -ItemType Directory -Force (Split-Path $p) | Out-Null; $d=if(Test-Path $p){Get-Content $p -Raw|ConvertFrom-Json -AsHashtable}else{@{}}; $d['sharedServer']='auto-start'; $d|ConvertTo-Json -Depth 10|Set-Content $p -Encoding UTF8
-    ```
+### 3. Keep `agy` CLI Sessions Zero-Interrupt (Automatic)
+- By default (`antigravitySwitcher.cliAutoEnableSharedServer: true`), the extension sets `"sharedServer": "auto-start"` in `~/.gemini/antigravity-cli/settings.json` (only when unset) so open `agy` terminal sessions auto-reconnect and resume active turns instead of exiting. *(If an `agy` terminal was already running before installing the extension, start a new `agy` session once for `auto-start` to apply.)*
+
+<details>
+<summary>Manual <code>agy</code> CLI setup (optional)</summary>
+
+- **Inside `agy` CLI:** Run `agy` -> type `/config` -> set **`Shared Server`** -> **`auto-start`**.
+- **macOS / Linux / WSL2 one-liner:**
+  ```bash
+  python3 -c 'import json,os; p=os.path.expanduser("~/.gemini/antigravity-cli/settings.json"); os.makedirs(os.path.dirname(p),exist_ok=True); d=json.load(open(p)) if os.path.exists(p) else {}; d["sharedServer"]="auto-start"; json.dump(d,open(p,"w"),indent=2)'
+  ```
+- **Windows PowerShell one-liner:**
+  ```powershell
+  $p="$HOME\.gemini\antigravity-cli\settings.json"; New-Item -ItemType Directory -Force (Split-Path $p) | Out-Null; $d=if(Test-Path $p){Get-Content $p -Raw|ConvertFrom-Json -AsHashtable}else{@{}}; $d['sharedServer']='auto-start'; $d|ConvertTo-Json -Depth 10|Set-Content $p -Encoding UTF8
+  ```
+
+</details>
 
 ---
 

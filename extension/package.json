@@ -1,7 +1,7 @@
 {
   "name": "ag-account-switcher",
   "displayName": "AG Account Switcher — Auto-Switch for Antigravity",
-  "description": "Minimalist multi-account switcher, active-thread auto-switch, in-place hub hot-reconnect, and token activity explorer for VS Code & Antigravity IDE — powered by a Rust core sidecar.",
+  "description": "Switch Antigravity accounts mid-chat without breaking active AI threads or closing windows. Auto-switch on low quota + token/cost tracker (IDE, Desktop & CLI).",
   "version": "1.0.1",
   "publisher": "pnam1609",
   "icon": "media/icon.png",
