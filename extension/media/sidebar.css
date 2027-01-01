@@ -58,6 +58,10 @@
   --ag-positive: var(--vscode-charts-green, var(--vscode-testing-iconPassed));
   --ag-hero-bg: color-mix(in srgb, var(--vscode-testing-iconPassed) 4%, var(--ag-bg-card-active));
   --ag-hero-border: color-mix(in srgb, var(--vscode-testing-iconPassed) 36%, var(--ag-border-strong));
+  --ag-hero-blocked-bg: color-mix(in srgb, var(--ag-error) 5%, var(--ag-bg-card-active));
+  --ag-hero-blocked-border: color-mix(in srgb, var(--ag-error) 42%, var(--ag-border-strong));
+  --ag-standby-blocked-border: color-mix(in srgb, var(--ag-error) 36%, var(--ag-border-subtle));
+  --ag-standby-blocked-hover-border: color-mix(in srgb, var(--ag-error) 52%, var(--ag-border-strong));
   --ag-tier-ultra: var(--vscode-charts-purple, var(--vscode-textLink-foreground));
   --ag-tier-pro: var(--vscode-charts-blue, var(--vscode-textLink-foreground));
   --ag-tier-plus: var(--vscode-charts-green, var(--vscode-testing-iconPassed));
@@ -532,6 +536,11 @@ body.ag-theme-recalc {
   padding: 11px 11px 12px;
 }
 
+.hero-card.is-blocked {
+  background: var(--ag-hero-blocked-bg);
+  border-color: var(--ag-hero-blocked-border);
+}
+
 .hero-header {
   display: flex;
   align-items: center;
@@ -792,6 +801,12 @@ body.ag-theme-recalc {
   background: var(--ag-warn);
 }
 
+.pool-gemini .bar-fill.is-depleted,
+.pool-claude .bar-fill.is-depleted,
+.bar-fill.is-depleted {
+  background: var(--ag-error);
+}
+
 .meter-pct {
   font-size: 10.5px;
   font-family: var(--ag-font-mono);
@@ -818,6 +833,12 @@ body.ag-theme-recalc {
 .meter-reset.is-low,
 .fold-meta.is-low {
   color: var(--ag-warn);
+}
+
+.meter-pct.is-depleted,
+.meter-reset.is-depleted,
+.fold-meta.is-depleted {
+  color: var(--ag-error);
 }
 
 .hero-status-line {
@@ -940,6 +961,14 @@ body.ag-theme-recalc {
   border-color: var(--ag-border-strong);
 }
 
+.standby-card.is-blocked {
+  border-color: var(--ag-standby-blocked-border);
+}
+
+.standby-card.is-blocked:hover {
+  border-color: var(--ag-standby-blocked-hover-border);
+}
+
 .standby-top {
   display: flex;
   align-items: center;
@@ -954,6 +983,7 @@ body.ag-theme-recalc {
   gap: 5px;
   flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
   padding: 2px 2px 2px 0;
   border: 1px solid transparent;
   border-radius: 4px;
@@ -1301,6 +1331,10 @@ body.ag-theme-recalc {
 }
 
 /* Soft Semantic Vertical Bar Chart */
+.chart-card {
+  overflow: hidden;
+}
+
 .vol-bars {
   display: grid;
   grid-auto-flow: column;
@@ -1313,12 +1347,28 @@ body.ag-theme-recalc {
   gap: 3px;
 }
 
+.vol-bars.is-ultra-dense {
+  gap: 2px;
+}
+
 .vol-col {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 5px;
   min-width: 0;
+}
+
+.vol-col:first-child {
+  align-items: flex-start;
+}
+
+.vol-col:last-child {
+  align-items: flex-end;
+}
+
+.vol-col:only-child {
+  align-items: center;
 }
 
 .vol-well {
@@ -1616,6 +1666,10 @@ body.ag-theme-recalc {
     gap: 4px;
   }
 
+  .standby-card.is-pending .tier-pill {
+    display: none;
+  }
+
   .standby-actions {
     gap: 3px;
   }
@@ -1675,6 +1729,10 @@ body.vscode-high-contrast .ag-root {
   --ag-border-strong: var(--vscode-contrastBorder, var(--vscode-widget-border));
   --ag-hero-bg: var(--vscode-editor-background);
   --ag-hero-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-hero-blocked-bg: var(--vscode-editor-background);
+  --ag-hero-blocked-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-standby-blocked-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-standby-blocked-hover-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
   --ag-tier-default-bg: transparent;
   --ag-tier-ultra-bg: transparent;
   --ag-tier-pro-bg: transparent;
@@ -1698,6 +1756,10 @@ body.vscode-high-contrast-light .ag-root {
   --ag-border-strong: var(--vscode-contrastBorder, var(--vscode-widget-border));
   --ag-hero-bg: var(--vscode-editor-background);
   --ag-hero-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-hero-blocked-bg: var(--vscode-editor-background);
+  --ag-hero-blocked-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-standby-blocked-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-standby-blocked-hover-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
   --ag-tier-default-bg: transparent;
   --ag-tier-ultra-bg: transparent;
   --ag-tier-pro-bg: transparent;
