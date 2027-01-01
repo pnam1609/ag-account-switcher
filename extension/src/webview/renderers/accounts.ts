@@ -180,6 +180,56 @@ function renderClaudeCompactFold(
   );
 }
 
+interface BlockedCardPresentation {
+  fullText: string;
+  shortText: string;
+  buttonLabel: string;
+  buttonAria: string;
+  buttonTitle: string;
+}
+
+function resolveBlockedPresentation(card: AccountCard): BlockedCardPresentation {
+  if (card.banned) {
+    const fullText =
+      card.errorMessage ||
+      (card.hasAppealUrl
+        ? 'Account suspended · Appeal required'
+        : 'Account suspended by Google');
+    return {
+      fullText,
+      shortText: 'Account suspended',
+      buttonLabel: card.hasAppealUrl ? 'Appeal' : 'Check',
+      buttonAria: card.hasAppealUrl
+        ? `Appeal suspension for ${card.email}`
+        : `Check account status for ${card.email}`,
+      buttonTitle: card.hasAppealUrl
+        ? `Open Google appeal page for ${card.email}`
+        : `Check Google account status for ${card.email}`,
+    };
+  }
+  if (card.validationBlocked) {
+    const fullText = card.errorMessage || 'Validation required · Verify Google account';
+    return {
+      fullText,
+      shortText: 'Validation required',
+      buttonLabel: 'Verify',
+      buttonAria: `Verify ${card.email}`,
+      buttonTitle: `Verify ${card.email} with Google`,
+    };
+  }
+  const fullText = card.errorMessage || 'Session expired · Re-authentication required';
+  const shortText = card.errorMessage
+    ? card.errorMessage.split(' · ')[0] || 'Re-authentication required'
+    : 'Re-authentication required';
+  return {
+    fullText,
+    shortText,
+    buttonLabel: 'Verify',
+    buttonAria: `Verify ${card.email}`,
+    buttonTitle: `Re-authenticate ${card.email}`,
+  };
+}
+
 function renderHeroCard(
   card: AccountCard,
   threshold: number,
@@ -191,12 +241,13 @@ function renderHeroCard(
   const tier = normalizeTier(card.tierName, card.tierId);
   const ctxAttr = buildCardContextAttr(card.trackingId);
   const isBlocked = Boolean(card.validationBlocked || card.banned);
+  const blockedUi = isBlocked || card.isError ? resolveBlockedPresentation(card) : null;
 
   let rightMeta = '';
-  if (isBlocked && safeTrackingId) {
+  if (blockedUi && safeTrackingId) {
     rightMeta =
       `<div class="hero-right">` +
-      `<button type="button" class="pill-btn" data-action="reauth-account" data-id="${safeTrackingId}" aria-label="Verify ${safeEmail}">Verify</button>` +
+      `<button type="button" class="pill-btn" data-action="reauth-account" data-id="${safeTrackingId}" title="${escHtml(blockedUi.buttonTitle)}" aria-label="${escHtml(blockedUi.buttonAria)}">${escHtml(blockedUi.buttonLabel)}</button>` +
       `</div>`;
   } else if (card.isUntracked) {
     rightMeta =
@@ -211,16 +262,12 @@ function renderHeroCard(
   }
 
   let bodyHtml = '';
-  if (isBlocked) {
-    const errText = card.errorMessage || 'Session expired · Re-authentication required';
+  if (blockedUi) {
     bodyHtml =
-      `<div class="hero-status-line is-error" title="${escHtml(errText)}">` +
-      `<span class="err-full">${escHtml(errText)}</span>` +
-      `<span class="err-short">Re-authentication required</span>` +
+      `<div class="hero-status-line is-error" title="${escHtml(blockedUi.fullText)}">` +
+      `<span class="err-full">${escHtml(blockedUi.fullText)}</span>` +
+      `<span class="err-short">${escHtml(blockedUi.shortText)}</span>` +
       `</div>`;
-  } else if (card.isError) {
-    const errText = card.errorMessage || 'Unable to load quota data';
-    bodyHtml = `<div class="hero-status-line is-error" title="${escHtml(errText)}">${escHtml(errText)}</div>`;
   } else {
     const { gemini, claude } = pickQuotaPools(card.quotaGroups);
     const geminiHtml = gemini ? renderPoolBlock('Gemini', gemini, threshold, true, 'gemini') : '';
@@ -265,12 +312,10 @@ function renderStandbyCard(
   const isBlocked = Boolean(card.validationBlocked || card.banned);
 
   if (isBlocked || card.isError) {
-    const errText = isBlocked
-      ? 'Session expired · Re-authentication required'
-      : card.errorMessage || 'Account unavailable';
+    const blockedUi = resolveBlockedPresentation(card);
 
     const actionHtml = safeTrackingId
-      ? `<button type="button" class="pill-btn" data-action="reauth-account" data-id="${safeTrackingId}" aria-label="Verify ${safeEmail}">Verify</button>`
+      ? `<button type="button" class="pill-btn" data-action="reauth-account" data-id="${safeTrackingId}" title="${escHtml(blockedUi.buttonTitle)}" aria-label="${escHtml(blockedUi.buttonAria)}">${escHtml(blockedUi.buttonLabel)}</button>`
       : card.isUntracked
         ? `<button type="button" class="pill-btn" data-action="capture-current" aria-label="Save ${safeEmail}">Save</button>`
         : '';
@@ -283,9 +328,9 @@ function renderStandbyCard(
       `<span class="tier-pill tier-${tier.variant}" title="${escHtml(tier.tooltip)}">${escHtml(tier.label)}</span>` +
       actionHtml +
       `</div>` +
-      `<div class="standby-err-line" title="${escHtml(errText)}">` +
-      `<span class="err-full">${escHtml(errText)}</span>` +
-      `<span class="err-short">${isBlocked ? 'Re-authentication required' : escHtml(errText)}</span>` +
+      `<div class="standby-err-line" title="${escHtml(blockedUi.fullText)}">` +
+      `<span class="err-full">${escHtml(blockedUi.fullText)}</span>` +
+      `<span class="err-short">${escHtml(blockedUi.shortText)}</span>` +
       `</div>` +
       `</article>`
     );

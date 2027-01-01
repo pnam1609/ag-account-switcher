@@ -519,6 +519,8 @@ impl Vault {
             updated.grants.insert(track, grant);
             updated.validation_blocked = false;
             updated.banned = false;
+            updated.validation_url = None;
+            updated.appeal_url = None;
             updated.last_used = now;
 
             self.save_account_under_lock(&updated)?;
@@ -545,6 +547,8 @@ impl Vault {
                 disabled: false,
                 banned: false,
                 validation_blocked: false,
+                validation_url: None,
+                appeal_url: None,
                 created_at: now,
                 last_used: now,
             };
@@ -670,6 +674,8 @@ impl Vault {
                 }
                 merged.validation_blocked = false;
                 merged.banned = false;
+                merged.validation_url = None;
+                merged.appeal_url = None;
                 self.save_account_under_lock(&merged)?;
                 current[existing_idx] = merged;
                 summary.merged += 1;
@@ -897,6 +903,8 @@ fn parse_and_unseal_account_record(
         disabled: legacy.disabled,
         banned: legacy.banned,
         validation_blocked: legacy.validation_blocked,
+        validation_url: None,
+        appeal_url: None,
         created_at: legacy.created_at,
         last_used: legacy.last_used,
     };
@@ -987,6 +995,16 @@ fn merge_duplicate_profile(survivor: &mut AccountProfile, incoming: AccountProfi
     survivor.disabled &= incoming.disabled;
     survivor.banned &= incoming.banned;
     survivor.validation_blocked &= incoming.validation_blocked;
+    if !survivor.validation_blocked {
+        survivor.validation_url = None;
+    } else if survivor.validation_url.is_none() {
+        survivor.validation_url = incoming.validation_url;
+    }
+    if !survivor.banned {
+        survivor.appeal_url = None;
+    } else if survivor.appeal_url.is_none() {
+        survivor.appeal_url = incoming.appeal_url;
+    }
 }
 
 fn ensure_safe_identifier(value: &str, label: &str) -> Result<(), String> {

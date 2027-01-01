@@ -17,7 +17,7 @@ export function registerCommands(
       const choice = await showAccountQuickPick(state, ctrl.config.getQuotaAlertThreshold());
       if (!choice) return;
       if (choice.action === 'switch') await ctrl.runSwitch(choice.account, 'all', false);
-      else if (choice.action === 'reauth') await ctrl.runInteractiveOAuth('standard', choice.account.id);
+      else if (choice.action === 'reauth') await ctrl.verifyOrReauthAccount(choice.account.id);
       else if (choice.action === 'copyToken') await vscode.commands.executeCommand('antigravitySwitcher.copyAccountToken', choice.account.id);
       else if (choice.action === 'addOAuth') await vscode.commands.executeCommand('antigravitySwitcher.addAccountOAuth');
       else if (choice.action === 'addByToken') await vscode.commands.executeCommand('antigravitySwitcher.addAccountByToken');

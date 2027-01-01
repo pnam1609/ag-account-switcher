@@ -214,6 +214,8 @@ export interface AccountLifecycleFlags {
   isPendingTarget?: boolean;
   isTransitioning?: boolean;
   isUntracked?: boolean;
+  hasValidationUrl?: boolean;
+  hasAppealUrl?: boolean;
   validationBlocked?: boolean;
   banned?: boolean;
   isLocal: boolean;
@@ -297,6 +299,8 @@ export interface AccountView {
   last_used: number;
   quota?: QuotaView;
   active_on: Array<string>;
+  appeal_url?: string;
+  validation_url?: string;
   validation_blocked: boolean;
   banned: boolean;
   disabled: boolean;
@@ -387,6 +391,8 @@ export interface CaptureSummary {
 }
 
 export interface QuotaRefreshItem {
+  appeal_url?: string;
+  validation_url?: string;
   error?: string;
   subscription_tier?: string;
   gemini_pct?: number;

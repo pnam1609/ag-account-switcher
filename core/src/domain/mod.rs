@@ -234,8 +234,49 @@ pub struct AccountProfile {
     pub banned: bool,
     #[serde(default)]
     pub validation_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appeal_url: Option<String>,
     pub created_at: i64,
     pub last_used: i64,
+}
+
+const MAX_ACTION_URL_LEN: usize = 4096;
+
+/// Validate and normalize a Google account verification or appeal URL.
+/// Enforces `https://`, zero userinfo/custom ports/control characters, and a `google.com` host.
+pub fn sanitize_google_action_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ACTION_URL_LEN
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return None;
+    }
+
+    let domain = match parsed.host()? {
+        url::Host::Domain(host) => host.to_ascii_lowercase(),
+        _ => return None,
+    };
+    if domain.is_empty() || domain.starts_with('.') || domain.contains("..") {
+        return None;
+    }
+    if domain != "google.com" && !domain.ends_with(".google.com") {
+        return None;
+    }
+
+    Some(parsed.to_string())
 }
 
 impl AccountProfile {

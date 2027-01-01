@@ -566,7 +566,7 @@ export function buildStreamlinedTooltip(
     statusMessage = { text: 'Account Suspended', color: palette.err };
   } else if (account.validation_blocked) {
     statusMessage = {
-      text: 'Validation Required · Re-authentication needed',
+      text: 'Validation Required · Verify Google account',
       color: palette.err,
     };
   } else {
