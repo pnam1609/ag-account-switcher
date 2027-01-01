@@ -5,7 +5,7 @@ use crate::domain::AccountProfile;
 use crate::protocol::ClientSwitchOutcome;
 use crate::switcher::{cascade_resume, hub_rpc};
 use crate::targets::keyring_store::{
-    write_gemini_fallback_files, write_standard_slot, write_unified_slot, GeminiFileScope,
+    write_gemini_fallback_files, write_standard_slot, write_unified_slot,
 };
 use crate::targets::runtime_probe;
 use reqwest::Client;
@@ -229,7 +229,7 @@ impl CliServerSwitchOps for ProductionCliServerSwitchOps {
     fn write_credentials(&self) -> Result<(), String> {
         write_unified_slot(&self.profile, true)?;
         write_standard_slot(&self.profile)?;
-        write_gemini_fallback_files(&self.profile, GeminiFileScope::AllLocal)?;
+        write_gemini_fallback_files(&self.profile)?;
         Ok(())
     }
 

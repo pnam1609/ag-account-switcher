@@ -1620,7 +1620,7 @@ async function runSuiteA() {
       { type: 'switchAccount', accountId: 'dup-01' },
       { type: 'copyAccountToken', accountId: 'dup-05' },
       { type: 'reauthAccount', accountId: 'acc-blocked-02' },
-      { type: 'attachToken', accountId: 'dup-03' },
+      { type: 'addAccountChannel', accountId: 'dup-03' },
       { type: 'removeAccount', accountId: 'dup-04' },
       { type: 'updateAutoSwitch', patch: { enabled: true, threshold: 10, pool: 'gemini' } },
       { type: 'updateAutoSwitch', patch: { pool: 'claude', threshold: 0 } },
@@ -1644,6 +1644,7 @@ async function runSuiteA() {
       { type: 'exec', cmd: 'whoami' },
       { type: 'openFile', path: '/etc/passwd' },
       { type: 'openContextDetail' },
+      { type: 'attachToken', accountId: 'dup-03' },
       { type: 'openUsageStats' },
       { type: 'toggleProxy' },
       { type: 'copyProxyUrl' },
@@ -1696,7 +1697,7 @@ async function runSuiteA() {
       onSwitchAccount: async (id) => calls.push(['switchAccount', id]),
       onCopyAccountToken: async (id) => calls.push(['copyAccountToken', id]),
       onReauthAccount: async (id) => calls.push(['reauthAccount', id]),
-      onAttachToken: async (id) => calls.push(['attachToken', id]),
+      onAddAccountChannel: async (id) => calls.push(['addAccountChannel', id]),
       onRemoveAccount: async (id) => calls.push(['removeAccount', id]),
       onUpdateAutoSwitch: async (p) => calls.push(['updateAutoSwitch', p]),
       onSetActivityRange: async (r) => calls.push(['setActivityRange', r]),
@@ -1771,6 +1772,10 @@ async function runSuiteA() {
       nonces.add(nonceMatch[1]);
 
       assert.ok(html.includes('data-surface="sidebar"'), 'Sidebar HTML must set data-surface="sidebar"');
+      assert.ok(
+        html.includes('data-vscode-context="{&quot;preventDefaultContextMenuItems&quot;:true}"'),
+        'Sidebar HTML <body> must suppress default Cut/Copy/Paste context menu items',
+      );
       const roots = mockView.webview.options.localResourceRoots.map((u) => path.basename(u.fsPath));
       assert.deepEqual(roots, ['media', 'dist'], 'localResourceRoots must be strictly restricted to media & dist');
 
@@ -1780,6 +1785,7 @@ async function runSuiteA() {
         onMsg({ type: 'toggle-clean-restart' });
         onMsg({ type: 'switchAccount', accountId: 'dup-19' });
         onMsg({ type: 'copyAccountToken', accountId: 'dup-19' });
+        onMsg({ type: 'addAccountChannel', accountId: 'dup-19' });
         onMsg({ type: 'updateAutoSwitch', patch: { enabled: true, pool: 'claude' } });
         onMsg({ type: 'setActivityRange', range: '30d' });
         onMsg({ type: 'openActivityExplorer' });
@@ -1801,6 +1807,7 @@ async function runSuiteA() {
     assert.deepEqual(calls, [
       ['switchAccount', 'dup-19'],
       ['copyAccountToken', 'dup-19'],
+      ['addAccountChannel', 'dup-19'],
       ['updateAutoSwitch', { enabled: true, pool: 'claude' }],
       ['setActivityRange', '30d'],
       ['openActivityExplorer'],
@@ -1848,6 +1855,10 @@ async function runSuiteA() {
       assert.ok(nonceMatch && nonceMatch[1].length >= 16);
       nonces.add(nonceMatch[1]);
       assert.ok(html.includes('data-surface="explorer"'));
+      assert.ok(
+        html.includes('data-vscode-context="{&quot;preventDefaultContextMenuItems&quot;:true}"'),
+        'Explorer HTML <body> must suppress default Cut/Copy/Paste context menu items',
+      );
       assert.ok(html.includes('media/sidebar.css') && html.includes('media/explorer.css'));
 
       const roots = panel.options.localResourceRoots.map((u) => path.basename(u.fsPath));
@@ -1897,20 +1908,20 @@ async function runSuiteA() {
       capturedExecArgs.push({ args, timeoutMs });
       return { account_id: 'acc-1', email: 'a@b.com', outcomes: [] };
     };
-    await probeClient.switchAccount('acc-1', 'ide', true, false, 4242);
-    await probeClient.switchAccount('acc-2', 'all', false, true, 9001);
-    await probeClient.switchAccount('acc-3', 'agy', false, false, 7777, false);
+    await probeClient.switchAccount('acc-1', true, false, 4242);
+    await probeClient.switchAccount('acc-2', false, true, 9001);
+    await probeClient.switchAccount('acc-3', false, false, 7777, false);
     await probeClient.ping();
     await probeClient.ping(true);
     await probeClient.status();
     await probeClient.status(true);
     assert.deepEqual(capturedExecArgs, [
       {
-        args: ['switch', '--id', 'acc-1', '--targets', 'ide', '--host-pid', '4242', '--sync-wsl'],
+        args: ['switch', '--id', 'acc-1', '--host-pid', '4242', '--sync-wsl'],
         timeoutMs: 45_000,
       },
       {
-        args: ['switch', '--id', 'acc-2', '--targets', 'all', '--host-pid', '9001', '--auto'],
+        args: ['switch', '--id', 'acc-2', '--host-pid', '9001', '--auto'],
         timeoutMs: 45_000,
       },
       {
@@ -1918,8 +1929,6 @@ async function runSuiteA() {
           'switch',
           '--id',
           'acc-3',
-          '--targets',
-          'agy',
           '--host-pid',
           '7777',
           '--no-cli-auto-shared-server',
@@ -2002,8 +2011,8 @@ async function runSuiteA() {
     let nextSwitchOutcomes = [{ target: 'ide', mode: 'hub_reconnected', detail: 'ok' }];
 
     const fakeCore = {
-      switchAccount: async (accountId, targets, syncWsl, isAuto, hostPid) => {
-        coreCalls.push(['switchAccount', accountId, targets, syncWsl, isAuto, hostPid]);
+      switchAccount: async (accountId, syncWsl, isAuto, hostPid) => {
+        coreCalls.push(['switchAccount', accountId, syncWsl, isAuto, hostPid]);
         return {
           account_id: accountId,
           email: targetAcc.email,
@@ -2037,7 +2046,7 @@ async function runSuiteA() {
       onAddAccountByToken: async () => {},
       onSwitchAccount: async () => {},
       onReauthAccount: async () => {},
-      onAttachToken: async () => {},
+      onAddAccountChannel: async () => {},
       onCopyAccountToken: async () => {},
       onRemoveAccount: async () => {},
       onUpdateAutoSwitch: async () => {},
@@ -2093,10 +2102,10 @@ async function runSuiteA() {
       'cancelDeferredSwitch must be removed from SwitcherController',
     );
 
-    // 1. Manual switch (isAuto=false, target='all') -> calls switchAccount(process.pid), triggers antigravity.reconnect, NEVER calls workbench.action.quit
-    await ctrl.runSwitch(targetAcc, 'all', false);
+    // 1. Manual switch (isAuto=false) -> calls switchAccount(process.pid), triggers antigravity.reconnect, NEVER calls workbench.action.quit
+    await ctrl.runSwitch(targetAcc, false);
     assert.deepEqual(coreCalls, [
-      ['switchAccount', targetAcc.id, 'all', true, false, process.pid],
+      ['switchAccount', targetAcc.id, true, false, process.pid],
     ]);
     assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
     assert.equal(
@@ -2105,25 +2114,25 @@ async function runSuiteA() {
       'Manual switch must NEVER call workbench.action.quit',
     );
 
-    // 2. Manual switch targeting 'agy' only (CLI credentials) -> does NOT trigger antigravity.reconnect or quit
+    // 2. Non-reconnecting outcome (initiator_reconnect_required=false) -> does NOT trigger antigravity.reconnect or quit
     coreCalls.length = 0;
     ctx.executedCommands.length = 0;
     nextInitiatorReconnectRequired = false;
     nextSwitchOutcomes = [{ target: 'agy', mode: 'synced', detail: 'ok' }];
-    await ctrl.runSwitch(targetAcc, 'agy', false);
+    await ctrl.runSwitch(targetAcc, false);
     assert.deepEqual(coreCalls, [
-      ['switchAccount', targetAcc.id, 'agy', true, false, process.pid],
+      ['switchAccount', targetAcc.id, true, false, process.pid],
     ]);
-    assert.deepEqual(ctx.executedCommands, [], 'agy-only switch must not trigger antigravity.reconnect');
+    assert.deepEqual(ctx.executedCommands, [], 'Non-reconnecting switch must not trigger antigravity.reconnect');
 
     // 2b. Case 2 Idle Initiator Window (initiator_reconnect_required=false, mode='hot_switch_in_place') -> does NOT restart AG in idle window
     coreCalls.length = 0;
     ctx.executedCommands.length = 0;
     nextInitiatorReconnectRequired = false;
     nextSwitchOutcomes = [{ target: 'hub', mode: 'hot_switch_in_place', detail: 'GetAuthStatus in-place' }];
-    await ctrl.runSwitch(targetAcc, 'all', false);
+    await ctrl.runSwitch(targetAcc, false);
     assert.deepEqual(coreCalls, [
-      ['switchAccount', targetAcc.id, 'all', true, false, process.pid],
+      ['switchAccount', targetAcc.id, true, false, process.pid],
     ]);
     assert.deepEqual(
       ctx.executedCommands,
@@ -2136,9 +2145,9 @@ async function runSuiteA() {
     coreCalls.length = 0;
     ctx.executedCommands.length = 0;
     nextSwitchOutcomes = [{ target: 'ide', mode: 'hub_reconnected', detail: 'ok' }];
-    await ctrl.runSwitch(targetAcc, 'all', true);
+    await ctrl.runSwitch(targetAcc, true);
     assert.deepEqual(coreCalls, [
-      ['switchAccount', targetAcc.id, 'all', true, true, process.pid],
+      ['switchAccount', targetAcc.id, true, true, process.pid],
     ]);
     assert.deepEqual(ctx.executedCommands, [['antigravity.reconnect']]);
 
@@ -2245,7 +2254,7 @@ async function runSuiteA() {
       try {
         ctx.executedCommands.length = 0;
         nextInitiatorReconnectRequired = true;
-        await ctrl.runSwitch(targetAcc, 'all', false);
+        await ctrl.runSwitch(targetAcc, false);
         assert.deepEqual(
           ctx.executedCommands,
           [['antigravity.reconnect']],
@@ -2914,8 +2923,8 @@ async function runSuiteA() {
       primary_user_status: makeLiveHub('active@corp.example', liveGemFraction, 0.8),
     });
     realCore.refreshQuotas = async () => ({ results: [] });
-    realCore.switchAccount = async (id, targets, syncWsl, isAuto, hostPid) => {
-      switchCalls.push({ id, targets, syncWsl, isAuto, hostPid });
+    realCore.switchAccount = async (id, syncWsl, isAuto, hostPid) => {
+      switchCalls.push({ id, syncWsl, isAuto, hostPid });
       if (switchBehavior === 'cli_busy') {
         throw new coreClient.CoreError(
           'SWITCH_FAILED',
@@ -2947,7 +2956,7 @@ async function runSuiteA() {
       onAddAccountByToken: async () => {},
       onSwitchAccount: async () => {},
       onReauthAccount: async () => {},
-      onAttachToken: async () => {},
+      onAddAccountChannel: async () => {},
       onCopyAccountToken: async () => {},
       onRemoveAccount: async () => {},
       onUpdateAutoSwitch: async () => {},
@@ -3029,7 +3038,6 @@ async function runSuiteA() {
       assert.equal(switchCalls.length, 1, 'Enabling Auto-Switch when live quota is 4% must switch immediately without waiting 60s');
       assert.deepEqual(switchCalls[0], {
         id: 'auto-standby-02',
-        targets: 'all',
         syncWsl: true,
         isAuto: true,
         hostPid: process.pid,
@@ -3356,7 +3364,7 @@ async function runSuiteA() {
       onAddAccountByToken: async () => {},
       onSwitchAccount: async () => {},
       onReauthAccount: async () => {},
-      onAttachToken: async () => {},
+      onAddAccountChannel: async () => {},
       onCopyAccountToken: async () => {},
       onRemoveAccount: async () => {},
       onUpdateAutoSwitch: async () => {},
@@ -3462,7 +3470,7 @@ async function runSuiteA() {
     }
   });
 
-  await test('ConfigStore CON-005 Cliffs, Logger Secret Redaction, All 14 Commands & Full extension.ts Activation/Deactivation', async () => {
+  await test('ConfigStore CON-005 Cliffs, Logger Secret Redaction, All 13 Commands & Full extension.ts Activation/Deactivation', async () => {
     // 1. Logger floor filtering & OutputChannel secret redaction (`logger.ts`)
     const outChan = ctx.mockVscode.window.createOutputChannel('TestLog');
     logger.attachOutputChannel(outChan, logger.LogLevel.INFO);
@@ -3633,8 +3641,8 @@ async function runSuiteA() {
       isAccountActive: (acc) => acc.active_on.length > 0,
       getFallbackAccountForDeletion: (id) =>
         switcherController.pickFallbackAccountAfterDelete(fakeAccounts, id),
-      runSwitch: async (acc, target) => {
-        calls.switched.push({ id: acc.id, target });
+      runSwitch: async (acc, isAuto) => {
+        calls.switched.push({ id: acc.id, isAuto });
       },
       runInteractiveOAuth: async (ch, accId) => {
         calls.oauth.push({ ch, accId });
@@ -3664,7 +3672,7 @@ async function runSuiteA() {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(extDir, 'package.json'), 'utf8'));
       const manifestCmdIds = pkg.contributes.commands.map((c) => c.command);
-      assert.equal(cmdDisposables.length, manifestCmdIds.length, 'registerCommands must register all 14 manifest commands');
+      assert.equal(cmdDisposables.length, manifestCmdIds.length, 'registerCommands must register all 13 manifest commands');
       for (const id of manifestCmdIds) {
         assert.ok(ctx.registeredCommands.has(id), `Missing registered command handler for ${id}`);
       }
@@ -3792,14 +3800,9 @@ async function runSuiteA() {
 
       fakeAccounts = [sampleAcc];
 
-      // 3c. `switchAccount`, `switchAccountTarget`, `copyAccountToken`, `addAccountChannel`, `captureCurrent`, `exportBackup`, `importBackup`, `openActivityExplorer`, `openSettings`
+      // 3c. `switchAccount`, `copyAccountToken`, `addAccountChannel`, `captureCurrent`, `exportBackup`, `importBackup`, `openActivityExplorer`, `openSettings`
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.switchAccount', sampleAcc.id);
-      ctx.setNextQuickPickSelection((items) => items.find((i) => i.target === 'classic'));
-      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.switchAccountTarget', sampleAcc.id);
-      assert.deepEqual(calls.switched, [
-        { id: 'cmd-acc-01', target: 'all' },
-        { id: 'cmd-acc-01', target: 'classic' },
-      ]);
+      assert.deepEqual(calls.switched, [{ id: 'cmd-acc-01', isAuto: false }]);
 
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.copyAccountToken', sampleAcc.id);
       assert.deepEqual(calls.copied, [bestFallbackAcc.id, 'cmd-acc-01']);
@@ -3865,8 +3868,8 @@ async function runSuiteA() {
         currentCtrlAccounts = currentCtrlAccounts.filter((a) => a.id !== id);
         return { id, removed: true };
       },
-      switchAccount: async (id, target) => {
-        ctrlSwitchCalls.push({ id, target });
+      switchAccount: async (id, syncWsl, isAuto) => {
+        ctrlSwitchCalls.push({ id, syncWsl, isAuto });
         const acc = currentCtrlAccounts.find((a) => a.id === id) ?? bestFallbackAcc;
         currentCtrlAccounts = currentCtrlAccounts.map((a) => ({
           ...a,
@@ -3889,7 +3892,7 @@ async function runSuiteA() {
       onAddAccountByToken: async () => {},
       onSwitchAccount: async () => {},
       onReauthAccount: async () => {},
-      onAttachToken: async () => {},
+      onAddAccountChannel: async () => {},
       onCopyAccountToken: async () => {},
       onRemoveAccount: async () => {},
       onUpdateAutoSwitch: async () => {},
@@ -3927,7 +3930,7 @@ async function runSuiteA() {
       await Promise.resolve();
 
       // Concurrent `runSwitch` and `removeAccount` while deletion is in-flight MUST be blocked by single-flight `isBusy`
-      await raceCtrl.runSwitch(ctrlAccounts[2], 'all', false);
+      await raceCtrl.runSwitch(ctrlAccounts[2], false);
       await raceCtrl.removeAccount(ctrlAccounts[2]);
       assert.equal(ctrlSwitchCalls.length, 0, 'Concurrent runSwitch during removeAccount must be blocked by isBusy');
       assert.equal(ctrlRemoveCalls.length, 1, 'Concurrent removeAccount must be blocked by isBusy');
@@ -3936,7 +3939,7 @@ async function runSuiteA() {
       resolveRemoveDeferred();
       await removePromise;
 
-      assert.deepEqual(ctrlSwitchCalls, [{ id: ctrlAccounts[1].id, target: 'all' }], 'Fallback switch must execute atomically once deletion resolves');
+      assert.deepEqual(ctrlSwitchCalls, [{ id: ctrlAccounts[1].id, syncWsl: true, isAuto: false }], 'Fallback switch must execute atomically once deletion resolves');
       assert.ok(ctrlListCalls > listCallsBefore, 'removeAccount + fallback switch must call refreshState(false)');
       assert.equal(raceCtrl.isBusy, false, 'isBusy lock must be released after delete + fallback switch complete');
     } finally {
@@ -3981,7 +3984,7 @@ async function runSuiteA() {
         false,
         'activate() must register SidebarProvider with retainContextWhenHidden: false',
       );
-      assert.equal(ctx.registeredCommands.size, 14, 'activate() must register all 14 commands');
+      assert.equal(ctx.registeredCommands.size, 13, 'activate() must register all 13 commands');
       assert.ok(subscriptions.length >= 20, 'activate() must push all core disposables & commands to context.subscriptions');
     } finally {
       for (const sub of subscriptions) {
@@ -4003,7 +4006,7 @@ async function runSuiteA() {
       }
       fs.rmSync(actTemp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
-    assert.equal(ctx.registeredCommands.size, 0, 'Disposing context.subscriptions must unregister all 14 commands');
+    assert.equal(ctx.registeredCommands.size, 0, 'Disposing context.subscriptions must unregister all 13 commands');
   });
 
   await test('Manifest & Static Source Security Audit: package.json hygiene, 0 shell exec(), 0 raw colors & 0 inline style=', () => {
@@ -4072,23 +4075,19 @@ async function runSuiteA() {
       pkg.contributes.commands.some((c) => c.command === 'antigravitySwitcher.copyAccountToken'),
       'copyAccountToken command must be registered',
     );
-    const webviewContextMenus = pkg.contributes.menus['webview/context'] || [];
-    assert.ok(webviewContextMenus.length > 0, 'menus["webview/context"] must define account card context actions');
-    assert.ok(
-      webviewContextMenus.every((m) => String(m.when || '').includes('webviewId == antigravitySwitcher.accountsView')),
-      'Every webview/context item must use webviewId == antigravitySwitcher.accountsView',
+    assert.equal(
+      pkg.contributes.commands.length,
+      13,
+      `Expected 13 contributed commands after removing switchAccountTarget, got ${pkg.contributes.commands.length}`,
     );
     assert.ok(
-      webviewContextMenus.every((m) => !String(m.when || '').includes('view == antigravitySwitcher.accountsView')),
-      'webview/context items must NEVER use view == (workbench only injects webviewId)',
+      !pkg.contributes.commands.some((c) => c.command === 'antigravitySwitcher.switchAccountTarget'),
+      'switchAccountTarget command must be removed from package.json',
     );
-    assert.ok(
-      webviewContextMenus.some((m) => m.command === 'antigravitySwitcher.copyAccountToken'),
-      'copyAccountToken must be registered in webview/context menu',
-    );
-    assert.ok(
-      webviewContextMenus.some((m) => m.command === 'antigravitySwitcher.removeAccount'),
-      'removeAccount must be registered in webview/context menu',
+    assert.equal(
+      pkg.contributes.menus['webview/context'],
+      undefined,
+      'menus["webview/context"] must be removed (card actions live in [⋯] overflow menu)',
     );
 
     const cpItems = pkg.contributes.menus.commandPalette || [];
@@ -5121,8 +5120,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         const tabs = [...document.querySelectorAll('.seg-tab[role="tab"]')];
         const footerText = document.querySelector('.ag-footer')?.textContent || '';
         const updatedText = document.getElementById('lastUpdatedText')?.textContent?.trim() || '';
-        const cards = [...document.querySelectorAll('[data-vscode-context]')];
-        const ctxs = cards.map(c => JSON.parse(c.dataset.vscodeContext));
+        const cards = [...document.querySelectorAll('[data-account-id]')];
+        const cardIds = cards.map(c => c.dataset.accountId);
+        const cardContextAttrCount = document.querySelectorAll('#app [data-vscode-context]').length;
+        const ctxEvt = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+        document.querySelector('.hero-card')?.dispatchEvent(ctxEvt);
         return {
           docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
           tabCount: tabs.length,
@@ -5133,8 +5135,9 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
           hasWslInFooter: /wsl/i.test(footerText),
           hasZeroInterruptInFooter: /zero-?interrupt/i.test(footerText),
           cardCount: cards.length,
-          uniqueIds: new Set(ctxs.map(c => c.accountId)).size,
-          allCardCtxValid: ctxs.every(c => c.webviewSection === 'accountCard' && c.preventDefaultContextMenuItems === true),
+          uniqueIds: new Set(cardIds).size,
+          cardContextAttrCount,
+          contextMenuPrevented: ctxEvt.defaultPrevented,
           claudeFullVisible: getComputedStyle(document.querySelector('.claude-full')).display !== 'none',
           claudeFoldHidden: getComputedStyle(document.querySelector('.claude-compact-fold')).display === 'none',
           xssTriggered: window.__xss !== undefined,
@@ -5154,7 +5157,8 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(m.hasZeroInterruptInFooter, false, 'Footer must contain ZERO "Zero-Interrupt" text');
       assert.equal(m.cardCount, 33, '33 total account cards (1 hero + 32 standby incl. 30 dupes)');
       assert.equal(m.uniqueIds, 33, 'All 33 cards must carry unique accountId');
-      assert.equal(m.allCardCtxValid, true);
+      assert.equal(m.cardContextAttrCount, 0, 'Cards must NOT carry legacy data-vscode-context attributes');
+      assert.equal(m.contextMenuPrevented, true, 'Webview contextmenu events must be defaultPrevented');
       assert.equal(m.claudeFullVisible, true, 'At 320px full Claude pool should be visible');
       assert.equal(m.claudeFoldHidden, true, 'At 320px compact Claude fold should be hidden');
       assert.equal(m.xssTriggered, false, 'XSS payload must NEVER execute');
@@ -5233,7 +5237,17 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
           ? [...heroMenuEl.querySelectorAll('.card-menu-opt')].map(el => el.textContent?.trim())
           : [];
         const heroMenuHiddenWhenOpen = heroMenuEl ? heroMenuEl.classList.contains('hidden') : true;
-        heroMenuEl?.querySelector('[data-action="copy-account-token"]')?.click();
+        heroMenuEl?.querySelector('[data-action="add-account-channel"]')?.click();
+        const heroChannelMsgs = [...window.__postedMessages];
+        const heroMenuClosedAfterChannel = Boolean(document.querySelector('.hero-card .card-menu.hidden'));
+        const heroFocusAfterChannelIsMoreBtn = Boolean(
+          document.activeElement?.closest('.hero-card') &&
+            document.activeElement?.classList?.contains('card-more-btn'),
+        );
+
+        window.__postedMessages = [];
+        heroMoreBtn?.click();
+        document.querySelector('.hero-card .card-menu [data-action="copy-account-token"]')?.click();
         const heroCopyMsgs = [...window.__postedMessages];
         const heroMenuClosedAfterCopy = Boolean(document.querySelector('.hero-card .card-menu.hidden'));
         const heroFocusAfterCopyIsMoreBtn = Boolean(
@@ -5285,6 +5299,9 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
           heroMenuLabels,
           heroMenuHiddenWhenOpen,
           heroMenuInsideViewport: Boolean(heroMenuRect && heroMenuRect.left >= 0 && heroMenuRect.right <= window.innerWidth + 0.5),
+          heroChannelMsgs,
+          heroMenuClosedAfterChannel,
+          heroFocusAfterChannelIsMoreBtn,
           heroCopyMsgs,
           heroMenuClosedAfterCopy,
           heroFocusAfterCopyIsMoreBtn,
@@ -5318,7 +5335,10 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(v21.heroTierRightOfEmailAndLeftOfMore, true, 'Active Hero Tier Pill must be right-aligned beside [⋯] inside card bounds');
       assert.equal(v21.heroMenuHiddenWhenOpen, false, 'Card [⋯] menu must open visibly on click');
       assert.equal(v21.heroMenuInsideViewport, true, 'Card [⋯] menu must stay within viewport bounds');
-      assert.deepEqual(v21.heroMenuLabels, ['Copy Refresh Token', 'Delete Account']);
+      assert.deepEqual(v21.heroMenuLabels, ['Add OAuth Channel…', 'Copy Refresh Token', 'Delete Account']);
+      assert.deepEqual(v21.heroChannelMsgs, [{ type: 'addAccountChannel', accountId: 'acc-long-01' }]);
+      assert.equal(v21.heroMenuClosedAfterChannel, true, 'Card [⋯] menu must close after clicking Add OAuth Channel…');
+      assert.equal(v21.heroFocusAfterChannelIsMoreBtn, true, 'Clicking Add OAuth Channel… inside Hero [⋯] menu must restore focus to .card-more-btn');
       assert.deepEqual(v21.heroCopyMsgs, [{ type: 'copyAccountToken', accountId: 'acc-long-01' }]);
       assert.equal(v21.heroMenuClosedAfterCopy, true, 'Card [⋯] menu must close after clicking Copy Refresh Token');
       assert.equal(v21.heroFocusAfterCopyIsMoreBtn, true, 'Clicking Copy Refresh Token inside Hero [⋯] menu must restore focus to .card-more-btn');
@@ -5336,8 +5356,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       await cdp.evalJson(`document.querySelector('.hero-card .card-more-btn').click();`);
       await waitFrames();
       await pressKey('ArrowDown', 'ArrowDown', 40);
-      const focusedOpt = await cdp.evalJson(`document.activeElement?.dataset?.action`);
-      assert.equal(focusedOpt, 'remove-account', 'ArrowDown inside card [⋯] menu must move focus to Delete Account');
+      const focusedOpt1 = await cdp.evalJson(`document.activeElement?.dataset?.action`);
+      assert.equal(focusedOpt1, 'copy-account-token', 'First ArrowDown inside card [⋯] menu must move focus to Copy Refresh Token');
+      await pressKey('ArrowDown', 'ArrowDown', 40);
+      const focusedOpt2 = await cdp.evalJson(`document.activeElement?.dataset?.action`);
+      assert.equal(focusedOpt2, 'remove-account', 'Second ArrowDown inside card [⋯] menu must move focus to Delete Account');
       await pressKey('Escape', 'Escape', 27);
       const cardMenuAfterEsc = await cdp.evalJson(`({
         hidden: Boolean(document.querySelector('.hero-card .card-menu.hidden')),
@@ -6228,7 +6251,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       const rehydrated = await cdp.evalJson(`({
         hasLoadingSkeleton: Boolean(document.querySelector('.loading-card')),
         heroEmail: document.querySelector('.hero-email')?.textContent?.trim(),
-        cardCount: document.querySelectorAll('[data-vscode-context]').length,
+        cardCount: document.querySelectorAll('[data-account-id]').length,
         emittedReady: window.__postedMessages.some(m => m.type === 'ready'),
       })`);
       assert.equal(rehydrated.hasLoadingSkeleton, false, 'Frame-1 rehydration must skip loading skeleton');

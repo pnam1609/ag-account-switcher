@@ -539,7 +539,6 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
             "Missing required --id <account_id>",
         );
     };
-    let targets_arg = find_flag_value(args, "--targets").unwrap_or("all");
     let sync_wsl = args.contains(&"--sync-wsl");
     let is_auto = args.contains(&"--auto");
     let cli_auto_shared_server = !args.contains(&"--no-cli-auto-shared-server");
@@ -565,7 +564,6 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
     match targets::execute_account_switch_with_options(
         &vault,
         id,
-        targets_arg,
         sync_wsl,
         is_auto,
         initiator_host_pid,

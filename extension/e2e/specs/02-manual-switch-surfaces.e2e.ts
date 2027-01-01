@@ -111,37 +111,55 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context
     ).toBeVisible();
   });
 
-  e2e('executes webview/context right-click command payload from card data-vscode-context attribute', async ({
-    wb,
-    sidebar,
-  }) => {
-    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
-    await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
-
-    const rawCtx = await sidebar
-      .locator('.standby-card[data-account-id="acc-beta"]')
-      .getAttribute('data-vscode-context');
-    expect(rawCtx).toBeTruthy();
-    const parsedCtx = JSON.parse(rawCtx!) as {
-      webviewSection: string;
-      accountId: string;
-      preventDefaultContextMenuItems: boolean;
-    };
-    expect(parsedCtx.webviewSection).toBe('accountCard');
-    expect(parsedCtx.accountId).toBe('acc-beta');
-    expect(parsedCtx.preventDefaultContextMenuItems).toBe(true);
-
-    // Invoke exact commands contributed to `webview/context` with the parsed context object
-    await wb.executeCommand('antigravitySwitcher.copyAccountToken', parsedCtx);
-    await expect.poll(() => wb.readSandboxClipboard()).toBe(beta.refreshToken);
-
-    await wb.executeCommand('antigravitySwitcher.switchAccount', parsedCtx);
-    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
-  });
-
-  e2e('runs Specific Client target picker and synchronizes sandboxed WSL credentials when active', async ({
+  e2e('suppresses in-webview right-click context menu and opens Add OAuth Channel… picker from card [⋯] overflow menu', async ({
     wb,
     page,
+    sidebar,
+  }) => {
+    const [alpha] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
+
+    // 1. Verify default Cut/Copy/Paste context menu suppression lives on <body>, NOT account cards,
+    //    and right-click `contextmenu` events inside the Webview are defaultPrevented.
+    const bodyCtxRaw = await sidebar.locator('body').getAttribute('data-vscode-context');
+    expect(bodyCtxRaw).toBeTruthy();
+    const bodyCtx = JSON.parse(bodyCtxRaw!) as { preventDefaultContextMenuItems?: boolean };
+    expect(bodyCtx.preventDefaultContextMenuItems).toBe(true);
+
+    const cardCtxCount = await sidebar.locator('#app [data-vscode-context]').count();
+    expect(cardCtxCount).toBe(0);
+
+    const prevented = await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"]')
+      .evaluate((el) => {
+        const evt = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+        el.dispatchEvent(evt);
+        return evt.defaultPrevented;
+      });
+    expect(prevented).toBe(true);
+
+    // 2. Open Standby `[⋯]` overflow menu -> click `Add OAuth Channel…` -> verify 3-channel QuickPick opens
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="toggle-card-menu"]')
+      .click();
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="add-account-channel"]')
+      .click();
+
+    const qpWidget = page.locator('.quick-input-widget');
+    await expect(qpWidget).toBeVisible();
+    await expect(qpWidget.locator('.quick-input-list .monaco-list-row')).toHaveCount(3);
+    await expect(
+      qpWidget.locator('.quick-input-list .monaco-list-row').filter({
+        hasText: 'Antigravity Unified (Personal, 2.40+)',
+      }),
+    ).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(qpWidget).toBeHidden();
+  });
+
+  e2e('synchronizes all clients together including sandboxed WSL credentials when active', async ({
+    wb,
     sidebar,
   }) => {
     const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
@@ -153,18 +171,9 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context
       wsl_active_distro: 'Ubuntu-24.04',
     });
 
-    // Trigger `switchAccountTarget` non-blocking so we can pick a target in the native QuickPick
-    const targetSwitchPromise = wb.executeCommand('antigravitySwitcher.switchAccountTarget', {
+    await wb.executeCommand('antigravitySwitcher.switchAccount', {
       accountId: 'acc-beta',
     });
-
-    const qpRow = page
-      .locator('.quick-input-list .monaco-list-row')
-      .filter({ hasText: 'All Clients (Sync All)' })
-      .first();
-    await expect(qpRow).toBeVisible();
-    await qpRow.click();
-    await targetSwitchPromise;
 
     await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
 
@@ -209,7 +218,7 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context
 
     // Step 1: Both clients stopped -> initialize authentic SQLite ItemTable rows for Alpha via bundled rusqlite
     wb.writeRuntimeState({ ide_running: false, classic_running: false, agy_cli_active: false });
-    wb.invokeCoreCliJson(['switch', '--id', 'acc-alpha', '--targets', 'all']);
+    wb.invokeCoreCliJson(['switch', '--id', 'acc-alpha']);
     fs.rmSync(`${desktopDbPath}.backup`, { force: true });
     fs.rmSync(`${ideDbPath}.backup`, { force: true });
 
@@ -235,7 +244,7 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context
     expect(fs.readFileSync(desktopDbPath).toString('latin1')).toContain(beta.email);
   });
 
-  e2e('handles Standby & QuickPick inline [🔑] token copy, keyboard tab navigation, rapid-click single-flight guard, and running classic Desktop hot_switch without WSL leak', async ({
+  e2e('handles Standby & QuickPick inline [🔑] token copy, keyboard tab navigation, rapid-click single-flight guard, and running classic Desktop hot_switch', async ({
     wb,
     page,
     sidebar,
@@ -279,8 +288,8 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context
     await sidebar.locator('#tab-btn-activity').press('ArrowLeft');
     await expect(accountsTab).toHaveAttribute('aria-selected', 'true');
 
-    // 4. Running `classic` Desktop (`classic_running: true`) + `--targets classic` (`Antigravity Desktop (AG App)`):
-    //    leaves running Desktop `state.vscdb` untouched in RAM (`hot_switch`) and does NOT write WSL files!
+    // 4. Running `classic` Desktop (`classic_running: true`):
+    //    leaves running Desktop `state.vscdb` untouched in RAM (`hot_switch`) while syncing all clients incl. WSL
     const desktopDbPath = path.join(
       wb.sandboxRoot,
       'appdata',
@@ -299,21 +308,14 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context
       wsl_active_distro: 'Ubuntu-24.04',
     });
 
-    const targetPromise = wb.executeCommand('antigravitySwitcher.switchAccountTarget', {
+    await wb.executeCommand('antigravitySwitcher.switchAccount', {
       accountId: 'acc-beta',
     });
-    const desktopTargetRow = page
-      .locator('.quick-input-list .monaco-list-row')
-      .filter({ hasText: 'Antigravity Desktop' })
-      .first();
-    await expect(desktopTargetRow).toBeVisible();
-    await desktopTargetRow.click();
-    await targetPromise;
 
     expect(fs.readFileSync(desktopDbPath, 'utf8')).toBe('LIVE_DESKTOP_RAM_DB_DO_NOT_TOUCH');
     expect(
       fs.existsSync(path.join(wb.sandboxRoot, 'wsl-home', '.gemini', 'google_accounts.json')),
-    ).toBe(false);
+    ).toBe(true);
 
     // 5. Rapid 4x double-click on Standby `[⇄]` -> single-flight `isBusy` guard prevents racing crashes
     const gammaSwap = sidebar.locator(

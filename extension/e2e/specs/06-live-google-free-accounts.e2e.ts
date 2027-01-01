@@ -59,7 +59,7 @@ e2eLiveGoogle.describe('06 — Live Real-Google-API Free Test Accounts E2E (Opti
       const accounts = await addAllLiveAccountsViaQuickInput(wb, sidebar);
       const [firstAcc, secondAcc, thirdAcc] = accounts;
 
-      wb.invokeCoreCliJson(['switch', '--id', firstAcc.id, '--targets', 'all']);
+      wb.invokeCoreCliJson(['switch', '--id', firstAcc.id]);
       await wb.executeCommand('antigravitySwitcher.refreshAll');
       await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(firstAcc.email);
 
@@ -96,7 +96,7 @@ e2eLiveGoogle.describe('06 — Live Real-Google-API Free Test Accounts E2E (Opti
       const accounts = await addAllLiveAccountsViaQuickInput(wb, sidebar);
       const [firstAcc, secondAcc] = accounts;
 
-      wb.invokeCoreCliJson(['switch', '--id', firstAcc.id, '--targets', 'all']);
+      wb.invokeCoreCliJson(['switch', '--id', firstAcc.id]);
       await wb.executeCommand('antigravitySwitcher.refreshAll');
       await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(firstAcc.email);
 

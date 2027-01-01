@@ -17,7 +17,7 @@ export interface SidebarActions {
   onAddAccountByToken(): Promise<void>;
   onSwitchAccount(accountId: string): Promise<void>;
   onReauthAccount(accountId: string): Promise<void>;
-  onAttachToken(accountId: string): Promise<void>;
+  onAddAccountChannel(accountId: string): Promise<void>;
   onCopyAccountToken(accountId: string): Promise<void>;
   onRemoveAccount(accountId: string): Promise<void>;
   onUpdateAutoSwitch(patch: Partial<AutoSwitchConfigView>): Promise<void>;
@@ -43,7 +43,7 @@ export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMe
       return true;
     case 'switchAccount':
     case 'reauthAccount':
-    case 'attachToken':
+    case 'addAccountChannel':
     case 'copyAccountToken':
     case 'removeAccount':
       return (
@@ -81,7 +81,7 @@ export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMe
 
 /**
  * Extracts `accountId` from VS Code command arguments originating from:
- * - `menus["webview/context"]` (`data-vscode-context` JSON `{ webviewSection, accountId }`)
+ * - Direct `{ accountId }` command payloads (e.g. Webview `[⋯]` overflow menu)
  * - Direct string `accountId`
  * - Legacy `{ account: { id } }` shape
  */
@@ -234,8 +234,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       case 'reauthAccount':
         await this.actions.onReauthAccount(raw.accountId);
         break;
-      case 'attachToken':
-        await this.actions.onAttachToken(raw.accountId);
+      case 'addAccountChannel':
+        await this.actions.onAddAccountChannel(raw.accountId);
         break;
       case 'copyAccountToken':
         await this.actions.onCopyAccountToken(raw.accountId);
@@ -284,7 +284,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
   <link rel="stylesheet" href="${styleUri.toString()}" />
   <title>AG Account Switcher</title>
 </head>
-<body data-surface="sidebar">
+<body data-surface="sidebar" data-vscode-context="{&quot;preventDefaultContextMenuItems&quot;:true}">
   <div id="app" class="ag-root"></div>
   <div id="srStatus" class="sr-only" role="status" aria-live="polite"></div>
   <script nonce="${nonce}" src="${scriptUri.toString()}"></script>

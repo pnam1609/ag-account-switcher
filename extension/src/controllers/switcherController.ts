@@ -20,7 +20,6 @@ import type {
   LocalQuotaData,
   ServerInfo,
   SidebarSnapshot,
-  SwitchTarget,
 } from '../core/types';
 import {
   buildAccountCardsFromRust,
@@ -323,7 +322,6 @@ export class SwitcherController implements vscode.Disposable {
 
   public async runSwitch(
     account: AccountView,
-    target: SwitchTarget = 'all',
     isAuto = false,
   ): Promise<void> {
     if (this.isBusy) {
@@ -334,12 +332,11 @@ export class SwitcherController implements vscode.Disposable {
     }
 
     this.isBusy = true;
-    await this.executeSwitchLocked(account, target, isAuto);
+    await this.executeSwitchLocked(account, isAuto);
   }
 
   private async executeSwitchLocked(
     account: AccountView,
-    target: SwitchTarget,
     isAuto: boolean,
   ): Promise<void> {
     this.switchingAccountId = account.id;
@@ -354,7 +351,7 @@ export class SwitcherController implements vscode.Disposable {
       this.statusBar.setLocalData(null);
     }
     this.externalWatcher.setPaused(true);
-    this.preferredDisplayTarget = target !== 'all' ? target : undefined;
+    this.preferredDisplayTarget = undefined;
 
     this.statusBar.setLoading('Switching…');
     this.pushSnapshots();
@@ -362,7 +359,6 @@ export class SwitcherController implements vscode.Disposable {
     try {
       const res = await this.core.switchAccount(
         account.id,
-        target,
         this.config.getSyncWsl(),
         isAuto,
         process.pid,
@@ -495,7 +491,7 @@ export class SwitcherController implements vscode.Disposable {
       await this.config.saveMuteMap(withoutMutedAccount(this.config.getMuteMap(), account.id));
       if (fallbackAccount) {
         delegatedToSwitch = true;
-        await this.executeSwitchLocked(fallbackAccount, 'all', false);
+        await this.executeSwitchLocked(fallbackAccount, false);
       } else {
         const refreshed = await this.refreshState(false);
         if (refreshed) {
@@ -983,7 +979,7 @@ export class SwitcherController implements vscode.Disposable {
         if (Date.now() - this.lastAutoSwitchAt < AUTO_SWITCH_COOLDOWN_MS) return;
         this.lastAutoSwitchAt = Date.now();
         appendSafeLog(this.output, `[AutoSwitch] ${rec.reason}`);
-        await this.runSwitch(bestAlternative, 'all', true);
+        await this.runSwitch(bestAlternative, true);
         return;
       }
 
@@ -1005,7 +1001,7 @@ export class SwitcherController implements vscode.Disposable {
       ).then(async (picked) => {
         if (this.disposed || this.isBusy) return;
         if (picked === actionLabel) {
-          await this.runSwitch(bestAlternative, 'all', false);
+          await this.runSwitch(bestAlternative, false);
         } else if (picked === muteLabel) {
           await this.config.saveMuteMap(withMutedAccount(this.config.getMuteMap(), active));
           appendSafeLog(

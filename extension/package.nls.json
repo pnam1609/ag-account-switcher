@@ -5,7 +5,6 @@
   "views.accountsView.name": "AG Account Switcher",
   "command.openQuickPick.title": "Switch Account…",
   "command.switchAccount.title": "Switch Account (Zero-Interrupt)",
-  "command.switchAccountTarget.title": "Switch for Specific Client…",
   "command.addAccountOAuth.title": "Add Account (Google OAuth)",
   "command.addAccountByToken.title": "Add Account by Token…",
   "command.copyAccountToken.title": "Copy Account Refresh Token",

@@ -42,22 +42,16 @@ Tailored to **AG Account Switcher (`ag-account-switcher`)** from official `micro
   - Multi-step flows (e.g., Channel Picker -> Remote/SSH manual callback `InputBox`): include step progress (`1/2`, `2/2`) in `title` and keep `<= 3` steps (never build a complex wizard in QuickPick).
 - **Command Palette (`contributes.commands`):**
   - Use the `"category": "Antigravity"` field on every user-facing command instead of manually prepending `"Antigravity: "` to `title`.
-  - Hide item-context-only commands (`switchAccountTarget`, `addAccountChannel`) from `commandPalette` using `"when": "false"`; keep `removeAccount` and `copyAccountToken` visible in Command Palette so invoking them without context opens an interactive account picker.
+  - Keep `removeAccount`, `copyAccountToken`, and `addAccountChannel` visible in Command Palette so invoking them without context opens an interactive account picker / channel picker (no `commandPalette` `"when": "false"` hiding needed).
   - Never use emojis in command titles; never overwrite built-in VS Code keybindings.
 
 ---
 
-## 4. Context Menus (`webview/context` & `view/title`)
+## 4. Card Overflow Menu (`[⋯]`) & `view/title` Menu
 
-- **Group Order:** Attach `data-vscode-context='{"webviewSection":"accountCard","accountId":"...","preventDefaultContextMenuItems":true}'` on each account card so right-click opens native VS Code context menus sorted lexicographically:
-  1. `1_switch` — related switch variants kept together (`@1` Zero-Interrupt Switch All, `@2` Switch for Specific Client…).
-  2. `2_manage` — object management (`@0` Copy Account Refresh Token, `@1` Add Unified 2.40+ / Enterprise OAuth Channel…, `@2` Add Account by Token…).
-  3. `3_danger` — destructive actions ALWAYS last (`@1` Remove Account).
-- **Parity Rules:**
-  - Card actions (`[⇄]` Switch plus `[⋯]` overflow menu containing `Copy Refresh Token` & `Delete Account`) MUST also appear in the card's native context menu.
-  - Use `when` (`webviewId == antigravitySwitcher.accountsView && webviewSection == accountCard`) on `menus["webview/context"]` — NEVER `view ==` (VS Code workbench only injects `webviewId` into the `webview/context` overlay).
-  - Use **Title Case** for labels, and end with `…` whenever the command opens a picker, dialog, or confirmation.
-  - Keep menus concise (`<= 5` groups, `<= 15` items).
+- **Card Overflow Menu (`[⋯]`):** All per-card secondary actions live in the in-card **`[⋯]`** menu (`Add OAuth Channel…`, `Copy Refresh Token`, `Delete Account` with keyboard `ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape` navigation and focus return). Do **not** register `menus["webview/context"]` entries.
+- **Suppress Default In-Webview Right-Click Menu:** Set `data-vscode-context='{"preventDefaultContextMenuItems":true}'` on `<body>` (in both `SidebarProvider` and `ActivityExplorerPanel`) plus `document.addEventListener('contextmenu', (e) => e.preventDefault())` so right-clicking inside the Webview iframe never opens VS Code's default `Cut / Copy / Paste` popup, while leaving VS Code's native View Header context menu untouched.
+- **Label Rules:** Use **Title Case** for labels, and end with `…` whenever the command opens a picker, dialog, or confirmation.
 
 ---
 

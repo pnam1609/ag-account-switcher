@@ -12,13 +12,6 @@ use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GeminiFileScope {
-    AllLocal,
-    DesktopAndHub,
-    CliOnly,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredExternalGrant {
     pub track: GrantTrack,
@@ -660,19 +653,15 @@ pub fn resolve_gemini_root_dir() -> Option<PathBuf> {
     crate::sandbox::resolve_home_dir().map(|h| h.join(".gemini"))
 }
 
-pub fn write_gemini_fallback_files(
-    profile: &AccountProfile,
-    scope: GeminiFileScope,
-) -> Result<(), String> {
+pub fn write_gemini_fallback_files(profile: &AccountProfile) -> Result<(), String> {
     let gemini_root =
         resolve_gemini_root_dir().ok_or_else(|| "Unable to locate home directory".to_string())?;
-    write_gemini_fallback_files_in_dir(&gemini_root, profile, scope)
+    write_gemini_fallback_files_in_dir(&gemini_root, profile)
 }
 
 pub fn write_gemini_fallback_files_in_dir(
     gemini_root: &Path,
     profile: &AccountProfile,
-    scope: GeminiFileScope,
 ) -> Result<(), String> {
     fs::create_dir_all(gemini_root)
         .map_err(|e| format!("Failed creating {:?}: {}", gemini_root, e))?;
@@ -702,55 +691,43 @@ pub fn write_gemini_fallback_files_in_dir(
     let standard_json = build_standard_slot_wire(existing_standard.as_deref(), profile, false)?;
     let has_uni = profile.unified_grant().is_some();
 
-    if matches!(scope, GeminiFileScope::AllLocal | GeminiFileScope::CliOnly) {
-        fs::create_dir_all(&cli_dir)
-            .map_err(|e| format!("Failed creating {:?}: {}", cli_dir, e))?;
-        write_atomic_private(
-            &cli_dir.join("antigravity-oauth-token"),
-            standard_json.as_bytes(),
-        )?;
-        write_atomic_private(
-            &cli_dir.join("antigravity-oauth-token-unified"),
-            unified_json.as_bytes(),
-        )?;
-    }
-    if matches!(
-        scope,
-        GeminiFileScope::AllLocal | GeminiFileScope::DesktopAndHub
-    ) {
-        fs::create_dir_all(&ag_dir).map_err(|e| format!("Failed creating {:?}: {}", ag_dir, e))?;
-        write_atomic_private(
-            &gemini_root.join("jetski-standalone-oauth-token"),
-            standard_json.as_bytes(),
-        )?;
-        write_atomic_private(
-            &gemini_root.join("jetski-standalone-oauth-token-unified"),
-            unified_json.as_bytes(),
-        )?;
-        write_atomic_private(
-            &ag_dir.join("antigravity-oauth-token"),
-            standard_json.as_bytes(),
-        )?;
-        write_atomic_private(
-            &ag_dir.join("antigravity-oauth-token-unified"),
-            unified_json.as_bytes(),
-        )?;
-    }
+    fs::create_dir_all(&cli_dir).map_err(|e| format!("Failed creating {:?}: {}", cli_dir, e))?;
+    write_atomic_private(
+        &cli_dir.join("antigravity-oauth-token"),
+        standard_json.as_bytes(),
+    )?;
+    write_atomic_private(
+        &cli_dir.join("antigravity-oauth-token-unified"),
+        unified_json.as_bytes(),
+    )?;
+
+    fs::create_dir_all(&ag_dir).map_err(|e| format!("Failed creating {:?}: {}", ag_dir, e))?;
+    write_atomic_private(
+        &gemini_root.join("jetski-standalone-oauth-token"),
+        standard_json.as_bytes(),
+    )?;
+    write_atomic_private(
+        &gemini_root.join("jetski-standalone-oauth-token-unified"),
+        unified_json.as_bytes(),
+    )?;
+    write_atomic_private(
+        &ag_dir.join("antigravity-oauth-token"),
+        standard_json.as_bytes(),
+    )?;
+    write_atomic_private(
+        &ag_dir.join("antigravity-oauth-token-unified"),
+        unified_json.as_bytes(),
+    )?;
 
     // Keep `~/.gemini/antigravity-unified-session` and per-slot `*-unified-session` markers
     // strictly aligned with Unified grant presence so neither `agy --hub`, `AG App`, nor
     // `agy server` (`antigravity-cli`) retains a stale unified session latch on Standard-only switches.
-    let mut unified_markers = vec![gemini_root.join("antigravity-unified-session")];
-    if matches!(scope, GeminiFileScope::AllLocal | GeminiFileScope::CliOnly) {
-        unified_markers.push(cli_dir.join("antigravity-oauth-token-unified-session"));
-    }
-    if matches!(
-        scope,
-        GeminiFileScope::AllLocal | GeminiFileScope::DesktopAndHub
-    ) {
-        unified_markers.push(gemini_root.join("jetski-standalone-oauth-token-unified-session"));
-        unified_markers.push(ag_dir.join("antigravity-oauth-token-unified-session"));
-    }
+    let unified_markers = [
+        gemini_root.join("antigravity-unified-session"),
+        cli_dir.join("antigravity-oauth-token-unified-session"),
+        gemini_root.join("jetski-standalone-oauth-token-unified-session"),
+        ag_dir.join("antigravity-oauth-token-unified-session"),
+    ];
     for marker in unified_markers {
         if has_uni {
             let _ = write_atomic_private(&marker, b"1\n");
@@ -1811,8 +1788,7 @@ mod tests {
 
         // 1. Unified-only account -> writes Unified files + session marker, nulls Standard files, omits oauth_creds.json
         let uni_prof = make_profile(GrantTrack::Unified, "1//0g_unified_only");
-        write_gemini_fallback_files_in_dir(&gemini_dir, &uni_prof, GeminiFileScope::AllLocal)
-            .unwrap();
+        write_gemini_fallback_files_in_dir(&gemini_dir, &uni_prof).unwrap();
 
         assert!(gemini_dir.join("antigravity-unified-session").is_file());
         assert!(!gemini_dir.join("oauth_creds.json").exists());
@@ -1827,8 +1803,7 @@ mod tests {
 
         // 2. Switch to Standard-only account -> removes unified marker, nulls *-oauth-token-unified, populates Standard + antigravity-cli + oauth_creds.json
         let std_prof = make_profile(GrantTrack::Standard, "1//0g_standard_only");
-        write_gemini_fallback_files_in_dir(&gemini_dir, &std_prof, GeminiFileScope::AllLocal)
-            .unwrap();
+        write_gemini_fallback_files_in_dir(&gemini_dir, &std_prof).unwrap();
 
         assert!(
             !gemini_dir.join("antigravity-unified-session").exists(),
@@ -1845,8 +1820,7 @@ mod tests {
         assert_eq!(read_std.refresh_token, "1//0g_standard_only");
 
         // 3. Switch back to Unified-only -> stale oauth_creds.json must be removed!
-        write_gemini_fallback_files_in_dir(&gemini_dir, &uni_prof, GeminiFileScope::AllLocal)
-            .unwrap();
+        write_gemini_fallback_files_in_dir(&gemini_dir, &uni_prof).unwrap();
         assert!(!gemini_dir.join("oauth_creds.json").exists());
         assert!(gemini_dir.join("antigravity-unified-session").is_file());
     }
@@ -2025,7 +1999,7 @@ mod tests {
         let root = tmp.path();
 
         let uni_prof = make_profile(GrantTrack::Unified, "1//0g_uni_marker_rt");
-        write_gemini_fallback_files_in_dir(root, &uni_prof, GeminiFileScope::AllLocal).unwrap();
+        write_gemini_fallback_files_in_dir(root, &uni_prof).unwrap();
         for rel in [
             "antigravity-unified-session",
             "jetski-standalone-oauth-token-unified-session",
@@ -2040,7 +2014,7 @@ mod tests {
         }
 
         let std_prof = make_profile(GrantTrack::Standard, "1//0g_std_marker_rt");
-        write_gemini_fallback_files_in_dir(root, &std_prof, GeminiFileScope::AllLocal).unwrap();
+        write_gemini_fallback_files_in_dir(root, &std_prof).unwrap();
         for rel in [
             "antigravity-unified-session",
             "jetski-standalone-oauth-token-unified-session",

@@ -7,7 +7,7 @@ use ag_switcher_core::spec::{
 };
 use ag_switcher_core::targets::keyring_store::{
     parse_stored_grant_wire, read_unified_slot_with, write_gemini_fallback_files_in_dir,
-    write_standard_slot_with, write_unified_slot_with, GeminiFileScope, SecretStoreBackend,
+    write_standard_slot_with, write_unified_slot_with, SecretStoreBackend,
 };
 use ag_switcher_core::targets::vscdb_store::{
     read_grant_from_vscdb_path, stage_profile_in_vscdb_path, StorageClientKind,
@@ -267,8 +267,7 @@ fn keyring_and_gemini_file_fallback_enforce_strict_cross_slot_isolation() {
     assert!(
         !write_standard_slot_with(&keyring, &std_profile_empty(&uni_profile)).expect("null std")
     );
-    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile, GeminiFileScope::AllLocal)
-        .expect("write gemini files uni");
+    write_gemini_fallback_files_in_dir(&gemini_dir, &uni_profile).expect("write gemini files uni");
 
     assert!(gemini_dir.join("antigravity-unified-session").is_file());
     assert!(
@@ -300,8 +299,7 @@ fn keyring_and_gemini_file_fallback_enforce_strict_cross_slot_isolation() {
     // 2. Switch to Standard-only profile -> Unified slot MUST become {"token": null} and session marker deleted!
     assert!(!write_unified_slot_with(&keyring, &std_profile, true).expect("null uni"));
     assert!(write_standard_slot_with(&keyring, &std_profile).expect("write std"));
-    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile, GeminiFileScope::AllLocal)
-        .expect("write gemini files std");
+    write_gemini_fallback_files_in_dir(&gemini_dir, &std_profile).expect("write gemini files std");
 
     assert!(
         !gemini_dir.join("antigravity-unified-session").exists(),
