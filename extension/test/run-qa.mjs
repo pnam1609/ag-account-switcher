@@ -4422,6 +4422,42 @@ async function runSuiteA() {
       `Untrusted GitHub expression interpolated in workflow run: block: ${injectionViolations.join(', ')}`,
     );
 
+    // 1c. Release workflow must fail-fast verify VSCE_PAT & OVSX_PAT in validate-tag BEFORE building
+    const releaseWfPath = path.join(workflowsDir, 'release-vsix.yml');
+    const releaseWfRaw = fs.readFileSync(releaseWfPath, 'utf8');
+    const validateTagSection = releaseWfRaw.slice(
+      releaseWfRaw.indexOf('  validate-tag:'),
+      releaseWfRaw.indexOf('  build-platform-vsix:'),
+    );
+    assert.ok(
+      validateTagSection.includes('npx --yes "${VSCE_CLI}" verify-pat "${PUBLISHER}"'),
+      'release-vsix.yml validate-tag must verify VSCE_PAT via env before build',
+    );
+    assert.ok(
+      validateTagSection.includes('npx --yes "${OVSX_CLI}" verify-pat "${PUBLISHER}"'),
+      'release-vsix.yml validate-tag must verify OVSX_PAT via env before build',
+    );
+    assert.ok(
+      !/verify-pat[^\n]*(?:--pat|\s-p\b)/.test(validateTagSection),
+      'release-vsix.yml verify-pat must pass tokens via env vars, never CLI argv',
+    );
+    const buildPlatformSection = releaseWfRaw.slice(
+      releaseWfRaw.indexOf('  build-platform-vsix:'),
+      releaseWfRaw.indexOf('  build-macos-vsix:'),
+    );
+    const buildMacSection = releaseWfRaw.slice(
+      releaseWfRaw.indexOf('  build-macos-vsix:'),
+      releaseWfRaw.indexOf('  build-universal-vsix:'),
+    );
+    assert.ok(
+      buildPlatformSection.includes('needs: validate-tag'),
+      'build-platform-vsix must depend on validate-tag',
+    );
+    assert.ok(
+      buildMacSection.includes('needs: validate-tag'),
+      'build-macos-vsix must depend on validate-tag',
+    );
+
     // 2. .agents/ pure-Markdown supply-chain & skill-routing hygiene
     const agentsDir = path.join(repoRoot, '.agents');
     assert.ok(fs.existsSync(agentsDir), '.agents directory must exist');
