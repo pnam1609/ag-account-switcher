@@ -39,6 +39,17 @@ export interface OAuthLoginHandle {
   cancel(): void;
 }
 
+const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
+const MAX_STDERR_BYTES = 256 * 1024;
+
+function appendCappedStderr(current: string, chunk: string): string {
+  const combined = current + chunk;
+  if (combined.length <= MAX_STDERR_BYTES) {
+    return combined;
+  }
+  return combined.slice(combined.length - MAX_STDERR_BYTES);
+}
+
 export class CoreClient {
   private readonly binaryPath: string;
 
@@ -91,11 +102,22 @@ export class CoreClient {
         ['--json', ...args],
         {
           timeout: timeoutMs,
-          maxBuffer: 4 * 1024 * 1024,
+          maxBuffer: MAX_STDOUT_BYTES,
           windowsHide: true,
         },
         (error, stdout, stderr) => {
-          if (error && (error.killed || Boolean(error.signal))) {
+          if (error && (error as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+            const detail = redactSecrets(stderr.trim() || error.message);
+            reject(
+              new CoreError(
+                'CORE_BUFFER_EXCEEDED',
+                `Core command exceeded output buffer limit: ${detail}`,
+              ),
+            );
+            return;
+          }
+
+          if (error && error.killed && error.signal === 'SIGTERM') {
             const detail = redactSecrets(stderr.trim() || error.message);
             reject(
               new CoreError(
@@ -268,30 +290,51 @@ export class CoreClient {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
+      child.stdin?.on('error', () => undefined);
 
-      let stdout = '';
+      const stdoutChunks: Buffer[] = [];
+      let stdoutBytes = 0;
       let stderr = '';
       let settled = false;
 
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
+          child.stdin?.destroy();
           child.kill();
           reject(new CoreError('CORE_TIMEOUT', 'Timed out while verifying token.'));
         }
       }, 45_000);
 
       child.stdout?.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
+        if (settled) {
+          return;
+        }
+        stdoutBytes += chunk.byteLength;
+        if (stdoutBytes > MAX_STDOUT_BYTES) {
+          settled = true;
+          clearTimeout(timer);
+          child.stdin?.destroy();
+          child.kill();
+          reject(
+            new CoreError(
+              'CORE_BUFFER_EXCEEDED',
+              `add-token exceeded ${MAX_STDOUT_BYTES} byte stdout limit.`,
+            ),
+          );
+          return;
+        }
+        stdoutChunks.push(chunk);
       });
       child.stderr?.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
+        stderr = appendCappedStderr(stderr, chunk.toString('utf8'));
       });
 
       child.on('error', (err) => {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          child.stdin?.destroy();
           reject(new CoreError('CORE_SPAWN_FAILED', redactSecrets(err.message)));
         }
       });
@@ -303,7 +346,7 @@ export class CoreClient {
         settled = true;
         clearTimeout(timer);
 
-        const trimmed = stdout.trim();
+        const trimmed = Buffer.concat(stdoutChunks).toString('utf8').trim();
         if (trimmed.length > 0) {
           try {
             const env = JSON.parse(trimmed) as ResponseEnvelope<OAuthLoginResult>;
@@ -351,19 +394,24 @@ export class CoreClient {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    child.stdin?.on('error', () => undefined);
 
     let settled = false;
     let stderrBuf = '';
     let rl: readline.Interface | undefined;
 
-    const cleanupStreams = () => {
+    const cleanupStreams = (destroyStdin = false) => {
       if (rl) {
         rl.close();
         rl = undefined;
       }
       if (child.stdin && !child.stdin.destroyed) {
         try {
-          child.stdin.end();
+          if (destroyStdin) {
+            child.stdin.destroy();
+          } else {
+            child.stdin.end();
+          }
         } catch {
           // Ignore broken pipe if child already exited
         }
@@ -387,7 +435,7 @@ export class CoreClient {
       };
 
       child.stderr?.on('data', (chunk: Buffer) => {
-        stderrBuf += chunk.toString('utf8');
+        stderrBuf = appendCappedStderr(stderrBuf, chunk.toString('utf8'));
       });
 
       if (child.stdout) {
@@ -437,7 +485,7 @@ export class CoreClient {
         }
       },
       cancel() {
-        cleanupStreams();
+        cleanupStreams(true);
         if (!child.killed) {
           child.kill();
         }
