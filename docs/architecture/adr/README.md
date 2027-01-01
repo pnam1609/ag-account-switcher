@@ -9,7 +9,7 @@ This directory records significant architectural decisions made in **AG Account 
 | ID | Title | Status |
 | :--- | :--- | :---: |
 | [ADR-0001](./0001-hybrid-rust-sidecar-over-native-node-addons.md) | Hybrid Thin TypeScript Host + Statically Linked Rust Sidecar (`execFile --json`) Over Native `.node` Addons or Daemons | Accepted |
-| [ADR-0002](./0002-per-window-adaptive-hub-switch-and-offline-vscdb.md) | Per-Window Adaptive Hub Switch (`Case 1` / `Case 2`), Non-Closing Desktop Hot-Switch & Offline-Only `state.vscdb` Mutation | Accepted |
+| [ADR-0002](./0002-per-window-adaptive-hub-switch-and-offline-vscdb.md) | Per-Window Adaptive Hub Switch (`Case 1` / `Case 2`), Zero-Interrupt Desktop & CLI Auto-Resume, and Offline-Only `state.vscdb` Mutation | Accepted |
 | [ADR-0003](./0003-hkdf-aead-profile-aad-vault-and-keyring-slot-isolation.md) | Profile-Bound HKDF + AES-256-GCM Vault (`agsv3:`), Advisory Locking & Strict `go-keyring` Unified/Standard Slot Isolation | Accepted |
 
 ---

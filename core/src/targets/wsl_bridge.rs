@@ -11,6 +11,19 @@ const NO_CONSOLE_WINDOW_FLAG: u32 = 0x0800_0000;
 
 #[cfg(target_os = "windows")]
 const PROC_SCAN_SH: &str = r#"
+cli_srv_alive=0
+cli_srv_json="$HOME/.gemini/antigravity-cli/daemon/cli-server.json"
+if [ -f "$cli_srv_json" ]; then
+  srv_pid=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$cli_srv_json" | head -n 1)
+  if [ -n "$srv_pid" ] && [ -d "/proc/$srv_pid" ]; then
+    cli_srv_alive=1
+  fi
+fi
+cli_auto_start=0
+cli_settings="$HOME/.gemini/antigravity-cli/settings.json"
+if [ -f "$cli_settings" ] && grep -Eq '"shared_?[sS]erver"[[:space:]]*:[[:space:]]*"auto-start"' "$cli_settings" 2>/dev/null; then
+  cli_auto_start=1
+fi
 for entry in /proc/[0-9]*; do
   [ "$entry" = "/proc/$$" ] && continue
   comm_val=$(cat "$entry/comm" 2>/dev/null) || continue
@@ -26,8 +39,21 @@ for entry in /proc/[0-9]*; do
   fi
   if [ "$is_agy" = "1" ]; then
     case "$cmdline_flat" in
-      *--hub*|*--hub-port*|*--standalone*|*--subclient_type*|*--lsp*|*language_server*) continue ;;
+      *--hub*|*--hub-port*|*--standalone*|*--subclient_type*|*--lsp*|*language_server*|*cli-server.log*) continue ;;
+      *" server run"*|*" server start"*|*" server stop"*|*" server status"*|*" server restart"*) continue ;;
+      *" --help"*|*" -h"*|*" --version"*) continue ;;
     esac
+    case "$cmdline_flat" in
+      *--no-server*) exit 10 ;;
+    esac
+    if [ "$cli_srv_alive" = "1" ]; then
+      case "$cmdline_flat" in
+        *--server*|*" agentview"*) continue ;;
+      esac
+      if [ "$cli_auto_start" = "1" ]; then
+        continue
+      fi
+    fi
     exit 10
   fi
 done
@@ -42,6 +68,7 @@ IFS= read -r std_line || exit 1
 IFS= read -r acc_line || exit 1
 IFS= read -r uni_flag || exit 1
 IFS= read -r legacy_line || true
+IFS= read -r cli_auto_flag || cli_auto_flag="0"
 mkdir -p "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/antigravity" || exit 1
 write_atom() {
   tmp="$1.tmp.$$"
@@ -56,13 +83,40 @@ write_atom "$HOME/.gemini/antigravity/antigravity-oauth-token" "$std_line" || ex
 write_atom "$HOME/.gemini/google_accounts.json" "$acc_line" || exit 1
 if [ "$uni_flag" = "1" ]; then
   write_atom "$HOME/.gemini/antigravity-unified-session" "1" || exit 1
+  write_atom "$HOME/.gemini/jetski-standalone-oauth-token-unified-session" "1" || exit 1
+  write_atom "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" "1" || exit 1
+  write_atom "$HOME/.gemini/antigravity/antigravity-oauth-token-unified-session" "1" || exit 1
 else
-  rm -f "$HOME/.gemini/antigravity-unified-session"
+  rm -f \
+    "$HOME/.gemini/antigravity-unified-session" \
+    "$HOME/.gemini/jetski-standalone-oauth-token-unified-session" \
+    "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" \
+    "$HOME/.gemini/antigravity/antigravity-oauth-token-unified-session"
 fi
 if [ -n "$legacy_line" ]; then
   write_atom "$HOME/.gemini/oauth_creds.json" "$legacy_line" || exit 1
 else
   rm -f "$HOME/.gemini/oauth_creds.json"
+fi
+if [ "$cli_auto_flag" = "1" ]; then
+  st="$HOME/.gemini/antigravity-cli/settings.json"
+  if [ ! -s "$st" ]; then
+    write_atom "$st" '{"sharedServer":"auto-start"}' || true
+  elif ! grep -Eq '"shared_?[sS]erver"[[:space:]]*:' "$st" 2>/dev/null; then
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import json,os,sys
+p=sys.argv[1]
+try:
+  with open(p,"r",encoding="utf-8") as f: d=json.load(f)
+  if isinstance(d,dict) and "sharedServer" not in d and "shared_server" not in d:
+    d["sharedServer"]="auto-start"
+    t=p+".tmp."+str(os.getpid())
+    with open(t,"w",encoding="utf-8") as out: json.dump(d,out,indent=2); out.write("\n")
+    os.replace(t,p)
+except Exception:
+  pass' "$st" 2>/dev/null || true
+    fi
+  fi
 fi
 "#;
 
@@ -76,10 +130,18 @@ pub struct WslSyncBundle {
     pub accounts_json: String,
     pub has_unified: bool,
     pub oauth_creds_json: Option<String>,
+    pub auto_enable_cli_shared_server: bool,
 }
 
 impl WslSyncBundle {
     pub fn from_profile(profile: &AccountProfile) -> Result<Self, String> {
+        Self::from_profile_with_options(profile, true)
+    }
+
+    pub fn from_profile_with_options(
+        profile: &AccountProfile,
+        auto_enable_cli_shared_server: bool,
+    ) -> Result<Self, String> {
         let unified_json = build_unified_slot_wire(None, profile, false)?;
         let standard_json = build_standard_slot_wire(None, profile, false)?;
         let has_unified = profile.unified_grant().is_some();
@@ -115,15 +177,21 @@ impl WslSyncBundle {
             accounts_json,
             has_unified,
             oauth_creds_json,
+            auto_enable_cli_shared_server,
         })
     }
 
     pub fn to_stdin_payload(&self) -> Vec<u8> {
         let flag = if self.has_unified { "1" } else { "0" };
         let legacy = self.oauth_creds_json.as_deref().unwrap_or("");
+        let cli_auto = if self.auto_enable_cli_shared_server {
+            "1"
+        } else {
+            "0"
+        };
         format!(
-            "{}\n{}\n{}\n{}\n{}\n",
-            self.unified_json, self.standard_json, self.accounts_json, flag, legacy
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            self.unified_json, self.standard_json, self.accounts_json, flag, legacy, cli_auto
         )
         .into_bytes()
     }
@@ -264,14 +332,22 @@ pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
 
 /// Synchronize `~/.gemini` Unified + Standard + `antigravity-cli` fallback files into any
 /// **already running** WSL distribution (never boots stopped distros).
-#[cfg(target_os = "windows")]
 pub async fn sync_credentials_to_wsl_async(profile: &AccountProfile) -> Result<usize, String> {
+    sync_credentials_to_wsl_with_options_async(profile, true).await
+}
+
+#[cfg(target_os = "windows")]
+pub async fn sync_credentials_to_wsl_with_options_async(
+    profile: &AccountProfile,
+    auto_enable_cli_shared_server: bool,
+) -> Result<usize, String> {
     let distros = list_active_distros_async().await.unwrap_or_default();
     if distros.is_empty() {
         return Ok(0);
     }
 
-    let payload = WslSyncBundle::from_profile(profile)?.to_stdin_payload();
+    let payload = WslSyncBundle::from_profile_with_options(profile, auto_enable_cli_shared_server)?
+        .to_stdin_payload();
 
     let mut synced_count = 0usize;
     for distro in distros {
@@ -291,7 +367,10 @@ pub async fn sync_credentials_to_wsl_async(profile: &AccountProfile) -> Result<u
 }
 
 #[cfg(not(target_os = "windows"))]
-pub async fn sync_credentials_to_wsl_async(_profile: &AccountProfile) -> Result<usize, String> {
+pub async fn sync_credentials_to_wsl_with_options_async(
+    _profile: &AccountProfile,
+    _auto_enable_cli_shared_server: bool,
+) -> Result<usize, String> {
     Ok(0)
 }
 
@@ -405,9 +484,10 @@ mod tests {
         let lines: Vec<&str> = payload.lines().collect();
         assert_eq!(
             lines.len(),
-            5,
-            "WSL stdin bundle must emit exactly 5 single-line records"
+            6,
+            "WSL stdin bundle must emit exactly 6 single-line records"
         );
         assert_eq!(lines[3], "1");
+        assert_eq!(lines[5], "1");
     }
 }

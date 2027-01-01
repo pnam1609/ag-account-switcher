@@ -4,7 +4,7 @@ use crate::switcher::cascade_resume;
 use crate::targets::keyring_store::{
     write_gemini_fallback_files, write_standard_slot, write_unified_slot, GeminiFileScope,
 };
-use crate::targets::runtime_probe::{self, ProcessEntrySnapshot};
+use crate::targets::runtime_probe::{self, HubHostKind, ProcessEntrySnapshot};
 use crate::vault::Vault;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -103,11 +103,29 @@ impl DiscoveredHub {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubTargetFilter {
+    All,
+    IdeOnly,
+    DesktopOnly,
+}
+
+impl HubTargetFilter {
+    pub fn includes_host_kind(self, kind: HubHostKind) -> bool {
+        match self {
+            HubTargetFilter::All => true,
+            HubTargetFilter::IdeOnly => kind != HubHostKind::DesktopApp,
+            HubTargetFilter::DesktopOnly => kind == HubHostKind::DesktopApp,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingHostGroup {
     pub host_root_pid: u32,
     pub window_host_pid: u32,
     pub signal_root_pid: u32,
+    pub host_kind: HubHostKind,
     pub tree_pids: Vec<u32>,
     pub is_initiator: bool,
     pub is_peer: bool,
@@ -136,24 +154,26 @@ pub fn group_pending_hubs_by_host_from_entries(
     });
 
     // Keyed by `window_host_pid` so 3 open VS Code windows (sharing one `Code.exe` `root_pid`)
-    // become 3 independent window groups!
-    let mut by_window: HashMap<u32, (u32, bool, Vec<DiscoveredHub>)> = HashMap::new();
+    // AND standalone `Antigravity Desktop` (`AG App`, `HubHostKind::DesktopApp`) become independent groups!
+    let mut by_window: HashMap<u32, (u32, HubHostKind, Vec<DiscoveredHub>)> = HashMap::new();
     for hub in pending_hubs {
-        let (elec_root_pid, win_host_pid, has_ide_host) =
-            match runtime_probe::resolve_ide_window_host_from_entries(entries, hub.pid) {
-                Some((root_pid, win_pid)) => (root_pid, win_pid, true),
-                None => (hub.pid, hub.pid, false),
+        let (elec_root_pid, win_host_pid, host_kind) =
+            match runtime_probe::classify_hub_host_from_entries(entries, hub.pid) {
+                (Some((root_pid, win_pid)), kind) => (root_pid, win_pid, kind),
+                (None, _) => (hub.pid, hub.pid, HubHostKind::Standalone),
             };
         let slot = by_window
             .entry(win_host_pid)
-            .or_insert_with(|| (elec_root_pid, has_ide_host, Vec::new()));
-        slot.1 |= has_ide_host;
+            .or_insert_with(|| (elec_root_pid, host_kind, Vec::new()));
+        if slot.1 == HubHostKind::Standalone && host_kind != HubHostKind::Standalone {
+            slot.1 = host_kind;
+        }
         slot.2.push(hub.clone());
     }
 
     let mut all_windows_by_electron_root: HashMap<u32, HashSet<u32>> = HashMap::new();
-    for (win_host_pid, (elec_root_pid, has_ide_host, _)) in &by_window {
-        if *has_ide_host {
+    for (win_host_pid, (elec_root_pid, host_kind, _)) in &by_window {
+        if *host_kind == HubHostKind::IdeWindow {
             all_windows_by_electron_root
                 .entry(*elec_root_pid)
                 .or_default()
@@ -177,8 +197,8 @@ pub fn group_pending_hubs_by_host_from_entries(
                 .iter()
                 .any(|a| a.contains("NodeService") || a.contains("extensionHost"))
         {
-            if let Some((root_pid, win_pid)) =
-                runtime_probe::resolve_ide_window_host_from_entries(entries, entry.pid)
+            if let (Some((root_pid, win_pid)), HubHostKind::IdeWindow) =
+                runtime_probe::classify_hub_host_from_entries(entries, entry.pid)
             {
                 if win_pid != root_pid {
                     all_windows_by_electron_root
@@ -192,29 +212,34 @@ pub fn group_pending_hubs_by_host_from_entries(
 
     let mut groups: Vec<PendingHostGroup> = by_window
         .into_iter()
-        .map(|(win_host_pid, (elec_root_pid, has_ide_host, mut hubs))| {
+        .map(|(win_host_pid, (elec_root_pid, host_kind, mut hubs))| {
             hubs.sort_by_key(|h| h.pid);
-            let shared_electron_root = all_windows_by_electron_root
-                .get(&elec_root_pid)
-                .is_some_and(|ws| ws.len() > 1);
-            let is_initiator = match initiator_resolved {
-                Some((_, init_win)) if init_win == win_host_pid => true,
-                Some((init_root, init_win))
-                    if !shared_electron_root
-                        && init_root == elec_root_pid
-                        && init_win == elec_root_pid =>
-                {
-                    true
-                }
-                _ => false,
-            };
-            let is_peer = has_ide_host && !is_initiator;
+            let is_ide_window = host_kind == HubHostKind::IdeWindow;
+            let shared_electron_root = is_ide_window
+                && all_windows_by_electron_root
+                    .get(&elec_root_pid)
+                    .is_some_and(|ws| ws.len() > 1);
+            let is_initiator = is_ide_window
+                && match initiator_resolved {
+                    Some((_, init_win)) if init_win == win_host_pid => true,
+                    Some((init_root, init_win))
+                        if !shared_electron_root
+                            && init_root == elec_root_pid
+                            && init_win == elec_root_pid =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+            // `DesktopApp` (`AG App`) natively monitors child `language_server` exits and reloads
+            // `/c/<id>` via `onPortChanged` + `buildLsRestartWindowUrl`, so it is never a VS Code peer.
+            let is_peer = is_ide_window && !is_initiator;
             let signal_root_pid = if shared_electron_root {
                 win_host_pid
             } else {
                 elec_root_pid
             };
-            let tree_pids = if has_ide_host {
+            let tree_pids = if is_ide_window {
                 runtime_probe::collect_process_tree_pids_from_entries(entries, &[signal_root_pid])
             } else {
                 Vec::new()
@@ -223,6 +248,7 @@ pub fn group_pending_hubs_by_host_from_entries(
                 host_root_pid: elec_root_pid,
                 window_host_pid: win_host_pid,
                 signal_root_pid,
+                host_kind,
                 tree_pids,
                 is_initiator,
                 is_peer,
@@ -251,7 +277,8 @@ struct HubDiscoveryFile {
 }
 
 fn daemon_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity").join("daemon"))
+    crate::targets::keyring_store::resolve_gemini_root_dir()
+        .map(|g| g.join("antigravity").join("daemon"))
 }
 
 fn extract_workspace_dir(cmd: &[std::ffi::OsString]) -> Option<String> {
@@ -560,6 +587,7 @@ pub async fn probe_hub_status(workspace_hint: Option<&str>) -> Result<HubStatusR
 pub struct HubAdoptionReport {
     pub outcome: ClientSwitchOutcome,
     pub initiator_reconnect_required: bool,
+    pub desktop_outcome: Option<ClientSwitchOutcome>,
 }
 
 /// Side-effect boundary for In-Place Hub Hot-Reconnect so unit tests can inject deterministic
@@ -568,6 +596,9 @@ pub trait HubReconnectOps: Send + Sync {
     fn capture_process_entries(&self) -> Vec<ProcessEntrySnapshot>;
     fn write_credentials(&self) -> Result<(), String>;
     fn terminate_hub_pid(&self, pid: u32);
+    fn terminate_desktop_hub_pid(&self, pid: u32) {
+        self.terminate_hub_pid(pid);
+    }
     fn preserve_fast_cascades(&self, cascade_ids: &[String]) -> Result<usize, String>;
     fn apply_staggered_checkpoint(
         &self,
@@ -609,6 +640,13 @@ impl HubReconnectOps for ProductionHubReconnectOps {
 
     fn terminate_hub_pid(&self, pid: u32) {
         let _ = runtime_probe::force_terminate_pid(pid);
+    }
+
+    fn terminate_desktop_hub_pid(&self, pid: u32) {
+        let _ = runtime_probe::force_terminate_pid_with_exit_code(
+            pid,
+            runtime_probe::LS_SELF_RESTART_EXIT_CODE,
+        );
     }
 
     fn preserve_fast_cascades(&self, cascade_ids: &[String]) -> Result<usize, String> {
@@ -674,14 +712,32 @@ pub async fn hot_reconnect_hubs(
     live_hubs: &[DiscoveredHub],
     initiator_host_pid: Option<u32>,
 ) -> Result<HubAdoptionReport, String> {
+    hot_reconnect_hubs_filtered(
+        vault,
+        profile,
+        live_hubs,
+        initiator_host_pid,
+        HubTargetFilter::All,
+    )
+    .await
+}
+
+pub async fn hot_reconnect_hubs_filtered(
+    vault: &Vault,
+    profile: &AccountProfile,
+    live_hubs: &[DiscoveredHub],
+    initiator_host_pid: Option<u32>,
+    target_filter: HubTargetFilter,
+) -> Result<HubAdoptionReport, String> {
     let ops: Arc<dyn HubReconnectOps> = Arc::new(ProductionHubReconnectOps {
         vault_root: vault.root().to_path_buf(),
         profile: profile.clone(),
     });
-    hot_reconnect_hub_list_with_timeout(
+    hot_reconnect_hub_list_with_filter_and_timeout(
         live_hubs,
         &profile.email,
         initiator_host_pid,
+        target_filter,
         Duration::from_millis(CASE2_IN_PLACE_ADOPT_WAIT_MS),
         ops,
     )
@@ -711,6 +767,25 @@ pub async fn hot_reconnect_hub_list_with_timeout(
     case2_adopt_timeout: Duration,
     ops: Arc<dyn HubReconnectOps>,
 ) -> Result<HubAdoptionReport, String> {
+    hot_reconnect_hub_list_with_filter_and_timeout(
+        initial_hubs,
+        target_email,
+        initiator_host_pid,
+        HubTargetFilter::All,
+        case2_adopt_timeout,
+        ops,
+    )
+    .await
+}
+
+pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
+    initial_hubs: &[DiscoveredHub],
+    target_email: &str,
+    initiator_host_pid: Option<u32>,
+    target_filter: HubTargetFilter,
+    case2_adopt_timeout: Duration,
+    ops: Arc<dyn HubReconnectOps>,
+) -> Result<HubAdoptionReport, String> {
     if initial_hubs.is_empty() {
         return Ok(HubAdoptionReport {
             outcome: ClientSwitchOutcome {
@@ -719,6 +794,35 @@ pub async fn hot_reconnect_hub_list_with_timeout(
                 detail: "No running agy hub detected; credentials synced silently.".to_string(),
             },
             initiator_reconnect_required: false,
+            desktop_outcome: None,
+        });
+    }
+
+    let ops_snap = ops.clone();
+    let entries = tokio::task::spawn_blocking(move || ops_snap.capture_process_entries())
+        .await
+        .map_err(|e| format!("Process snapshot worker join error: {}", e))?;
+
+    let mut filtered_hubs: Vec<DiscoveredHub> = Vec::with_capacity(initial_hubs.len());
+    let mut sibling_unselected_hub_count = 0usize;
+    for hub in initial_hubs {
+        let (_, kind) = runtime_probe::classify_hub_host_from_entries(&entries, hub.pid);
+        if target_filter.includes_host_kind(kind) {
+            filtered_hubs.push(hub.clone());
+        } else {
+            sibling_unselected_hub_count += 1;
+        }
+    }
+
+    if filtered_hubs.is_empty() {
+        return Ok(HubAdoptionReport {
+            outcome: ClientSwitchOutcome {
+                target: "hub".to_string(),
+                mode: "credentials_only".to_string(),
+                detail: "No matching target hub running; credentials synced silently.".to_string(),
+            },
+            initiator_reconnect_required: false,
+            desktop_outcome: None,
         });
     }
 
@@ -728,7 +832,9 @@ pub async fn hot_reconnect_hub_list_with_timeout(
     // Partition live hubs into `already_on_target` vs `pending_hubs`
     let mut already_on_target: Vec<DiscoveredHub> = Vec::new();
     let mut pending_hubs: Vec<DiscoveredHub> = Vec::new();
-    for hub in initial_hubs {
+    let mut already_desktop_count = 0usize;
+    for hub in &filtered_hubs {
+        let (_, kind) = runtime_probe::classify_hub_host_from_entries(&entries, hub.pid);
         let cur = get_hub_user_status(&client, hub)
             .await
             .ok()
@@ -736,6 +842,9 @@ pub async fn hot_reconnect_hub_list_with_timeout(
             .unwrap_or_default()
             .to_ascii_lowercase();
         if !cur.is_empty() && cur == target_lower {
+            if kind == HubHostKind::DesktopApp {
+                already_desktop_count += 1;
+            }
             already_on_target.push(hub.clone());
         } else {
             pending_hubs.push(hub.clone());
@@ -752,6 +861,14 @@ pub async fn hot_reconnect_hub_list_with_timeout(
         for hub in &already_on_target {
             let _ = call_hub_rpc(&client, hub, "GetAuthStatus").await;
         }
+        let desktop_outcome = (already_desktop_count > 0).then(|| ClientSwitchOutcome {
+            target: "classic".to_string(),
+            mode: "hot_switch_in_place".to_string(),
+            detail: format!(
+                "Refreshed {} Antigravity Desktop hub(s) in-place on {} (0 restarts).",
+                already_desktop_count, target_email
+            ),
+        });
         return Ok(HubAdoptionReport {
             outcome: ClientSwitchOutcome {
                 target: "hub".to_string(),
@@ -763,15 +880,11 @@ pub async fn hot_reconnect_hub_list_with_timeout(
                 ),
             },
             initiator_reconnect_required: false,
+            desktop_outcome,
         });
     }
 
-    // Step 1: Snapshot active cascades per individual IDE window BEFORE mutating Keyring
-    let ops_snap = ops.clone();
-    let entries = tokio::task::spawn_blocking(move || ops_snap.capture_process_entries())
-        .await
-        .map_err(|e| format!("Process snapshot worker join error: {}", e))?;
-
+    // Step 1: Snapshot active cascades per individual IDE window / AG App BEFORE mutating Keyring
     let mut pending_window_groups =
         group_pending_hubs_by_host_from_entries(&entries, &pending_hubs, initiator_host_pid);
 
@@ -812,6 +925,7 @@ pub async fn hot_reconnect_hub_list_with_timeout(
     }
 
     let mut in_place_switched_hubs = 0usize;
+    let mut in_place_desktop_hubs = already_desktop_count;
     if !idle_groups.is_empty() {
         let mut unconfirmed_hub_pids: HashSet<u32> = HashSet::new();
         for group in &idle_groups {
@@ -864,6 +978,9 @@ pub async fn hot_reconnect_hub_list_with_timeout(
                 // Unresponsive idle hub -> promote only this window group to Case 1 hot-reconnect
                 active_groups.push(group);
             } else {
+                if group.host_kind == HubHostKind::DesktopApp {
+                    in_place_desktop_hubs += group.hubs.len();
+                }
                 in_place_switched_hubs += group.hubs.len();
             }
         }
@@ -871,6 +988,14 @@ pub async fn hot_reconnect_hub_list_with_timeout(
 
     // If every pending window was idle and adopted via Case 2 -> 0 hub restarts, 0 reconnects!
     if active_groups.is_empty() {
+        let desktop_outcome = (in_place_desktop_hubs > 0).then(|| ClientSwitchOutcome {
+            target: "classic".to_string(),
+            mode: "hot_switch_in_place".to_string(),
+            detail: format!(
+                "Switched {} idle Antigravity Desktop hub(s) in-place via GetAuthStatus on {} (0 restarts).",
+                in_place_desktop_hubs, target_email
+            ),
+        });
         return Ok(HubAdoptionReport {
             outcome: ClientSwitchOutcome {
                 target: "hub".to_string(),
@@ -881,20 +1006,40 @@ pub async fn hot_reconnect_hub_list_with_timeout(
                 ),
             },
             initiator_reconnect_required: false,
+            desktop_outcome,
         });
     }
 
     // Step 4: Case 1 — Direct Subprocess Hot-Reconnect + Cascade Auto-Resume ONLY for `active_groups`!
-    active_groups.sort_by_key(|g| (!g.is_initiator, g.host_root_pid, g.window_host_pid));
+    active_groups.sort_by_key(|g| {
+        (
+            !g.is_initiator,
+            g.host_kind == HubHostKind::DesktopApp,
+            g.host_root_pid,
+            g.window_host_pid,
+        )
+    });
     let initiator_reconnect_required = active_groups.iter().any(|g| g.is_initiator);
-    let recycled_hubs: Vec<DiscoveredHub> = active_groups
+    let recycled_desktop_hub_count: usize = active_groups
         .iter()
-        .flat_map(|g| g.hubs.iter().cloned())
+        .filter(|g| g.host_kind == HubHostKind::DesktopApp)
+        .map(|g| g.hubs.len())
+        .sum();
+    let preserved_desktop_cascades: usize = active_groups
+        .iter()
+        .filter(|g| g.host_kind == HubHostKind::DesktopApp)
+        .map(|g| g.running_cascade_ids.len())
+        .sum();
+    let recycled_hubs: Vec<(HubHostKind, DiscoveredHub)> = active_groups
+        .iter()
+        .flat_map(|g| g.hubs.iter().cloned().map(move |h| (g.host_kind, h)))
         .collect();
     let recycled_hub_count = recycled_hubs.len();
     let total_cascade_count = total_active_cascades.len();
-    let has_live_sibling_hub =
-        active_groups.len() > 1 || in_place_switched_hubs > 0 || !already_on_target.is_empty();
+    let has_live_sibling_hub = active_groups.len() > 1
+        || in_place_switched_hubs > 0
+        || !already_on_target.is_empty()
+        || sibling_unselected_hub_count > 0;
     let ops_recycle = ops.clone();
 
     tokio::task::spawn_blocking(move || {
@@ -903,9 +1048,13 @@ pub async fn hot_reconnect_hub_list_with_timeout(
 
         if single_initiator_no_siblings || total_active_cascades.is_empty() {
             // Fast path: either zero running cascades (e.g. promoted unresponsive idle hub) OR
-            // strictly 1 open initiator window with zero sibling live hubs anywhere on the machine.
-            for hub in &recycled_hubs {
-                ops_recycle.terminate_hub_pid(hub.pid);
+            // strictly 1 open initiator IDE window with zero sibling live hubs anywhere on the machine.
+            for (kind, hub) in &recycled_hubs {
+                if *kind == HubHostKind::DesktopApp {
+                    ops_recycle.terminate_desktop_hub_pid(hub.pid);
+                } else {
+                    ops_recycle.terminate_hub_pid(hub.pid);
+                }
             }
             let _ = ops_recycle.write_credentials();
             if !total_active_cascades.is_empty() {
@@ -913,7 +1062,10 @@ pub async fn hot_reconnect_hub_list_with_timeout(
             }
             let mut peer_root_pids = Vec::new();
             let mut peer_tree_pids = Vec::new();
-            for group in active_groups.iter().filter(|g| g.is_peer) {
+            for group in active_groups
+                .iter()
+                .filter(|g| g.host_kind == HubHostKind::IdeWindow && g.is_peer)
+            {
                 peer_root_pids.push(group.signal_root_pid);
                 peer_tree_pids.extend_from_slice(&group.tree_pids);
             }
@@ -921,13 +1073,9 @@ pub async fn hot_reconnect_hub_list_with_timeout(
                 let _ = ops_recycle.notify_peers(peer_root_pids, peer_tree_pids);
             }
         } else {
-            // Guarded Per-Window Staggered Handoff: runs whenever `>= 2` windows are active, OR a
-            // peer window is active, OR a sibling `Case 2` idle / `already_on_target` hub is alive!
-            // CRITICAL: Every active group — INCLUDING the final group (`idx == group_len - 1`,
-            // e.g. peer AG IDE after initiator VS Code boots!) — MUST signal `0ms` reconnect and
-            // run `guard_staggered_cascades` until its new `hub_<port>.json` registers + settles,
-            // preventing the already-booted initiator hub from flushing stale in-memory `IDLE`
-            // state into `agyhub_summaries_proto.pb` / `conversation_summaries.db` mid-boot!
+            // Guarded Per-Window Staggered Handoff: runs whenever `>= 2` windows/apps are active,
+            // OR a peer window / Antigravity Desktop (`AG App`) is active, OR a sibling `Case 2`
+            // idle / `already_on_target` hub is alive!
             for group in &active_groups {
                 let baseline_hub_files = ops_recycle.snapshot_hub_files();
                 let demoted: Vec<String> = total_active_cascades
@@ -937,13 +1085,19 @@ pub async fn hot_reconnect_hub_list_with_timeout(
                     .collect();
 
                 for hub in &group.hubs {
-                    ops_recycle.terminate_hub_pid(hub.pid);
+                    if group.host_kind == HubHostKind::DesktopApp {
+                        ops_recycle.terminate_desktop_hub_pid(hub.pid);
+                    } else {
+                        ops_recycle.terminate_hub_pid(hub.pid);
+                    }
                 }
                 let _ = ops_recycle.write_credentials();
                 let _ =
                     ops_recycle.apply_staggered_checkpoint(&group.running_cascade_ids, &demoted);
 
-                if !group.tree_pids.is_empty() || group.is_peer {
+                if group.host_kind == HubHostKind::IdeWindow
+                    && (!group.tree_pids.is_empty() || group.is_peer)
+                {
                     let _ = ops_recycle
                         .notify_peers(vec![group.signal_root_pid], group.tree_pids.clone());
                 }
@@ -962,6 +1116,28 @@ pub async fn hot_reconnect_hub_list_with_timeout(
     })
     .await
     .map_err(|e| format!("Hub recycle worker join error: {}", e))?;
+
+    let desktop_outcome = if recycled_desktop_hub_count > 0 {
+        Some(ClientSwitchOutcome {
+            target: "classic".to_string(),
+            mode: "hub_reconnected".to_string(),
+            detail: format!(
+                "Hot-restarted {} Antigravity Desktop language_server(s) (exit 42, preserved {} active thread(s)) on {} without closing AG App.",
+                recycled_desktop_hub_count, preserved_desktop_cascades, target_email
+            ),
+        })
+    } else if in_place_desktop_hubs > 0 {
+        Some(ClientSwitchOutcome {
+            target: "classic".to_string(),
+            mode: "hot_switch_in_place".to_string(),
+            detail: format!(
+                "Switched {} idle Antigravity Desktop hub(s) in-place via GetAuthStatus on {} (0 restarts).",
+                in_place_desktop_hubs, target_email
+            ),
+        })
+    } else {
+        None
+    };
 
     let detail = if in_place_switched_hubs > 0 {
         format!(
@@ -982,6 +1158,7 @@ pub async fn hot_reconnect_hub_list_with_timeout(
             detail,
         },
         initiator_reconnect_required,
+        desktop_outcome,
     })
 }
 
@@ -1075,6 +1252,7 @@ mod tests {
         vault_root: Option<PathBuf>,
         credential_writes: AtomicUsize,
         terminated_pids: Mutex<Vec<u32>>,
+        terminated_desktop_pids: Mutex<Vec<u32>>,
         fast_preserved: Mutex<Vec<Vec<String>>>,
         staggered_checkpoints: Mutex<Vec<(Vec<String>, Vec<String>)>>,
         staggered_guards: Mutex<Vec<(Vec<String>, Vec<String>)>>,
@@ -1093,6 +1271,10 @@ mod tests {
 
         fn terminate_hub_pid(&self, pid: u32) {
             self.terminated_pids.lock().unwrap().push(pid);
+        }
+
+        fn terminate_desktop_hub_pid(&self, pid: u32) {
+            self.terminated_desktop_pids.lock().unwrap().push(pid);
         }
 
         fn preserve_fast_cascades(&self, cascade_ids: &[String]) -> Result<usize, String> {
@@ -1780,5 +1962,284 @@ mod tests {
         let decoded: PeerReconnectSignal = serde_json::from_str(&raw_json).unwrap();
         assert_eq!(decoded.peer_root_pids, vec![1150]);
         assert_eq!(decoded.peer_tree_pids, vec![1150, 1199]);
+    }
+
+    #[tokio::test]
+    async fn desktop_ag_app_case1_uses_exit42_terminator_staggers_cascades_with_ide_and_emits_zero_desktop_peer_signals(
+    ) {
+        let cid_vsc = "1111aaaa-2222-3333-4444-555555555555";
+        let cid_app = "9999bbbb-2222-3333-4444-555555555555";
+
+        let (port_vsc, counters_vsc) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), Some(cid_vsc)).await;
+        let (port_ag_ide, counters_ag_ide) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), None).await;
+        let (port_app, counters_app) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), Some(cid_app)).await;
+
+        let entries = vec![
+            // Initiator VS Code (active Case 1)
+            ProcessEntrySnapshot {
+                pid: 1000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 1050,
+                ppid: Some(1000),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1099,
+                ppid: Some(1050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.gemini\bin\agy.exe"),
+                args: vec!["--hub".into()],
+            },
+            // Peer Antigravity IDE (idle Case 2)
+            ProcessEntrySnapshot {
+                pid: 2000,
+                ppid: Some(4),
+                name: "Antigravity IDE.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+                ),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 2050,
+                ppid: Some(2000),
+                name: "Antigravity IDE.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+                ),
+                args: vec!["--type=utility".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 2099,
+                ppid: Some(2050),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\agy.exe",
+                ),
+                args: vec!["--hub".into()],
+            },
+            // Standalone Antigravity Desktop (`AG App`, active Case 1)
+            ProcessEntrySnapshot {
+                pid: 4000,
+                ppid: Some(4),
+                name: "Antigravity.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\antigravity\Antigravity.exe",
+                ),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 4099,
+                ppid: Some(4000),
+                name: "language_server.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\antigravity\resources\bin\language_server.exe",
+                ),
+                args: vec![
+                    "--standalone".into(),
+                    "--subclient_type".into(),
+                    "hub".into(),
+                ],
+            },
+        ];
+
+        let hubs = vec![
+            DiscoveredHub {
+                pid: 1099,
+                ppid: Some(1050),
+                http_port: port_vsc,
+                https_port: 0,
+                csrf_token: "csrf-vsc".into(),
+                ls_version: Some("2.43.0".into()),
+                workspace_dir: None,
+            },
+            DiscoveredHub {
+                pid: 2099,
+                ppid: Some(2050),
+                http_port: port_ag_ide,
+                https_port: 0,
+                csrf_token: "csrf-ag-ide".into(),
+                ls_version: Some("2.43.0".into()),
+                workspace_dir: None,
+            },
+            DiscoveredHub {
+                pid: 4099,
+                ppid: Some(4000),
+                http_port: port_app,
+                https_port: 0,
+                csrf_token: "csrf-app".into(),
+                ls_version: Some("2.43.0".into()),
+                workspace_dir: None,
+            },
+        ];
+
+        let ops = Arc::new(RecordingReconnectOps {
+            entries,
+            ..Default::default()
+        });
+        let report = hot_reconnect_hub_list(&hubs, "new@gmail.com", Some(1050), ops.clone())
+            .await
+            .unwrap();
+
+        assert!(report.initiator_reconnect_required);
+        assert_eq!(report.outcome.mode, "hub_reconnected");
+        let desk_out = report
+            .desktop_outcome
+            .expect("AG App desktop_outcome must be reported to prevent double-kill");
+        assert_eq!(desk_out.target, "classic");
+        assert_eq!(desk_out.mode, "hub_reconnected");
+
+        // VS Code hub (1099) terminated via standard hub terminator; AG App LS (4099) terminated via exit-42 desktop terminator!
+        assert_eq!(*ops.terminated_pids.lock().unwrap(), vec![1099]);
+        assert_eq!(*ops.terminated_desktop_pids.lock().unwrap(), vec![4099]);
+        assert_eq!(counters_vsc.auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(counters_ag_ide.auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters_app.auth_calls.load(Ordering::SeqCst), 0);
+
+        // Staggered checkpoints isolate VS Code's `cid_vsc` first, then AG App's `cid_app`!
+        assert_eq!(
+            *ops.staggered_checkpoints.lock().unwrap(),
+            vec![
+                (vec![cid_vsc.to_string()], vec![cid_app.to_string()]),
+                (vec![cid_app.to_string()], vec![cid_vsc.to_string()]),
+            ]
+        );
+        // Peer notifications MUST ONLY target VS Code (1000..1099), NEVER AG App (4000/4099) or idle AG IDE (2000)!
+        assert_eq!(
+            *ops.peer_notifications.lock().unwrap(),
+            vec![(vec![1000], vec![1000, 1050, 1099])]
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_ag_app_case2_idle_and_target_filters_isolate_ide_only_vs_desktop_only() {
+        let cid_app = "dddd1111-2222-3333-4444-555555555555";
+        let (port_vsc, counters_vsc) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), None).await;
+        let (port_app_idle, counters_app_idle) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), None).await;
+
+        let entries = vec![
+            ProcessEntrySnapshot {
+                pid: 1000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 1099,
+                ppid: Some(1000),
+                name: "agy.exe".into(),
+                exe_path: PathBuf::from(r"C:\Users\dev\.gemini\bin\agy.exe"),
+                args: vec!["--hub".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 4000,
+                ppid: Some(4),
+                name: "Antigravity.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\antigravity\Antigravity.exe",
+                ),
+                args: vec![],
+            },
+            ProcessEntrySnapshot {
+                pid: 4099,
+                ppid: Some(4000),
+                name: "language_server.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\antigravity\resources\bin\language_server.exe",
+                ),
+                args: vec![
+                    "--standalone".into(),
+                    "--subclient_type".into(),
+                    "hub".into(),
+                ],
+            },
+        ];
+
+        let hubs = vec![
+            DiscoveredHub {
+                pid: 1099,
+                ppid: Some(1000),
+                http_port: port_vsc,
+                https_port: 0,
+                csrf_token: "csrf-vsc".into(),
+                ls_version: Some("2.43.0".into()),
+                workspace_dir: None,
+            },
+            DiscoveredHub {
+                pid: 4099,
+                ppid: Some(4000),
+                http_port: port_app_idle,
+                https_port: 0,
+                csrf_token: "csrf-app".into(),
+                ls_version: Some("2.43.0".into()),
+                workspace_dir: None,
+            },
+        ];
+
+        // 1. `DesktopOnly` touches ONLY AG App (4099) via Case 2 GetAuthStatus (0 kills, 0 VS Code RPCs)
+        let ops_desk = Arc::new(RecordingReconnectOps {
+            entries: entries.clone(),
+            ..Default::default()
+        });
+        let rep_desk = hot_reconnect_hub_list_with_filter_and_timeout(
+            &hubs,
+            "new@gmail.com",
+            Some(1000),
+            HubTargetFilter::DesktopOnly,
+            Duration::from_millis(200),
+            ops_desk.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!rep_desk.initiator_reconnect_required);
+        assert_eq!(
+            rep_desk.desktop_outcome.unwrap().mode,
+            "hot_switch_in_place"
+        );
+        assert_eq!(counters_app_idle.auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters_vsc.auth_calls.load(Ordering::SeqCst), 0);
+        assert!(ops_desk.terminated_desktop_pids.lock().unwrap().is_empty());
+
+        // 2. `IdeOnly` touches ONLY VS Code (1099) even when AG App has an active thread!
+        let (port_app_active, counters_app_active) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), Some(cid_app)).await;
+        let hubs_ide_only = vec![
+            hubs[0].clone(),
+            DiscoveredHub {
+                http_port: port_app_active,
+                ..hubs[1].clone()
+            },
+        ];
+        let ops_ide = Arc::new(RecordingReconnectOps {
+            entries,
+            ..Default::default()
+        });
+        let rep_ide = hot_reconnect_hub_list_with_filter_and_timeout(
+            &hubs_ide_only,
+            "new@gmail.com",
+            Some(1000),
+            HubTargetFilter::IdeOnly,
+            Duration::from_millis(200),
+            ops_ide.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(rep_ide.desktop_outcome.is_none());
+        assert_eq!(counters_vsc.auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters_app_active.auth_calls.load(Ordering::SeqCst), 0);
+        assert!(ops_ide.terminated_desktop_pids.lock().unwrap().is_empty());
     }
 }

@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Zero-Interrupt Active-Chat Auto-Resume for `Antigravity Desktop` (`AG App` `v2.42+`):**
+  - Idle `AG App` windows (`0` active turns) now switch accounts silently in-place via `GetAuthStatus` (`< 300ms`, `0` subprocess kills, `0` UI reloads).
+  - Active-thread `AG App` windows (`>= 1` running turn) hot-restart their child `language_server` with self-restart exit code `42` (`0ms` respawn without `2000ms` crash cooldown or `MAX_RESTARTS` counter increments), coordinate staggered `RUNNING` resume checkpoints across `agyhub_summaries_proto.pb` and `conversation_summaries.db` alongside open VS Code / Antigravity IDE windows, eliminate redundant `DesktopClientAdapter` double-kills, and reload directly inside `/c/<id>` to continue streaming turns automatically without closing the window.
+- **Zero-Interrupt Active-Chat Auto-Resume for `agy` CLI (`Shared Server` Mode) & `cliAutoEnableSharedServer` Setting:**
+  - Added `antigravitySwitcher.cliAutoEnableSharedServer` (default `true`) to non-destructively set `"sharedServer": "auto-start"` in `~/.gemini/antigravity-cli/settings.json` on Host and running WSL2 distros whenever `sharedServer` is not already configured (never overwriting explicit `"off"` or `"attach"` user choices).
+  - Added adaptive live `cli-server.json` switching (`core/src/switcher/cli_server.rs`): idle `agy server` daemons switch silently via `GetAuthStatus`, while active-turn `agy server` daemons preserve `RUNNING` checkpoints across `~/.gemini/antigravity-cli/jetbox_summaries_proto.pb` and `conversation_summaries.db` and immediately respawn via `agy server start` so open terminal `agy` TUIs auto-reconnect (`tryRediscover`) and resume streaming turns in-place.
+  - Synchronized per-slot `*-unified-session` markers across `~/.gemini/*` and WSL2, and refined Auto-Switch CLI safety guards on Host and WSL2 to seamlessly rotate & resume `Shared Server` CLI sessions while continuing to fail closed on unmanaged `agy --no-server` sessions.
+
 ## [1.0.1] - 2027-01-01
 
 ### Changed

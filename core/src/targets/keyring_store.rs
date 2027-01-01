@@ -641,12 +641,24 @@ fn write_standard_slot_with_fallback(
     Ok(has_std)
 }
 
+/// Resolve the active `~/.gemini` root directory, honoring `AG_SWITCHER_GEMINI_DIR` for
+/// isolated CLI/integration sandboxes across Windows, macOS, and Linux (`Zero Host Pollution`).
+pub fn resolve_gemini_root_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("AG_SWITCHER_GEMINI_DIR") {
+        let p = PathBuf::from(override_dir);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".gemini"))
+}
+
 pub fn write_gemini_fallback_files(
     profile: &AccountProfile,
     scope: GeminiFileScope,
 ) -> Result<(), String> {
-    let home = dirs::home_dir().ok_or_else(|| "Unable to locate home directory".to_string())?;
-    let gemini_root = home.join(".gemini");
+    let gemini_root =
+        resolve_gemini_root_dir().ok_or_else(|| "Unable to locate home directory".to_string())?;
     write_gemini_fallback_files_in_dir(&gemini_root, profile, scope)
 }
 
@@ -718,12 +730,26 @@ pub fn write_gemini_fallback_files_in_dir(
         )?;
     }
 
-    // Keep `~/.gemini/antigravity-unified-session` strictly aligned with Unified grant presence
-    let unified_marker = gemini_root.join("antigravity-unified-session");
-    if has_uni {
-        let _ = write_atomic_private(&unified_marker, b"1\n");
-    } else if unified_marker.exists() {
-        let _ = fs::remove_file(&unified_marker);
+    // Keep `~/.gemini/antigravity-unified-session` and per-slot `*-unified-session` markers
+    // strictly aligned with Unified grant presence so neither `agy --hub`, `AG App`, nor
+    // `agy server` (`antigravity-cli`) retains a stale unified session latch on Standard-only switches.
+    let mut unified_markers = vec![gemini_root.join("antigravity-unified-session")];
+    if matches!(scope, GeminiFileScope::AllLocal | GeminiFileScope::CliOnly) {
+        unified_markers.push(cli_dir.join("antigravity-oauth-token-unified-session"));
+    }
+    if matches!(
+        scope,
+        GeminiFileScope::AllLocal | GeminiFileScope::DesktopAndHub
+    ) {
+        unified_markers.push(gemini_root.join("jetski-standalone-oauth-token-unified-session"));
+        unified_markers.push(ag_dir.join("antigravity-oauth-token-unified-session"));
+    }
+    for marker in unified_markers {
+        if has_uni {
+            let _ = write_atomic_private(&marker, b"1\n");
+        } else if marker.exists() {
+            let _ = fs::remove_file(&marker);
+        }
     }
 
     let oauth_creds_path = gemini_root.join("oauth_creds.json");
@@ -758,11 +784,98 @@ pub fn write_gemini_fallback_files_in_dir(
     Ok(())
 }
 
+/// Ensure `~/.gemini/antigravity-cli/settings.json` enables `"sharedServer": "auto-start"` ONLY
+/// when the user has not explicitly configured `sharedServer` / `shared_server` yet.
+/// Preserves all existing user settings verbatim and never clobbers malformed JSON files.
+pub fn ensure_cli_shared_server_auto_start() -> Result<bool, String> {
+    let gemini_root =
+        resolve_gemini_root_dir().ok_or_else(|| "Unable to locate home directory".to_string())?;
+    ensure_cli_shared_server_auto_start_in_dir(&gemini_root)
+}
+
+pub fn ensure_cli_shared_server_auto_start_in_dir(gemini_root: &Path) -> Result<bool, String> {
+    let cli_dir = gemini_root.join("antigravity-cli");
+    let settings_path = cli_dir.join("settings.json");
+
+    if !settings_path.exists() {
+        fs::create_dir_all(&cli_dir)
+            .map_err(|e| format!("Failed creating {:?}: {}", cli_dir, e))?;
+        let initial = serde_json::json!({
+            "sharedServer": "auto-start"
+        });
+        let mut bytes = serde_json::to_vec_pretty(&initial)
+            .map_err(|e| format!("Failed serializing agy CLI settings.json: {}", e))?;
+        bytes.push(b'\n');
+        write_atomic_private(&settings_path, &bytes)?;
+        return Ok(true);
+    }
+
+    let raw = fs::read_to_string(&settings_path)
+        .map_err(|e| format!("Failed reading {:?}: {}", settings_path, e))?;
+    if raw.trim().is_empty() {
+        let initial = serde_json::json!({
+            "sharedServer": "auto-start"
+        });
+        let mut bytes = serde_json::to_vec_pretty(&initial)
+            .map_err(|e| format!("Failed serializing agy CLI settings.json: {}", e))?;
+        bytes.push(b'\n');
+        write_atomic_private(&settings_path, &bytes)?;
+        return Ok(true);
+    }
+
+    let Ok(mut doc) = serde_json::from_str::<Value>(&raw) else {
+        tracing::warn!(
+            path = ?settings_path,
+            "Skipping sharedServer auto-start provisioning because existing settings.json is not valid JSON"
+        );
+        return Ok(false);
+    };
+
+    let Some(obj) = doc.as_object_mut() else {
+        return Ok(false);
+    };
+    if obj.contains_key("sharedServer") || obj.contains_key("shared_server") {
+        return Ok(false);
+    }
+
+    obj.insert(
+        "sharedServer".to_string(),
+        Value::String("auto-start".to_string()),
+    );
+    let mut bytes = serde_json::to_vec_pretty(&doc)
+        .map_err(|e| format!("Failed serializing updated agy CLI settings.json: {}", e))?;
+    bytes.push(b'\n');
+    write_atomic_private(&settings_path, &bytes)?;
+    Ok(true)
+}
+
+/// Returns `true` when `<gemini_root>/antigravity-cli/settings.json` explicitly configures
+/// `"sharedServer": "auto-start"`.
+pub fn is_cli_shared_server_auto_start_configured() -> bool {
+    resolve_gemini_root_dir()
+        .map(|g| is_cli_shared_server_auto_start_configured_in_dir(&g))
+        .unwrap_or(false)
+}
+
+pub fn is_cli_shared_server_auto_start_configured_in_dir(gemini_root: &Path) -> bool {
+    let settings_path = gemini_root.join("antigravity-cli").join("settings.json");
+    let Ok(raw) = fs::read_to_string(settings_path) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    doc.get("sharedServer")
+        .or_else(|| doc.get("shared_server"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto-start"))
+}
+
 pub fn read_gemini_unified_file_grant() -> Result<Option<DiscoveredExternalGrant>, String> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(gemini_root) = resolve_gemini_root_dir() else {
         return Ok(None);
     };
-    read_gemini_unified_file_grant_in_dir(&home.join(".gemini"))
+    read_gemini_unified_file_grant_in_dir(&gemini_root)
 }
 
 pub fn read_gemini_unified_file_grant_in_dir(
@@ -787,10 +900,10 @@ pub fn read_gemini_unified_file_grant_in_dir(
 }
 
 pub fn read_gemini_file_grant() -> Result<Option<DiscoveredExternalGrant>, String> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(gemini_root) = resolve_gemini_root_dir() else {
         return Ok(None);
     };
-    read_gemini_file_grant_in_dir(&home.join(".gemini"))
+    read_gemini_file_grant_in_dir(&gemini_root)
 }
 
 pub fn read_gemini_file_grant_in_dir(
@@ -1843,6 +1956,94 @@ mod tests {
             uni_val["aicode_scope_sign_out_attempted_at"].as_i64(),
             Some(1_798_777_888)
         );
+    }
+
+    #[test]
+    fn ensure_cli_shared_server_auto_start_merges_non_destructively_and_respects_user_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gemini_root = tmp.path();
+        let settings_path = gemini_root.join("antigravity-cli").join("settings.json");
+
+        // 1. Missing file -> provisions `{"sharedServer": "auto-start"}`
+        assert!(!is_cli_shared_server_auto_start_configured_in_dir(
+            gemini_root
+        ));
+        assert!(ensure_cli_shared_server_auto_start_in_dir(gemini_root).unwrap());
+        assert!(is_cli_shared_server_auto_start_configured_in_dir(
+            gemini_root
+        ));
+
+        // 2. Existing user settings WITHOUT `sharedServer` -> merges cleanly preserving all keys
+        fs::write(
+            &settings_path,
+            r#"{"colorScheme":"dark","model":"Gemini Neon (XHigh)","trustedWorkspaces":["F:\\proj"]}"#,
+        )
+        .unwrap();
+        assert!(ensure_cli_shared_server_auto_start_in_dir(gemini_root).unwrap());
+        let merged: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(merged["sharedServer"], "auto-start");
+        assert_eq!(merged["colorScheme"], "dark");
+        assert_eq!(merged["model"], "Gemini Neon (XHigh)");
+        assert_eq!(merged["trustedWorkspaces"][0], "F:\\proj");
+        // Idempotent second run returns `Ok(false)` without rewriting
+        assert!(!ensure_cli_shared_server_auto_start_in_dir(gemini_root).unwrap());
+
+        // 3. Explicit user `"sharedServer": "off"` -> respected verbatim, never overwritten
+        fs::write(
+            &settings_path,
+            r#"{"sharedServer":"off","colorScheme":"light"}"#,
+        )
+        .unwrap();
+        assert!(!ensure_cli_shared_server_auto_start_in_dir(gemini_root).unwrap());
+        assert!(!is_cli_shared_server_auto_start_configured_in_dir(
+            gemini_root
+        ));
+        let preserved: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(preserved["sharedServer"], "off");
+
+        // 4. Malformed JSON -> never clobbers user's file
+        let broken = "{corrupt-user-edit";
+        fs::write(&settings_path, broken).unwrap();
+        assert!(!ensure_cli_shared_server_auto_start_in_dir(gemini_root).unwrap());
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), broken);
+    }
+
+    #[test]
+    fn write_gemini_fallback_files_syncs_and_cleans_per_slot_unified_session_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let uni_prof = make_profile(GrantTrack::Unified, "1//0g_uni_marker_rt");
+        write_gemini_fallback_files_in_dir(root, &uni_prof, GeminiFileScope::AllLocal).unwrap();
+        for rel in [
+            "antigravity-unified-session",
+            "jetski-standalone-oauth-token-unified-session",
+            "antigravity-cli/antigravity-oauth-token-unified-session",
+            "antigravity/antigravity-oauth-token-unified-session",
+        ] {
+            assert!(
+                root.join(rel).is_file(),
+                "Expected unified marker {} to exist",
+                rel
+            );
+        }
+
+        let std_prof = make_profile(GrantTrack::Standard, "1//0g_std_marker_rt");
+        write_gemini_fallback_files_in_dir(root, &std_prof, GeminiFileScope::AllLocal).unwrap();
+        for rel in [
+            "antigravity-unified-session",
+            "jetski-standalone-oauth-token-unified-session",
+            "antigravity-cli/antigravity-oauth-token-unified-session",
+            "antigravity/antigravity-oauth-token-unified-session",
+        ] {
+            assert!(
+                !root.join(rel).exists(),
+                "Expected unified marker {} to be removed on Standard-only switch",
+                rel
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -290,6 +290,11 @@
           "default": true,
           "description": "On Windows, automatically synchronize credentials into running WSL distributions during switch."
         },
+        "antigravitySwitcher.cliAutoEnableSharedServer": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically configure \"sharedServer\": \"auto-start\" in ~/.gemini/antigravity-cli/settings.json (only when unset) so open agy CLI terminal sessions switch and auto-resume active turns with zero interruption."
+        },
         "antigravitySwitcher.autoCaptureOnStartup": {
           "type": "boolean",
           "default": true,

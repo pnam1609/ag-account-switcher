@@ -8,7 +8,7 @@ This guide defines the multi-layer verification pyramid, local pre-push enforcem
 
 ```mermaid
 flowchart TD
-    L1["Layer 1 — Rust Deep Unit Tests & Property-Based Fuzzing (proptest)\n66+ deterministic tests + 768 randomized fuzz cases across core/src/** & core/tests/*.rs"]
+    L1["Layer 1 — Rust Deep Unit Tests & Property-Based Fuzzing (proptest)\n82+ deterministic tests + 768 randomized fuzz cases across core/src/** & core/tests/*.rs"]
     L2["Layer 2 — Sidecar Binary CLI Contract & Loopback Fault Injection\ncore/tests/{cli_contract,telemetry_and_policy,vscdb_and_keyring_targets,domain_spec_codec_and_targets}.rs"]
     L3["Layer 3 — Extension Host, All 14 Commands & Real CoreClient <-> Sidecar IPC E2E\nextension/test/run-qa.mjs (Suite A — isolated Unicode temp vaults)"]
     L4["Layer 4 — Real Headless Chromium CDP Dirty Stress Matrix\nextension/test/run-qa.mjs (Suite B — 240px..960px · 4 VS Code Themes · 30+ Dupes · XSS)"]
@@ -54,7 +54,7 @@ Detailed preconditions, ad-hoc chaos triggers, cross-OS oracles, and automated t
 | Suite File | ID Prefix | Covered Subsystem & Chaos Tours |
 | :--- | :---: | :--- |
 | [01-vault-crypto-and-backup.md](./qa-suites/01-vault-crypto-and-backup.md) | `TC-VLT-*` | `agsv3:` HKDF-AEAD AAD tampering, corrupt `index.json` recovery, path-traversal guards, `200`-tombstone FIFO cap, legacy v1 migration, Unicode backup roundtrips |
-| [02-adaptive-switch-desktop-wsl.md](./qa-suites/02-adaptive-switch-desktop-wsl.md) | `TC-SWT-*` | `Case 2` idle `GetAuthStatus` (`0` kills), `Case 1` active cascade hot-reconnect & staggered `.pb`/SQLite clobber guards, multi-window isolation, non-closing `AG App`, fail-closed WSL2 bridge |
+| [02-adaptive-switch-desktop-wsl.md](./qa-suites/02-adaptive-switch-desktop-wsl.md) | `TC-SWT-*` | `Case 2` idle `GetAuthStatus` (`0` kills), `Case 1` active cascade hot-reconnect & staggered `.pb`/SQLite clobber guards, multi-window isolation, zero-interrupt `AG App` (exit `42`) & `agy` Shared Server (`cli-server.json`), fail-closed WSL2 bridge |
 | [03-sqlite-vscdb-and-os-keyring.md](./qa-suites/03-sqlite-vscdb-and-os-keyring.md) | `TC-SQL-*`, `TC-KEY-*` | Offline-only `state.vscdb` + `.vscdb.backup`, `SQLITE_BUSY` lock safety, consumer-domain GCP ToS guard, corrupt/legacy Protobuf fallbacks, Win/Linux(`0600`)/macOS(`go-keyring-base64:`) slot isolation |
 | [04-oauth-telemetry-and-policy.md](./qa-suites/04-oauth-telemetry-and-policy.md) | `TC-TLM-*`, `TC-POL-*`, `TC-SEC-*`, `TC-OAU-*` | CloudCode `200/403/503` partial-outage batch & model fallback, failover hysteresis & `0%` 7d reserve guard, IEEE-754 `NaN` bitspace fuzzing, end-to-end secret redaction, PKCE loopback CSRF |
 | [05-extension-host-and-commands.md](./qa-suites/05-extension-host-and-commands.md) | `TC-EXT-*` | `activate()`/`deactivate()` post-`await` zero-leak lifecycle, `ConfigStore` `CON-005` `NaN`/bounds clamping, all `14` VS Code commands & modal prompts, `lsClient` & `litellmPricing` resilience |
@@ -73,7 +73,7 @@ Dynamic release sign-off tracking belongs in a **GitHub Release Tracking Issue /
 - [ ] Baseline captured: `node scripts/qa-manual-doctor.mjs --before`
 - [ ] `TC-MAN-001` (Live Google OAuth Browser Consent): Unified 2.40+ & Standard sign-in populate tier pill + Gemini/Claude 5h/7d bars with zero lingering `ag-switcher-core` processes
 - [ ] `TC-MAN-002` (Live Antigravity IDE Multi-Window Switch): Idle window (`Case 2`) adopts account silently; active streaming AI window (`Case 1`) reconnects in 1-2s inside `/c/<id>` and continues turn without closing editor or terminals
-- [ ] `TC-MAN-003` (Live Antigravity Desktop `AG App`): Stopped `AG App` stays closed (`credentials_only`); running `AG App` hot-switches child `language_server` without closing window
-- [ ] `TC-MAN-004` (Windows + WSL2 Interop, if on Windows): Auto-Switch fails closed while standalone `agy` runs in WSL; manual switch updates WSL `~/.gemini/*` with `0600` permissions
+- [ ] `TC-MAN-003` (Live Antigravity Desktop `AG App` & `agy` CLI `Shared Server`): Stopped `AG App` stays closed (`credentials_only`); running `AG App` & `agy` Shared Server adopt idle switches silently (`Case 2`) and auto-resume active streaming turns (`Case 1`) without closing windows or terminals
+- [ ] `TC-MAN-004` (Windows + WSL2 Interop, if on Windows): Auto-Switch resumes shared-server WSL `agy` sessions while failing closed on `agy --no-server`; manual switch updates WSL `~/.gemini/*` (including `*-unified-session` & `settings.json`) with `0600` permissions
 - [ ] Post-switch invariant audit green: `node scripts/qa-manual-doctor.mjs --after` (`5 passed, 0 failed`)
 ```

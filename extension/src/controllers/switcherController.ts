@@ -277,6 +277,7 @@ export class SwitcherController implements vscode.Disposable {
         this.config.getSyncWsl(),
         isAuto,
         process.pid,
+        this.config.getCliAutoEnableSharedServer(),
       );
       if (isAuto) {
         this.lastAutoSwitchAt = Date.now();
@@ -523,12 +524,18 @@ export class SwitcherController implements vscode.Disposable {
     if (e.affectsConfiguration('antigravitySwitcher.liveExternalSync')) {
       this.externalWatcher.triggerImmediateCheck(false);
     }
+    if (
+      e.affectsConfiguration('antigravitySwitcher.cliAutoEnableSharedServer') &&
+      this.config.getCliAutoEnableSharedServer()
+    ) {
+      void this.core.ping(true).catch(() => undefined);
+    }
   }
 
   public async initializeRuntime(): Promise<void> {
     if (this.disposed) return;
     try {
-      const ping = await this.core.ping();
+      const ping = await this.core.ping(this.config.getCliAutoEnableSharedServer());
       if (this.disposed) return;
       appendSafeLog(
         this.output,

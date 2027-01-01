@@ -17,9 +17,11 @@ fn core_bin() -> &'static str {
 }
 
 fn run_cli(vault_dir: &Path, args: &[&str], stdin_data: Option<&str>) -> Output {
+    let isolated_gemini = vault_dir.join("__isolated_gemini");
     let mut cmd = Command::new(core_bin());
     cmd.args(args)
         .env("AG_SWITCHER_VAULT_DIR", vault_dir)
+        .env("AG_SWITCHER_GEMINI_DIR", &isolated_gemini)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -203,10 +205,12 @@ fn cli_error_envelopes_and_stdin_secret_redaction_never_leak_credentials() {
 fn cli_oauth_login_streams_ndjson_pkce_auth_url_and_rejects_csrf_state_mismatch() {
     let tmp = tempdir().expect("tempdir");
     let vault_dir = tmp.path().join("oauth-vault");
+    let gemini_dir = tmp.path().join("oauth-gemini");
 
     let mut child = Command::new(core_bin())
         .args(["--json", "oauth-login", "--channel", "unified"])
         .env("AG_SWITCHER_VAULT_DIR", &vault_dir)
+        .env("AG_SWITCHER_GEMINI_DIR", &gemini_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -426,4 +430,56 @@ fn cli_recommend_fallback_supports_live_active_pct_and_rejects_malformed_arg() {
     let bad_env = parse_single_json_envelope(&bad_res);
     assert_eq!(bad_env["ok"], false);
     assert_eq!(bad_env["error"]["code"], "INVALID_ARGS");
+}
+
+#[test]
+fn cli_ping_ensure_cli_shared_server_provisions_isolated_home_without_clobbering_user_choice() {
+    let tmp = tempdir().expect("tempdir");
+    let fake_gemini = tmp.path().join("isolated-gemini");
+    let vault_dir = tmp.path().join("isolated-vault");
+    std::fs::create_dir_all(&fake_gemini).expect("create fake_gemini");
+
+    let run_isolated_ping = |extra_args: &[&str]| -> Output {
+        let mut cmd = Command::new(core_bin());
+        cmd.arg("--json")
+            .arg("ping")
+            .args(extra_args)
+            .env("AG_SWITCHER_VAULT_DIR", &vault_dir)
+            .env("AG_SWITCHER_GEMINI_DIR", &fake_gemini)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.output().expect("run isolated ping")
+    };
+
+    let settings_file = fake_gemini.join("antigravity-cli").join("settings.json");
+
+    // 1. Plain `ping` does NOT touch `.gemini/antigravity-cli/settings.json`
+    let plain_out = run_isolated_ping(&[]);
+    assert!(plain_out.status.success());
+    assert!(!settings_file.exists());
+
+    // 2. `ping --ensure-cli-shared-server` provisions `{"sharedServer": "auto-start"}` cleanly
+    let ensure_out = run_isolated_ping(&["--ensure-cli-shared-server"]);
+    assert!(ensure_out.status.success());
+    let env = parse_single_json_envelope(&ensure_out);
+    assert_eq!(env["ok"], true);
+    let doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_file).expect("read settings"))
+            .expect("valid settings json");
+    assert_eq!(doc["sharedServer"], "auto-start");
+
+    // 3. Explicit user `"sharedServer": "off"` is never overwritten
+    std::fs::write(
+        &settings_file,
+        r#"{"sharedServer":"off","colorScheme":"dark"}"#,
+    )
+    .expect("seed user override");
+    let ensure_again = run_isolated_ping(&["--ensure-cli-shared-server"]);
+    assert!(ensure_again.status.success());
+    let doc_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_file).expect("read settings"))
+            .expect("valid settings json");
+    assert_eq!(doc_after["sharedServer"], "off");
+    assert_eq!(doc_after["colorScheme"], "dark");
 }
