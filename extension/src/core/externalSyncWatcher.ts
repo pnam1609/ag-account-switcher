@@ -114,9 +114,18 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     this.scheduleCheck(50, vaultChanged);
   }
 
-  private resolveVaultDir(home = os.homedir()): string {
+  private resolveHomeDir(): string {
+    const sb = process.env.AG_SWITCHER_SANDBOX_ROOT?.trim();
+    return sb && sb.length > 0 ? path.join(sb, 'home') : os.homedir();
+  }
+
+  private resolveVaultDir(home = this.resolveHomeDir()): string {
     const envDir = process.env.AG_SWITCHER_VAULT_DIR?.trim();
-    return envDir && envDir.length > 0 ? envDir : path.join(home, '.antigravity-switcher');
+    if (envDir && envDir.length > 0) {
+      return envDir;
+    }
+    const sb = process.env.AG_SWITCHER_SANDBOX_ROOT?.trim();
+    return sb && sb.length > 0 ? path.join(sb, 'vault') : path.join(home, '.antigravity-switcher');
   }
 
   /**
@@ -175,7 +184,7 @@ export class ExternalSyncWatcher implements vscode.Disposable {
   }
 
   private attachFileWatchers(): void {
-    const home = os.homedir();
+    const home = this.resolveHomeDir();
     const vaultDir = this.resolveVaultDir(home);
     try {
       fs.mkdirSync(vaultDir, { recursive: true });
@@ -386,6 +395,13 @@ export class ExternalSyncWatcher implements vscode.Disposable {
 function resolveGlobalStorageDirs(home: string): string[] {
   const dirs: string[] = [];
   const appFolders = ['Antigravity IDE', 'Antigravity'];
+  const sb = process.env.AG_SWITCHER_SANDBOX_ROOT?.trim();
+  if (sb && sb.length > 0) {
+    for (const f of appFolders) {
+      dirs.push(path.join(sb, 'appdata', f, 'User', 'globalStorage'));
+    }
+    return dirs;
+  }
 
   if (process.platform === 'win32') {
     const appData = process.env.APPDATA;

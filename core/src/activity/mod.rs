@@ -40,7 +40,7 @@ const GENERIC_TITLES: &[&str] = &[
 ];
 
 fn ag_root_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity"))
+    crate::sandbox::resolve_home_dir().map(|h| h.join(".gemini").join("antigravity"))
 }
 
 fn system_time_to_ms(t: SystemTime) -> i64 {
@@ -184,8 +184,7 @@ fn load_titles_from_summaries_db(db_path: &Path, target_map: &mut HashMap<String
     let Ok(conn) = Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .or_else(|_| Connection::open(db_path)) else {
+    ) else {
         return;
     };
     let _ = conn.busy_timeout(Duration::from_millis(1500));

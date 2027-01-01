@@ -1,12 +1,16 @@
 //! Deep Unit & Loopback Fault-Injection Tests for `telemetry` (CloudCode Quota) and `policy` (Failover).
 
 use ag_switcher_core::domain::{
-    AccountProfile, GrantTrack, ModelQuotaEntry, OAuthGrant, QuotaBucket, QuotaGroup, QuotaSnapshot,
+    sanitize_google_action_url, AccountProfile, ActiveClientsStatus, GrantTrack, ModelQuotaEntry,
+    OAuthGrant, QuotaBucket, QuotaGroup, QuotaSnapshot,
 };
 use ag_switcher_core::policy::{
     select_failover_candidate, select_failover_candidate_with_live_pct, MonitoredQuotaPool,
 };
-use ag_switcher_core::telemetry::{refresh_vault_quotas_with_endpoints, CloudCodeEndpoints};
+use ag_switcher_core::protocol::AccountView;
+use ag_switcher_core::telemetry::{
+    extract_google_action_url, refresh_vault_quotas_with_endpoints, CloudCodeEndpoints,
+};
 use ag_switcher_core::vault::Vault;
 use std::collections::BTreeMap;
 use std::sync::{
@@ -369,6 +373,8 @@ fn build_policy_profile(
         disabled: false,
         banned: false,
         validation_blocked: false,
+        validation_url: None,
+        appeal_url: None,
         created_at: 1_800_000_000,
         last_used: 1_800_000_000,
     }
@@ -493,4 +499,259 @@ fn policy_live_active_pct_override_handles_missing_and_stale_snapshots_and_bound
     );
     assert!(unhealthy_live.should_switch);
     assert_eq!(unhealthy_live.candidate_id.as_deref(), Some("standby-88"));
+}
+
+#[tokio::test]
+async fn telemetry_extracts_sanitizes_persists_and_clears_validation_and_appeal_urls() {
+    let tmp = tempdir().expect("tempdir");
+    let vault = Vault::open_at(tmp.path().to_path_buf()).expect("open vault");
+
+    let (acc_verify, _) = vault
+        .upsert_grant(
+            Some("verify.fresh@gmail.com"),
+            None,
+            None,
+            GrantTrack::Standard,
+            fresh_grant("verify_fresh_tok"),
+            None,
+            false,
+        )
+        .expect("upsert verify")
+        .expect("verify profile");
+    let (acc_appeal, _) = vault
+        .upsert_grant(
+            Some("suspended.appeal@gmail.com"),
+            None,
+            None,
+            GrantTrack::Standard,
+            fresh_grant("appeal_tok"),
+            None,
+            false,
+        )
+        .expect("upsert appeal")
+        .expect("appeal profile");
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_ref = Arc::clone(&phase);
+
+    let google_validation_url = "https://accounts.google.com/v3/signin/continue?plt=MOCK_PLT_TOKEN_123&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1";
+    let google_appeal_url = "https://support.google.com/accounts/contact/disabled2?hl=en";
+
+    let base = spawn_cloudcode_mock(move |req| {
+        let cur_phase = phase_ref.load(Ordering::SeqCst);
+        if req.contains("verify_fresh_tok") && req.contains("/retrieveUserQuotaSummary") {
+            if cur_phase == 0 {
+                (
+                    403,
+                    format!(
+                        r#"{{
+                          "error": {{
+                            "code": 403,
+                            "message": "Verify your account to continue.",
+                            "status": "PERMISSION_DENIED",
+                            "details": [
+                              {{
+                                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                "reason": "VALIDATION_REQUIRED",
+                                "domain": "cloudcode-pa.googleapis.com",
+                                "metadata": {{
+                                  "validation_url": "{}",
+                                  "validation_learn_more_url": "https://support.google.com/accounts?p=al_alert"
+                                }}
+                              }},
+                              {{
+                                "@type": "type.googleapis.com/google.rpc.Help",
+                                "links": [
+                                  {{ "description": "Verify your account", "url": "{}" }},
+                                  {{ "description": "Learn more", "url": "https://support.google.com/accounts?p=al_alert" }}
+                                ]
+                              }}
+                            ]
+                          }}
+                        }}"#,
+                        google_validation_url, google_validation_url
+                    ),
+                )
+            } else {
+                (
+                    200,
+                    r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}]}"#
+                        .to_string(),
+                )
+            }
+        } else if req.contains("appeal_tok") && req.contains("/retrieveUserQuotaSummary") {
+            (
+                403,
+                format!(
+                    r#"{{
+                      "error": {{
+                        "code": 403,
+                        "message": "Account has been disabled due to TOS_VIOLATION",
+                        "details": [
+                          {{
+                            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                            "reason": "TOS_VIOLATION",
+                            "metadata": {{
+                              "appeal_url": "{}"
+                            }}
+                          }}
+                        ]
+                      }}
+                    }}"#,
+                    google_appeal_url
+                ),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+
+    let load_url = format!("{}/loadCodeAssist", base);
+    let sum_url = format!("{}/retrieveUserQuotaSummary", base);
+    let mod_url = format!("{}/fetchAvailableModels", base);
+    let load_arr = [load_url.as_str()];
+    let sum_arr = [sum_url.as_str()];
+    let mod_arr = [mod_url.as_str()];
+    let endpoints = CloudCodeEndpoints {
+        load: &load_arr,
+        quota_summary: &sum_arr,
+        available_models: &mod_arr,
+    };
+
+    // Phase 0: Both accounts start with quota=None; 403 persists validation_url / appeal_url AND forbidden quota
+    let report = refresh_vault_quotas_with_endpoints(&vault, None, &endpoints)
+        .await
+        .expect("phase 0 refresh");
+
+    let verify_res = report
+        .results
+        .iter()
+        .find(|r| r.account_id == acc_verify.id)
+        .expect("verify result");
+    assert!(!verify_res.ok);
+    assert_eq!(
+        verify_res.validation_url.as_deref(),
+        Some(google_validation_url)
+    );
+    assert_eq!(verify_res.appeal_url, None);
+
+    let appeal_res = report
+        .results
+        .iter()
+        .find(|r| r.account_id == acc_appeal.id)
+        .expect("appeal result");
+    assert!(!appeal_res.ok);
+    assert_eq!(appeal_res.validation_url, None);
+    assert_eq!(appeal_res.appeal_url.as_deref(), Some(google_appeal_url));
+
+    let reloaded_verify = vault.load_account(&acc_verify.id).expect("reload verify");
+    assert!(reloaded_verify.validation_blocked);
+    assert!(!reloaded_verify.banned);
+    assert_eq!(
+        reloaded_verify.validation_url.as_deref(),
+        Some(google_validation_url)
+    );
+    assert!(
+        reloaded_verify.quota.as_ref().is_some_and(|q| q.is_forbidden),
+        "Fresh account hitting VALIDATION_REQUIRED with quota=None must still persist forbidden quota snapshot"
+    );
+
+    let clients = ActiveClientsStatus::default();
+    let verify_view = AccountView::from_account(&reloaded_verify, &clients);
+    assert_eq!(
+        verify_view.validation_url.as_deref(),
+        Some(google_validation_url)
+    );
+    assert_eq!(verify_view.appeal_url, None);
+
+    let reloaded_appeal = vault.load_account(&acc_appeal.id).expect("reload appeal");
+    assert!(reloaded_appeal.banned);
+    assert!(!reloaded_appeal.validation_blocked);
+    assert_eq!(
+        reloaded_appeal.appeal_url.as_deref(),
+        Some(google_appeal_url)
+    );
+    let appeal_view = AccountView::from_account(&reloaded_appeal, &clients);
+    assert_eq!(appeal_view.appeal_url.as_deref(), Some(google_appeal_url));
+    assert_eq!(appeal_view.validation_url, None);
+
+    // Defense-in-depth: AccountView strips unsafe/tampered URLs and hides stale URLs once unblocked
+    let mut tampered = reloaded_verify.clone();
+    tampered.validation_url = Some("https://evil.example/phish".to_string());
+    assert_eq!(
+        AccountView::from_account(&tampered, &clients).validation_url,
+        None
+    );
+
+    let mut unblocked_stale = reloaded_verify.clone();
+    unblocked_stale.validation_blocked = false;
+    assert_eq!(
+        AccountView::from_account(&unblocked_stale, &clients).validation_url,
+        None
+    );
+
+    // Phase 1: After completing Google verification, refresh clears validation_blocked AND validation_url
+    phase.store(1, Ordering::SeqCst);
+    let recovered_report =
+        refresh_vault_quotas_with_endpoints(&vault, Some(&acc_verify.id), &endpoints)
+            .await
+            .expect("phase 1 refresh");
+    assert!(recovered_report.results[0].ok);
+    assert_eq!(recovered_report.results[0].validation_url, None);
+
+    let recovered = vault
+        .load_account(&acc_verify.id)
+        .expect("reload recovered");
+    assert!(!recovered.validation_blocked);
+    assert!(!recovered.banned);
+    assert_eq!(recovered.validation_url, None);
+    assert_eq!(recovered.appeal_url, None);
+}
+
+#[test]
+fn google_action_url_extraction_and_sanitization_reject_phishing_and_fall_back_safely() {
+    // Reject non-HTTPS, phishing lookalikes, userinfo, custom ports, and control chars
+    for bad in [
+        "http://accounts.google.com/v3/signin",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "vscode://evil/open",
+        "https://accounts.google.com.evil.com/verify",
+        "https://notgoogle.com/verify",
+        "https://evil.com@accounts.google.com/verify",
+        "https://accounts.google.com:8443/verify",
+        "https://142.250.190.14/verify",
+        "https://accounts.google.com/verify\r\nX-Injected: 1",
+    ] {
+        assert_eq!(
+            sanitize_google_action_url(bad),
+            None,
+            "Hostile URL must be rejected: {}",
+            bad
+        );
+    }
+
+    // Spoofed metadata.validation_url must be skipped in favor of legitimate Help link
+    let mixed_body = r#"{
+      "error": {
+        "details": [
+          {
+            "metadata": {
+              "validation_url": "https://accounts.google.com.evil.example/steal"
+            }
+          },
+          {
+            "links": [
+              { "description": "Learn more", "url": "https://support.google.com/accounts?p=al_alert" },
+              { "description": "Verify your account", "url": "https://accounts.google.com/v3/signin/continue?plt=SAFE" }
+            ]
+          }
+        ]
+      }
+    }"#;
+    assert_eq!(
+        extract_google_action_url(mixed_body, false).as_deref(),
+        Some("https://accounts.google.com/v3/signin/continue?plt=SAFE")
+    );
 }

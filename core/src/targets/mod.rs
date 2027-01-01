@@ -661,7 +661,7 @@ pub async fn execute_account_switch_with_options(
         outcomes.push(outcome);
     }
 
-    if sync_wsl {
+    if sync_wsl && wants_agy {
         if let Ok(count) =
             sync_credentials_to_wsl_with_options_async(&profile, cli_auto_shared_server).await
         {

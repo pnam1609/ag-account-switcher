@@ -41,7 +41,7 @@ Distilled from `microsoft/rust-guidelines` (Pragmatic Rust Guidelines), `trailof
   - Ban `.unwrap()`, `.expect()`, and `println!` in non-test library code.
   - Use `usize::try_from` + `checked_add` + `.get(start..end)` on binary slices, `.is_char_boundary(idx)` / `.get(..idx)` before UTF-8 string slicing, and validate identifiers (`ensure_safe_identifier`) before `Path::join`.
 - **Loopback & PKCE OAuth Discipline (`auth/mod.rs`):** Bind local OAuth callback listeners strictly to `127.0.0.1`, enforce PKCE `S256` + CSRF `state`, and shut down immediately once the code is received or timed out.
-- **Cross-Platform Build Hygiene (`6` Targets):** Keep `rusqlite` (`bundled`), `reqwest` (`rustls-tls`), `prost`, `windows-sys` (Windows), and `security-framework` (macOS) clean of external OpenSSL/C-sysroot dependencies so all 6 targets compile cleanly.
+- **Cross-Platform Build & Foreign-`#[cfg]` Clippy Hygiene (`6` Targets):** Keep `rusqlite` (`bundled`), `reqwest` (`rustls-tls`), `prost`, `windows-sys` (Windows), and `security-framework` (macOS) clean of external OpenSSL/C-sysroot dependencies so all 6 targets compile cleanly. Because host `cargo clippy` does NOT lint non-host `#[cfg(target_os = "...")]` / `#[cfg(unix)]` / `#[cfg(windows)]` blocks (`targets/keyring_store.rs`, `targets/runtime_probe.rs`, `utils/clipboard.rs`, `targets/wsl_bridge.rs`), manually audit every edited foreign `#[cfg]` block for `clippy::collapsible_str_replace`, `clippy::needless_return`, `unused_imports`, `dead_code`, and `#[cfg]`-mismatched imports before pushing.
 
 ## 3. Verification Gate (Mandatory Before Claiming Completion)
 

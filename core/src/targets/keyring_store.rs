@@ -40,10 +40,16 @@ pub struct NativeOsSecretStore;
 
 impl SecretStoreBackend for NativeOsSecretStore {
     fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        if crate::sandbox::use_sandbox_keyring() {
+            return crate::sandbox::sandbox_get_secret(service, account);
+        }
         os_driver::fetch_secret(service, account)
     }
 
     fn put_secret(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+        if crate::sandbox::use_sandbox_keyring() {
+            return crate::sandbox::sandbox_put_secret(service, account, value);
+        }
         os_driver::store_secret(service, account, value)
     }
 }
@@ -235,11 +241,15 @@ fn unix_to_rfc3339(ts_raw: i64) -> String {
 }
 
 pub fn unified_session_marker_file() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity-unified-session"))
+    crate::sandbox::resolve_home_dir()
+        .map(|h| h.join(".gemini").join("antigravity-unified-session"))
 }
 
 pub fn has_unified_environment_markers() -> bool {
     let marker = unified_session_marker_file().is_some_and(|p| p.is_file());
+    if crate::sandbox::is_sandboxed() {
+        return marker;
+    }
     let scope_file = dirs::data_dir()
         .is_some_and(|d| d.join("Antigravity").join("credential-user-scope").exists());
     marker || scope_file
@@ -460,7 +470,7 @@ pub fn parse_stored_grant_wire(
 }
 
 fn read_existing_gemini_unified_wire() -> Option<String> {
-    let home = dirs::home_dir()?;
+    let home = crate::sandbox::resolve_home_dir()?;
     let gemini_root = home.join(".gemini");
     [
         gemini_root.join("jetski-standalone-oauth-token-unified"),
@@ -477,7 +487,7 @@ fn read_existing_gemini_unified_wire() -> Option<String> {
 }
 
 fn read_existing_gemini_standard_wire() -> Option<String> {
-    let home = dirs::home_dir()?;
+    let home = crate::sandbox::resolve_home_dir()?;
     let gemini_root = home.join(".gemini");
     [
         gemini_root.join("jetski-standalone-oauth-token"),
@@ -641,8 +651,8 @@ fn write_standard_slot_with_fallback(
     Ok(has_std)
 }
 
-/// Resolve the active `~/.gemini` root directory, honoring `AG_SWITCHER_GEMINI_DIR` for
-/// isolated CLI/integration sandboxes across Windows, macOS, and Linux (`Zero Host Pollution`).
+/// Resolve the active `~/.gemini` root directory, honoring `AG_SWITCHER_GEMINI_DIR` and
+/// `AG_SWITCHER_SANDBOX_ROOT` for isolated CLI/E2E sandboxes across Windows, macOS, and Linux (`Zero Host Pollution`).
 pub fn resolve_gemini_root_dir() -> Option<PathBuf> {
     if let Some(override_dir) = std::env::var_os("AG_SWITCHER_GEMINI_DIR") {
         let p = PathBuf::from(override_dir);
@@ -650,7 +660,7 @@ pub fn resolve_gemini_root_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    dirs::home_dir().map(|h| h.join(".gemini"))
+    crate::sandbox::resolve_home_dir().map(|h| h.join(".gemini"))
 }
 
 pub fn write_gemini_fallback_files(
@@ -1700,6 +1710,8 @@ mod tests {
             disabled: false,
             banned: false,
             validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
             created_at: 1_700_000_000,
             last_used: 1_700_000_000,
         }

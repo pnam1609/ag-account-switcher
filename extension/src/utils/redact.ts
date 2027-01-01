@@ -10,14 +10,16 @@ const SECRET_RULES: ReadonlyArray<[RegExp, string]> = [
   [/\b1\/\/[A-Za-z0-9._-]{6,}/g, '1//[REDACTED]'],
   // JWTs (eyJ*.*.sig)
   [/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?/g, 'eyJ[REDACTED]'],
-  // API keys (sk-*, agk_*)
+  // API & OAuth client keys (sk-*, agk_*, GOCSPX-*, AIza*)
   [/\bsk-[A-Za-z0-9_-]{6,}/g, 'sk-[REDACTED]'],
   [/\bagk_[A-Za-z0-9_-]{4,}/g, 'agk_[REDACTED]'],
+  [/\bGOCSPX-[A-Za-z0-9_-]{6,}/g, 'GOCSPX-[REDACTED]'],
+  [/\bAIza[A-Za-z0-9_-]{12,}/g, 'AIza[REDACTED]'],
   // Authorization Bearer tokens
   [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]'],
-  // CSRF, admin, and OAuth token key/value pairs in JSON, headers, or query params
+  // CSRF, admin, client_secret, and OAuth token key/value pairs in JSON, headers, or query params
   [
-    /((?:csrf[_-]?token|x-codeium-csrf-token|x-ag-admin-token|refresh_token|access_token|id_token|api_key|admin_token)["']?\s*[:=]\s*["']?)([^"'\s,;}\]]+)/gi,
+    /((?:client_secret|csrf[_-]?token|x-codeium-csrf-token|x-ag-admin-token|refresh_token|access_token|id_token|api_key|admin_token)["']?\s*[:=]\s*["']?)([^"'\s,&;}\]]+)/gi,
     '$1[REDACTED]',
   ],
 ];

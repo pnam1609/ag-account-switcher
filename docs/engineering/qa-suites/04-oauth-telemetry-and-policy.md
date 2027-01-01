@@ -19,6 +19,14 @@ Covers `core/src/{auth,telemetry,policy}/mod.rs`, `core/src/utils/redact.rs`, `e
 - **Trigger:** Non-default `project_id` returns `403` `"Consumer subscription track header required"` on pass 0.
 - **Expected Invariants:** Client retries immediately with `X-Aicode-Account-Track: consumer` on pass 1 and succeeds.
 
+## `TC-TLM-003` — Google Verification (`validation_url`), Suspension Appeal (`appeal_url`), Phishing Sanitization & Closed-Loop Recovery Across All Surfaces (Chaos Tour 7.2 & 8.1–8.3)
+- **Tier:** `[AI-E2E-IDE]` + `[AI-UNIT-PROPTEST]` · **OS:** Windows, Linux, macOS
+- **Automated In:** `core/tests/telemetry_and_policy.rs::google_action_url_extraction_and_sanitization_reject_phishing_and_fall_back_safely` & `telemetry_extracts_sanitizes_persists_and_clears_validation_and_appeal_urls`, `extension/test/run-qa.mjs`, and `extension/e2e/specs/09-degraded-states-and-closed-loop-recovery.e2e.ts`
+- **Trigger:** Exercise `403 VALIDATION_REQUIRED` (`metadata.validation_url`, `google.rpc.Help` `links[]`, `metadata.validation_learn_more_url`, omitted/phishing URLs), `403 TOS_VIOLATION` (with and without valid `appeal_url`), `validation_blocked + 400 invalid_grant` crossover, freshly added `quota: null` first-poll `403`, `503 -> fetchAvailableModels` recovery, and concurrent double-clicks on `[Verify]` across Hero Card, Standby Card, Status Bar, Hover SVG Tooltip, QuickPick row selection, and Notification Toast CTAs (`Copy Verification/Appeal URL`, `Refresh Status`, `Re-authenticate (OAuth)`).
+- **Expected Invariants:**
+  1. Malicious non-`https://*.google.com` or insecure `http://` action URLs are stripped to `None` before IPC/UI, rendering `[Check]` (`Account suspended by Google`) and fallback Warning Toasts with `0` `openExternal` calls.
+  2. Clicking blocked rows in QuickPick or `[Verify]`/`[Appeal]` on Hero/Standby cards routes through `verifyOrReauthAccount` with `verifyInFlight` single-flight protection, opens exact Google URLs, preserves `preferredChannel` on OAuth fallback, pivots automatically to OAuth PKCE on `invalid_grant`, and clears stale URLs on recovery.
+
 ## `TC-POL-001` — Auto-Switch Failover Safety, Hysteresis, `7d` Reserve & Tier Tie-Break
 - **Tier:** `[AI-AUTO]` (`proptest` 128 cases + boundary unit test) · **OS:** Windows, Linux, macOS
 - **Automated In:** `core/tests/proptest_invariants.rs::prop_failover_policy_safety_and_monotonicity` & `core/tests/telemetry_and_policy.rs::policy_boundaries_exact_threshold_hysteresis_7d_reserve_and_tier_tiebreak`
@@ -33,6 +41,15 @@ Covers `core/src/{auth,telemetry,policy}/mod.rs`, `core/src/utils/redact.rs`, `e
 - **Automated In:** `core/tests/proptest_invariants.rs::prop_fraction_to_pct_total_ieee754_safety`
 - **Trigger:** Convert arbitrary `u64` bit patterns (`NaN`, `+Inf`, `-Inf`, `-0.0`, subnormals, `> 1.0`) via `f64::from_bits` into `fraction_to_pct`.
 - **Expected Invariants:** Always returns `0..=100` with zero panics or undefined casts.
+
+## `TC-POL-003` — Live Hub Quota Override (`--active-pct`), Settings/Webview Trigger Parity & Fail-Closed CLI Auto-Switch Loop (Chaos Tour 3.4 & 7.1–7.3)
+- **Tier:** `[AI-SANDBOX]` · **OS:** Windows, Linux, macOS
+- **Automated In:** `core/tests/telemetry_and_policy.rs::policy_live_active_pct_override_handles_missing_and_stale_snapshots_and_boundaries`, `core/tests/cli_contract.rs::cli_recommend_fallback_supports_live_active_pct_and_rejects_malformed_arg`, `core/tests/domain_spec_codec_and_targets.rs::auto_switch_cli_safety_enforces_fail_closed_host_and_wsl_guards`, and `extension/test/run-qa.mjs` (`Full-Loop Auto-Switch & Low-Quota Alert E2E`)
+- **Trigger:** Seed an isolated vault where active account disk quota is stale (`45%`) or missing (`None`) while live `agy --hub` telemetry (`lastLocalData`) reports `4%` (`<= 10%` threshold); exercise Auto-Switch OFF (`Low Quota` prompt + `Mute` + auto-unmute on `75%` recovery), enabling Auto-Switch from Webview (`updateAutoSwitch`), changing `quotaAlertThreshold` from native VS Code Settings (`handleConfigurationChange`), back-to-back refreshes within `60s` cooldown, and standalone host/WSL `agy` CLI active probes.
+- **Expected Invariants:**
+  1. `resolveLiveActivePoolPct` forwards `--active-pct 4` to `ag-switcher-core recommend-fallback`, triggering immediate failover or low-quota alert with `0s` lag; malformed `--active-pct` rejects with `INVALID_ARGS`.
+  2. Both Webview and native VS Code Settings triggers evaluate failover immediately, respect the `60s` `AUTO_SWITCH_COOLDOWN_MS` guard, and never close IDE windows (`0` `workbench.action.quit`).
+  3. `verify_auto_switch_cli_safety_with` allows manual switches unconditionally, aborts `--auto` fail-closed when host or WSL standalone `agy` CLI is active or `WslCliSafety::Unverifiable`, and logs silently to `OutputChannel` without modal error spam.
 
 ## `TC-SEC-001` — End-to-End Zero-Secret Redaction Across Rust, IPC, Logs & UI (Chaos Tour 2.5)
 - **Tier:** `[AI-AUTO]` (`proptest` 128 cases + E2E probes) · **OS:** Windows, Linux, macOS

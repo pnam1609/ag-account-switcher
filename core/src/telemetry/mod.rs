@@ -2,7 +2,8 @@
 
 use crate::auth::ensure_fresh_grants;
 use crate::domain::{
-    fraction_to_pct, AccountProfile, ModelQuotaEntry, QuotaBucket, QuotaGroup, QuotaSnapshot,
+    fraction_to_pct, sanitize_google_action_url, AccountProfile, ModelQuotaEntry, QuotaBucket,
+    QuotaGroup, QuotaSnapshot,
 };
 use crate::spec::{
     build_hub_user_agent, CLOUDCODE_LOAD_ENDPOINTS, CLOUDCODE_MODELS_ENDPOINTS,
@@ -25,6 +26,10 @@ pub struct AccountQuotaRefreshResult {
     pub subscription_tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appeal_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,10 +39,18 @@ pub struct QuotaRefreshReport {
 
 #[derive(Debug, Error)]
 enum QuotaQueryError {
-    #[error("Account requires identity verification: {0}")]
-    ValidationBlocked(String),
-    #[error("Account access suspended or forbidden: {0}")]
-    Suspended(String),
+    #[error("Account requires identity verification: {reason}")]
+    ValidationBlocked {
+        reason: String,
+        validation_url: Option<String>,
+    },
+    #[error("Account access suspended or forbidden: {reason}")]
+    Suspended {
+        reason: String,
+        appeal_url: Option<String>,
+    },
+    #[error("Account quota access forbidden: {reason}")]
+    Forbidden { reason: String },
     #[error("Quota endpoint unavailable")]
     Unavailable,
 }
@@ -90,6 +103,20 @@ pub async fn refresh_vault_quotas(
     vault: &Vault,
     only_account_id: Option<&str>,
 ) -> Result<QuotaRefreshReport, String> {
+    if crate::sandbox::loopback_test_google_base_url().is_some() {
+        let load_owned = crate::sandbox::cloudcode_load_endpoints();
+        let sum_owned = crate::sandbox::cloudcode_quota_summary_endpoints();
+        let mod_owned = crate::sandbox::cloudcode_models_endpoints();
+        let load_refs: Vec<&str> = load_owned.iter().map(String::as_str).collect();
+        let sum_refs: Vec<&str> = sum_owned.iter().map(String::as_str).collect();
+        let mod_refs: Vec<&str> = mod_owned.iter().map(String::as_str).collect();
+        let overrides = CloudCodeEndpoints {
+            load: &load_refs,
+            quota_summary: &sum_refs,
+            available_models: &mod_refs,
+        };
+        return refresh_vault_quotas_with_endpoints(vault, only_account_id, &overrides).await;
+    }
     refresh_vault_quotas_with_endpoints(vault, only_account_id, &CloudCodeEndpoints::default())
         .await
 }
@@ -125,6 +152,35 @@ async fn refresh_single_profile(
     endpoints: &CloudCodeEndpoints<'_>,
 ) -> AccountQuotaRefreshResult {
     if let Err(refresh_err) = ensure_fresh_grants(profile, false).await {
+        let lower_err = refresh_err.to_ascii_lowercase();
+        if lower_err.contains("invalid_grant")
+            || lower_err.contains("token has been expired or revoked")
+        {
+            let now = chrono::Utc::now().timestamp();
+            profile.validation_blocked = false;
+            profile.banned = false;
+            profile.validation_url = None;
+            profile.appeal_url = None;
+            let safe_reason = crate::utils::redact::redact_secrets(&refresh_err);
+            match profile.quota {
+                Some(ref mut q) => {
+                    q.is_forbidden = true;
+                    q.forbidden_reason = Some(safe_reason);
+                    q.last_updated = now;
+                }
+                None => {
+                    profile.quota = Some(QuotaSnapshot {
+                        groups: Vec::new(),
+                        models: Vec::new(),
+                        subscription_tier: None,
+                        last_updated: now,
+                        is_forbidden: true,
+                        forbidden_reason: Some(safe_reason),
+                    });
+                }
+            }
+            let _ = vault.save_account_if_exists(profile);
+        }
         return AccountQuotaRefreshResult {
             account_id: profile.id.clone(),
             email: profile.email.clone(),
@@ -136,6 +192,8 @@ async fn refresh_single_profile(
                 .as_ref()
                 .and_then(|q| q.subscription_tier.clone()),
             error: Some(refresh_err),
+            validation_url: None,
+            appeal_url: None,
         };
     }
 
@@ -148,6 +206,8 @@ async fn refresh_single_profile(
             gemini_pct: None,
             subscription_tier: None,
             error: Some("No active OAuth grant available".to_string()),
+            validation_url: None,
+            appeal_url: None,
         };
     };
 
@@ -203,6 +263,8 @@ async fn refresh_single_profile(
             let sub_tier = snapshot.subscription_tier.clone();
             profile.validation_blocked = false;
             profile.banned = false;
+            profile.validation_url = None;
+            profile.appeal_url = None;
             profile.quota = Some(snapshot);
             let _ = vault.save_account_if_exists(profile);
 
@@ -214,14 +276,37 @@ async fn refresh_single_profile(
                 gemini_pct,
                 subscription_tier: sub_tier,
                 error: None,
+                validation_url: None,
+                appeal_url: None,
             }
         }
-        Err(QuotaQueryError::ValidationBlocked(reason)) => {
+        Err(QuotaQueryError::ValidationBlocked {
+            reason,
+            validation_url,
+        }) => {
             profile.validation_blocked = true;
-            if let Some(ref mut q) = profile.quota {
-                q.is_forbidden = true;
-                q.forbidden_reason = Some(reason.clone());
-                q.last_updated = now;
+            profile.banned = false;
+            profile.validation_url = validation_url.clone();
+            profile.appeal_url = None;
+            match profile.quota {
+                Some(ref mut q) => {
+                    q.is_forbidden = true;
+                    q.forbidden_reason = Some(reason.clone());
+                    q.last_updated = now;
+                    if q.subscription_tier.is_none() {
+                        q.subscription_tier = tier.clone();
+                    }
+                }
+                None => {
+                    profile.quota = Some(QuotaSnapshot {
+                        groups: Vec::new(),
+                        models: Vec::new(),
+                        subscription_tier: tier.clone(),
+                        last_updated: now,
+                        is_forbidden: true,
+                        forbidden_reason: Some(reason.clone()),
+                    });
+                }
             }
             let _ = vault.save_account_if_exists(profile);
             AccountQuotaRefreshResult {
@@ -232,10 +317,15 @@ async fn refresh_single_profile(
                 gemini_pct: None,
                 subscription_tier: tier,
                 error: Some(reason),
+                validation_url,
+                appeal_url: None,
             }
         }
-        Err(QuotaQueryError::Suspended(reason)) => {
+        Err(QuotaQueryError::Suspended { reason, appeal_url }) => {
             profile.banned = true;
+            profile.validation_blocked = false;
+            profile.validation_url = None;
+            profile.appeal_url = appeal_url.clone();
             profile.quota = Some(QuotaSnapshot {
                 groups: Vec::new(),
                 models: Vec::new(),
@@ -253,6 +343,47 @@ async fn refresh_single_profile(
                 gemini_pct: None,
                 subscription_tier: tier,
                 error: Some(reason),
+                validation_url: None,
+                appeal_url,
+            }
+        }
+        Err(QuotaQueryError::Forbidden { reason }) => {
+            profile.validation_blocked = false;
+            profile.banned = false;
+            profile.validation_url = None;
+            profile.appeal_url = None;
+            let safe_reason = crate::utils::redact::redact_secrets(&reason);
+            match profile.quota {
+                Some(ref mut q) => {
+                    q.is_forbidden = true;
+                    q.forbidden_reason = Some(safe_reason);
+                    q.last_updated = now;
+                    if q.subscription_tier.is_none() {
+                        q.subscription_tier = tier.clone();
+                    }
+                }
+                None => {
+                    profile.quota = Some(QuotaSnapshot {
+                        groups: Vec::new(),
+                        models: Vec::new(),
+                        subscription_tier: tier.clone(),
+                        last_updated: now,
+                        is_forbidden: true,
+                        forbidden_reason: Some(safe_reason),
+                    });
+                }
+            }
+            let _ = vault.save_account_if_exists(profile);
+            AccountQuotaRefreshResult {
+                account_id: profile.id.clone(),
+                email: profile.email.clone(),
+                ok: false,
+                claude_pct: None,
+                gemini_pct: None,
+                subscription_tier: tier,
+                error: Some(reason),
+                validation_url: None,
+                appeal_url: None,
             }
         }
         Err(QuotaQueryError::Unavailable) => {
@@ -273,10 +404,13 @@ async fn refresh_single_profile(
                     gemini_pct: None,
                     subscription_tier: tier,
                     error: Some("Cloud Code quota service returned no quota buckets".to_string()),
+                    validation_url: None,
+                    appeal_url: None,
                 };
             }
+            let synthesized_groups = synthesize_groups_from_models(&models);
             let snapshot = QuotaSnapshot {
-                groups: Vec::new(),
+                groups: synthesized_groups,
                 models,
                 subscription_tier: tier,
                 last_updated: now,
@@ -285,6 +419,10 @@ async fn refresh_single_profile(
             };
             let (claude_pct, gemini_pct) = snapshot.summary_percentages();
             let sub_tier = snapshot.subscription_tier.clone();
+            profile.validation_blocked = false;
+            profile.banned = false;
+            profile.validation_url = None;
+            profile.appeal_url = None;
             profile.quota = Some(snapshot);
             let _ = vault.save_account_if_exists(profile);
             AccountQuotaRefreshResult {
@@ -295,6 +433,8 @@ async fn refresh_single_profile(
                 gemini_pct,
                 subscription_tier: sub_tier,
                 error: None,
+                validation_url: None,
+                appeal_url: None,
             }
         }
     }
@@ -374,13 +514,21 @@ async fn query_grouped_summary(
                     || lower.contains("verify your account")
                     || lower.contains("validation_url")
                 {
-                    return Err(QuotaQueryError::ValidationBlocked(err_text));
+                    let validation_url = extract_google_action_url(&err_text, false);
+                    return Err(QuotaQueryError::ValidationBlocked {
+                        reason: err_text,
+                        validation_url,
+                    });
                 }
                 if lower.contains("tos_violation")
                     || lower.contains("account has been disabled")
                     || lower.contains("appeal_url")
                 {
-                    return Err(QuotaQueryError::Suspended(err_text));
+                    let appeal_url = extract_google_action_url(&err_text, true);
+                    return Err(QuotaQueryError::Suspended {
+                        reason: err_text,
+                        appeal_url,
+                    });
                 }
                 if !attach_consumer_header
                     && pass == 0
@@ -390,7 +538,7 @@ async fn query_grouped_summary(
                     attach_consumer_header = true;
                     continue;
                 }
-                break;
+                return Err(QuotaQueryError::Forbidden { reason: err_text });
             }
             if !code.is_success() {
                 break;
@@ -436,6 +584,60 @@ async fn query_grouped_summary(
     }
 
     Err(QuotaQueryError::Unavailable)
+}
+
+fn synthesize_groups_from_models(models: &[ModelQuotaEntry]) -> Vec<QuotaGroup> {
+    let mut best_gemini: Option<&ModelQuotaEntry> = None;
+    let mut best_claude: Option<&ModelQuotaEntry> = None;
+
+    for m in models {
+        let sig = format!(
+            "{} {}",
+            m.model_id,
+            m.display_name.as_deref().unwrap_or_default()
+        )
+        .to_ascii_lowercase();
+        if (sig.contains("claude")
+            || sig.contains("sonnet")
+            || sig.contains("opus")
+            || sig.contains("haiku")
+            || sig.contains("gpt"))
+            && best_claude.map_or(true, |cur| m.remaining_pct < cur.remaining_pct)
+        {
+            best_claude = Some(m);
+        } else if sig.contains("gemini")
+            && best_gemini.map_or(true, |cur| m.remaining_pct < cur.remaining_pct)
+        {
+            best_gemini = Some(m);
+        }
+    }
+
+    let mut groups = Vec::new();
+    if let Some(g) = best_gemini {
+        groups.push(QuotaGroup {
+            display_name: "Gemini".to_string(),
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-5h".to_string(),
+                window: "5h".to_string(),
+                remaining_fraction: (f64::from(g.remaining_pct) / 100.0).clamp(0.0, 1.0),
+                reset_time: g.reset_time.clone(),
+                display_name: g.display_name.clone(),
+            }],
+        });
+    }
+    if let Some(c) = best_claude {
+        groups.push(QuotaGroup {
+            display_name: "Claude / 3P".to_string(),
+            buckets: vec![QuotaBucket {
+                bucket_id: "claude-5h".to_string(),
+                window: "5h".to_string(),
+                remaining_fraction: (f64::from(c.remaining_pct) / 100.0).clamp(0.0, 1.0),
+                reset_time: c.reset_time.clone(),
+                display_name: c.display_name.clone(),
+            }],
+        });
+    }
+    groups
 }
 
 async fn query_available_models(
@@ -493,4 +695,99 @@ async fn query_available_models(
         }
     }
     Vec::new()
+}
+
+/// Extract and sanitize Google's account verification (`validation_url`) or suspension appeal
+/// (`appeal_url`) URL from a Cloud Code HTTP 403 JSON response body.
+pub fn extract_google_action_url(body: &str, is_appeal: bool) -> Option<String> {
+    let doc: Value = serde_json::from_str(body).ok()?;
+    let err_obj = doc.get("error").unwrap_or(&doc);
+
+    let primary_key = if is_appeal {
+        "appeal_url"
+    } else {
+        "validation_url"
+    };
+
+    // 1. Direct metadata field (`error.details[*].metadata.{validation_url,appeal_url}`) or top-level fallback
+    if let Some(details) = err_obj.get("details").and_then(Value::as_array) {
+        for detail in details {
+            if let Some(raw) = detail
+                .get("metadata")
+                .and_then(|m| m.get(primary_key))
+                .and_then(Value::as_str)
+            {
+                if let Some(safe) = sanitize_google_action_url(raw) {
+                    return Some(safe);
+                }
+            }
+        }
+    }
+    for container in [err_obj, &doc] {
+        if let Some(raw) = container.get(primary_key).and_then(Value::as_str) {
+            if let Some(safe) = sanitize_google_action_url(raw) {
+                return Some(safe);
+            }
+        }
+    }
+
+    // 2. `google.rpc.Help` links matching primary intent ("verify" or "appeal")
+    let preferred_keyword = if is_appeal { "appeal" } else { "verify" };
+    let mut accounts_host_fallback: Option<String> = None;
+    let mut help_fallback: Option<String> = None;
+
+    if let Some(details) = err_obj.get("details").and_then(Value::as_array) {
+        for detail in details {
+            if let Some(links) = detail.get("links").and_then(Value::as_array) {
+                for link in links {
+                    let Some(raw_url) = link.get("url").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(safe) = sanitize_google_action_url(raw_url) else {
+                        continue;
+                    };
+                    let desc = link
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if desc.contains(preferred_keyword) {
+                        return Some(safe);
+                    }
+                    if !is_appeal
+                        && accounts_host_fallback.is_none()
+                        && safe.starts_with("https://accounts.google.com/")
+                    {
+                        accounts_host_fallback = Some(safe.clone());
+                    }
+                    if help_fallback.is_none() {
+                        help_fallback = Some(safe);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(url) = accounts_host_fallback {
+        return Some(url);
+    }
+
+    // 3. Secondary `validation_learn_more_url` metadata fallback
+    if !is_appeal {
+        if let Some(details) = err_obj.get("details").and_then(Value::as_array) {
+            for detail in details {
+                if let Some(raw) = detail
+                    .get("metadata")
+                    .and_then(|m| m.get("validation_learn_more_url"))
+                    .and_then(Value::as_str)
+                {
+                    if let Some(safe) = sanitize_google_action_url(raw) {
+                        return Some(safe);
+                    }
+                }
+            }
+        }
+    }
+
+    help_fallback
 }

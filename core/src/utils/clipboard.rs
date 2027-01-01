@@ -53,6 +53,10 @@ fn pipe_to_command(program: &str, args: &[&str], text: &str) -> Result<(), std::
 /// Copies a secret string directly into the OS clipboard via child stdin so the secret
 /// never appears in process argv, stdout, IPC JSON envelopes, or logs.
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    if let Some(sb) = crate::sandbox::sandbox_root() {
+        return crate::vault::write_atomic_private(&sb.join("clipboard.txt"), text.as_bytes());
+    }
+
     #[cfg(target_os = "windows")]
     {
         pipe_to_command("clip.exe", &[], text)
@@ -138,6 +142,8 @@ mod tests {
             disabled: false,
             banned: false,
             validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
             created_at: 0,
             last_used: 0,
         }

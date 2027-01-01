@@ -294,6 +294,15 @@ pub async fn list_active_distros_async() -> Result<Vec<String>, String> {
 /// Fail-closed async `/proc` check across all running WSL distributions before an automatic switch.
 #[cfg(target_os = "windows")]
 pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        if let Some(reason) = st.wsl_unverifiable_reason {
+            return WslCliSafety::Unverifiable(reason);
+        }
+        if let Some(distro) = st.wsl_active_distro {
+            return WslCliSafety::ActiveSession(distro);
+        }
+        return WslCliSafety::Idle;
+    }
     let distros = match list_active_distros_async().await {
         Ok(list) => list,
         Err(err) => return WslCliSafety::Unverifiable(err),
@@ -327,7 +336,32 @@ pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
 
 #[cfg(not(target_os = "windows"))]
 pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        if let Some(reason) = st.wsl_unverifiable_reason {
+            return WslCliSafety::Unverifiable(reason);
+        }
+        if let Some(distro) = st.wsl_active_distro {
+            return WslCliSafety::ActiveSession(distro);
+        }
+    }
     WslCliSafety::Idle
+}
+
+fn sync_wsl_bundle_into_sandbox(
+    root: &std::path::Path,
+    profile: &AccountProfile,
+    auto_enable_cli_shared_server: bool,
+) -> Result<usize, String> {
+    use crate::targets::keyring_store::{
+        ensure_cli_shared_server_auto_start_in_dir, write_gemini_fallback_files_in_dir,
+        GeminiFileScope,
+    };
+    let wsl_gemini = root.join("wsl-home").join(".gemini");
+    write_gemini_fallback_files_in_dir(&wsl_gemini, profile, GeminiFileScope::CliOnly)?;
+    if auto_enable_cli_shared_server {
+        let _ = ensure_cli_shared_server_auto_start_in_dir(&wsl_gemini);
+    }
+    Ok(1)
 }
 
 /// Synchronize `~/.gemini` Unified + Standard + `antigravity-cli` fallback files into any
@@ -341,6 +375,9 @@ pub async fn sync_credentials_to_wsl_with_options_async(
     profile: &AccountProfile,
     auto_enable_cli_shared_server: bool,
 ) -> Result<usize, String> {
+    if let Some(root) = crate::sandbox::sandbox_root() {
+        return sync_wsl_bundle_into_sandbox(&root, profile, auto_enable_cli_shared_server);
+    }
     let distros = list_active_distros_async().await.unwrap_or_default();
     if distros.is_empty() {
         return Ok(0);
@@ -368,9 +405,12 @@ pub async fn sync_credentials_to_wsl_with_options_async(
 
 #[cfg(not(target_os = "windows"))]
 pub async fn sync_credentials_to_wsl_with_options_async(
-    _profile: &AccountProfile,
-    _auto_enable_cli_shared_server: bool,
+    profile: &AccountProfile,
+    auto_enable_cli_shared_server: bool,
 ) -> Result<usize, String> {
+    if let Some(root) = crate::sandbox::sandbox_root() {
+        return sync_wsl_bundle_into_sandbox(&root, profile, auto_enable_cli_shared_server);
+    }
     Ok(0)
 }
 
@@ -421,6 +461,8 @@ mod tests {
             disabled: false,
             banned: false,
             validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
             created_at: 1,
             last_used: 1,
         };

@@ -1,5 +1,9 @@
 import * as vscode from 'vscode';
-import { AUTO_SWITCH_COOLDOWN_MS, LOW_QUOTA_ALERT_COOLDOWN_MS } from '../constants';
+import {
+  AUTO_SWITCH_COOLDOWN_MS,
+  LOW_QUOTA_ALERT_COOLDOWN_MS,
+  resetDiagCache,
+} from '../constants';
 import { CoreClient, CoreError } from '../core/coreClient';
 import {
   ExternalSyncWatcher,
@@ -33,6 +37,7 @@ import { ActivityExplorerPanel } from '../ui/activityExplorerPanel';
 import { SidebarProvider } from '../ui/sidebarProvider';
 import { pickPrimaryActiveAccount, SwitcherStatusBar } from '../ui/statusBar';
 import { appendSafeLog } from '../utils/logger';
+import { openExternalUrl, writeClipboardText } from '../utils/sandboxEnv';
 import { redactSecrets } from '../utils/redact';
 import { ConfigStore } from './configStore';
 
@@ -44,6 +49,8 @@ export class SwitcherController implements vscode.Disposable {
   private refreshInFlight: Promise<ListResponse | null> | null = null;
   private activityInFlight: Promise<void> | null = null;
   private autoCheckInFlight = false;
+  private autoCheckPending = false;
+  private readonly verifyInFlight = new Set<string>();
   private isBusy = false;
   private vaultMutationEpoch = 0;
   private lastAutoSwitchAt = 0;
@@ -191,6 +198,10 @@ export class SwitcherController implements vscode.Disposable {
           this.lastLocalData = hubStatus.primary_user_status;
           this.lastLocalDataAt = Date.now();
           this.statusBar.setLocalData(this.lastLocalData);
+        } else if (!this.isBusy) {
+          this.lastLocalData = null;
+          this.lastLocalDataAt = 0;
+          this.statusBar.setLocalData(null);
         }
       }
 
@@ -264,6 +275,14 @@ export class SwitcherController implements vscode.Disposable {
     this.switchingAccountId = account.id;
     this.pendingSwitchEmail = account.email;
     this.reconnectHandledDuringSwitch = false;
+    if (
+      this.lastLocalData?.userStatus?.email &&
+      this.lastLocalData.userStatus.email.toLowerCase() !== account.email.toLowerCase()
+    ) {
+      this.lastLocalData = null;
+      this.lastLocalDataAt = 0;
+      this.statusBar.setLocalData(null);
+    }
     this.externalWatcher.setPaused(true);
     this.preferredDisplayTarget = target !== 'all' ? target : undefined;
 
@@ -379,6 +398,14 @@ export class SwitcherController implements vscode.Disposable {
   public async removeAccount(account: AccountView): Promise<void> {
     this.externalWatcher.setPaused(true);
     this.vaultMutationEpoch++;
+    if (
+      this.lastLocalData?.userStatus?.email &&
+      this.lastLocalData.userStatus.email.toLowerCase() === account.email.toLowerCase()
+    ) {
+      this.lastLocalData = null;
+      this.lastLocalDataAt = 0;
+      this.statusBar.setLocalData(null);
+    }
     try {
       await this.core.removeAccount(account.id);
       await this.config.saveMuteMap(withoutMutedAccount(this.config.getMuteMap(), account.id));
@@ -407,6 +434,180 @@ export class SwitcherController implements vscode.Disposable {
     this.pushSnapshots();
   }
 
+  public async verifyOrReauthAccount(accountId: string): Promise<void> {
+    const account = this.findAccount(accountId);
+    if (!account) {
+      await this.runInteractiveOAuth('standard', accountId);
+      return;
+    }
+
+    const preferredChannel = resolvePreferredOAuthChannel(account);
+    if (!account.validation_blocked && !account.banned) {
+      await this.runInteractiveOAuth(preferredChannel, account.id);
+      return;
+    }
+
+    if (this.verifyInFlight.has(account.id)) {
+      return;
+    }
+    this.verifyInFlight.add(account.id);
+
+    try {
+      let refreshItem: {
+        ok: boolean;
+        error?: string;
+        validation_url?: string;
+        appeal_url?: string;
+      } | undefined;
+
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: `Checking Google account status for ${account.email}…`,
+          cancellable: false,
+        },
+        async () => {
+          try {
+            const report = await this.core.refreshQuotas(account.id);
+            refreshItem = report.results.find((r) => r.account_id === account.id);
+          } catch (err) {
+            this.logError(`Account status check failed for ${account.email}`, err);
+          }
+          if (!this.disposed) {
+            await this.refreshState(false);
+          }
+        },
+      );
+
+      if (this.disposed) return;
+
+      const updated = this.findAccount(account.id) ?? account;
+      const isUnlocked =
+        refreshItem?.ok === true ||
+        (!updated.validation_blocked && !updated.banned && !updated.quota?.is_forbidden);
+
+      if (isUnlocked) {
+        void vscode.window.showInformationMessage(
+          `Account verified: ${updated.email} is now active.`,
+        );
+        return;
+      }
+
+      if (looksLikeOAuthTokenRefreshFailure(refreshItem?.error)) {
+        await this.runInteractiveOAuth(preferredChannel, updated.id);
+        return;
+      }
+
+      if (updated.banned) {
+        const appealUrl =
+          sanitizeGoogleActionUrl(refreshItem?.appeal_url) ??
+          sanitizeGoogleActionUrl(updated.appeal_url) ??
+          (refreshItem === undefined ? sanitizeGoogleActionUrl(account.appeal_url) : null);
+
+        if (appealUrl) {
+          const safeHost = new URL(appealUrl).hostname;
+          appendSafeLog(
+            this.output,
+            `[Verify] Opening Google appeal page (${safeHost}) for ${updated.email}`,
+          );
+          await openExternalUrl(appealUrl);
+          void vscode.window
+            .showWarningMessage(
+              `Account ${updated.email} is suspended by Google. Complete review or appeal in your browser, then refresh.`,
+              'Refresh Status',
+              'Copy Appeal URL',
+              'Re-authenticate (OAuth)',
+            )
+            .then(async (choice) => {
+              if (this.disposed) return;
+              if (choice === 'Refresh Status') {
+                await this.refreshState(true, updated.id);
+              } else if (choice === 'Copy Appeal URL') {
+                await writeClipboardText(appealUrl);
+                void vscode.window.showInformationMessage('Appeal URL copied to clipboard.');
+              } else if (choice === 'Re-authenticate (OAuth)') {
+                await this.runInteractiveOAuth(preferredChannel, updated.id);
+              }
+            });
+          return;
+        }
+
+        void vscode.window
+          .showWarningMessage(
+            `Account ${updated.email} is suspended by Google (ToS violation or account disabled).`,
+            'Refresh Status',
+            'Re-authenticate (OAuth)',
+          )
+          .then(async (choice) => {
+            if (this.disposed) return;
+            if (choice === 'Refresh Status') {
+              await this.refreshState(true, updated.id);
+            } else if (choice === 'Re-authenticate (OAuth)') {
+              await this.runInteractiveOAuth(preferredChannel, updated.id);
+            }
+          });
+        return;
+      }
+
+      if (updated.validation_blocked) {
+        const validationUrl =
+          sanitizeGoogleActionUrl(refreshItem?.validation_url) ??
+          sanitizeGoogleActionUrl(updated.validation_url) ??
+          (refreshItem === undefined ? sanitizeGoogleActionUrl(account.validation_url) : null);
+
+        if (validationUrl) {
+          const safeHost = new URL(validationUrl).hostname;
+          appendSafeLog(
+            this.output,
+            `[Verify] Opening Google verification page (${safeHost}) for ${updated.email}`,
+          );
+          await openExternalUrl(validationUrl);
+          void vscode.window
+            .showInformationMessage(
+              `Google requires account verification for ${updated.email}. Complete verification in your browser (signed into ${updated.email}), then click Refresh Status.`,
+              'Refresh Status',
+              'Copy Verification URL',
+              'Re-authenticate (OAuth)',
+            )
+            .then(async (choice) => {
+              if (this.disposed) return;
+              if (choice === 'Refresh Status') {
+                await this.refreshState(true, updated.id);
+              } else if (choice === 'Copy Verification URL') {
+                await writeClipboardText(validationUrl);
+                void vscode.window.showInformationMessage(
+                  'Verification URL copied to clipboard.',
+                );
+              } else if (choice === 'Re-authenticate (OAuth)') {
+                await this.runInteractiveOAuth(preferredChannel, updated.id);
+              }
+            });
+          return;
+        }
+
+        void vscode.window
+          .showWarningMessage(
+            `Google requires account verification for ${updated.email}, but did not provide a direct verification link. Check your Google Account security alerts, then refresh.`,
+            'Refresh Status',
+            'Re-authenticate (OAuth)',
+          )
+          .then(async (choice) => {
+            if (this.disposed) return;
+            if (choice === 'Refresh Status') {
+              await this.refreshState(true, updated.id);
+            } else if (choice === 'Re-authenticate (OAuth)') {
+              await this.runInteractiveOAuth(preferredChannel, updated.id);
+            }
+          });
+        return;
+      }
+
+      await this.runInteractiveOAuth(preferredChannel, updated.id);
+    } finally {
+      this.verifyInFlight.delete(account.id);
+    }
+  }
+
   public async runInteractiveOAuth(
     channel: 'standard' | 'unified' | 'gcp',
     accountId?: string,
@@ -422,7 +623,7 @@ export class SwitcherController implements vscode.Disposable {
         const handle = this.core.startOAuthLogin(channel, accountId, (evt) => {
           authUrlReceived = evt.auth_url;
           appendSafeLog(this.output, `[OAuth] Opening authorization URL (${evt.channel})…`);
-          void vscode.env.openExternal(vscode.Uri.parse(evt.auth_url));
+          void openExternalUrl(evt.auth_url);
           progress.report({
             message: 'Browser opened. Complete sign-in, or use Paste URL if on Remote/SSH.',
           });
@@ -435,7 +636,7 @@ export class SwitcherController implements vscode.Disposable {
             )
             .then(async (choice) => {
               if (choice === 'Copy Auth URL' && authUrlReceived) {
-                await vscode.env.clipboard.writeText(authUrlReceived);
+                await writeClipboardText(authUrlReceived);
                 void vscode.window.showInformationMessage('Authorization URL copied to clipboard.');
               } else if (choice === 'Paste Callback URL') {
                 const raw = await vscode.window.showInputBox({
@@ -530,6 +731,9 @@ export class SwitcherController implements vscode.Disposable {
     ) {
       void this.core.ping(true).catch(() => undefined);
     }
+    if (e.affectsConfiguration('antigravitySwitcher.diagnosticMode')) {
+      resetDiagCache();
+    }
   }
 
   public async initializeRuntime(): Promise<void> {
@@ -622,11 +826,16 @@ export class SwitcherController implements vscode.Disposable {
   }
 
   private async checkAutoSwitchAndAlert(state: ListResponse): Promise<void> {
-    if (this.disposed || this.isBusy || this.autoCheckInFlight) return;
+    if (this.disposed || this.isBusy) return;
+    if (this.autoCheckInFlight) {
+      this.autoCheckPending = true;
+      return;
+    }
     const active = pickPrimaryActiveAccount(state, this.preferredDisplayTarget, this.lastLocalData);
     if (!active) return;
 
     this.autoCheckInFlight = true;
+    this.autoCheckPending = false;
     try {
       const cfg = this.config.getAutoSwitchConfig();
       const liveActivePct = resolveLiveActivePoolPct(
@@ -651,7 +860,14 @@ export class SwitcherController implements vscode.Disposable {
 
       if (this.disposed || this.isBusy) return;
 
-      if (rec.active_pct != null && rec.active_pct > cfg.threshold) {
+      const activeUnhealthy = Boolean(
+        active.disabled ||
+          active.banned ||
+          active.validation_blocked ||
+          active.quota?.is_forbidden,
+      );
+
+      if (!activeUnhealthy && rec.active_pct != null && rec.active_pct > cfg.threshold) {
         const existingMutes = this.config.getMuteMap();
         if (active.id in existingMutes) {
           await this.config.saveMuteMap(withoutMutedAccount(existingMutes, active.id));
@@ -666,7 +882,8 @@ export class SwitcherController implements vscode.Disposable {
       const bestAlternative = state.accounts.find((a) => a.id === rec.candidate_id);
       if (!bestAlternative) return;
 
-      if (cfg.enabled) {
+      const latestCfg = this.config.getAutoSwitchConfig();
+      if (latestCfg.enabled) {
         if (Date.now() - this.lastAutoSwitchAt < AUTO_SWITCH_COOLDOWN_MS) return;
         this.lastAutoSwitchAt = Date.now();
         appendSafeLog(this.output, `[AutoSwitch] ${rec.reason}`);
@@ -680,23 +897,30 @@ export class SwitcherController implements vscode.Disposable {
 
       const actionLabel = `Switch to ${bestAlternative.email}`;
       const muteLabel = 'Mute';
-      const picked = await vscode.window.showWarningMessage(
-        `Antigravity quota for ${active.email} is low (${rec.active_pct ?? 0}%). Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`,
-        actionLabel,
-        muteLabel,
-      );
-      if (this.disposed || this.isBusy) return;
-      if (picked === actionLabel) {
-        await this.runSwitch(bestAlternative, 'all', false);
-      } else if (picked === muteLabel) {
-        await this.config.saveMuteMap(withMutedAccount(this.config.getMuteMap(), active));
-        appendSafeLog(
-          this.output,
-          `[QuotaAlert] Muted low-quota prompt for ${active.email} until the next reset window.`,
-        );
-      }
+      void Promise.resolve(
+        vscode.window.showWarningMessage(
+          `Antigravity quota for ${active.email} is low (${rec.active_pct ?? 0}%). Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`,
+          actionLabel,
+          muteLabel,
+        ),
+      ).then(async (picked) => {
+        if (this.disposed || this.isBusy) return;
+        if (picked === actionLabel) {
+          await this.runSwitch(bestAlternative, 'all', false);
+        } else if (picked === muteLabel) {
+          await this.config.saveMuteMap(withMutedAccount(this.config.getMuteMap(), active));
+          appendSafeLog(
+            this.output,
+            `[QuotaAlert] Muted low-quota prompt for ${active.email} until the next reset window.`,
+          );
+        }
+      });
     } finally {
       this.autoCheckInFlight = false;
+      if (this.autoCheckPending && !this.disposed && !this.isBusy && this.lastList) {
+        this.autoCheckPending = false;
+        void this.checkAutoSwitchAndAlert(this.lastList);
+      }
     }
   }
 
@@ -760,6 +984,7 @@ export class SwitcherController implements vscode.Disposable {
 
   public dispose(): void {
     this.disposed = true;
+    this.verifyInFlight.clear();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
@@ -780,4 +1005,45 @@ function formatErrorBanner(err: unknown): string {
     return redactSecrets(`${err.code}: ${err.message}`);
   }
   return redactSecrets(errorMessage(err));
+}
+
+export function sanitizeGoogleActionUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 4096 || /[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host.startsWith('.') || host.includes('..')) return null;
+    if (host !== 'google.com' && !host.endsWith('.google.com')) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function resolvePreferredOAuthChannel(
+  account?: Pick<AccountView, 'channels'>,
+): 'standard' | 'unified' | 'gcp' {
+  const normalized = (account?.channels ?? []).map((ch) => ch.toLowerCase());
+  if (normalized.includes('standard')) return 'standard';
+  if (normalized.includes('unified')) return 'unified';
+  if (normalized.includes('gcp')) return 'gcp';
+  return 'standard';
+}
+
+export function looksLikeOAuthTokenRefreshFailure(errorText?: string | null): boolean {
+  if (!errorText) return false;
+  const lower = errorText.toLowerCase();
+  return (
+    lower.includes('invalid_grant') ||
+    lower.includes('token refresh failed') ||
+    lower.includes('unauthorized_client') ||
+    lower.includes('http 400') ||
+    lower.includes('http 401')
+  );
 }

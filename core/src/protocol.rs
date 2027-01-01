@@ -1,4 +1,4 @@
-use crate::domain::{AccountProfile, ActiveClientsStatus, QuotaGroup};
+use crate::domain::{sanitize_google_action_url, AccountProfile, ActiveClientsStatus, QuotaGroup};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -54,6 +54,8 @@ pub struct QuotaView {
     pub subscription_tier: Option<String>,
     pub last_updated: i64,
     pub is_forbidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbidden_reason: Option<String>,
     pub groups: Vec<QuotaGroup>,
 }
 
@@ -68,6 +70,10 @@ pub struct AccountView {
     pub disabled: bool,
     pub banned: bool,
     pub validation_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appeal_url: Option<String>,
     pub active_on: Vec<String>,
     pub quota: Option<QuotaView>,
     pub last_used: i64,
@@ -112,6 +118,13 @@ impl AccountView {
                 subscription_tier: q.subscription_tier.clone(),
                 last_updated: q.last_updated,
                 is_forbidden: q.is_forbidden,
+                forbidden_reason: if q.is_forbidden {
+                    q.forbidden_reason
+                        .as_deref()
+                        .map(crate::utils::redact::redact_secrets)
+                } else {
+                    None
+                },
                 groups: q.groups.clone(),
             }
         });
@@ -125,6 +138,22 @@ impl AccountView {
             disabled: account.disabled,
             banned: account.banned,
             validation_blocked: account.validation_blocked,
+            validation_url: if account.validation_blocked {
+                account
+                    .validation_url
+                    .as_deref()
+                    .and_then(sanitize_google_action_url)
+            } else {
+                None
+            },
+            appeal_url: if account.banned {
+                account
+                    .appeal_url
+                    .as_deref()
+                    .and_then(sanitize_google_action_url)
+            } else {
+                None
+            },
             active_on,
             quota,
             last_used: account.last_used,

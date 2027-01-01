@@ -435,15 +435,30 @@ async function loadExtensionModules() {
   const configChangeHandlers = new Set();
   const warningPrompts = [];
   const infoMessages = [];
+  const infoPrompts = [];
   const errorMessages = [];
+  const openedExternalUrls = [];
+  const copiedClipboardTexts = [];
   let nextWarningResponse = undefined;
+  let nextInfoResponse = undefined;
   let nextInputBoxResponse = undefined;
   let nextSaveDialogUri = undefined;
   let nextOpenDialogUris = undefined;
   const configMap = new Map();
 
   const mockVscode = {
-    env: { appName: 'Antigravity', openExternal: async () => true },
+    env: {
+      appName: 'Antigravity',
+      openExternal: async (uri) => {
+        openedExternalUrls.push(typeof uri === 'string' ? uri : uri.toString());
+        return true;
+      },
+      clipboard: {
+        writeText: async (text) => {
+          copiedClipboardTexts.push(String(text));
+        },
+      },
+    },
     ProgressLocation: { Notification: 15, Window: 10, SourceControl: 1 },
     ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
     StatusBarAlignment: { Left: 1, Right: 2 },
@@ -517,9 +532,12 @@ async function loadExtensionModules() {
     window: {
       state: { focused: true },
       activeColorTheme: { kind: 2 },
-      showInformationMessage: async (msg) => {
+      showInformationMessage: async (msg, ...items) => {
         infoMessages.push(msg);
-        return undefined;
+        infoPrompts.push({ message: msg, items });
+        const resp = nextInfoResponse;
+        nextInfoResponse = undefined;
+        return typeof resp === 'function' ? resp(msg, items) : resp;
       },
       showWarningMessage: async (message, optionsOrItem, ...items) => {
         warningPrompts.push({ message, optionsOrItem, items });
@@ -878,10 +896,16 @@ async function loadExtensionModules() {
     configChangeHandlers,
     warningPrompts,
     infoMessages,
+    infoPrompts,
     errorMessages,
+    openedExternalUrls,
+    copiedClipboardTexts,
     configMap,
     setNextWarningResponse: (val) => {
       nextWarningResponse = val;
+    },
+    setNextInfoResponse: (val) => {
+      nextInfoResponse = val;
     },
     setNextInputBoxResponse: (val) => {
       nextInputBoxResponse = val;
@@ -2477,6 +2501,25 @@ async function runSuiteA() {
         0,
         'Unchanged mtime_ms conversation must be served from cache without re-fetching trajectory metadata',
       );
+
+      // 4. Deleting all conversations (`items: []`) MUST prune stale cached entries instead of freezing old totals
+      catalogItems = [];
+      const sumEmpty = await actSvc.getSummary('7d', endpoint, false);
+      assert.equal(sumEmpty.totalTokens, 0, 'Empty convCatalog must prune deleted conversations from RAM/disk cache');
+      assert.equal(sumEmpty.apiTurns, 0);
+      assert.equal(sumEmpty.error ?? null, null);
+
+      // 5. Language Server HTTP 500 failure surfaces `activity.error` for `[Retry]` CTA and heals once LS recovers
+      catalogItems = [{ id: 'conv-beta', title: '', mtime_ms: Date.now() }];
+      lsMode = 'err-secret';
+      const sumErr = await actSvc.getSummary('7d', endpoint, true);
+      assert.ok(sumErr.error && sumErr.error.length > 0, 'LS trajectory 500 failure must surface activity.error');
+      assert.ok(!sumErr.error.includes('SECRET_LS_LEAK_PROBE'), 'activity.error must never leak raw upstream tokens');
+
+      lsMode = 'ok';
+      const sumHealed = await actSvc.getSummary('7d', endpoint, true);
+      assert.equal(sumHealed.error ?? null, null, 'Retry after LS recovery must clear activity.error');
+      assert.ok(sumHealed.totalTokens >= 4600, 'Retry after LS recovery must populate trajectory tokens');
     } finally {
       lsServer.closeAllConnections?.();
       lsServer.close();
@@ -3011,6 +3054,70 @@ async function runSuiteA() {
         'Fail-closed CLI abort must log cleanly to OutputChannel',
       );
       assert.ok(ctrl.lastAutoSwitchAt > 0, 'Failed auto-switch attempt must still arm 60s cooldown against retry storms');
+
+      // Phase D: Un-dismissed non-modal low-quota toast MUST NOT hold autoCheckInFlight=true and deadlock later Auto-Switch enablement
+      await ctrl.updateAutoSwitch({ enabled: false, threshold: 10, pool: 'gemini' });
+      await waitForAutoCheck();
+      await cfg.saveMuteMap({});
+      ctrl.lastLowQuotaPromptAt = 0;
+      ctrl.lastAutoSwitchAt = 0;
+      switchBehavior = 'ok';
+      const origShowWarn = ctx.mockVscode.window.showWarningMessage;
+      let pendingToastCount = 0;
+      ctx.mockVscode.window.showWarningMessage = () => {
+        pendingToastCount++;
+        return new Promise(() => {}); // User leaves toast sitting open in VS Code Notification Center
+      };
+      try {
+        await ctrl.refreshState(false);
+        await waitForAutoCheck();
+        assert.equal(pendingToastCount, 1, 'Low-quota warning toast must be displayed while Auto-Switch is OFF');
+        assert.equal(ctrl.autoCheckInFlight, false, 'Non-modal warning toast must not keep autoCheckInFlight locked');
+
+        await ctrl.updateAutoSwitch({ enabled: true, threshold: 10, pool: 'gemini' });
+        await waitForAutoCheck();
+        assert.equal(
+          switchCalls.length,
+          3,
+          'Enabling Auto-Switch while an unread low-quota toast remains open must trigger failover immediately',
+        );
+      } finally {
+        ctx.mockVscode.window.showWarningMessage = origShowWarn;
+      }
+
+      // Phase E: Enabling Auto-Switch WHILE a background recommendFallback check is still in-flight
+      // must queue re-evaluation (`autoCheckPending`) instead of dropping the user's toggle!
+      await ctrl.updateAutoSwitch({ enabled: false, threshold: 10, pool: 'gemini' });
+      await waitForAutoCheck();
+      ctrl.lastAutoSwitchAt = 0;
+      const prevRecommend = realCore.recommendFallback;
+      let releaseSlowRecommend;
+      let slowOnce = true;
+      realCore.recommendFallback = async (opts) => {
+        if (slowOnce) {
+          slowOnce = false;
+          await new Promise((r) => {
+            releaseSlowRecommend = r;
+          });
+        }
+        return prevRecommend(opts);
+      };
+      try {
+        const bgRefresh = ctrl.refreshState(false);
+        await bgRefresh;
+        // `checkAutoSwitchAndAlert` is now mid-flight inside slow `recommendFallback` (`autoCheckInFlight === true`)
+        assert.equal(ctrl.autoCheckInFlight, true);
+        await ctrl.updateAutoSwitch({ enabled: true, threshold: 10, pool: 'gemini' });
+        releaseSlowRecommend();
+        await waitForAutoCheck();
+        assert.equal(
+          switchCalls.length,
+          4,
+          'Enabling Auto-Switch during an in-flight background check must never drop immediate failover',
+        );
+      } finally {
+        realCore.recommendFallback = prevRecommend;
+      }
     } finally {
       ctrl.dispose();
       sbProvider.dispose();
@@ -3024,6 +3131,319 @@ async function runSuiteA() {
         process.env.AG_SWITCHER_VAULT_DIR = prevVaultEnv;
       }
       fs.rmSync(tempBase, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  await test('Blocked Account Presentation & Smart Verify Flow: validation_url / appeal_url sanitization, live re-check, zero OAuth loop & invalid_grant fallback', async () => {
+    const {
+      sanitizeGoogleActionUrl,
+      resolvePreferredOAuthChannel,
+      looksLikeOAuthTokenRefreshFailure,
+    } = switcherController;
+
+    // 1. Strict HTTPS *.google.com URL sanitizer & helper invariants
+    const validGoogleVerifyUrl =
+      'https://accounts.google.com/v3/signin/continue?plt=PLT_TEST_SECRET_TOKEN&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1';
+    const validGoogleAppealUrl = 'https://support.google.com/accounts/contact/disabled2?hl=en';
+    assert.equal(sanitizeGoogleActionUrl(validGoogleVerifyUrl), validGoogleVerifyUrl);
+    assert.equal(sanitizeGoogleActionUrl(validGoogleAppealUrl), validGoogleAppealUrl);
+
+    for (const bad of [
+      'http://accounts.google.com/v3/signin',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'https://accounts.google.com.evil.com/verify',
+      'https://notgoogle.com/verify',
+      'https://evil.com@accounts.google.com/verify',
+      'https://accounts.google.com:8443/verify',
+      'https://accounts.google.com/verify\nInjected',
+      '',
+    ]) {
+      assert.equal(sanitizeGoogleActionUrl(bad), null, `Must reject unsafe URL: ${bad}`);
+    }
+
+    assert.equal(resolvePreferredOAuthChannel({ channels: ['unified'] }), 'unified');
+    assert.equal(resolvePreferredOAuthChannel({ channels: ['gcp'] }), 'gcp');
+    assert.equal(resolvePreferredOAuthChannel({ channels: ['unified', 'standard'] }), 'standard');
+    assert.equal(looksLikeOAuthTokenRefreshFailure('HTTP 400: {"error":"invalid_grant"}'), true);
+    assert.equal(looksLikeOAuthTokenRefreshFailure('VALIDATION_REQUIRED'), false);
+
+    // 2. AccountCardBuilder, QuickPick & StatusBar distinguish validation_blocked vs banned vs is_forbidden
+    const blockedList = {
+      clients: {
+        ide: { running: true, active_account_id: 'acc-ban-01', active_email: 'banned@example.com' },
+        classic: { running: false },
+        agy: { running: false },
+      },
+      accounts: [
+        {
+          id: 'acc-val-01',
+          email: 'verify.me@gmail.com',
+          channels: ['standard'],
+          has_device_profile: true,
+          disabled: false,
+          banned: false,
+          validation_blocked: true,
+          validation_url: validGoogleVerifyUrl,
+          active_on: [],
+          last_used: 1_700_000_000,
+          quota: { is_forbidden: true, last_updated: 1_700_000_000, groups: [] },
+        },
+        {
+          id: 'acc-ban-01',
+          email: 'banned@example.com',
+          channels: ['unified'],
+          has_device_profile: true,
+          disabled: false,
+          banned: true,
+          validation_blocked: false,
+          appeal_url: validGoogleAppealUrl,
+          active_on: ['ide'],
+          last_used: 1_700_000_000,
+          quota: { is_forbidden: true, last_updated: 1_700_000_000, groups: [] },
+        },
+        {
+          id: 'acc-forb-01',
+          email: 'forbidden@example.com',
+          channels: ['standard'],
+          has_device_profile: true,
+          disabled: false,
+          banned: false,
+          validation_blocked: false,
+          active_on: [],
+          last_used: 1_700_000_000,
+          quota: { is_forbidden: true, last_updated: 1_700_000_000, groups: [] },
+        },
+      ],
+    };
+
+    const built = cardBuilder.buildAccountCardsFromRust({
+      list: blockedList,
+      localData: null,
+      localDataAt: 0,
+      activeEmailRaw: 'banned@example.com',
+    });
+    const valCard = built.find((c) => c.id === 'acc-val-01');
+    const banCard = built.find((c) => c.id === 'acc-ban-01');
+    const forbCard = built.find((c) => c.id === 'acc-forb-01');
+
+    assert.equal(valCard?.errorMessage, 'Validation required · Verify Google account');
+    assert.equal(valCard?.hasValidationUrl, true);
+    assert.equal('validation_url' in valCard, false, 'AccountCard must NOT leak raw validation_url into Webview state');
+    assert.equal(banCard?.errorMessage, 'Account suspended · Appeal required');
+    assert.equal(banCard?.hasAppealUrl, true);
+    assert.equal(forbCard?.errorMessage, 'Access forbidden · Re-authentication required');
+
+    const qpItems = quickPick.buildAccountQuickPickItems(blockedList, 5).filter((i) => i.account);
+    const qpVal = qpItems.find((i) => i.account.id === 'acc-val-01');
+    const qpBan = qpItems.find((i) => i.account.id === 'acc-ban-01');
+    assert.ok(qpVal?.detail?.includes('verify in browser'), 'QuickPick must explain browser verification');
+    assert.ok(qpBan?.detail?.includes('open appeal page'), 'QuickPick must explain appeal link for suspended accounts');
+
+    const sbBanned = new statusBar.SwitcherStatusBar();
+    sbBanned.update(blockedList, 5);
+    const sbItem = ctx.statusBarItemsCreated.at(-1);
+    assert.equal(sbItem.text, '$(ag-switcher-logo) Suspended');
+    sbBanned.dispose();
+
+    // 3. SwitcherController.verifyOrReauthAccount live flow scenarios
+    let currentAccounts = structuredClone(blockedList.accounts);
+    let quotaBehavior = 'validation_url';
+    let quotaCallCount = 0;
+    const oauthCalls = [];
+
+    const fakeCore = {
+      list: async () => ({ clients: blockedList.clients, accounts: structuredClone(currentAccounts) }),
+      hubStatus: async () => ({ hubs: [], running_cascades: [], primary_user_status: null }),
+      refreshQuotas: async (id) => {
+        quotaCallCount++;
+        await new Promise((r) => setTimeout(r, 15));
+        if (quotaBehavior === 'validation_url') {
+          return {
+            results: [
+              {
+                account_id: id,
+                email: 'verify.me@gmail.com',
+                ok: false,
+                error: 'VALIDATION_REQUIRED',
+                validation_url: validGoogleVerifyUrl,
+              },
+            ],
+          };
+        }
+        if (quotaBehavior === 'unlocked') {
+          currentAccounts = currentAccounts.map((a) =>
+            a.id === id ? { ...a, validation_blocked: false, validation_url: undefined, quota: { is_forbidden: false, last_updated: 1_700_000_050, groups: [] } } : a,
+          );
+          return { results: [{ account_id: id, email: 'verify.me@gmail.com', ok: true }] };
+        }
+        if (quotaBehavior === 'invalid_grant') {
+          return {
+            results: [
+              {
+                account_id: id,
+                email: 'verify.me@gmail.com',
+                ok: false,
+                error: 'HTTP 400: {"error":"invalid_grant"}',
+              },
+            ],
+          };
+        }
+        if (quotaBehavior === 'appeal_url') {
+          return {
+            results: [
+              {
+                account_id: id,
+                email: 'banned@example.com',
+                ok: false,
+                error: 'TOS_VIOLATION',
+                appeal_url: validGoogleAppealUrl,
+              },
+            ],
+          };
+        }
+        if (quotaBehavior === 'phishing_url') {
+          currentAccounts = currentAccounts.map((a) =>
+            a.id === id ? { ...a, validation_url: 'https://evil.example/phish' } : a,
+          );
+          return {
+            results: [
+              {
+                account_id: id,
+                email: 'verify.me@gmail.com',
+                ok: false,
+                error: 'VALIDATION_REQUIRED',
+                validation_url: 'https://evil.example/phish',
+              },
+            ],
+          };
+        }
+        return { results: [] };
+      },
+    };
+
+    const verifyState = new Map();
+    const verifyCfg = new configStore.ConfigStore({
+      globalState: {
+        get: (k, d) => (verifyState.has(k) ? verifyState.get(k) : d),
+        update: async (k, v) => {
+          verifyState.set(k, v);
+        },
+      },
+    });
+    const verifySb = new statusBar.SwitcherStatusBar();
+    const verifyOut = ctx.mockVscode.window.createOutputChannel('VerifyFlowQA');
+    const verifySidebar = new sidebarProvider.SidebarProvider(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onCaptureCurrent: async () => {},
+      onAddAccount: async () => {},
+      onAddAccountByToken: async () => {},
+      onSwitchAccount: async () => {},
+      onReauthAccount: async () => {},
+      onAttachToken: async () => {},
+      onCopyAccountToken: async () => {},
+      onRemoveAccount: async () => {},
+      onUpdateAutoSwitch: async () => {},
+      onSetActivityRange: async () => {},
+      onOpenActivityExplorer: async () => {},
+      onSetPollInterval: async () => {},
+    });
+    const verifyExp = new activityExplorerPanel.ActivityExplorerPanel(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onSetActivityRange: async () => {},
+    });
+    const verifyCtrl = new switcherController.SwitcherController(
+      fakeCore,
+      verifyCfg,
+      verifySb,
+      {
+        getCachedSummary: () => createDirtyActivitySummary('24h', 0),
+        getSummary: async () => createDirtyActivitySummary('24h', 0),
+        updateUserPricing: () => undefined,
+      },
+      verifySidebar,
+      verifyExp,
+      verifyOut,
+    );
+    verifyCtrl.runInteractiveOAuth = async (ch, accId) => {
+      oauthCalls.push({ ch, accId });
+    };
+
+    try {
+      await verifyCtrl.refreshState(false);
+
+      // 3a. validation_blocked + fresh validation_url + concurrent double-click deduplication + Copy URL
+      ctx.openedExternalUrls.length = 0;
+      ctx.copiedClipboardTexts.length = 0;
+      quotaCallCount = 0;
+      quotaBehavior = 'validation_url';
+      ctx.setNextInfoResponse('Copy Verification URL');
+      await Promise.all([
+        verifyCtrl.verifyOrReauthAccount('acc-val-01'),
+        verifyCtrl.verifyOrReauthAccount('acc-val-01'),
+      ]);
+      await new Promise((r) => setTimeout(r, 10));
+
+      assert.equal(quotaCallCount, 1, 'Concurrent Verify clicks must deduplicate into a single live status check');
+      assert.deepEqual(ctx.openedExternalUrls, [validGoogleVerifyUrl], 'Verify must open fresh Google validation_url instead of looping OAuth');
+      assert.equal(oauthCalls.length, 0, 'Verify with validation_url must NOT trigger OAuth login loop');
+      assert.deepEqual(ctx.copiedClipboardTexts, [validGoogleVerifyUrl], 'Copy Verification URL action must copy Google validation_url');
+      assert.ok(
+        !verifyOut.lines.join('\n').includes('PLT_TEST_SECRET_TOKEN'),
+        'OutputChannel log must log only hostname and never query challenge params',
+      );
+
+      // 3b. invalid_grant on refresh token takes precedence over stale validation_url -> falls back to OAuth
+      currentAccounts = currentAccounts.map((a) =>
+        a.id === 'acc-val-01' ? { ...a, channels: ['unified'] } : a,
+      );
+      await verifyCtrl.refreshState(false);
+      ctx.openedExternalUrls.length = 0;
+      oauthCalls.length = 0;
+      quotaBehavior = 'invalid_grant';
+      await verifyCtrl.verifyOrReauthAccount('acc-val-01');
+      assert.equal(ctx.openedExternalUrls.length, 0, 'invalid_grant must NOT open stale validation_url');
+      assert.deepEqual(oauthCalls, [{ ch: 'unified', accId: 'acc-val-01' }], 'invalid_grant must fall back to OAuth using account channel');
+
+      // 3c. Phishing validation_url is rejected safely (never passed to openExternal)
+      ctx.openedExternalUrls.length = 0;
+      ctx.warningPrompts.length = 0;
+      oauthCalls.length = 0;
+      quotaBehavior = 'phishing_url';
+      await verifyCtrl.verifyOrReauthAccount('acc-val-01');
+      assert.equal(ctx.openedExternalUrls.length, 0, 'Unsafe non-Google validation_url must never be opened');
+      assert.equal(oauthCalls.length, 0, 'Missing safe validation_url must warn instead of looping OAuth');
+      assert.ok(ctx.warningPrompts.length >= 1, 'Missing safe validation_url must warn user');
+
+      // 3d. Already unlocked on Google side -> shows verified info toast without opening browser or OAuth
+      ctx.openedExternalUrls.length = 0;
+      ctx.infoMessages.length = 0;
+      oauthCalls.length = 0;
+      quotaBehavior = 'unlocked';
+      await verifyCtrl.verifyOrReauthAccount('acc-val-01');
+      assert.equal(ctx.openedExternalUrls.length, 0);
+      assert.equal(oauthCalls.length, 0);
+      assert.ok(
+        ctx.infoMessages.some((m) => m.includes('Account verified: verify.me@gmail.com')),
+        'Unlocked account must show verified confirmation',
+      );
+
+      // 3e. Banned account with appeal_url opens appeal URL without OAuth loop
+      ctx.openedExternalUrls.length = 0;
+      ctx.warningPrompts.length = 0;
+      oauthCalls.length = 0;
+      quotaBehavior = 'appeal_url';
+      await verifyCtrl.verifyOrReauthAccount('acc-ban-01');
+      assert.deepEqual(ctx.openedExternalUrls, [validGoogleAppealUrl], 'Suspended account must open Google appeal URL');
+      assert.equal(oauthCalls.length, 0, 'Suspended account must NOT silently loop OAuth');
+    } finally {
+      verifyCtrl.dispose();
+      verifySidebar.dispose();
+      verifyExp.dispose();
+      verifySb.dispose();
+      verifyOut.dispose();
     }
   });
 
@@ -3151,6 +3571,9 @@ async function runSuiteA() {
       },
       runInteractiveOAuth: async (ch, accId) => {
         calls.oauth.push({ ch, accId });
+      },
+      verifyOrReauthAccount: async (accId) => {
+        calls.oauth.push({ ch: 'verify', accId });
       },
       refreshState: async () => ({ clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: [sampleAcc] }),
       refreshActivity: async () => undefined,
@@ -4880,6 +5303,8 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         const longStandbySwap = longStandbyCard?.querySelector('.swap-btn');
         const blockedCard = document.querySelector('.standby-card[data-account-id="acc-blocked-02"]');
         const blockedBtn = blockedCard?.querySelector('.pill-btn');
+        const blockedErrFull = blockedCard?.querySelector('.err-full')?.textContent || '';
+        const blockedErrShort = blockedCard?.querySelector('.err-short')?.textContent || '';
 
         const heroCs = getComputedStyle(heroEmail);
         const standbyCs = getComputedStyle(longStandbyEmail);
@@ -4898,6 +5323,9 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
           swapInsideCard: longStandbySwap.getBoundingClientRect().right <= longStandbyCard.getBoundingClientRect().right + 0.5,
           swapInsideViewport: longStandbySwap.getBoundingClientRect().right <= window.innerWidth + 0.5,
           verifyInsideCard: blockedBtn.getBoundingClientRect().right <= blockedCard.getBoundingClientRect().right + 0.5,
+          blockedErrFull,
+          blockedErrShort,
+          blockedBtnText: blockedBtn?.textContent?.trim() || '',
           heroInsideViewport: heroCard.getBoundingClientRect().right <= window.innerWidth + 0.5,
         };
       })()`);
@@ -4915,6 +5343,13 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(acctCheck.swapInsideCard, true, 'Swap action button must remain inside standby card');
       assert.equal(acctCheck.swapInsideViewport, true, 'Swap action button must remain inside 240px viewport');
       assert.equal(acctCheck.verifyInsideCard, true, 'Verify action button must remain inside blocked card');
+      assert.equal(acctCheck.blockedBtnText, 'Verify');
+      assert.ok(
+        acctCheck.blockedErrFull.includes('Validation blocked') &&
+          !acctCheck.blockedErrFull.includes('Session expired'),
+        `Validation-blocked card must render its real errorMessage instead of hardcoded Session expired (got: ${acctCheck.blockedErrFull})`,
+      );
+      assert.equal(acctCheck.blockedErrShort, 'Validation required', '240px short label must state Validation required');
       assert.equal(acctCheck.heroInsideViewport, true);
 
       // Expand a Standby card at 240px and confirm 0 horizontal overflow
@@ -5256,6 +5691,96 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       })`);
       assert.equal(emptyAct.overflow, false, 'Empty Activity state at 240px must have 0 overflow');
       assert.equal(emptyAct.title, 'No activity in this window');
+
+      // Suspended Hero + Standby cards render accurate status copy & Appeal/Check actions without Session expired text
+      await cdp.evalJson(`document.getElementById('tab-btn-accounts').click();`);
+      await postToWebview({
+        type: 'snapshot',
+        snapshot: {
+          accountCards: [
+            {
+              id: 'hero-banned-01',
+              trackingId: 'hero-banned-01',
+              email: 'suspended.hero@gmail.com',
+              tierName: 'Free',
+              isActive: true,
+              isLocal: true,
+              isError: true,
+              banned: true,
+              hasAppealUrl: true,
+              errorMessage: 'Account suspended · Appeal required',
+              resetTime: '',
+            },
+            {
+              id: 'standby-banned-02',
+              trackingId: 'standby-banned-02',
+              email: 'suspended.noappeal@gmail.com',
+              tierName: 'Free',
+              isActive: false,
+              isLocal: false,
+              isError: true,
+              banned: true,
+              hasAppealUrl: false,
+              errorMessage: 'Account suspended by Google',
+              resetTime: '',
+            },
+            {
+              id: 'standby-validation-03',
+              trackingId: 'standby-validation-03',
+              email: 'verify.google@gmail.com',
+              tierName: 'Free',
+              isActive: false,
+              isLocal: false,
+              isError: true,
+              validationBlocked: true,
+              hasValidationUrl: true,
+              errorMessage: 'Validation required · Verify Google account',
+              resetTime: '',
+            },
+          ],
+          autoSwitch: { enabled: false, threshold: 5, pool: 'any' },
+          activity: null,
+          pollIntervalMs: 60_000,
+          lastUpdatedMs: Date.now(),
+          errorBanner: null,
+        },
+      });
+      const bannedDom = await cdp.evalJson(`(() => {
+        const hero = document.querySelector('.hero-card[data-account-id="hero-banned-01"]');
+        const standby = document.querySelector('.standby-card[data-account-id="standby-banned-02"]');
+        const valCard = document.querySelector('.standby-card[data-account-id="standby-validation-03"]');
+        const heroBtn = hero?.querySelector('.pill-btn');
+        const standbyBtn = standby?.querySelector('.pill-btn');
+        const valBtn = valCard?.querySelector('.pill-btn');
+        return {
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          heroFull: hero?.querySelector('.err-full')?.textContent || '',
+          heroShort: hero?.querySelector('.err-short')?.textContent || '',
+          heroBtn: heroBtn?.textContent?.trim() || '',
+          standbyFull: standby?.querySelector('.err-full')?.textContent || '',
+          standbyShort: standby?.querySelector('.err-short')?.textContent || '',
+          standbyBtn: standbyBtn?.textContent?.trim() || '',
+          valFull: valCard?.querySelector('.err-full')?.textContent || '',
+          valShort: valCard?.querySelector('.err-short')?.textContent || '',
+          valBtn: valBtn?.textContent?.trim() || '',
+          heroBtnInside: heroBtn.getBoundingClientRect().right <= hero.getBoundingClientRect().right + 0.5,
+          standbyBtnInside: standbyBtn.getBoundingClientRect().right <= standby.getBoundingClientRect().right + 0.5,
+          valBtnInside: valBtn.getBoundingClientRect().right <= valCard.getBoundingClientRect().right + 0.5,
+        };
+      })()`);
+      assert.equal(bannedDom.overflow, false, 'Suspended and validation-blocked cards at 240px must have 0 overflow');
+      assert.equal(bannedDom.heroFull, 'Account suspended · Appeal required');
+      assert.equal(bannedDom.heroShort, 'Account suspended');
+      assert.equal(bannedDom.heroBtn, 'Appeal');
+      assert.equal(bannedDom.standbyFull, 'Account suspended by Google');
+      assert.equal(bannedDom.standbyShort, 'Account suspended');
+      assert.equal(bannedDom.standbyBtn, 'Check');
+      assert.equal(bannedDom.valFull, 'Validation required · Verify Google account');
+      assert.equal(bannedDom.valShort, 'Validation required');
+      assert.equal(bannedDom.valBtn, 'Verify');
+      assert.equal(bannedDom.heroBtnInside, true);
+      assert.equal(bannedDom.standbyBtnInside, true);
+      assert.equal(bannedDom.valBtnInside, true);
     });
 
     await test('10x Rapid Snapshot Re-renders: preserves focus bookmark, open <details> fold, 0 duplicate listeners & 0 console errors', async () => {

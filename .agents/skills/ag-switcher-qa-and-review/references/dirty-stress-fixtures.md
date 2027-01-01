@@ -89,7 +89,7 @@ Feed this exact fixture shape into Status Bar, QuickPick, Tooltip, 2-Tab Sidebar
 
 ---
 
-## 3. `@vscode/test-cli` & Playwright Evidence Trustworthiness
+## 3. Headless Chromium CDP & `@vscode/test-electron` + Playwright Evidence Trustworthiness
 
 Follow `microsoft/vscode`'s `validate-ui-scenario` rules when automating UI/Extension tests:
 1. **Assert DOM/ARIA/State, Never Screenshots Alone:** Screenshots illustrate findings; automated assertions MUST inspect real tree items, ARIA attributes, computed outlines, bounding boxes (`scrollWidth <= clientWidth`), and actual command outcomes.

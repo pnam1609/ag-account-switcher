@@ -16,6 +16,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added adaptive live `cli-server.json` switching (`core/src/switcher/cli_server.rs`): idle `agy server` daemons switch silently via `GetAuthStatus`, while active-turn `agy server` daemons preserve `RUNNING` checkpoints across `~/.gemini/antigravity-cli/jetbox_summaries_proto.pb` and `conversation_summaries.db` and immediately respawn via `agy server start` so open terminal `agy` TUIs auto-reconnect (`tryRediscover`) and resume streaming turns in-place.
   - Synchronized per-slot `*-unified-session` markers across `~/.gemini/*` and WSL2, and refined Auto-Switch CLI safety guards on Host and WSL2 to seamlessly rotate & resume `Shared Server` CLI sessions while continuing to fail closed on unmanaged `agy --no-server` sessions.
 
+### Fixed
+
+- **Queued Auto-Switch Re-Evaluation During In-Flight Background Quota Checks:**
+  - Queued follow-up Auto-Switch policy evaluation (`autoCheckPending`) and re-read the latest `autoSwitchEnabled` configuration after `recommend-fallback` resolves so enabling Auto-Switch or updating threshold/pool during a concurrent background refresh never drops immediate failover.
+- **Google Account Verification (`VALIDATION_REQUIRED`) & Suspended Account Action Flow:**
+  - Extracted and sanitized Google's `validation_url` and `appeal_url` from HTTP `403` Cloud Code responses (strictly allowing `https://*.google.com` links), persisted forbidden quota metadata even on freshly added accounts without prior quota snapshots, and cleared cached verification/appeal URLs automatically upon recovery or re-authentication.
+  - Updated the Sidebar **Verify** / **Appeal** button and QuickPick blocked-account action to check live account status first and open Google's verification or appeal URL in the browser (with **Refresh Status**, **Copy Verification URL**, and **Re-authenticate (OAuth)** actions) instead of looping interactive OAuth login, while still falling back to OAuth automatically when a refresh token genuinely fails (`invalid_grant`).
+  - Replaced the hardcoded `"Session expired · Re-authentication required"` text on blocked Hero and Standby cards with accurate account-state messaging (`Validation required · Verify Google account`, `Account suspended`, or `Access forbidden`) across Sidebar cards, QuickPick, Status Bar, and Hover Tooltip.
+- **Revoked OAuth Session Detection, Unhealthy-Active Auto-Switch & `fetchAvailableModels` Fallback Hydration:**
+  - Persisted revoked/expired OAuth refresh-token failures (`invalid_grant`) and non-validation Cloud Code `403` responses across Sidebar cards, QuickPick, Status Bar, and Hover Tooltip (`Session expired · Re-authentication required` / `Access forbidden`), allowed Auto-Switch to fail over immediately when the active account becomes blocked/revoked, and synthesized Gemini & Claude quota groups when falling back to `fetchAvailableModels` during primary quota summary outages.
+- **Activity Custom Pricing Precedence, Empty/Error Activity States, Stale Hub Status Cleanup & Non-Preset Poll Selector:**
+  - Prioritized explicit `antigravitySwitcher.modelPricing` user overrides ahead of the remote LiteLLM rate catalog (ignoring negative or non-finite values), pruned cached conversations when the local catalog becomes empty, surfaced Language Server trajectory failures with **Retry** recovery, cleared stale live-hub `userStatus` metadata when a hub exits or an active account switches/removes, and rendered custom non-preset `pollIntervalSeconds` values in the Sidebar footer selector.
+- **Non-Blocking Low-Quota Notification Toast & Auto-Switch Enablement:**
+  - Released the Auto-Switch evaluation guard immediately after displaying a non-modal low-quota warning toast so enabling Auto-Switch while an unread low-quota notification remains open in the VS Code Notification Center triggers failover immediately instead of waiting for toast dismissal.
+- **Offline `state.vscdb` Empty-Database Initialization & Pre-Switch `.vscdb.backup` Preservation:**
+  - Checked `sqlite_master` before reading `ItemTable` so staging credentials into a freshly created offline `state.vscdb` initializes `ItemTable` cleanly without failing on missing-table queries, and skipped redundant onboarding writes on already-synchronized databases so pre-switch `.vscdb.backup` snapshots retain the prior account state.
+
 ## [1.0.1] - 2027-01-01
 
 ### Changed

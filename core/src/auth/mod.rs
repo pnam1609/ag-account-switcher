@@ -3,11 +3,9 @@
 use crate::codec::extract_email_from_jwt;
 use crate::domain::{AccountProfile, GrantTrack, OAuthGrant};
 use crate::spec::{
-    build_hub_user_agent, CLOUDCODE_LOAD_ENDPOINTS, CONSUMER_OAUTH_SCOPES,
-    ENTERPRISE_FLEXIBLE_SCOPES, GOOGLE_AUTH_ENDPOINT, GOOGLE_TOKEN_ENDPOINT,
-    GOOGLE_USERINFO_ENDPOINT, GO_KEYRING_B64_PREFIX, OAUTH_EXPIRY_SAFETY_MARGIN_SECS,
-    PUBLIC_STANDARD_CLIENT_ID, PUBLIC_STANDARD_CLIENT_SECRET, PUBLIC_UNIFIED_GCP_CLIENT_ID,
-    PUBLIC_UNIFIED_GCP_CLIENT_SECRET,
+    build_hub_user_agent, CONSUMER_OAUTH_SCOPES, ENTERPRISE_FLEXIBLE_SCOPES, GO_KEYRING_B64_PREFIX,
+    OAUTH_EXPIRY_SAFETY_MARGIN_SECS, PUBLIC_STANDARD_CLIENT_ID, PUBLIC_STANDARD_CLIENT_SECRET,
+    PUBLIC_UNIFIED_GCP_CLIENT_ID, PUBLIC_UNIFIED_GCP_CLIENT_SECRET,
 };
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -163,8 +161,9 @@ where
     let csrf_state = generate_csrf_nonce();
     let (pkce_verifier, pkce_challenge) = generate_pkce_pair();
 
+    let auth_endpoint = crate::sandbox::google_auth_endpoint();
     let mut auth_url =
-        Url::parse(GOOGLE_AUTH_ENDPOINT).map_err(|e| format!("Invalid Google Auth URL: {}", e))?;
+        Url::parse(&auth_endpoint).map_err(|e| format!("Invalid Google Auth URL: {}", e))?;
     auth_url
         .query_pairs_mut()
         .append_pair("client_id", &creds.client_id)
@@ -194,8 +193,9 @@ where
         ("code_verifier", pkce_verifier.as_str()),
     ];
 
+    let token_endpoint = crate::sandbox::google_token_endpoint();
     let resp = http
-        .post(GOOGLE_TOKEN_ENDPOINT)
+        .post(&token_endpoint)
         .header(reqwest::header::USER_AGENT, build_hub_user_agent())
         .form(&form)
         .send()
@@ -613,8 +613,9 @@ async fn exchange_refresh_token_once(
         ("grant_type", "refresh_token"),
     ];
 
+    let token_endpoint = crate::sandbox::google_token_endpoint();
     let resp = http
-        .post(GOOGLE_TOKEN_ENDPOINT)
+        .post(&token_endpoint)
         .header(reqwest::header::USER_AGENT, build_hub_user_agent())
         .form(&params)
         .send()
@@ -655,8 +656,9 @@ async fn resolve_identity(
     access_token: &str,
     id_token: Option<&str>,
 ) -> (Option<String>, Option<String>) {
+    let userinfo_endpoint = crate::sandbox::google_userinfo_endpoint();
     if let Ok(resp) = http
-        .get(GOOGLE_USERINFO_ENDPOINT)
+        .get(&userinfo_endpoint)
         .bearer_auth(access_token)
         .header(reqwest::header::USER_AGENT, build_hub_user_agent())
         .send()
@@ -697,9 +699,9 @@ pub async fn discover_cloudcode_project(
     let payload = json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
     let ua = build_hub_user_agent();
 
-    for endpoint in CLOUDCODE_LOAD_ENDPOINTS {
+    for endpoint in crate::sandbox::cloudcode_load_endpoints() {
         let Ok(resp) = http
-            .post(endpoint)
+            .post(&endpoint)
             .bearer_auth(access_token)
             .header(reqwest::header::USER_AGENT, &ua)
             .json(&payload)
