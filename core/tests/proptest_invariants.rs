@@ -404,8 +404,19 @@ proptest! {
     fn prop_google_action_url_sanitizer_allows_only_https_google_domains(
         sub in "[a-z][a-z0-9-]{0,12}",
         path in "[a-zA-Z0-9/_-]{0,24}",
-        evil_tld in prop_oneof!["evil.com", "google.com.evil.com", "notgoogle.com", "localhost"],
-        bad_scheme in prop_oneof!["http", "javascript", "file", "data", "vscode"],
+        evil_tld in prop_oneof![
+            Just("evil.com"),
+            Just("google.com.evil.com"),
+            Just("notgoogle.com"),
+            Just("localhost"),
+        ],
+        bad_scheme in prop_oneof![
+            Just("http"),
+            Just("javascript"),
+            Just("file"),
+            Just("data"),
+            Just("vscode"),
+        ],
     ) {
         let valid = format!("https://{}.google.com/{}", sub, path);
         let sanitized = sanitize_google_action_url(&valid);
