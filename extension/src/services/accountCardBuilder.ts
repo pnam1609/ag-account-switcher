@@ -86,7 +86,7 @@ function toClampedWholePercent(pct: number): number {
   return Math.min(100, Math.max(0, Math.round(pct)));
 }
 
-function extractScalarFallbackPools(quota?: QuotaView): QuotaSummaryGroup[] {
+function extractScalarFallbackPools(quota?: QuotaView | null): QuotaSummaryGroup[] {
   if (!quota || quota.is_forbidden) {
     return [];
   }

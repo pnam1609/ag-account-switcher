@@ -307,8 +307,7 @@ export interface AccountView {
   disabled: boolean;
   has_device_profile: boolean;
   channels: Array<string>;
-  // TODO(S5-03 handoff to S6): widen to `string | null` once `accountCardBuilder.ts:311` coerces `account.name ?? undefined`.
-  name?: string;
+  name?: string | null;
   email: string;
   id: string;
 }
