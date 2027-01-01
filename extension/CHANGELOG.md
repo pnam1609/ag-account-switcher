@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Google Account Verification (`VALIDATION_REQUIRED`) & Suspended Account Action Flow:**
+  - Extracted and sanitized Google's `validation_url` and `appeal_url` from HTTP `403` Cloud Code responses (strictly allowing `https://*.google.com` links), persisted forbidden quota metadata even on freshly added accounts without prior quota snapshots, and cleared cached verification/appeal URLs automatically upon recovery or re-authentication.
+  - Updated the Sidebar **Verify** / **Appeal** button and QuickPick blocked-account action to check live account status first and open Google's verification or appeal URL in the browser (with **Refresh Status**, **Copy Verification URL**, and **Re-authenticate (OAuth)** actions) instead of looping interactive OAuth login, while still falling back to OAuth automatically when a refresh token genuinely fails (`invalid_grant`).
+  - Replaced the hardcoded `"Session expired · Re-authentication required"` text on blocked Hero and Standby cards with accurate account-state messaging (`Validation required · Verify Google account`, `Account suspended`, or `Access forbidden`) across Sidebar cards, QuickPick, Status Bar, and Hover Tooltip.
 - **Non-Blocking Low-Quota Notification Toast & Auto-Switch Enablement:**
   - Released the Auto-Switch evaluation guard immediately after displaying a non-modal low-quota warning toast so enabling Auto-Switch while an unread low-quota notification remains open in the VS Code Notification Center triggers failover immediately instead of waiting for toast dismissal.
 - **Offline `state.vscdb` Empty-Database Initialization & Pre-Switch `.vscdb.backup` Preservation:**

@@ -13,7 +13,8 @@ use ag_switcher_core::codec::{
     ProtoStateMapEntry, ProtoUnifiedStateEnvelope,
 };
 use ag_switcher_core::domain::{
-    fraction_to_pct, AccountProfile, GrantTrack, OAuthGrant, QuotaBucket, QuotaGroup, QuotaSnapshot,
+    fraction_to_pct, sanitize_google_action_url, AccountProfile, GrantTrack, OAuthGrant,
+    QuotaBucket, QuotaGroup, QuotaSnapshot,
 };
 use ag_switcher_core::policy::{
     select_failover_candidate, select_failover_candidate_with_live_pct, MonitoredQuotaPool,
@@ -230,6 +231,8 @@ proptest! {
             disabled: false,
             banned: false,
             validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
             created_at: 1_800_000_000,
             last_used: 1_800_000_000,
         });
@@ -273,6 +276,8 @@ proptest! {
                 disabled,
                 banned,
                 validation_blocked: blocked,
+                validation_url: None,
+                appeal_url: None,
                 created_at: 1_800_000_000,
                 last_used: 1_800_000_000,
             });
@@ -368,6 +373,8 @@ proptest! {
             disabled: false,
             banned: false,
             validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
             created_at: 1_800_000_000,
             last_used: 1_800_000_000,
         };
@@ -391,5 +398,30 @@ proptest! {
             let std_grant = parsed_std.expect("Standard/GCP grant present");
             prop_assert_eq!(std_grant.track, track);
         }
+    }
+
+    #[test]
+    fn prop_google_action_url_sanitizer_allows_only_https_google_domains(
+        sub in "[a-z][a-z0-9-]{0,12}",
+        path in "[a-zA-Z0-9/_-]{0,24}",
+        evil_tld in prop_oneof!["evil.com", "google.com.evil.com", "notgoogle.com", "localhost"],
+        bad_scheme in prop_oneof!["http", "javascript", "file", "data", "vscode"],
+    ) {
+        let valid = format!("https://{}.google.com/{}", sub, path);
+        let sanitized = sanitize_google_action_url(&valid);
+        prop_assert!(sanitized.is_some(), "Valid Google HTTPS URL must pass: {}", valid);
+        prop_assert!(sanitized.unwrap().starts_with("https://"));
+
+        let spoofed = format!("https://{}/{}", evil_tld, path);
+        prop_assert_eq!(sanitize_google_action_url(&spoofed), None);
+
+        let bad_proto = format!("{}://{}.google.com/{}", bad_scheme, sub, path);
+        prop_assert_eq!(sanitize_google_action_url(&bad_proto), None);
+
+        let with_port = format!("https://{}.google.com:8443/{}", sub, path);
+        prop_assert_eq!(sanitize_google_action_url(&with_port), None);
+
+        let with_userinfo = format!("https://attacker@{}.google.com/{}", sub, path);
+        prop_assert_eq!(sanitize_google_action_url(&with_userinfo), None);
     }
 }
