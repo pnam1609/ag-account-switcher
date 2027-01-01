@@ -151,12 +151,19 @@ pub fn discover_live_cli_server_in_dir(
     let mut sys = System::new();
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
-        ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+        ProcessRefreshKind::new()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet),
     );
 
     candidates.into_iter().find(|cand| {
-        sys.process(Pid::from_u32(cand.pid))
-            .is_some_and(|p| is_agy_binary_name(&p.name().to_string_lossy()))
+        sys.process(Pid::from_u32(cand.pid)).is_some_and(|p| {
+            let is_fake_sandbox_cli = crate::sandbox::is_sandboxed()
+                && p.cmd()
+                    .iter()
+                    .any(|a| a.to_string_lossy() == "--ag-fake-cli-server");
+            is_agy_binary_name(&p.name().to_string_lossy()) || is_fake_sandbox_cli
+        })
     })
 }
 
@@ -396,7 +403,6 @@ pub async fn hot_switch_cli_server_with_ops(
             ops_recycle
                 .preserve_cli_cascades(&running_cascade_ids)
                 .unwrap_or(0)
-                .max(running_cascade_ids.len())
         } else {
             0
         };
@@ -509,6 +515,7 @@ mod tests {
         cred_writes: AtomicUsize,
         terminated_pids: Mutex<Vec<u32>>,
         preserved_cascades: Mutex<Vec<Vec<String>>>,
+        preserve_override: Option<usize>,
         respawned_exes: Mutex<Vec<PathBuf>>,
     }
 
@@ -531,7 +538,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(cascade_ids.to_vec());
-            Ok(cascade_ids.len())
+            Ok(self.preserve_override.unwrap_or(cascade_ids.len()))
         }
 
         fn respawn_cli_server(&self, agy_exe: &Path) -> Result<(), String> {
@@ -728,5 +735,22 @@ mod tests {
             *ops_ok.respawned_exes.lock().unwrap(),
             vec![PathBuf::from("/opt/homebrew/bin/agy")]
         );
+
+        // 3. When `preserve_cli_cascades` persists 0 checkpoints, mode MUST NOT falsely report `hub_reconnected`
+        let ops_zero = Arc::new(RecordingCliOps {
+            resolved_exe: Some(PathBuf::from("/opt/homebrew/bin/agy")),
+            preserve_override: Some(0),
+            ..Default::default()
+        });
+        let out_zero = hot_switch_cli_server_with_ops(
+            &srv_act,
+            "new@gmail.com",
+            true,
+            Duration::from_millis(150),
+            ops_zero.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_zero.mode, "hot_switch");
     }
 }

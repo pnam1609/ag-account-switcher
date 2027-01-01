@@ -15,7 +15,7 @@ cli_srv_alive=0
 cli_srv_json="$HOME/.gemini/antigravity-cli/daemon/cli-server.json"
 if [ -f "$cli_srv_json" ]; then
   srv_pid=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$cli_srv_json" | head -n 1)
-  if [ -n "$srv_pid" ] && [ -d "/proc/$srv_pid" ]; then
+  if [ -n "$srv_pid" ] && [ -d "/proc/$srv_pid" ] && [ "$(cat "/proc/$srv_pid/comm" 2>/dev/null)" = "agy" ]; then
     cli_srv_alive=1
   fi
 fi
@@ -357,7 +357,7 @@ fn sync_wsl_bundle_into_sandbox(
         GeminiFileScope,
     };
     let wsl_gemini = root.join("wsl-home").join(".gemini");
-    write_gemini_fallback_files_in_dir(&wsl_gemini, profile, GeminiFileScope::CliOnly)?;
+    write_gemini_fallback_files_in_dir(&wsl_gemini, profile, GeminiFileScope::AllLocal)?;
     if auto_enable_cli_shared_server {
         let _ = ensure_cli_shared_server_auto_start_in_dir(&wsl_gemini);
     }

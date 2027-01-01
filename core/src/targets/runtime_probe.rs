@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as UnixCommandExt;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -272,12 +272,17 @@ fn read_live_cli_server_pid(sys: &System) -> Option<u32> {
         return None;
     }
     let proc_ = sys.process(Pid::from_u32(pid))?;
+    let is_fake_sandbox_cli = crate::sandbox::is_sandboxed()
+        && proc_
+            .cmd()
+            .iter()
+            .any(|a| a.to_string_lossy() == "--ag-fake-cli-server");
     let stem = Path::new(&*proc_.name().to_string_lossy())
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    (stem == "agy").then_some(pid)
+    (stem == "agy" || is_fake_sandbox_cli).then_some(pid)
 }
 
 /// Returns `true` when any `agy` CLI process (shared `agy server` daemon, shared-server-attached
@@ -365,9 +370,26 @@ pub fn is_standalone_agy_cli_active() -> bool {
     is_unmanaged_standalone_agy_cli_active()
 }
 
+fn resolve_sandboxed_agy_cli_binary(
+    sandbox_root: &Path,
+    preferred_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let p = preferred_exe?;
+    if !p.is_file() {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(sandbox_root).ok()?;
+    let canon_exe = std::fs::canonicalize(p).ok()?;
+    canon_exe.starts_with(&canon_root).then(|| p.to_path_buf())
+}
+
 /// Locate the installed `agy` CLI executable for respawning `agy server start`, preferring the
 /// `exePath` recorded in `cli-server.json` before checking standard per-OS install locations and `PATH`.
 pub fn locate_default_agy_cli_binary(preferred_exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(sandbox_root) = crate::sandbox::sandbox_root() {
+        return resolve_sandboxed_agy_cli_binary(&sandbox_root, preferred_exe);
+    }
+
     if let Some(p) = preferred_exe {
         if p.is_file() {
             return Some(p.to_path_buf());
@@ -410,40 +432,49 @@ pub fn locate_default_agy_cli_binary(preferred_exe: Option<&Path>) -> Option<Pat
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Spawn `agy server start` with sanitized environment variables and hidden console window so the
-/// shared local CLI daemon starts cleanly in the background without inheriting Extension Host IPC vars.
+/// Spawn `agy server start` with sanitized environment variables, hidden console window, and
+/// non-inheritable stdio handles so neither `agy server start` nor its detached background
+/// `agy server` daemon can inherit `ag-switcher-core`'s stdout/stderr IPC pipes (which would
+/// otherwise hang `CoreClient.execJson` on Windows until the 45s timeout).
 pub fn spawn_agy_cli_server_start(agy_exe: &Path) -> Result<(), String> {
-    use std::process::Stdio;
-
     if !agy_exe.is_file() {
         return Err(format!("agy CLI executable not found at {:?}", agy_exe));
     }
 
-    let mut cmd = Command::new(agy_exe);
-    sanitize_ide_relaunch_env(&mut cmd);
-    cmd.args(["server", "start"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
     #[cfg(target_os = "windows")]
     {
-        cmd.creation_flags(WIN_CREATE_NO_WINDOW);
+        run_win32_no_inherit_and_wait(agy_exe, &["server", "start"], 8_000)
     }
 
-    let status = cmd.status().map_err(|e| {
-        format!(
-            "Failed starting agy shared CLI server ({:?}): {}",
-            agy_exe, e
-        )
-    })?;
-    if !status.success() {
-        return Err(format!(
-            "agy server start exited with non-zero status {:?}",
-            status.code()
-        ));
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::process::Stdio;
+
+        let mut cmd = Command::new(agy_exe);
+        sanitize_ide_relaunch_env(&mut cmd);
+        cmd.args(["server", "start"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let status = cmd.status().map_err(|e| {
+            format!(
+                "Failed starting agy shared CLI server ({:?}): {}",
+                agy_exe, e
+            )
+        })?;
+        if !status.success() {
+            return Err(format!(
+                "agy server start exited with non-zero status {:?}",
+                status.code()
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub fn snapshot_client_launch_command(role: DetectedBinaryRole) -> (Option<PathBuf>, Vec<String>) {
@@ -1443,6 +1474,17 @@ pub fn classify_hub_host_from_entries(
     entries: &[ProcessEntrySnapshot],
     descendant_pid: u32,
 ) -> (Option<(u32, u32)>, HubHostKind) {
+    if crate::sandbox::is_sandboxed() {
+        if let Some(leaf) = entries.iter().find(|e| e.pid == descendant_pid) {
+            if leaf.args.iter().any(|a| a == "--ag-fake-hub")
+                && leaf.args.iter().any(|a| a == "--ag-fake-desktop-hub")
+            {
+                let root = leaf.ppid.unwrap_or(leaf.pid);
+                return (Some((root, root)), HubHostKind::DesktopApp);
+            }
+        }
+    }
+
     let Some((root_pid, window_host_pid)) =
         resolve_ide_window_host_from_entries(entries, descendant_pid)
     else {
@@ -1621,6 +1663,151 @@ fn spawn_win32_no_inherit_with_env(
         CloseHandle(pi.hProcess);
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn is_win32_batch_script(exe: &Path) -> bool {
+    exe.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+#[cfg(target_os = "windows")]
+fn has_unsafe_cmd_metachar(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '\r' | '\n'
+        )
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn run_win32_no_inherit_and_wait(exe: &Path, args: &[&str], timeout_ms: u32) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, GetExitCodeProcess, WaitForSingleObject, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let (app_path, mut cmd_wide): (PathBuf, Vec<u16>) = if is_win32_batch_script(exe) {
+        let exe_str = exe.to_string_lossy();
+        if has_unsafe_cmd_metachar(&exe_str) || args.iter().any(|a| has_unsafe_cmd_metachar(a)) {
+            return Err(format!(
+                "Refusing to execute batch launcher containing cmd.exe metacharacters: {:?}",
+                exe
+            ));
+        }
+        let comspec = std::env::var_os("ComSpec")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let mut inner = format!("\"{}\"", exe_str);
+        for a in args {
+            inner.push(' ');
+            inner.push_str(a);
+        }
+        let full_cmd = format!("\"{}\" /d /c \"{}\"", comspec.to_string_lossy(), inner);
+        let wide: Vec<u16> = OsStr::new(&full_cmd).encode_wide().chain(Some(0)).collect();
+        (comspec, wide)
+    } else {
+        let mut wide = quote_win32_arg(exe.as_os_str());
+        for a in args {
+            wide.push(u16::from(b' '));
+            wide.extend(quote_win32_arg(OsStr::new(a)));
+        }
+        wide.push(0);
+        (exe.to_path_buf(), wide)
+    };
+
+    let app_wide: Vec<u16> = app_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let env_block = build_sanitized_win32_env_block();
+    let cwd_wide: Option<Vec<u16>> = exe
+        .parent()
+        .map(|d| d.as_os_str().encode_wide().chain(Some(0)).collect());
+    let cwd_ptr = cwd_wide
+        .as_ref()
+        .map(|v| v.as_ptr())
+        .unwrap_or(std::ptr::null());
+
+    let primary_flags = WIN_CREATE_BREAKAWAY_FROM_JOB
+        | WIN_CREATE_NO_WINDOW
+        | WIN_CREATE_NEW_PROCESS_GROUP
+        | WIN_CREATE_UNICODE_ENV;
+    let fallback_flags =
+        WIN_CREATE_NO_WINDOW | WIN_CREATE_NEW_PROCESS_GROUP | WIN_CREATE_UNICODE_ENV;
+
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut spawn_with_flags = |flags: u32| -> Result<(), u32> {
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        pi = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            CreateProcessW(
+                app_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0, // bInheritHandles = FALSE (prevents background daemon from holding IPC pipes!)
+                flags,
+                env_block.as_ptr() as *const std::ffi::c_void,
+                cwd_ptr,
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(())
+        }
+    };
+
+    if let Err(code) = spawn_with_flags(primary_flags) {
+        if code == 5 {
+            spawn_with_flags(fallback_flags).map_err(|err_code| {
+                format!(
+                    "Failed starting agy shared CLI server ({:?}): Win32 error {}",
+                    exe, err_code
+                )
+            })?;
+        } else {
+            return Err(format!(
+                "Failed starting agy shared CLI server ({:?}): Win32 error {}",
+                exe, code
+            ));
+        }
+    }
+
+    let wait_res = unsafe { WaitForSingleObject(pi.hProcess, timeout_ms) };
+    let result = if wait_res == WAIT_OBJECT_0 {
+        let mut exit_code: u32 = 0;
+        let got_code = unsafe { GetExitCodeProcess(pi.hProcess, &mut exit_code) != 0 };
+        if got_code && exit_code != 0 {
+            Err(format!(
+                "agy server start exited with non-zero status Some({})",
+                exit_code
+            ))
+        } else {
+            Ok(())
+        }
+    } else if wait_res == WAIT_TIMEOUT {
+        // The launcher may still be initializing its detached background daemon; let
+        // `wait_for_new_cli_server` poll `cli-server.json` without hanging Extension Host IPC.
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed waiting for agy server start ({:?}): wait status {}",
+            exe, wait_res
+        ))
+    };
+
+    unsafe {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1998,6 +2185,82 @@ mod tests {
         assert_eq!(
             classify_hub_host_from_entries(&entries, 5099),
             (None, HubHostKind::Standalone)
+        );
+    }
+
+    #[test]
+    fn sandbox_agy_cli_binary_resolution_rejects_external_and_missing_paths() {
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+
+        let inside_bin = sandbox.path().join("bin").join("fake-agy.cmd");
+        std::fs::create_dir_all(inside_bin.parent().unwrap()).unwrap();
+        std::fs::write(&inside_bin, "@echo off\r\n").unwrap();
+
+        let outside_bin = outside.path().join("host-agy.exe");
+        std::fs::write(&outside_bin, "host").unwrap();
+
+        assert_eq!(
+            resolve_sandboxed_agy_cli_binary(sandbox.path(), Some(&inside_bin)),
+            Some(inside_bin.clone())
+        );
+        assert_eq!(
+            resolve_sandboxed_agy_cli_binary(sandbox.path(), Some(&outside_bin)),
+            None
+        );
+        assert_eq!(resolve_sandboxed_agy_cli_binary(sandbox.path(), None), None);
+    }
+
+    #[test]
+    fn spawn_agy_cli_server_start_runs_launcher_with_zero_handle_inheritance_and_checks_exit_code()
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("spawned.txt");
+
+        #[cfg(target_os = "windows")]
+        let (ok_launcher, fail_launcher) = {
+            let ok = tmp.path().join("ok-launcher.cmd");
+            let fail = tmp.path().join("fail-launcher.cmd");
+            std::fs::write(
+                &ok,
+                format!(
+                    "@echo off\r\necho %1-%2>\"{}\"\r\nexit /b 0\r\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(&fail, "@echo off\r\nexit /b 7\r\n").unwrap();
+            (ok, fail)
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let (ok_launcher, fail_launcher) = {
+            use std::os::unix::fs::PermissionsExt;
+            let ok = tmp.path().join("ok-launcher.sh");
+            let fail = tmp.path().join("fail-launcher.sh");
+            std::fs::write(
+                &ok,
+                format!(
+                    "#!/bin/sh\necho \"$1-$2\" > \"{}\"\nexit 0\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(&fail, "#!/bin/sh\nexit 7\n").unwrap();
+            std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (ok, fail)
+        };
+
+        spawn_agy_cli_server_start(&ok_launcher).expect("valid launcher should succeed");
+        let recorded = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(recorded.trim(), "server-start");
+
+        let err = spawn_agy_cli_server_start(&fail_launcher).unwrap_err();
+        assert!(
+            err.contains("non-zero status"),
+            "unexpected error for failing launcher: {}",
+            err
         );
     }
 }

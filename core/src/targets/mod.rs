@@ -578,17 +578,18 @@ pub async fn execute_account_switch_with_options(
     let (ide_hub_handled, shared_creds_synced) = if (wants_ide || wants_classic)
         && !live_hubs.is_empty()
     {
-        let report = hub_rpc::hot_reconnect_hubs_filtered(
+        let scope = combined_gemini_scope(wants_ide, wants_classic, wants_agy);
+        let report = hub_rpc::hot_reconnect_hubs_filtered_with_scope(
             vault,
             &profile,
             &live_hubs,
             initiator_host_pid,
             hub_filter,
+            scope,
         )
         .await?;
 
         if report.outcome.mode == "credentials_only" {
-            let scope = combined_gemini_scope(wants_ide, wants_classic, wants_agy);
             let profile_creds = profile.clone();
             tokio::task::spawn_blocking(move || {
                 sync_shared_host_credentials(&profile_creds, scope)
@@ -599,10 +600,11 @@ pub async fn execute_account_switch_with_options(
         } else {
             initiator_reconnect_required = report.initiator_reconnect_required;
             desktop_hub_outcome = report.desktop_outcome;
-            if wants_ide {
+            let ide_handled = wants_ide && report.ide_hubs_handled;
+            if ide_handled {
                 outcomes.push(report.outcome);
             }
-            (wants_ide, true)
+            (ide_handled, true)
         }
     } else if wants_ide || wants_classic || wants_agy {
         let scope = combined_gemini_scope(wants_ide, wants_classic, wants_agy);

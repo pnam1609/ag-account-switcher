@@ -592,6 +592,7 @@ pub async fn probe_hub_status(workspace_hint: Option<&str>) -> Result<HubStatusR
 pub struct HubAdoptionReport {
     pub outcome: ClientSwitchOutcome,
     pub initiator_reconnect_required: bool,
+    pub ide_hubs_handled: bool,
     pub desktop_outcome: Option<ClientSwitchOutcome>,
 }
 
@@ -629,6 +630,7 @@ pub trait HubReconnectOps: Send + Sync {
 struct ProductionHubReconnectOps {
     vault_root: PathBuf,
     profile: AccountProfile,
+    file_scope: GeminiFileScope,
 }
 
 impl HubReconnectOps for ProductionHubReconnectOps {
@@ -639,7 +641,7 @@ impl HubReconnectOps for ProductionHubReconnectOps {
     fn write_credentials(&self) -> Result<(), String> {
         write_unified_slot(&self.profile, true)?;
         write_standard_slot(&self.profile)?;
-        write_gemini_fallback_files(&self.profile, GeminiFileScope::AllLocal)?;
+        write_gemini_fallback_files(&self.profile, self.file_scope)?;
         Ok(())
     }
 
@@ -734,9 +736,33 @@ pub async fn hot_reconnect_hubs_filtered(
     initiator_host_pid: Option<u32>,
     target_filter: HubTargetFilter,
 ) -> Result<HubAdoptionReport, String> {
+    let file_scope = match target_filter {
+        HubTargetFilter::All => GeminiFileScope::AllLocal,
+        HubTargetFilter::IdeOnly | HubTargetFilter::DesktopOnly => GeminiFileScope::DesktopAndHub,
+    };
+    hot_reconnect_hubs_filtered_with_scope(
+        vault,
+        profile,
+        live_hubs,
+        initiator_host_pid,
+        target_filter,
+        file_scope,
+    )
+    .await
+}
+
+pub async fn hot_reconnect_hubs_filtered_with_scope(
+    vault: &Vault,
+    profile: &AccountProfile,
+    live_hubs: &[DiscoveredHub],
+    initiator_host_pid: Option<u32>,
+    target_filter: HubTargetFilter,
+    file_scope: GeminiFileScope,
+) -> Result<HubAdoptionReport, String> {
     let ops: Arc<dyn HubReconnectOps> = Arc::new(ProductionHubReconnectOps {
         vault_root: vault.root().to_path_buf(),
         profile: profile.clone(),
+        file_scope,
     });
     hot_reconnect_hub_list_with_filter_and_timeout(
         live_hubs,
@@ -799,6 +825,7 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
                 detail: "No running agy hub detected; credentials synced silently.".to_string(),
             },
             initiator_reconnect_required: false,
+            ide_hubs_handled: false,
             desktop_outcome: None,
         });
     }
@@ -809,10 +836,14 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
         .map_err(|e| format!("Process snapshot worker join error: {}", e))?;
 
     let mut filtered_hubs: Vec<DiscoveredHub> = Vec::with_capacity(initial_hubs.len());
+    let mut filtered_ide_hub_count = 0usize;
     let mut sibling_unselected_hub_count = 0usize;
     for hub in initial_hubs {
         let (_, kind) = runtime_probe::classify_hub_host_from_entries(&entries, hub.pid);
         if target_filter.includes_host_kind(kind) {
+            if kind != HubHostKind::DesktopApp {
+                filtered_ide_hub_count += 1;
+            }
             filtered_hubs.push(hub.clone());
         } else {
             sibling_unselected_hub_count += 1;
@@ -827,6 +858,7 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
                 detail: "No matching target hub running; credentials synced silently.".to_string(),
             },
             initiator_reconnect_required: false,
+            ide_hubs_handled: false,
             desktop_outcome: None,
         });
     }
@@ -885,6 +917,7 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
                 ),
             },
             initiator_reconnect_required: false,
+            ide_hubs_handled: filtered_ide_hub_count > 0,
             desktop_outcome,
         });
     }
@@ -1011,6 +1044,7 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
                 ),
             },
             initiator_reconnect_required: false,
+            ide_hubs_handled: filtered_ide_hub_count > 0,
             desktop_outcome,
         });
     }
@@ -1089,6 +1123,17 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
                     .cloned()
                     .collect();
 
+                // Antigravity Desktop (`AG App` v2.42+) respawns its child LS at 0ms on exit code 42.
+                // Pre-stage this group's staggered RUNNING checkpoint BEFORE terminating the Desktop LS
+                // so a sub-millisecond Gen-2 `Store.Init()` can never observe stale `IDLE` for AG App's
+                // threads or `RUNNING` for a sibling IDE's threads while `write_credentials()` runs.
+                if group.host_kind == HubHostKind::DesktopApp
+                    && !group.running_cascade_ids.is_empty()
+                {
+                    let _ = ops_recycle
+                        .apply_staggered_checkpoint(&group.running_cascade_ids, &demoted);
+                }
+
                 for hub in &group.hubs {
                     if group.host_kind == HubHostKind::DesktopApp {
                         ops_recycle.terminate_desktop_hub_pid(hub.pid);
@@ -1163,6 +1208,7 @@ pub async fn hot_reconnect_hub_list_with_filter_and_timeout(
             detail,
         },
         initiator_reconnect_required,
+        ide_hubs_handled: filtered_ide_hub_count > 0,
         desktop_outcome,
     })
 }
@@ -2097,6 +2143,7 @@ mod tests {
             .unwrap();
 
         assert!(report.initiator_reconnect_required);
+        assert!(report.ide_hubs_handled);
         assert_eq!(report.outcome.mode, "hub_reconnected");
         let desk_out = report
             .desktop_outcome
@@ -2111,11 +2158,13 @@ mod tests {
         assert_eq!(counters_ag_ide.auth_calls.load(Ordering::SeqCst), 1);
         assert_eq!(counters_app.auth_calls.load(Ordering::SeqCst), 0);
 
-        // Staggered checkpoints isolate VS Code's `cid_vsc` first, then AG App's `cid_app`!
+        // Staggered checkpoints isolate VS Code's `cid_vsc` first, then pre-stage + re-assert AG App's `cid_app`
+        // (pre-staging BEFORE exit-42 termination closes the 0ms immediate respawn race)!
         assert_eq!(
             *ops.staggered_checkpoints.lock().unwrap(),
             vec![
                 (vec![cid_vsc.to_string()], vec![cid_app.to_string()]),
+                (vec![cid_app.to_string()], vec![cid_vsc.to_string()]),
                 (vec![cid_app.to_string()], vec![cid_vsc.to_string()]),
             ]
         );
@@ -2210,6 +2259,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!rep_desk.initiator_reconnect_required);
+        assert!(!rep_desk.ide_hubs_handled);
         assert_eq!(
             rep_desk.desktop_outcome.unwrap().mode,
             "hot_switch_in_place"
@@ -2242,6 +2292,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(rep_ide.ide_hubs_handled);
         assert!(rep_ide.desktop_outcome.is_none());
         assert_eq!(counters_vsc.auth_calls.load(Ordering::SeqCst), 1);
         assert_eq!(counters_app_active.auth_calls.load(Ordering::SeqCst), 0);

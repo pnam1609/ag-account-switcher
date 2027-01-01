@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -8,6 +8,7 @@ import {
   type ElectronApplication,
   expect,
   type Frame,
+  type Locator,
   type Page,
   test as base,
 } from '@playwright/test';
@@ -195,6 +196,32 @@ export interface FakeHubControlState {
   currentPid?: number;
 }
 
+export interface FakeDesktopAppControlState extends FakeHubControlState {
+  supervisorPid?: number;
+  lastExitCode?: number | null;
+  lastExitSignal?: string | null;
+  exitHistory?: Array<{ exitCode: number | null; exitSignal: string | null; atMs: number }>;
+}
+
+export interface FakeCliServerControlState {
+  activeEmail: string;
+  runningCascades?: string[];
+  expectedResumeCascades?: string[];
+  stallGetAuthStatusMs?: number;
+  refuseEmailAdoption?: boolean;
+  omitExePath?: boolean;
+  fallbackFileOnly?: boolean;
+  launcherExePath?: string;
+  getAuthStatusCalls?: number;
+  bootGeneration?: number;
+  respawnCommandCalls?: number;
+  bootProtoRunningIds?: string[];
+  resumedFromRunningProto?: boolean;
+  streamedChunks?: string[];
+  currentPort?: number;
+  currentPid?: number;
+}
+
 export interface CompanionDiagnostics {
   reconnectCount: number;
   currentHubPort: number | null;
@@ -213,6 +240,8 @@ interface WorkerWorkbenchSession {
   mockGoogle: MockGoogleCloudServer | null;
   coreBinPath: string;
   activePeers: PeerWorkbenchHandle[];
+  fakeDesktopProc: ChildProcess | null;
+  fakeCliProc: ChildProcess | null;
 }
 
 export interface SpawnPeerWorkbenchOptions {
@@ -281,7 +310,9 @@ export class WorkbenchTestController {
       await peer?.close().catch(() => undefined);
     }
 
-    // 1. Stop any running fake hub first before wiping sandbox files
+    // 1. Stop any running fake hubs, fake Desktop App supervisor, and fake CLI server before wiping sandbox files
+    await this.stopFakeDesktopApp();
+    await this.stopFakeCliServer();
     await this.companionRpc('stopHub').catch(() => undefined);
 
     // 2. Wipe mutable sandbox contents WITHOUT deleting watched directory inodes (`vault`, `home/.gemini/*`)
@@ -303,13 +334,15 @@ export class WorkbenchTestController {
     clearDirectoryChildrenPreservingDirs(
       path.join(this.sandboxRoot, 'home', '.gemini', 'antigravity', 'daemon'),
     );
-    for (const sub of ['appdata', 'keyring', 'wsl-home']) {
+    for (const sub of ['appdata', 'keyring', 'wsl-home', 'bin']) {
       rmSyncWithRetries(path.join(this.sandboxRoot, sub));
     }
     for (const file of ['clipboard.txt', 'runtime-state.json']) {
       rmSyncWithRetries(path.join(this.sandboxRoot, file));
     }
     rmSyncWithRetries(path.join(this.slotDir, 'hub-control.json'));
+    rmSyncWithRetries(path.join(this.slotDir, 'desktop-hub-control.json'));
+    rmSyncWithRetries(path.join(this.slotDir, 'cli-server-control.json'));
     rmSyncWithRetries(path.join(this.slotDir, 'opened-urls.json'));
     rmSyncWithRetries(
       path.join(
@@ -642,6 +675,294 @@ export class WorkbenchTestController {
     return JSON.parse(fs.readFileSync(controlPath, 'utf8')) as FakeHubControlState;
   }
 
+  public async startFakeDesktopApp(initial: FakeDesktopAppControlState): Promise<void> {
+    await this.stopFakeDesktopApp();
+    const controlPath = path.join(this.slotDir, 'desktop-hub-control.json');
+    const fullState: FakeDesktopAppControlState = {
+      gemini5hFraction: 0.92,
+      claude5hFraction: 0.64,
+      runningCascades: [],
+      expectedResumeCascades: [],
+      stallGetAuthStatusMs: 0,
+      getAuthStatusCalls: 0,
+      bootGeneration: 1,
+      bootProtoRunningIds: [],
+      resumedFromRunningProto: false,
+      streamedChunks: [],
+      exitHistory: [],
+      currentPort: 0,
+      currentPid: 0,
+      ...initial,
+    };
+    fs.writeFileSync(controlPath, JSON.stringify(fullState, null, 2), 'utf8');
+
+    const supScript = path.join(__dirname, 'fake-desktop-supervisor.mjs');
+    const proc = spawn(
+      process.execPath,
+      [supScript, '--sandbox-root', this.sandboxRoot, '--state-file', controlPath, '--hub-slot', 'ag-app'],
+      {
+        env: { ...process.env, AG_SWITCHER_SANDBOX_ROOT: this.sandboxRoot },
+        stdio: 'ignore',
+        windowsHide: true,
+      },
+    );
+    this.session.fakeDesktopProc = proc;
+
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      try {
+        const cur = this.readDesktopAppControl();
+        if (cur.currentPid && cur.currentPid > 0 && cur.currentPort && cur.currentPort > 0) {
+          const hubJson = path.join(
+            this.sandboxRoot,
+            'home',
+            '.gemini',
+            'antigravity',
+            'daemon',
+            `hub_${cur.currentPort}.json`,
+          );
+          if (fs.existsSync(hubJson)) {
+            return;
+          }
+        }
+      } catch {
+        // retry
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error('Timed out waiting for fake Desktop App hub to register hub_<port>.json');
+  }
+
+  public readDesktopAppControl(): FakeDesktopAppControlState {
+    const controlPath = path.join(this.slotDir, 'desktop-hub-control.json');
+    return JSON.parse(fs.readFileSync(controlPath, 'utf8')) as FakeDesktopAppControlState;
+  }
+
+  public updateDesktopAppControl(
+    patch: Partial<FakeDesktopAppControlState>,
+  ): FakeDesktopAppControlState {
+    const controlPath = path.join(this.slotDir, 'desktop-hub-control.json');
+    const curr = this.readDesktopAppControl();
+    const next = { ...curr, ...patch };
+    const tmp = `${controlPath}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    renameSyncWithRetries(tmp, controlPath);
+    return next;
+  }
+
+  public async stopFakeDesktopApp(): Promise<void> {
+    const controlPath = path.join(this.slotDir, 'desktop-hub-control.json');
+    let state: FakeDesktopAppControlState | null = null;
+    if (fs.existsSync(controlPath)) {
+      try {
+        state = JSON.parse(fs.readFileSync(controlPath, 'utf8')) as FakeDesktopAppControlState;
+      } catch {
+        state = null;
+      }
+    }
+    if (this.session.fakeDesktopProc && !this.session.fakeDesktopProc.killed) {
+      try {
+        this.session.fakeDesktopProc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    this.session.fakeDesktopProc = null;
+    for (const pid of [state?.supervisorPid, state?.currentPid]) {
+      if (pid && pid > 0) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // already dead
+        }
+      }
+    }
+    if (state?.currentPort && state.currentPort > 0) {
+      rmSyncWithRetries(
+        path.join(
+          this.sandboxRoot,
+          'home',
+          '.gemini',
+          'antigravity',
+          'daemon',
+          `hub_${state.currentPort}.json`,
+        ),
+      );
+    }
+  }
+
+  public async startFakeCliServer(initial: FakeCliServerControlState): Promise<void> {
+    await this.stopFakeCliServer();
+    const controlPath = path.join(this.slotDir, 'cli-server-control.json');
+    const cliScript = path.join(__dirname, 'fake-cli-server.mjs');
+    const binDir = path.join(this.sandboxRoot, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+
+    let launcherExePath: string | undefined;
+    if (!initial.omitExePath) {
+      if (process.platform === 'win32') {
+        launcherExePath = path.join(binDir, 'fake-agy-launcher.cmd');
+        fs.writeFileSync(
+          launcherExePath,
+          `@echo off\r\n"${process.execPath}" "${cliScript}" --ag-fake-cli-server --respawn-cli --sandbox-root "${this.sandboxRoot}" --state-file "${controlPath}"\r\n`,
+          'utf8',
+        );
+      } else {
+        launcherExePath = path.join(binDir, 'fake-agy-launcher.sh');
+        fs.writeFileSync(
+          launcherExePath,
+          `#!/bin/sh\nexec "${process.execPath}" "${cliScript}" --ag-fake-cli-server --respawn-cli --sandbox-root "${this.sandboxRoot}" --state-file "${controlPath}"\n`,
+          'utf8',
+        );
+        fs.chmodSync(launcherExePath, 0o755);
+      }
+    }
+
+    const fullState: FakeCliServerControlState = {
+      runningCascades: [],
+      expectedResumeCascades: [],
+      stallGetAuthStatusMs: 0,
+      refuseEmailAdoption: false,
+      omitExePath: false,
+      fallbackFileOnly: false,
+      launcherExePath,
+      getAuthStatusCalls: 0,
+      bootGeneration: 1,
+      respawnCommandCalls: 0,
+      bootProtoRunningIds: [],
+      resumedFromRunningProto: false,
+      streamedChunks: [],
+      currentPort: 0,
+      currentPid: 0,
+      ...initial,
+    };
+    fs.writeFileSync(controlPath, JSON.stringify(fullState, null, 2), 'utf8');
+
+    const proc = spawn(
+      process.execPath,
+      [cliScript, '--ag-fake-cli-server', '--sandbox-root', this.sandboxRoot, '--state-file', controlPath],
+      {
+        env: { ...process.env, AG_SWITCHER_SANDBOX_ROOT: this.sandboxRoot },
+        stdio: 'ignore',
+        windowsHide: true,
+      },
+    );
+    this.session.fakeCliProc = proc;
+
+    const daemonDir = path.join(this.sandboxRoot, 'home', '.gemini', 'antigravity-cli', 'daemon');
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      try {
+        const cur = this.readCliServerControl();
+        if (cur.currentPid && cur.currentPid > 0 && cur.currentPort && cur.currentPort > 0) {
+          const discFile = cur.fallbackFileOnly
+            ? path.join(daemonDir, `cli_${cur.currentPort}.json`)
+            : path.join(daemonDir, 'cli-server.json');
+          if (fs.existsSync(discFile)) {
+            return;
+          }
+        }
+      } catch {
+        // retry
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error('Timed out waiting for fake CLI shared server to write cli-server.json');
+  }
+
+  public readCliServerControl(): FakeCliServerControlState {
+    const controlPath = path.join(this.slotDir, 'cli-server-control.json');
+    return JSON.parse(fs.readFileSync(controlPath, 'utf8')) as FakeCliServerControlState;
+  }
+
+  public updateCliServerControl(
+    patch: Partial<FakeCliServerControlState>,
+  ): FakeCliServerControlState {
+    const controlPath = path.join(this.slotDir, 'cli-server-control.json');
+    const curr = this.readCliServerControl();
+    const next = { ...curr, ...patch };
+    const tmp = `${controlPath}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    renameSyncWithRetries(tmp, controlPath);
+    return next;
+  }
+
+  public async stopFakeCliServer(): Promise<void> {
+    const controlPath = path.join(this.slotDir, 'cli-server-control.json');
+    const daemonDir = path.join(this.sandboxRoot, 'home', '.gemini', 'antigravity-cli', 'daemon');
+    const pidsToKill = new Set<number>();
+    if (fs.existsSync(controlPath)) {
+      try {
+        const st = JSON.parse(fs.readFileSync(controlPath, 'utf8')) as FakeCliServerControlState;
+        if (st.currentPid && st.currentPid > 0) pidsToKill.add(st.currentPid);
+      } catch {
+        // ignore
+      }
+    }
+    if (fs.existsSync(daemonDir)) {
+      for (const entry of fs.readdirSync(daemonDir)) {
+        if (entry === 'cli-server.json' || (entry.startsWith('cli_') && entry.endsWith('.json'))) {
+          try {
+            const doc = JSON.parse(fs.readFileSync(path.join(daemonDir, entry), 'utf8')) as {
+              pid?: number;
+            };
+            if (doc.pid && doc.pid > 0) pidsToKill.add(doc.pid);
+          } catch {
+            // ignore
+          }
+          rmSyncWithRetries(path.join(daemonDir, entry));
+        }
+      }
+    }
+    if (this.session.fakeCliProc && !this.session.fakeCliProc.killed) {
+      try {
+        this.session.fakeCliProc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    this.session.fakeCliProc = null;
+    for (const pid of pidsToKill) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // already dead
+      }
+    }
+  }
+
+  public async readStatusBarHoverSvg(
+    statusBarLocator: Locator,
+  ): Promise<{ alt: string; svg: string }> {
+    await this.page.mouse.move(4, 4);
+    await statusBarLocator.hover();
+    const img = this.page
+      .locator('.monaco-hover img[src^="data:image/svg+xml;base64,"]')
+      .first();
+    try {
+      await img.waitFor({ state: 'visible', timeout: 8_000 });
+    } catch {
+      await this.page.mouse.move(4, 4);
+      await new Promise((r) => setTimeout(r, 150));
+      await statusBarLocator.hover();
+      await img.waitFor({ state: 'visible', timeout: 8_000 });
+    }
+
+    const src = (await img.getAttribute('src')) || '';
+    const alt = (await img.getAttribute('alt')) || '';
+    const b64 = src.slice('data:image/svg+xml;base64,'.length);
+    const svg = Buffer.from(b64, 'base64').toString('utf8');
+
+    await this.page.mouse.move(4, 4);
+    await this.page
+      .locator('.monaco-hover')
+      .first()
+      .waitFor({ state: 'hidden', timeout: 4_000 })
+      .catch(() => undefined);
+
+    return { alt, svg };
+  }
+
   public updateHubControl(patch: Partial<FakeHubControlState>): FakeHubControlState {
     const controlPath = path.join(this.slotDir, 'hub-control.json');
     const curr = this.readHubControl();
@@ -708,6 +1029,8 @@ export class WorkbenchTestController {
       mockGoogle: this.session.mockGoogle,
       coreBinPath: this.session.coreBinPath,
       activePeers: [],
+      fakeDesktopProc: null,
+      fakeCliProc: null,
     };
     const peerCtrl = new WorkbenchTestController(peerSession);
     await peerCtrl.companionRpc('ping', {}, 30_000);
@@ -1044,6 +1367,8 @@ async function createWorkbenchSession(
     mockGoogle,
     coreBinPath,
     activePeers: [],
+    fakeDesktopProc: null,
+    fakeCliProc: null,
   };
 
   // Wait until the companion extension's RPC listener inside the Extension Host is live
@@ -1055,6 +1380,9 @@ async function createWorkbenchSession(
 }
 
 async function teardownWorkbenchSession(session: WorkerWorkbenchSession): Promise<void> {
+  const ctrl = new WorkbenchTestController(session);
+  await ctrl.stopFakeDesktopApp().catch(() => undefined);
+  await ctrl.stopFakeCliServer().catch(() => undefined);
   while (session.activePeers.length > 0) {
     const peer = session.activePeers.pop();
     await peer?.close().catch(() => undefined);

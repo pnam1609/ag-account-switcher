@@ -241,8 +241,7 @@ fn unix_to_rfc3339(ts_raw: i64) -> String {
 }
 
 pub fn unified_session_marker_file() -> Option<PathBuf> {
-    crate::sandbox::resolve_home_dir()
-        .map(|h| h.join(".gemini").join("antigravity-unified-session"))
+    resolve_gemini_root_dir().map(|g| g.join("antigravity-unified-session"))
 }
 
 pub fn has_unified_environment_markers() -> bool {
@@ -470,8 +469,7 @@ pub fn parse_stored_grant_wire(
 }
 
 fn read_existing_gemini_unified_wire() -> Option<String> {
-    let home = crate::sandbox::resolve_home_dir()?;
-    let gemini_root = home.join(".gemini");
+    let gemini_root = resolve_gemini_root_dir()?;
     [
         gemini_root.join("jetski-standalone-oauth-token-unified"),
         gemini_root
@@ -487,8 +485,7 @@ fn read_existing_gemini_unified_wire() -> Option<String> {
 }
 
 fn read_existing_gemini_standard_wire() -> Option<String> {
-    let home = crate::sandbox::resolve_home_dir()?;
-    let gemini_root = home.join(".gemini");
+    let gemini_root = resolve_gemini_root_dir()?;
     [
         gemini_root.join("jetski-standalone-oauth-token"),
         gemini_root
