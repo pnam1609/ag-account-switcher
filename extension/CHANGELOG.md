@@ -19,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Cleaner Account Card Headers with `[⋯]` Overflow Menu & Right-Aligned Active Tier Badge:**
-  - Removed the standalone `[🔑]` Copy Token button from Active Hero and Standby card headers and replaced it with a compact **`[⋯]` overflow menu** (`Add OAuth Channel…`, `Copy Refresh Token`, and `Delete Account`, with keyboard `ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape` navigation and High Contrast theme parity).
+  - Removed the standalone `[🔑]` Copy Token button from Active Hero and Standby card headers and replaced it with a compact **`[⋯]` overflow menu** (`Add OAuth Channel` with `Unified 2.40+ · Enterprise` sublabel, `Copy Refresh Token`, and `Delete Account`, with keyboard `ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape` navigation and High Contrast theme parity).
   - Right-aligned the Active Account Hero Card's tier badge directly beside `[⋯]` to match Standby cards (`[Tier] [⇄] [⋯]`), freeing horizontal space for long emails at `240px`.
   - Added a per-row `$(trash)` Delete Account button alongside `$(key)` Copy Refresh Token in the QuickPick switcher, and upgraded the delete confirmation modal for active accounts to name the fallback standby account and automatically switch to it on confirmation.
 - **Disabled Redundant In-Webview Right-Click Menus:**

@@ -65,8 +65,10 @@ function renderCardMenuControl(
     `aria-haspopup="menu" aria-expanded="${isOpen ? 'true' : 'false'}" aria-controls="card-menu-${safeId}" ` +
     `title="More actions for ${safeEmail}" aria-label="More actions for ${safeEmail}">${ICON_MORE}</button>` +
     `<div id="card-menu-${safeId}" class="card-menu${isOpen ? '' : ' hidden'}" role="menu" aria-label="Actions for ${safeEmail}">` +
-    `<button type="button" class="card-menu-opt" role="menuitem" data-action="add-account-channel" data-id="${safeTrackingId}">` +
-    `${ICON_CHANNEL}<span>Add OAuth Channel…</span>` +
+    `<button type="button" class="card-menu-opt has-sub" role="menuitem" data-action="add-account-channel" data-id="${safeTrackingId}" ` +
+    `title="Authorize Unified 2.40+, Google Cloud / Vertex AI Enterprise, or Standard OAuth channel for ${safeEmail}">` +
+    `${ICON_CHANNEL}` +
+    `<span class="card-menu-copy"><span class="card-menu-title">Add OAuth Channel</span><span class="card-menu-sub">Unified 2.40+ · Enterprise</span></span>` +
     `</button>` +
     `<button type="button" class="card-menu-opt" role="menuitem" data-action="copy-account-token" data-id="${safeTrackingId}">` +
     `${ICON_KEY}<span>Copy Refresh Token</span>` +

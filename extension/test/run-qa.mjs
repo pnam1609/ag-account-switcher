@@ -5259,8 +5259,12 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         const heroMenuEl = document.querySelector('.hero-card .card-menu');
         const heroMenuRect = heroMenuEl?.getBoundingClientRect();
         const heroMenuLabels = heroMenuEl
-          ? [...heroMenuEl.querySelectorAll('.card-menu-opt')].map(el => el.textContent?.trim())
+          ? [...heroMenuEl.querySelectorAll('.card-menu-opt')].map(
+              el => el.querySelector('.card-menu-title')?.textContent?.trim() ?? el.textContent?.trim(),
+            )
           : [];
+        const heroChannelSub =
+          heroMenuEl?.querySelector('[data-action="add-account-channel"] .card-menu-sub')?.textContent?.trim() || '';
         const heroMenuHiddenWhenOpen = heroMenuEl ? heroMenuEl.classList.contains('hidden') : true;
         heroMenuEl?.querySelector('[data-action="add-account-channel"]')?.click();
         const heroChannelMsgs = [...window.__postedMessages];
@@ -5322,6 +5326,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
               heroCardR.right - heroMoreR.right <= 16,
           ),
           heroMenuLabels,
+          heroChannelSub,
           heroMenuHiddenWhenOpen,
           heroMenuInsideViewport: Boolean(heroMenuRect && heroMenuRect.left >= 0 && heroMenuRect.right <= window.innerWidth + 0.5),
           heroChannelMsgs,
@@ -5360,10 +5365,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(v21.heroTierRightOfEmailAndLeftOfMore, true, 'Active Hero Tier Pill must be right-aligned beside [⋯] inside card bounds');
       assert.equal(v21.heroMenuHiddenWhenOpen, false, 'Card [⋯] menu must open visibly on click');
       assert.equal(v21.heroMenuInsideViewport, true, 'Card [⋯] menu must stay within viewport bounds');
-      assert.deepEqual(v21.heroMenuLabels, ['Add OAuth Channel…', 'Copy Refresh Token', 'Delete Account']);
+      assert.deepEqual(v21.heroMenuLabels, ['Add OAuth Channel', 'Copy Refresh Token', 'Delete Account']);
+      assert.equal(v21.heroChannelSub, 'Unified 2.40+ · Enterprise', 'Add OAuth Channel menu item must display Enterprise sublabel');
       assert.deepEqual(v21.heroChannelMsgs, [{ type: 'addAccountChannel', accountId: 'acc-long-01' }]);
-      assert.equal(v21.heroMenuClosedAfterChannel, true, 'Card [⋯] menu must close after clicking Add OAuth Channel…');
-      assert.equal(v21.heroFocusAfterChannelIsMoreBtn, true, 'Clicking Add OAuth Channel… inside Hero [⋯] menu must restore focus to .card-more-btn');
+      assert.equal(v21.heroMenuClosedAfterChannel, true, 'Card [⋯] menu must close after clicking Add OAuth Channel');
+      assert.equal(v21.heroFocusAfterChannelIsMoreBtn, true, 'Clicking Add OAuth Channel inside Hero [⋯] menu must restore focus to .card-more-btn');
       assert.deepEqual(v21.heroCopyMsgs, [{ type: 'copyAccountToken', accountId: 'acc-long-01' }]);
       assert.equal(v21.heroMenuClosedAfterCopy, true, 'Card [⋯] menu must close after clicking Copy Refresh Token');
       assert.equal(v21.heroFocusAfterCopyIsMoreBtn, true, 'Clicking Copy Refresh Token inside Hero [⋯] menu must restore focus to .card-more-btn');
