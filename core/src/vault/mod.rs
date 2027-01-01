@@ -62,9 +62,12 @@ impl Vault {
     pub fn open_default() -> Result<Self, String> {
         let dir = match std::env::var("AG_SWITCHER_VAULT_DIR") {
             Ok(val) if !val.trim().is_empty() => PathBuf::from(val.trim()),
-            _ => dirs::home_dir()
-                .ok_or_else(|| "Unable to determine user home directory".to_string())?
-                .join(DEFAULT_DIR_NAME),
+            _ => match crate::sandbox::sandbox_root() {
+                Some(sb) => sb.join("vault"),
+                None => crate::sandbox::resolve_home_dir()
+                    .ok_or_else(|| "Unable to determine user home directory".to_string())?
+                    .join(DEFAULT_DIR_NAME),
+            },
         };
         Self::open_at(dir)
     }

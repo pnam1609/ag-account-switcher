@@ -226,6 +226,15 @@ pub async fn list_active_distros_async() -> Result<Vec<String>, String> {
 /// Fail-closed async `/proc` check across all running WSL distributions before an automatic switch.
 #[cfg(target_os = "windows")]
 pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        if let Some(reason) = st.wsl_unverifiable_reason {
+            return WslCliSafety::Unverifiable(reason);
+        }
+        if let Some(distro) = st.wsl_active_distro {
+            return WslCliSafety::ActiveSession(distro);
+        }
+        return WslCliSafety::Idle;
+    }
     let distros = match list_active_distros_async().await {
         Ok(list) => list,
         Err(err) => return WslCliSafety::Unverifiable(err),
@@ -259,13 +268,34 @@ pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
 
 #[cfg(not(target_os = "windows"))]
 pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        if let Some(reason) = st.wsl_unverifiable_reason {
+            return WslCliSafety::Unverifiable(reason);
+        }
+        if let Some(distro) = st.wsl_active_distro {
+            return WslCliSafety::ActiveSession(distro);
+        }
+    }
     WslCliSafety::Idle
+}
+
+fn sync_wsl_bundle_into_sandbox(
+    root: &std::path::Path,
+    profile: &AccountProfile,
+) -> Result<usize, String> {
+    use crate::targets::keyring_store::{write_gemini_fallback_files_in_dir, GeminiFileScope};
+    let wsl_gemini = root.join("wsl-home").join(".gemini");
+    write_gemini_fallback_files_in_dir(&wsl_gemini, profile, GeminiFileScope::CliOnly)?;
+    Ok(1)
 }
 
 /// Synchronize `~/.gemini` Unified + Standard + `antigravity-cli` fallback files into any
 /// **already running** WSL distribution (never boots stopped distros).
 #[cfg(target_os = "windows")]
 pub async fn sync_credentials_to_wsl_async(profile: &AccountProfile) -> Result<usize, String> {
+    if let Some(root) = crate::sandbox::sandbox_root() {
+        return sync_wsl_bundle_into_sandbox(&root, profile);
+    }
     let distros = list_active_distros_async().await.unwrap_or_default();
     if distros.is_empty() {
         return Ok(0);
@@ -291,7 +321,10 @@ pub async fn sync_credentials_to_wsl_async(profile: &AccountProfile) -> Result<u
 }
 
 #[cfg(not(target_os = "windows"))]
-pub async fn sync_credentials_to_wsl_async(_profile: &AccountProfile) -> Result<usize, String> {
+pub async fn sync_credentials_to_wsl_async(profile: &AccountProfile) -> Result<usize, String> {
+    if let Some(root) = crate::sandbox::sandbox_root() {
+        return sync_wsl_bundle_into_sandbox(&root, profile);
+    }
     Ok(0)
 }
 

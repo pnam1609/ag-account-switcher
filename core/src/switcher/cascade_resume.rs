@@ -25,7 +25,7 @@ const EXECUTOR_TERMINATION_REASON_USER_CANCELED: u64 = 2;
 const EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL: u64 = 4;
 
 fn default_antigravity_data_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity"))
+    crate::sandbox::resolve_home_dir().map(|h| h.join(".gemini").join("antigravity"))
 }
 
 /// Strictly accept canonical UUID-like or safe ASCII cascade identifiers (`[a-zA-Z0-9_-]{1,128}`)
@@ -219,7 +219,11 @@ fn read_authoritative_trajectory_meta(ag_dir: &Path, cascade_id: &str) -> Option
     if !db_file.exists() {
         return None;
     }
-    let conn = Connection::open(db_file).ok()?;
+    let conn = Connection::open_with_flags(
+        db_file,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
     let _ = conn.busy_timeout(Duration::from_millis(500));
     let traj_id: Option<String> = conn
         .query_row(

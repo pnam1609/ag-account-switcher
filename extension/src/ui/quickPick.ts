@@ -77,7 +77,7 @@ function parseAccountEntry(acc: AccountView): ParsedAccountEntry {
   return {
     account: acc,
     isActive: acc.active_on.length > 0,
-    isBlocked: Boolean(acc.banned || acc.validation_blocked),
+    isBlocked: Boolean(acc.banned || acc.validation_blocked || acc.quota?.is_forbidden),
     tierLabel: formatTierBadge(acc.quota?.subscription_tier)?.label || 'Free',
     g5,
     g7,
@@ -127,7 +127,17 @@ function buildAccountItem(
 
   const descParts: string[] = [tierLabel];
   if (isBlocked) {
-    descParts.push(acc.banned ? 'Suspended' : 'Validation Required');
+    const reason = (acc.quota?.forbidden_reason ?? '').toLowerCase();
+    const isExpired = reason.includes('invalid_grant') || reason.includes('expired or revoked');
+    descParts.push(
+      acc.banned
+        ? 'Suspended'
+        : acc.validation_blocked
+          ? 'Validation Required'
+          : isExpired
+            ? 'Session Expired'
+            : 'Access Forbidden',
+    );
   } else {
     if (g5 != null && g7 != null) {
       descParts.push(`G ${g5}% / ${g7}%`);
@@ -143,14 +153,20 @@ function buildAccountItem(
 
   const detailParts: string[] = [];
   if (isBlocked) {
+    const reason = (acc.quota?.forbidden_reason ?? '').toLowerCase();
+    const isExpired = reason.includes('invalid_grant') || reason.includes('expired or revoked');
     if (acc.banned) {
       detailParts.push(
         acc.appeal_url
           ? 'Account suspended by Google · Select to open appeal page'
           : 'Account suspended by Google · Select to check status',
       );
-    } else {
+    } else if (acc.validation_blocked) {
       detailParts.push('Google requires verification · Select to verify in browser');
+    } else if (isExpired) {
+      detailParts.push('Session expired · Select to re-authenticate via Google OAuth');
+    } else {
+      detailParts.push('Access forbidden · Select to re-authenticate via Google OAuth');
     }
   } else {
     const resetSegments: string[] = [];

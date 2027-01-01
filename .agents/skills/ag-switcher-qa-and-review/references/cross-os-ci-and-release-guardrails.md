@@ -6,7 +6,7 @@ Proactive 6-category cross-platform engineering rules for **Windows (`windows-la
 
 ## 1. GitHub Actions Runner Lifecycle, Shell Portability, macOS Slots & Deduplication
 
-- **Never pin retired runners or deprecated Node 20 actions:** Verify GitHub Actions runner retirement dates before keeping pinned labels (`macos-12`, `macos-13`, `macos-14`, `ubuntu-20.04`, `windows-2019` are banned -> use `macos-15`, `ubuntu-latest`, `windows-latest`), pin **every** third-party `uses:` to a full **40-character commit SHA** on official `using: node24` releases, and set `package-manager-cache: false` on privileged `actions/setup-node` jobs that do not need npm caching.
+- **Never pin retired runners or deprecated Node 20 actions:** Verify GitHub Actions runner retirement dates before keeping pinned labels (`macos-12`, `macos-13`, `macos-14`, `ubuntu-20.04`, `windows-2019` are banned -> use `macos-15`, `ubuntu-latest`, `windows-latest`), pin **every** non-local GitHub Actions `uses:` (including `actions/*`) to a full **40-character commit SHA** on official `using: node24` releases, and set `package-manager-cache: false` on privileged `actions/setup-node` jobs that do not need npm caching.
 - **Always set `shell: bash` for POSIX syntax on Windows-capable jobs:** `windows-latest` defaults to PowerShell (`pwsh`), where POSIX `${VAR}` (`"${VSCE_CLI}"`), `set -euo pipefail`, `chmod`, `rm -rf`, `mkdir -p`, `export VAR=`, `VAR=...`, and `shopt` fail at runtime (`The variable '$VSCE_CLI' cannot be retrieved`). Any `run:` step on a Windows-capable job using POSIX syntax MUST declare `shell: bash` (or job-level `defaults.run.shell: bash`).
 - **Zero untrusted expression injection in `run:`:** Never interpolate `${{ github.event.*.(title|body|name|email|message) }}` or `${{ github.head_ref }}` directly inside `run:` blocks; always bind values via `env:` and double-quote `"${VAR}"` inside `shell: bash`.
 - **Eliminate wasted macOS runner slots (15-min queue timeout protection):**
@@ -38,7 +38,7 @@ Proactive 6-category cross-platform engineering rules for **Windows (`windows-la
 
 ## 4. Cross-OS Rust `#[cfg(target_os = ...)]` Clippy & 6-Target Bundled Linking
 
-- **Host Clippy is blind to foreign `#[cfg]` blocks:** Running `cargo clippy --all-targets -- -D warnings` on Windows does **NOT** compile or lint `#[cfg(target_os = "macos")]` or `#[cfg(target_os = "linux")]` modules (`keyring.rs`, `process.rs`, `clipboard.rs`, `wsl.rs`).
+- **Host Clippy is blind to foreign `#[cfg]` blocks:** Running `cargo clippy --all-targets -- -D warnings` on Windows does **NOT** compile or lint `#[cfg(target_os = "macos")]` or `#[cfg(target_os = "linux")]` modules (`targets/keyring_store.rs`, `targets/runtime_probe.rs`, `utils/clipboard.rs`, `targets/wsl_bridge.rs`).
 - **Mandatory foreign-`#[cfg]` audit before pushing:** Whenever editing code inside any `#[cfg(target_os = "...")]` or `#[cfg(unix)]` / `#[cfg(windows)]` block, explicitly inspect for:
   - `clippy::collapsible_str_replace` (combine `.replace('\r', "").replace('\n', "")` into `.replace(['\r', '\n'], "")`).
   - `clippy::needless_return` (omit trailing `return Ok(());` at block end).

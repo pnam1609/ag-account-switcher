@@ -427,3 +427,362 @@ fn cli_recommend_fallback_supports_live_active_pct_and_rejects_malformed_arg() {
     assert_eq!(bad_env["ok"], false);
     assert_eq!(bad_env["error"]["code"], "INVALID_ARGS");
 }
+
+#[test]
+fn cli_sandbox_root_isolates_vault_keyring_clipboard_vscdb_runtime_and_loopback_google() {
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::thread;
+    use std::time::Duration;
+
+    let tmp = tempdir().expect("tempdir");
+    let sandbox_root = tmp.path().join("hermetic-e2e-sandbox");
+    std::fs::create_dir_all(&sandbox_root).expect("create sandbox root");
+
+    // Spin up a lightweight 127.0.0.1:0 loopback mock Google OAuth + CloudCode HTTP server
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock google");
+    listener
+        .set_nonblocking(true)
+        .expect("set nonblocking listener");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop_flag.clone();
+
+    let server_handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(2_000)));
+                    let mut raw_bytes = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 2048];
+                    let mut expected_total = None;
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw_bytes.extend_from_slice(&chunk[..n]);
+                                if expected_total.is_none() {
+                                    let text_so_far = String::from_utf8_lossy(&raw_bytes);
+                                    if let Some(hdr_end) = text_so_far.find("\r\n\r\n") {
+                                        let hdrs = &text_so_far[..hdr_end];
+                                        let content_len = hdrs
+                                            .lines()
+                                            .find_map(|l| {
+                                                let lower = l.to_ascii_lowercase();
+                                                lower
+                                                    .strip_prefix("content-length:")
+                                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                            })
+                                            .unwrap_or(0);
+                                        expected_total = Some(hdr_end + 4 + content_len);
+                                    }
+                                }
+                                if let Some(total) = expected_total {
+                                    if raw_bytes.len() >= total {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw_bytes);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let is_beta = req.contains("1%2F%2F0gSandboxBetaRefresh222222222")
+                        || req.contains("1//0gSandboxBetaRefresh222222222")
+                        || req.contains("ya29.sb_beta_access");
+
+                    let (status, body) = if first_line.starts_with("POST /token ") {
+                        if is_beta {
+                            (
+                                "200 OK",
+                                r#"{"access_token":"ya29.sb_beta_access","refresh_token":"1//0gSandboxBetaRefresh222222222","expires_in":3600,"token_type":"Bearer"}"#.to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"access_token":"ya29.sb_alpha_access","refresh_token":"1//0gSandboxAlphaRefresh111111111","expires_in":3600,"token_type":"Bearer"}"#.to_string(),
+                            )
+                        }
+                    } else if first_line.starts_with("GET /oauth2/v2/userinfo") {
+                        if is_beta {
+                            (
+                                "200 OK",
+                                r#"{"email":"sb.beta@corp.example","name":"Sandbox Beta"}"#
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"email":"sb.alpha@corp.example","name":"Sandbox Alpha"}"#
+                                    .to_string(),
+                            )
+                        }
+                    } else if first_line.starts_with("POST /v1internal:loadCodeAssist") {
+                        (
+                            "200 OK",
+                            r#"{"cloudaicompanionProject":"sb-proj","paidTier":{"name":"Google AI Pro"}}"#
+                                .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /v1internal:retrieveUserQuotaSummary") {
+                        (
+                            "200 OK",
+                            r#"{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"g-5h","window":"5h","remainingFraction":0.91},{"bucketId":"g-7d","window":"7d","remainingFraction":0.87}]}]}"#
+                                .to_string(),
+                        )
+                    } else {
+                        ("200 OK", r#"{"models":[]}"#.to_string())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let run_sandboxed = |args: &[&str], stdin_data: Option<&str>| -> Output {
+        let mut cmd = Command::new(core_bin());
+        cmd.args(args)
+            .env_remove("AG_SWITCHER_VAULT_DIR")
+            .env("AG_SWITCHER_SANDBOX_ROOT", &sandbox_root)
+            .env("AG_SWITCHER_TEST_GOOGLE_BASE_URL", &base_url)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.spawn().expect("spawn sandboxed core");
+        if let Some(s) = stdin_data {
+            if let Some(mut pipe) = child.stdin.take() {
+                pipe.write_all(s.as_bytes()).expect("write stdin");
+            }
+        }
+        child.wait_with_output().expect("wait sandboxed core")
+    };
+
+    // 1. Add Alpha & Beta via `add-token` against the loopback mock Google server
+    let add_alpha = run_sandboxed(
+        &["--json", "add-token"],
+        Some(r#"{"token_input":"1//0gSandboxAlphaRefresh111111111"}"#),
+    );
+    assert!(
+        add_alpha.status.success(),
+        "add-token alpha failed: {}",
+        String::from_utf8_lossy(&add_alpha.stdout)
+    );
+    let alpha_env = parse_single_json_envelope(&add_alpha);
+    let alpha_id = alpha_env["data"]["account"]["id"]
+        .as_str()
+        .expect("alpha id")
+        .to_string();
+    assert_eq!(
+        alpha_env["data"]["account"]["email"],
+        "sb.alpha@corp.example"
+    );
+    assert!(
+        sandbox_root.join("vault").join("index.json").is_file(),
+        "Vault must be confined under <sandbox>/vault"
+    );
+
+    let add_beta = run_sandboxed(
+        &["--json", "add-token"],
+        Some(r#"{"token_input":"1//0gSandboxBetaRefresh222222222"}"#),
+    );
+    assert!(add_beta.status.success());
+    let beta_id = parse_single_json_envelope(&add_beta)["data"]["account"]["id"]
+        .as_str()
+        .expect("beta id")
+        .to_string();
+
+    // 2. `copy-token` writes exclusively to `<sandbox>/clipboard.txt` (never host OS clipboard)
+    let copy_out = run_sandboxed(&["--json", "copy-token", "--id", &alpha_id], None);
+    assert!(copy_out.status.success());
+    let clip_text =
+        std::fs::read_to_string(sandbox_root.join("clipboard.txt")).expect("sandbox clipboard.txt");
+    assert_eq!(clip_text, "1//0gSandboxAlphaRefresh111111111");
+
+    // 3. Pre-create empty Desktop & IDE `state.vscdb` files inside `<sandbox>/appdata`, switch to Alpha
+    //    while both stopped so bundled `rusqlite` initializes both DBs, then mark IDE running + WSL active
+    //    and switch to Beta -> verifies offline-only `state.vscdb` guard + file-keyring + WSL sandbox sync!
+    let desktop_db = sandbox_root
+        .join("appdata")
+        .join("Antigravity")
+        .join("User")
+        .join("globalStorage")
+        .join("state.vscdb");
+    let ide_db = sandbox_root
+        .join("appdata")
+        .join("Antigravity IDE")
+        .join("User")
+        .join("globalStorage")
+        .join("state.vscdb");
+    std::fs::create_dir_all(desktop_db.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(ide_db.parent().unwrap()).unwrap();
+    std::fs::write(&desktop_db, b"").unwrap();
+    std::fs::write(&ide_db, b"").unwrap();
+
+    std::fs::write(
+        sandbox_root.join("runtime-state.json"),
+        r#"{"ide_running":false,"classic_running":false,"agy_cli_active":false}"#,
+    )
+    .unwrap();
+    let sw_alpha = run_sandboxed(
+        &["--json", "switch", "--id", &alpha_id, "--targets", "all"],
+        None,
+    );
+    assert!(sw_alpha.status.success());
+    let _ = std::fs::remove_file(desktop_db.with_extension("vscdb.backup"));
+    let _ = std::fs::remove_file(ide_db.with_extension("vscdb.backup"));
+    let ide_bytes_before = std::fs::read(&ide_db).expect("read seeded ide state.vscdb");
+    assert!(
+        String::from_utf8_lossy(&ide_bytes_before).contains("sb.alpha@corp.example"),
+        "Initial offline switch must populate IDE state.vscdb"
+    );
+
+    // Mark IDE running, Desktop stopped, and WSL distro active -> switch to Beta with `--sync-wsl`
+    std::fs::write(
+        sandbox_root.join("runtime-state.json"),
+        r#"{"ide_running":true,"classic_running":false,"agy_cli_active":false,"wsl_active_distro":"Ubuntu-24.04"}"#,
+    )
+    .unwrap();
+    let sw_beta = run_sandboxed(
+        &[
+            "--json",
+            "switch",
+            "--id",
+            &beta_id,
+            "--targets",
+            "all",
+            "--sync-wsl",
+        ],
+        None,
+    );
+    assert!(sw_beta.status.success());
+
+    // Running IDE state.vscdb MUST remain byte-for-byte untouched while stopped Desktop state.vscdb updates + backs up
+    let ide_bytes_after = std::fs::read(&ide_db).unwrap();
+    assert_eq!(
+        ide_bytes_before, ide_bytes_after,
+        "Running IDE state.vscdb must NEVER be mutated while ide_running=true"
+    );
+    assert!(!ide_db.with_extension("vscdb.backup").exists());
+    assert!(desktop_db.with_extension("vscdb.backup").is_file());
+    let desktop_bytes_after = std::fs::read(&desktop_db).unwrap();
+    assert!(String::from_utf8_lossy(&desktop_bytes_after).contains("sb.beta@corp.example"));
+
+    // File-backed keyring & sandbox WSL home received Beta's credentials
+    assert!(sandbox_root.join("keyring").is_dir());
+    let wsl_accounts = std::fs::read_to_string(
+        sandbox_root
+            .join("wsl-home")
+            .join(".gemini")
+            .join("google_accounts.json"),
+    )
+    .expect("sandbox wsl google_accounts.json");
+    assert!(wsl_accounts.contains("sb.beta@corp.example"));
+
+    // 4. `agy_cli_active: true` MUST fail-close `--auto` switch without changing active account
+    std::fs::write(
+        sandbox_root.join("runtime-state.json"),
+        r#"{"ide_running":true,"classic_running":false,"agy_cli_active":true}"#,
+    )
+    .unwrap();
+    let auto_blocked = run_sandboxed(
+        &[
+            "--json",
+            "switch",
+            "--id",
+            &alpha_id,
+            "--targets",
+            "all",
+            "--auto",
+        ],
+        None,
+    );
+    assert!(!auto_blocked.status.success());
+    let blocked_env = parse_single_json_envelope(&auto_blocked);
+    assert_eq!(blocked_env["ok"], false);
+    assert_eq!(blocked_env["error"]["code"], "SWITCH_FAILED");
+    assert!(
+        blocked_env["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Auto-switch aborted"),
+        "Expected fail-closed CLI message, got: {:?}",
+        blocked_env["error"]
+    );
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = server_handle.join();
+}
+
+#[test]
+fn cli_help_documents_all_15_subcommands_and_redacts_all_secret_families() {
+    let tmp = tempdir().expect("tempdir");
+    let help = run_cli(tmp.path(), &["--help"], None);
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+
+    for cmd in [
+        "ping",
+        "status",
+        "hub-status",
+        "recommend-fallback",
+        "conv-catalog",
+        "list",
+        "remove",
+        "copy-token",
+        "oauth-login",
+        "add-token",
+        "capture",
+        "switch",
+        "quota",
+        "export-backup",
+        "import-backup",
+    ] {
+        assert!(
+            help_text.contains(cmd),
+            "--help output must document subcommand '{}'",
+            cmd
+        );
+    }
+
+    let sample = "err ya29.a0AfH6SMBx1234567890 1//0gRefresh9876543210 eyJhbGciOi.eyJzdWIiOi.sig \
+                  GOCSPX-secretClientKey12345 AIzaSyD1234567890abcdefghijklmnop \
+                  refresh_token=tok_abc_123 csrf_token=csrf_xyz_999 api_key=key_val_777";
+    let redacted = ag_switcher_core::utils::redact::redact_secrets(sample);
+    for raw in [
+        "a0AfH6SMBx1234567890",
+        "0gRefresh9876543210",
+        "eyJzdWIiOi",
+        "secretClientKey12345",
+        "SyD1234567890abcdefghijklmnop",
+        "tok_abc_123",
+        "csrf_xyz_999",
+        "key_val_777",
+    ] {
+        assert!(
+            !redacted.contains(raw),
+            "Redacted output leaked '{}': {}",
+            raw,
+            redacted
+        );
+    }
+}

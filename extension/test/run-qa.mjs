@@ -2471,6 +2471,25 @@ async function runSuiteA() {
         0,
         'Unchanged mtime_ms conversation must be served from cache without re-fetching trajectory metadata',
       );
+
+      // 4. Deleting all conversations (`items: []`) MUST prune stale cached entries instead of freezing old totals
+      catalogItems = [];
+      const sumEmpty = await actSvc.getSummary('7d', endpoint, false);
+      assert.equal(sumEmpty.totalTokens, 0, 'Empty convCatalog must prune deleted conversations from RAM/disk cache');
+      assert.equal(sumEmpty.apiTurns, 0);
+      assert.equal(sumEmpty.error ?? null, null);
+
+      // 5. Language Server HTTP 500 failure surfaces `activity.error` for `[Retry]` CTA and heals once LS recovers
+      catalogItems = [{ id: 'conv-beta', title: '', mtime_ms: Date.now() }];
+      lsMode = 'err-secret';
+      const sumErr = await actSvc.getSummary('7d', endpoint, true);
+      assert.ok(sumErr.error && sumErr.error.length > 0, 'LS trajectory 500 failure must surface activity.error');
+      assert.ok(!sumErr.error.includes('SECRET_LS_LEAK_PROBE'), 'activity.error must never leak raw upstream tokens');
+
+      lsMode = 'ok';
+      const sumHealed = await actSvc.getSummary('7d', endpoint, true);
+      assert.equal(sumHealed.error ?? null, null, 'Retry after LS recovery must clear activity.error');
+      assert.ok(sumHealed.totalTokens >= 4600, 'Retry after LS recovery must populate trajectory tokens');
     } finally {
       lsServer.closeAllConnections?.();
       lsServer.close();
@@ -3005,6 +3024,36 @@ async function runSuiteA() {
         'Fail-closed CLI abort must log cleanly to OutputChannel',
       );
       assert.ok(ctrl.lastAutoSwitchAt > 0, 'Failed auto-switch attempt must still arm 60s cooldown against retry storms');
+
+      // Phase D: Un-dismissed non-modal low-quota toast MUST NOT hold autoCheckInFlight=true and deadlock later Auto-Switch enablement
+      await ctrl.updateAutoSwitch({ enabled: false, threshold: 10, pool: 'gemini' });
+      await waitForAutoCheck();
+      await cfg.saveMuteMap({});
+      ctrl.lastLowQuotaPromptAt = 0;
+      ctrl.lastAutoSwitchAt = 0;
+      switchBehavior = 'ok';
+      const origShowWarn = ctx.mockVscode.window.showWarningMessage;
+      let pendingToastCount = 0;
+      ctx.mockVscode.window.showWarningMessage = () => {
+        pendingToastCount++;
+        return new Promise(() => {}); // User leaves toast sitting open in VS Code Notification Center
+      };
+      try {
+        await ctrl.refreshState(false);
+        await waitForAutoCheck();
+        assert.equal(pendingToastCount, 1, 'Low-quota warning toast must be displayed while Auto-Switch is OFF');
+        assert.equal(ctrl.autoCheckInFlight, false, 'Non-modal warning toast must not keep autoCheckInFlight locked');
+
+        await ctrl.updateAutoSwitch({ enabled: true, threshold: 10, pool: 'gemini' });
+        await waitForAutoCheck();
+        assert.equal(
+          switchCalls.length,
+          3,
+          'Enabling Auto-Switch while an unread low-quota toast remains open must trigger failover immediately',
+        );
+      } finally {
+        ctx.mockVscode.window.showWarningMessage = origShowWarn;
+      }
     } finally {
       ctrl.dispose();
       sbProvider.dispose();

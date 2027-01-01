@@ -25,9 +25,12 @@ Distilled from `trailofbits/skills` (`property-based-testing`, `harness-writing`
 3. **Anti-Tautology Proof (`RED -> GREEN` Sanity):**
    - Never mock the function under test and assert the mock's own return value (`M-TAUTOLOGICAL-TESTS`).
    - Verify every new bugfix or guard UT is **falsifiable**: confirm that reverting or inverting the new production condition causes the new UT to **FAIL (`RED`)**, and restoring it causes **PASS (`GREEN`)**.
-4. **Strict Sandbox Isolation & Determinism (`Zero Host Pollution`):**
-   - Never read or write the developer's real `~/.antigravity-switcher/`, live `state.vscdb`, real OS Keyring slots, or external internet hosts in unit/integration tests.
-   - Always isolate filesystem state inside `tempfile::tempdir()` / `os.tmpdir()` (setting `AG_SWITCHER_VAULT_DIR`), inject mock `SecretStoreBackend` / clipboard sinks, and bind local mock HTTP servers to `127.0.0.1:0` (`TST-004`).
+4. **Strict Sandbox Isolation, Singleton Reset Hygiene & Exact Numeric Oracles (`Zero Host/Cache Pollution`):**
+   - Never read or write the developer's real `~/.antigravity-switcher/`, live `state.vscdb`, real OS Keyring slots, live `hub_*.json`, OS clipboard, or external internet hosts (`googleapis.com`, GitHub `litellmPricing`) in unit/integration tests; use `AG_SWITCHER_SANDBOX_ROOT` (+ loopback `127.0.0.1:0` `AG_SWITCHER_TEST_GOOGLE_BASE_URL`) for all sidecar CLI/target/switch/auth/quota subprocess tests (reserving `AG_SWITCHER_VAULT_DIR` / `Vault::open_at(temp.path())` strictly for pure vault-only unit tests) (`TST-004`).
+   - Always reset module-level singletons/caches (`litellmPricing` `catalogRegistry`, `constants.ts` `cachedDiagFlag`) between tests so prior tests cannot mask precedence bugs, and assert **exact calculated values** (e.g., exact `estimatedCostUsd` proving user `modelPricing` overrides `LiteLLM` catalog) rather than loose `>=` bounds.
+5. **Full-Loop Hybrid Seam, Zero-Dropped-Field Continuity & Surface Parity (`Zero Mocked-Middle`, `TST-006` / `TST-007`):**
+   - Whenever adding or modifying orchestration, upstream HTTP/RPC error parsing, settings-driven behavior, or cross-layer IPC (`telemetry/`, `auth/`, `activity/`, `protocol.rs` <-> `types.ts`, `SwitcherController`, `AccountCardBuilder`, `ActivityAggregator`, UI renderers), testing leaf helpers or synthetic one-line mock error strings is **insufficient**.
+   - Use **authentic upstream wire schemas** (Google RPC `error.details[].metadata.validation_url` / `TOS_VIOLATION`, OAuth `400 invalid_grant`, `503` summary -> `fetchAvailableModels`), audit every DTO hop (`Domain -> protocol.rs -> types.ts -> ViewBuilder -> All 5 Surfaces`) so zero fields or `QuotaRefreshReport.results[].error` failures are dropped, verify `rec.should_switch` precedence over numeric `rec.active_pct > threshold` + `60s` anti-retry-storm cooldown arming, and enforce `redact.rs === redact.ts` secret-redaction parity + strict `SQLITE_OPEN_READ_ONLY` (zero read-write `Connection::open` fallback!).
 
 ## 2. Three Mandatory Test Layers by Code Area
 
@@ -37,15 +40,16 @@ Distilled from `trailofbits/skills` (`property-based-testing`, `harness-writing`
 | **Async Network, Hub RPC, SQLite, Vault Lock, Targets** (`telemetry/`, `auth/`, `switcher/`, `targets/`, `vault/mod.rs`) | **Deterministic Fault-Injection Integration Tests**: `127.0.0.1:0` loopback HTTP servers (`200/401/403/429/500/hang`), temp SQLite (`SQLITE_BUSY` + `.vscdb.backup` + offline-only `mtime` guard), cross-slot Keyring nulling. | [references/rust-ut-proptest-and-mock-patterns.md](./references/rust-ut-proptest-and-mock-patterns.md) |
 | **CLI Router, `CoreClient` IPC, Extension Services & UI** (`main.rs`, `protocol.rs`, `coreClient.ts`, `controllers/`, `services/`, `ui/`, `webview/`) | **Real Binary CLI & Host/CDP Contract Tests**: `core/tests/cli_contract.rs` + `CoreClient` spawning real `ag-switcher-core` (`stdin` secrets, NDJSON `oauth-login`, redacted errors) + `run-qa.mjs` Suite A & Headless Chromium Suite B. | [references/extension-ipc-and-test-migration-patterns.md](./references/extension-ipc-and-test-migration-patterns.md) |
 
-## 3. Mandatory Pre-Push Execution Gate
+## 3. Mandatory Pre-Push Execution & Workflow Hygiene Gate
 
-Before finishing any coding or test-writing task, run the unified verification script (or full component commands) and inspect fresh output:
+Before finishing any coding or test-writing task, run the unified verification script plus E2E typecheck and inspect fresh output:
 
 ```bash
 node scripts/verify-pre-push.mjs --full
+cd extension && npm run typecheck:e2e
 ```
 
-*(Which enforces `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` — remembering to manually audit foreign `#[cfg(target_os = ...)]` blocks! — `cargo test`, release/debug binary staging into `extension/bin/`, `npm run typecheck`, `npm run compile -- --production`, and `npm test`.)*
+*(Note: Ensure `scripts/verify-pre-push.mjs` also includes `npm run typecheck:e2e` alongside `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` — manually auditing foreign `#[cfg(target_os = ...)]` blocks! — `cargo test`, binary staging, `npm run typecheck`, `npm run compile -- --production`, and `npm test`; and verify all `.github/workflows/*.yml` — including `release-vsix.yml` — enforce `npm ci --ignore-scripts` per `SUP-001`.)*
 
 ## 4. On-Demand References (Load Only What You Need)
 

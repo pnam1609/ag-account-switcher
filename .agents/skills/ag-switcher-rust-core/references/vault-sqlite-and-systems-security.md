@@ -34,7 +34,7 @@ Distilled from `trailofbits/skills/{rust-review,insecure-defaults}`, `getsentry/
   - Encode `antigravityUnifiedStateSync.oauthToken` (`authStateWithContextSentinelKey` + `oauthTokenInfoSentinelKey`), `antigravityUnifiedStateSync.userStatus`, and `antigravityUnifiedStateSync.enterprisePreferences` using `prost::Message` types in `codec/mod.rs`.
   - Delete stale `jetskiStateSync.agentManagerInitState` so existing workspace chat threads re-bind cleanly.
   - Sync offline onboarding/ToS keys across VS Code/forks (including `User/profiles/*` and `~/.vscode-shared/sharedStorage/state.vscdb`), `Antigravity IDE` (`2.10+`), and existing `app_storage.json` files.
-- **Read-Only Inspection (`activity/mod.rs`):** Open `conversation_summaries.db` with `OpenFlags::SQLITE_OPEN_READ_ONLY` + `busy_timeout`.
+- **Read-Only SQLite Inspection (`activity/mod.rs`, `targets/vscdb_store.rs`, `switcher/cascade_resume.rs`):** Open every read-only SQLite probe (`conv-catalog`, `open_vscdb_readonly`, `read_authoritative_trajectory_meta`) strictly with `OpenFlags::SQLITE_OPEN_READ_ONLY` + `busy_timeout` and zero read-write `Connection::open` fallback.
 
 ### 2.2 OS Keyring `compositeTokenStorage` Slot-Isolation Invariant (`targets/keyring_store.rs`)
 - **Hard Slot-to-Client Binding (`agy 1.6.5+`):**
@@ -43,6 +43,8 @@ Distilled from `trailofbits/skills/{rust-review,insecure-defaults}`, `getsentry/
 - **Mandatory Cross-Slot Nulling (OS Keyring + `~/.gemini` + WSL File-Fallback Parity):**
   - When switching to a **Standard-only** account (`profile.unified_grant().is_none()`), write `{"token": null, "aicode_scope_sign_out_attempted_at": <ts>}` to `gemini:antigravity-unified` **and** all `*-oauth-token-unified` fallback files (`jetski-standalone-oauth-token-unified`, `antigravity-cli/antigravity-oauth-token-unified`, `antigravity/antigravity-oauth-token-unified`), and remove `antigravity-unified-session` on both Host and WSL.
   - When switching to a **Unified-only** account (`profile.standard_slot_grant().is_none()`), write `{"token": null}` to `gemini:antigravity` and Standard fallback files (`jetski-standalone-oauth-token`, `antigravity-cli/antigravity-oauth-token`, `antigravity/antigravity-oauth-token`), and remove stale `oauth_creds.json` on both Host and WSL.
+- **macOS Zero-Popup Keychain & `fgets` Buffer Contract (`targets/keyring_store.rs`):**
+  - Guard passive/write Keychain calls with `ScopedNoKeychainUi` (`SecKeychainSetUserInteractionAllowed(0)` under `KEYCHAIN_UI_MUTEX`), verify metadata-only `apple-tool:` partition access (`partition_description_allows_apple_tool` / `can_read_via_apple_security_cli_without_prompt`) before CLI capture reads, write via `/usr/bin/security -i` `stdin` (`-A`, never `-U` or `-w` in `argv`) strictly bounded by `MAX_MACOS_B64_WIRE_BYTES = 3_750` / `MAX_MACOS_SECURITY_INTERACTIVE_CMD_BYTES = 3_900` (`serialize_go_keyring_record_bounded` + `format_macos_security_add_cmd` below Apple's 4096-byte `fgets` buffer), and skip `/usr/bin/security` silently when `is_default_keychain_unlocked()` is false (relying on `0600` `~/.gemini/*` files over headless SSH).
 
 ---
 

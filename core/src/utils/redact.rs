@@ -99,12 +99,28 @@ fn try_match_jwt(bytes: &[u8], pos: usize) -> Option<usize> {
     Some(end)
 }
 
-fn try_match_client_secret_kv(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
-    const KEY: &[u8] = b"client_secret";
-    if !is_word_boundary_before(bytes, pos) || !starts_with_ignore_ascii_case(&bytes[pos..], KEY) {
+const SECRET_KV_KEYS: &[&[u8]] = &[
+    b"client_secret",
+    b"x-codeium-csrf-token",
+    b"x-ag-admin-token",
+    b"refresh_token",
+    b"access_token",
+    b"admin_token",
+    b"csrf_token",
+    b"csrf-token",
+    b"id_token",
+    b"api_key",
+];
+
+fn try_match_secret_kv(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if !is_key_boundary_before(bytes, pos) {
         return None;
     }
-    let mut cursor = pos + KEY.len();
+    let matched_key = SECRET_KV_KEYS
+        .iter()
+        .copied()
+        .find(|key| starts_with_ignore_ascii_case(&bytes[pos..], key))?;
+    let mut cursor = pos + matched_key.len();
     // Optional closing quote around key in JSON/YAML (`"client_secret": "..."`)
     if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
         cursor += 1;
@@ -203,9 +219,12 @@ pub fn redact_secrets(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        // 1. `client_secret` query or JSON key-value pair
-        if matches!(bytes[i], b'c' | b'C') {
-            if let Some((val_start, val_end)) = try_match_client_secret_kv(bytes, i) {
+        // 1. Secret query, header, or JSON key-value pair
+        if matches!(
+            bytes[i],
+            b'c' | b'C' | b'x' | b'X' | b'r' | b'R' | b'a' | b'A' | b'i' | b'I'
+        ) {
+            if let Some((val_start, val_end)) = try_match_secret_kv(bytes, i) {
                 out.push_str(&input[i..val_start]);
                 out.push_str(REDACTED);
                 i = val_end;
@@ -265,6 +284,15 @@ pub fn redact_secrets(input: &str) -> String {
                 out.push_str(REDACTED);
                 i = end;
                 continue;
+            }
+        }
+        if bytes[i] == b'A' {
+            if let Some(end) = try_match_prefix_token(bytes, i, b"AIza", is_key_char, false, true) {
+                if end - (i + 4) >= 12 {
+                    out.push_str(REDACTED);
+                    i = end;
+                    continue;
+                }
             }
         }
 

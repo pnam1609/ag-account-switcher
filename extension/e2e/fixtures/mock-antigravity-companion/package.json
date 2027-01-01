@@ -1,0 +1,14 @@
+{
+  "name": "google-antigravity",
+  "publisher": "google",
+  "version": "99.99.0",
+  "displayName": "Mock Google Antigravity Companion (E2E Sandbox)",
+  "description": "Hermetic E2E test companion emulating google.google-antigravity exports.port, antigravity.reconnect, and sandboxed child agy --hub lifecycle (overrides built-in 1.x inside Antigravity IDE sandbox runs).",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "activationEvents": [
+    "*"
+  ],
+  "main": "./extension.js"
+}

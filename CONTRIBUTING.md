@@ -48,7 +48,8 @@ ag-account-switcher/
 │   │   ├── controllers/       # SwitcherController (accounts, adaptive switch, Auto-Switch, Activity) & ConfigStore
 │   │   ├── ui/                # 2-Tab Sidebar WebviewView, Activity Explorer, Status Bar, QuickPick
 │   │   └── webview/           # Zero-framework Vanilla TS webview client
-│   └── test/                  # Adversarial QA & Dirty Stress test runner (`run-qa.mjs`)
+│   ├── test/                  # Adversarial QA & Dirty Stress test runner (`run-qa.mjs`)
+│   └── e2e/                   # Hermetic Real-VS-Code Electron Playwright E2E suites (`01..06-*.e2e.ts`)
 ├── docs/                      # Structured documentation (guides/, architecture/ + adr/, engineering/ + qa-suites/)
 ├── .githooks/                 # Native zero-dependency pre-push verification hook (`setup-hooks.mjs`)
 ├── scripts/
@@ -91,6 +92,9 @@ Every pull request must pass all checks locally with fresh output (see [docs/eng
 ```bash
 # Unified single-command verification (Rust fmt/clippy/test + staged binary + Extension + Chromium QA)
 node scripts/verify-pre-push.mjs --full
+
+# Hermetic Real-VS-Code Electron Playwright E2E (runs off-screen in AG_SWITCHER_SANDBOX_ROOT; 0 live credential touch)
+cd extension && npm run typecheck:e2e && npm run test:e2e
 ```
 
 ### 3. Debug in Extension Development Host
@@ -132,6 +136,7 @@ Open pull requests against the **`develop`** integration branch (release version
 
 - [ ] `cd core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` passes cleanly.
 - [ ] `cd extension && npm run typecheck && npm run compile -- --production && npm test` passes cleanly.
+- [ ] `cd extension && npm run typecheck:e2e && npm run test:e2e` passes cleanly (and any new/changed UI surface, command, setting, or switch flow includes Playwright E2E coverage under `extension/e2e/specs/`).
 - [ ] Any UI changes were verified across `240px` and `320px` widths and all 4 VS Code themes (`Dark`, `Light`, `HC Dark`, `HC Light`).
 - [ ] `"version"` fields in `extension/package.json` and `core/Cargo.toml` remain untouched.
 - [ ] For user-facing features, fixes, commands, or settings: added a concise end-user entry under `## [Unreleased]` in **both** `CHANGELOG.md` and `extension/CHANGELOG.md` (keep both files identical; omit internal-only test/CI/refactor noise), and updated `README.md` / `docs/*` as needed.

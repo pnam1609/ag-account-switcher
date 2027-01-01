@@ -251,7 +251,7 @@ struct HubDiscoveryFile {
 }
 
 fn daemon_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity").join("daemon"))
+    crate::sandbox::resolve_home_dir().map(|h| h.join(".gemini").join("antigravity").join("daemon"))
 }
 
 fn extract_workspace_dir(cmd: &[std::ffi::OsString]) -> Option<String> {
@@ -328,7 +328,12 @@ pub fn discover_live_hubs_in_dir(dir: &Path) -> Vec<DiscoveredHub> {
             continue;
         };
         let proc_name = proc_.name().to_string_lossy();
-        if !is_hub_process_name(&proc_name) {
+        let is_fake_sandbox_hub = crate::sandbox::is_sandboxed()
+            && proc_
+                .cmd()
+                .iter()
+                .any(|a| a.to_string_lossy() == "--ag-fake-hub");
+        if !is_hub_process_name(&proc_name) && !is_fake_sandbox_hub {
             continue;
         }
 

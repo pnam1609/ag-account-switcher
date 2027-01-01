@@ -24,7 +24,7 @@ Always follow both repository rule files under `.agents/rules/` before starting 
 - **Skill Routing & Context Budget:** [`.agents/rules/skill-routing.md`](./.agents/rules/skill-routing.md) — **load only the `1–2` skills matching your role** and open `references/*.md` strictly on demand.
 - **Branching, Dual-Changelog & Release Governance:** [`.agents/rules/changelog-and-release-governance.md`](./.agents/rules/changelog-and-release-governance.md) — branch from `develop` via PRs (no direct pushes to `develop`/`main`), record user-facing `feat`/`fix`/`security` changes under `## [Unreleased]` keeping `CHANGELOG.md` === `extension/CHANGELOG.md` (skip internal `ci`/`test`/`chore`/`.agents/` noise), and bump versions exclusively via `node scripts/release.mjs <version>` during release promotion.
 
-Skill catalog (7 pure-Markdown skills):
+Skill catalog (8 pure-Markdown skills):
 
 - **UI/UX, Figma & Native/Webview Surfaces** -> `.agents/skills/ag-switcher-ux-webview/SKILL.md`
   - Enforces Macro-UX/IA before Micro-UI, *Quiet Operate Minimalism* 2-Tab design, Narrow Sidebar `240px–360px` budget (zero horizontal tablist scroll), dynamic collection caps (`<= 3–4` + `+N`), 100% VS Code Theme Parity (`Dark/Light/HC`), and Accessibility.
@@ -33,13 +33,15 @@ Skill catalog (7 pure-Markdown skills):
 - **Rust Core Sidecar, Hub Hot-Reconnect, Vault & Systems Security** -> `.agents/skills/ag-switcher-rust-core/SKILL.md`
   - Enforces Per-Window Adaptive Hub Switch & Staggered Active-Cascade Resume (`hub_rpc`, `cascade_resume`), `agsv3:` HKDF + AES-256-GCM AAD + `.vault.lock` anti-resurrection, bundled `rusqlite`/`prost`/Keyring safety, `spawn_blocking` isolation, and zero-panic/zero-secret Rust discipline.
 - **Test-Case, Ad-Hoc Chaos & 3-OS Auto/Manual Triage Architect** -> `.agents/skills/ag-switcher-test-cases/SKILL.md`
-  - Distilled from `qaskills` (`SFDPOT`, `FEW HICCUPPS`, Boundary Value Analysis) & `microsoft/vscode`: generates full test matrices including 6 project-specific Ad-hoc Chaos Tours across Windows/Linux/macOS and classifies every case into `[AI-AUTO]`, `[AI-SANDBOX]`, or `[HUMAN-MANUAL]`.
+  - Distilled from `qaskills` (`SFDPOT`, `FEW HICCUPPS`, Boundary Value Analysis) & `microsoft/vscode`: generates exhaustive test matrices from a Stage 0 100% Finite Code-Registry & State×Surface Inventory across 8 project-specific Ad-hoc Chaos Tours (incl. Closed-Loop Recovery & Hybrid Seam Parity) on Windows/Linux/macOS, and classifies every case into `[AI-UNIT-PROPTEST]`, `[AI-E2E-IDE]`, `[AI-E2E-LIVE]`, or `[HUMAN-MANUAL]`.
 - **Post-Code Deep Unit Testing, Property Fuzzing & Safe Test Migration** -> `.agents/skills/ag-switcher-unit-testing/SKILL.md`
-  - Distilled from `trailofbits/skills` (`property-based-testing`, `harness-writing`) & `obra/superpowers`: enforces 100% diff-branch coverage, `proptest` invariants, loopback/tempdir sandbox isolation, safe test updates when logic changes (zero assertion weakening), and `RED -> GREEN` anti-tautology proof.
+  - Distilled from `trailofbits/skills` (`property-based-testing`, `harness-writing`) & `obra/superpowers`: enforces 100% diff-branch coverage, full-loop Trigger -> Controller -> real Sidecar seam coverage (`Zero Mocked-Middle`), `proptest` invariants, loopback/tempdir sandbox isolation, safe test updates when logic changes (zero assertion weakening), and `RED -> GREEN` anti-tautology proof.
+- **Real-VS-Code Sandbox Playwright E2E & 3-OS Evidence Testing** -> `.agents/skills/ag-switcher-e2e-testing/SKILL.md`
+  - Distilled from `cline/cline` (`_electron.launch` + `@vscode/test-electron`) & `microsoft/vscode`: drives real off-screen VS Code Electron Workbench + nested `vscode-webview://` iframes + `FakeAgyHub` (`Case 1` active cascade resume & `Case 2` idle `GetAuthStatus`) + optional Live Free-Google-Account rotation strictly isolated under `AG_SWITCHER_SANDBOX_ROOT`.
 - **QA, Debugging, CI/VSIX Audit & Dev Leader Code Review** -> `.agents/skills/ag-switcher-qa-and-review/SKILL.md`
   - Enforces Verification-Before-Completion, 4-phase Systematic Debugging (3-fix stop rule), Mandatory Dirty Stress Fixtures (`extension/test/run-qa.mjs` Headless Chromium + Mock Host across `240px`/`600px`, 4 themes, 30+ dupes, 150-char strings), CI/VSIX supply-chain checks, and automatic merge-blocking gates.
 - **Community PR Triage, Distilled Knowledge-Rule Audit & Post-Patch Validation** -> `.agents/skills/ag-switcher-pr-review/SKILL.md`
-  - Distilled from `trailofbits/skills`, `getsentry/skills`, `github/awesome-copilot`, `microsoft/rust-guidelines`, and `microsoft/vscode`: enforces read-only malware/config-poisoning pre-flight, 55 source-cited Knowledge Rules (including UT failure, assertion-sabotage & fake-green detection `TST-001..005`, `develop`-branch & dual-changelog governance) + `fp-check`, `spec-to-code-compliance` + `post-patch-validation` (`PPV_REACHED` + cross-branch UT proof + variant E2E sandbox tests), deterministic `100-point` scoring, and `[AI Review]` GitHub commenting.
+  - Distilled from `trailofbits/skills`, `getsentry/skills`, `github/awesome-copilot`, `microsoft/rust-guidelines`, and `microsoft/vscode`: enforces read-only malware/config-poisoning pre-flight, 57 source-cited Knowledge Rules (including UT failure, assertion-sabotage, fake-green, hybrid-seam & Playwright E2E coverage detection `TST-001..007`, `develop`-branch & dual-changelog governance) + `fp-check`, `spec-to-code-compliance` + `post-patch-validation` (`PPV_REACHED` + cross-branch UT proof + variant E2E sandbox tests), deterministic `100-point` scoring, and `[AI Review]` GitHub commenting.
 
 ---
 
@@ -50,5 +52,6 @@ Skill catalog (7 pure-Markdown skills):
   - One-Time Local Git Pre-Push Hook Setup (Zero-Dependency, `SUP-001` Safe): `node scripts/setup-hooks.mjs`
   - Unified Pre-Push & Full Verification Gate: `node scripts/verify-pre-push.mjs --full`
   - Extension Typecheck, Bundle & QA Suite: `cd extension && npm run typecheck && npm run compile && npm test`
+  - Real-VS-Code Sandbox Playwright E2E Suite: `cd extension && npm run typecheck:e2e && npm run test:e2e`
   - Rust Core Fmt, Clippy & Tests: `cd core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
   - Full Local Build: `node scripts/build-local.mjs`

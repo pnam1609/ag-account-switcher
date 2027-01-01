@@ -54,6 +54,8 @@ pub struct QuotaView {
     pub subscription_tier: Option<String>,
     pub last_updated: i64,
     pub is_forbidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbidden_reason: Option<String>,
     pub groups: Vec<QuotaGroup>,
 }
 
@@ -116,6 +118,13 @@ impl AccountView {
                 subscription_tier: q.subscription_tier.clone(),
                 last_updated: q.last_updated,
                 is_forbidden: q.is_forbidden,
+                forbidden_reason: if q.is_forbidden {
+                    q.forbidden_reason
+                        .as_deref()
+                        .map(crate::utils::redact::redact_secrets)
+                } else {
+                    None
+                },
                 groups: q.groups.clone(),
             }
         });

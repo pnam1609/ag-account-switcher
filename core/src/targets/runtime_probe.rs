@@ -166,12 +166,22 @@ fn find_top_level_client_pids(sys: &System, role: DetectedBinaryRole) -> Vec<u32
 }
 
 pub fn is_client_running(role: DetectedBinaryRole) -> bool {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        return match role {
+            DetectedBinaryRole::AntigravityIde => st.ide_running,
+            DetectedBinaryRole::DesktopApp => st.classic_running,
+            _ => false,
+        };
+    }
     let sys = capture_system_full();
     !find_top_level_client_pids(&sys, role).is_empty()
 }
 
 /// Returns `true` ONLY when a standalone terminal `agy` CLI session is running (excluding IDE-embedded `--hub` daemons).
 pub fn is_standalone_agy_cli_active() -> bool {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        return st.agy_cli_active;
+    }
     let sys = capture_system_full();
     for proc_ in sys.processes().values() {
         let stem = Path::new(&*proc_.name().to_string_lossy())
@@ -224,6 +234,9 @@ pub fn snapshot_client_launch_command(role: DetectedBinaryRole) -> (Option<PathB
 }
 
 pub fn locate_default_client_binary(role: DetectedBinaryRole) -> Option<PathBuf> {
+    if crate::sandbox::is_sandboxed() {
+        return None;
+    }
     if let (Some(live_exe), _) = snapshot_client_launch_command(role) {
         if live_exe.exists() {
             return Some(live_exe);
@@ -433,6 +446,16 @@ fn kill_process_tree(pid: u32) {
 }
 
 pub fn terminate_client_language_servers(role: DetectedBinaryRole) -> Vec<u32> {
+    if let Some(sb) = crate::sandbox::read_runtime_state() {
+        if matches!(role, DetectedBinaryRole::DesktopApp) && sb.classic_running {
+            return if sb.classic_ls_pids.is_empty() {
+                vec![99_001]
+            } else {
+                sb.classic_ls_pids
+            };
+        }
+        return Vec::new();
+    }
     let sys = capture_system_full();
     let roots = find_top_level_client_pids(&sys, role);
     let pids = collect_descendant_hub_pids(&sys, &roots);
@@ -447,6 +470,9 @@ pub fn await_language_server_respawn(
     max_wait_secs: u64,
     previous_pids: &[u32],
 ) -> bool {
+    if let Some(sb) = crate::sandbox::read_runtime_state() {
+        return matches!(role, DetectedBinaryRole::DesktopApp) && sb.classic_running;
+    }
     let deadline = Instant::now() + Duration::from_secs(max_wait_secs);
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(120));
@@ -1060,6 +1086,18 @@ pub fn classify_editor_storage_folders_for_process(
 /// Returns the set of roaming config folder names belonging to currently running IDE/Desktop
 /// processes, plus a boolean indicating whether any supported editor host is open.
 pub fn detect_running_editor_storage_folders() -> (HashSet<&'static str>, bool) {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        let mut folders = HashSet::new();
+        if st.ide_running {
+            folders.insert("Antigravity IDE");
+            folders.insert("Code");
+        }
+        if st.classic_running {
+            folders.insert("Antigravity");
+        }
+        let any_open = !folders.is_empty();
+        return (folders, any_open);
+    }
     let sys = capture_system_exe_only();
     let mut folders = HashSet::new();
     for proc_ in sys.processes().values() {

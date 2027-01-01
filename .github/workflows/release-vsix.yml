@@ -127,7 +127,7 @@ jobs:
       - name: Install extension dependencies, typecheck & bundle
         working-directory: extension
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm run typecheck
           npm run compile -- --production
 
@@ -178,7 +178,7 @@ jobs:
       - name: Install extension dependencies, typecheck & bundle
         working-directory: extension
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm run typecheck
           npm run compile -- --production
 
@@ -291,7 +291,7 @@ jobs:
         working-directory: extension
         run: |
           set -euo pipefail
-          npm ci
+          npm ci --ignore-scripts
           npm run typecheck
           npm run compile -- --production
           PKG_NAME="$(node -p "require('./package.json').name")"

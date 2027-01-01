@@ -186,6 +186,10 @@ function resolveAccountAlert(account: AccountView): AccountAlertState {
     return { isError: true, errorMessage: 'Validation required · Verify Google account' };
   }
   if (account.quota?.is_forbidden) {
+    const reason = (account.quota.forbidden_reason ?? '').toLowerCase();
+    if (reason.includes('invalid_grant') || reason.includes('expired or revoked')) {
+      return { isError: true, errorMessage: 'Session expired · Re-authentication required' };
+    }
     return { isError: true, errorMessage: 'Access forbidden · Re-authentication required' };
   }
   return { isError: false };

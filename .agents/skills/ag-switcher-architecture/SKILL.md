@@ -44,7 +44,7 @@ Every architectural change must preserve these invariants (load `ag-switcher-rus
 - Redact secrets in error handling before logging to `OutputChannel` or surfacing to VS Code notifications.
 
 ### 4.2 Webview Security & State
-- **Strict CSP:** `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource} https:; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">` — cryptographic per-render `nonce`, zero `unsafe-inline` scripts, zero `http:` loads.
+- **Strict CSP:** `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} data:; font-src ${webview.cspSource};">` — cryptographic per-render `nonce`, zero `unsafe-inline` scripts, zero external `http:`/`https:` loads.
 - **Minimal `localResourceRoots`:** restrict to `[vscode.Uri.joinPath(context.extensionUri, 'dist'), vscode.Uri.joinPath(context.extensionUri, 'media')]`; convert URIs exclusively with `webview.asWebviewUri(...)`.
 - **Typed `postMessage` + Sanitization:** define discriminated unions, runtime-validate incoming payloads before acting, keep `acquireVsCodeApi()` inside an IIFE closure, and HTML-escape dynamic strings.
 - **Stateless persistence:** use `vscode.getState()` / `vscode.setState()`. **Do NOT enable `retainContextWhenHidden: true`** unless explicitly justified.

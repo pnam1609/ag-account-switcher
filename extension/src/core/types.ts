@@ -288,6 +288,7 @@ export interface QuotaGroup {
 
 export interface QuotaView {
   groups: Array<QuotaGroup>;
+  forbidden_reason?: string | null;
   is_forbidden: boolean;
   last_updated: number;
   subscription_tier?: string | null;

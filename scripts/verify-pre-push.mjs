@@ -196,6 +196,7 @@ if (extOrGovernanceTouched) {
     run('npm', ['ci', '--ignore-scripts'], extDir);
   }
   run('npm', ['run', 'typecheck'], extDir);
+  run('npm', ['run', 'typecheck:e2e'], extDir);
   run('npm', ['run', 'compile', '--', '--production'], extDir);
   run('npm', ['test'], extDir);
 }

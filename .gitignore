@@ -6,6 +6,9 @@ extension/bin/
 extension/dist/
 extension/node_modules/
 .vscode-test/
+extension/.vscode-test/
+extension/test-results/
+extension/playwright-report/
 .worktrees/
 *.vsix
 *.log
@@ -16,3 +19,5 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+!.env.e2e.example
+!extension/.env.e2e.example

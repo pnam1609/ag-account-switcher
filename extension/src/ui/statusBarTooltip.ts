@@ -557,7 +557,8 @@ export function buildStreamlinedTooltip(
   const tierBadge = formatTierBadge(account.quota?.subscription_tier);
   const tierLabel = tierBadge?.label || 'Free';
   const tierVariant = tierBadge?.variant ?? 'free';
-  const isBlocked = Boolean(account.banned || account.validation_blocked);
+  const isForbidden = Boolean(account.quota?.is_forbidden);
+  const isBlocked = Boolean(account.banned || account.validation_blocked || isForbidden);
 
   let statusMessage: { text: string; color: string } | null = null;
   let pools: PoolMeterData[] | undefined;
@@ -567,6 +568,15 @@ export function buildStreamlinedTooltip(
   } else if (account.validation_blocked) {
     statusMessage = {
       text: 'Validation Required · Verify Google account',
+      color: palette.err,
+    };
+  } else if (isForbidden) {
+    const reason = (account.quota?.forbidden_reason ?? '').toLowerCase();
+    const isExpired = reason.includes('invalid_grant') || reason.includes('expired or revoked');
+    statusMessage = {
+      text: isExpired
+        ? 'Session Expired · Re-authentication required'
+        : 'Access Forbidden · Re-authentication required',
       color: palette.err,
     };
   } else {

@@ -1,5 +1,9 @@
 import * as vscode from 'vscode';
-import { AUTO_SWITCH_COOLDOWN_MS, LOW_QUOTA_ALERT_COOLDOWN_MS } from '../constants';
+import {
+  AUTO_SWITCH_COOLDOWN_MS,
+  LOW_QUOTA_ALERT_COOLDOWN_MS,
+  resetDiagCache,
+} from '../constants';
 import { CoreClient, CoreError } from '../core/coreClient';
 import {
   ExternalSyncWatcher,
@@ -33,6 +37,7 @@ import { ActivityExplorerPanel } from '../ui/activityExplorerPanel';
 import { SidebarProvider } from '../ui/sidebarProvider';
 import { pickPrimaryActiveAccount, SwitcherStatusBar } from '../ui/statusBar';
 import { appendSafeLog } from '../utils/logger';
+import { openExternalUrl, writeClipboardText } from '../utils/sandboxEnv';
 import { redactSecrets } from '../utils/redact';
 import { ConfigStore } from './configStore';
 
@@ -192,6 +197,10 @@ export class SwitcherController implements vscode.Disposable {
           this.lastLocalData = hubStatus.primary_user_status;
           this.lastLocalDataAt = Date.now();
           this.statusBar.setLocalData(this.lastLocalData);
+        } else if (!this.isBusy) {
+          this.lastLocalData = null;
+          this.lastLocalDataAt = 0;
+          this.statusBar.setLocalData(null);
         }
       }
 
@@ -265,6 +274,14 @@ export class SwitcherController implements vscode.Disposable {
     this.switchingAccountId = account.id;
     this.pendingSwitchEmail = account.email;
     this.reconnectHandledDuringSwitch = false;
+    if (
+      this.lastLocalData?.userStatus?.email &&
+      this.lastLocalData.userStatus.email.toLowerCase() !== account.email.toLowerCase()
+    ) {
+      this.lastLocalData = null;
+      this.lastLocalDataAt = 0;
+      this.statusBar.setLocalData(null);
+    }
     this.externalWatcher.setPaused(true);
     this.preferredDisplayTarget = target !== 'all' ? target : undefined;
 
@@ -379,6 +396,14 @@ export class SwitcherController implements vscode.Disposable {
   public async removeAccount(account: AccountView): Promise<void> {
     this.externalWatcher.setPaused(true);
     this.vaultMutationEpoch++;
+    if (
+      this.lastLocalData?.userStatus?.email &&
+      this.lastLocalData.userStatus.email.toLowerCase() === account.email.toLowerCase()
+    ) {
+      this.lastLocalData = null;
+      this.lastLocalDataAt = 0;
+      this.statusBar.setLocalData(null);
+    }
     try {
       await this.core.removeAccount(account.id);
       await this.config.saveMuteMap(withoutMutedAccount(this.config.getMuteMap(), account.id));
@@ -483,7 +508,7 @@ export class SwitcherController implements vscode.Disposable {
             this.output,
             `[Verify] Opening Google appeal page (${safeHost}) for ${updated.email}`,
           );
-          await vscode.env.openExternal(vscode.Uri.parse(appealUrl));
+          await openExternalUrl(appealUrl);
           void vscode.window
             .showWarningMessage(
               `Account ${updated.email} is suspended by Google. Complete review or appeal in your browser, then refresh.`,
@@ -496,7 +521,7 @@ export class SwitcherController implements vscode.Disposable {
               if (choice === 'Refresh Status') {
                 await this.refreshState(true, updated.id);
               } else if (choice === 'Copy Appeal URL') {
-                await vscode.env.clipboard.writeText(appealUrl);
+                await writeClipboardText(appealUrl);
                 void vscode.window.showInformationMessage('Appeal URL copied to clipboard.');
               } else if (choice === 'Re-authenticate (OAuth)') {
                 await this.runInteractiveOAuth(preferredChannel, updated.id);
@@ -534,7 +559,7 @@ export class SwitcherController implements vscode.Disposable {
             this.output,
             `[Verify] Opening Google verification page (${safeHost}) for ${updated.email}`,
           );
-          await vscode.env.openExternal(vscode.Uri.parse(validationUrl));
+          await openExternalUrl(validationUrl);
           void vscode.window
             .showInformationMessage(
               `Google requires account verification for ${updated.email}. Complete verification in your browser (signed into ${updated.email}), then click Refresh Status.`,
@@ -547,7 +572,7 @@ export class SwitcherController implements vscode.Disposable {
               if (choice === 'Refresh Status') {
                 await this.refreshState(true, updated.id);
               } else if (choice === 'Copy Verification URL') {
-                await vscode.env.clipboard.writeText(validationUrl);
+                await writeClipboardText(validationUrl);
                 void vscode.window.showInformationMessage(
                   'Verification URL copied to clipboard.',
                 );
@@ -596,7 +621,7 @@ export class SwitcherController implements vscode.Disposable {
         const handle = this.core.startOAuthLogin(channel, accountId, (evt) => {
           authUrlReceived = evt.auth_url;
           appendSafeLog(this.output, `[OAuth] Opening authorization URL (${evt.channel})…`);
-          void vscode.env.openExternal(vscode.Uri.parse(evt.auth_url));
+          void openExternalUrl(evt.auth_url);
           progress.report({
             message: 'Browser opened. Complete sign-in, or use Paste URL if on Remote/SSH.',
           });
@@ -609,7 +634,7 @@ export class SwitcherController implements vscode.Disposable {
             )
             .then(async (choice) => {
               if (choice === 'Copy Auth URL' && authUrlReceived) {
-                await vscode.env.clipboard.writeText(authUrlReceived);
+                await writeClipboardText(authUrlReceived);
                 void vscode.window.showInformationMessage('Authorization URL copied to clipboard.');
               } else if (choice === 'Paste Callback URL') {
                 const raw = await vscode.window.showInputBox({
@@ -697,6 +722,9 @@ export class SwitcherController implements vscode.Disposable {
     }
     if (e.affectsConfiguration('antigravitySwitcher.liveExternalSync')) {
       this.externalWatcher.triggerImmediateCheck(false);
+    }
+    if (e.affectsConfiguration('antigravitySwitcher.diagnosticMode')) {
+      resetDiagCache();
     }
   }
 
@@ -819,7 +847,14 @@ export class SwitcherController implements vscode.Disposable {
 
       if (this.disposed || this.isBusy) return;
 
-      if (rec.active_pct != null && rec.active_pct > cfg.threshold) {
+      const activeUnhealthy = Boolean(
+        active.disabled ||
+          active.banned ||
+          active.validation_blocked ||
+          active.quota?.is_forbidden,
+      );
+
+      if (!activeUnhealthy && rec.active_pct != null && rec.active_pct > cfg.threshold) {
         const existingMutes = this.config.getMuteMap();
         if (active.id in existingMutes) {
           await this.config.saveMuteMap(withoutMutedAccount(existingMutes, active.id));
@@ -848,21 +883,24 @@ export class SwitcherController implements vscode.Disposable {
 
       const actionLabel = `Switch to ${bestAlternative.email}`;
       const muteLabel = 'Mute';
-      const picked = await vscode.window.showWarningMessage(
-        `Antigravity quota for ${active.email} is low (${rec.active_pct ?? 0}%). Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`,
-        actionLabel,
-        muteLabel,
-      );
-      if (this.disposed || this.isBusy) return;
-      if (picked === actionLabel) {
-        await this.runSwitch(bestAlternative, 'all', false);
-      } else if (picked === muteLabel) {
-        await this.config.saveMuteMap(withMutedAccount(this.config.getMuteMap(), active));
-        appendSafeLog(
-          this.output,
-          `[QuotaAlert] Muted low-quota prompt for ${active.email} until the next reset window.`,
-        );
-      }
+      void Promise.resolve(
+        vscode.window.showWarningMessage(
+          `Antigravity quota for ${active.email} is low (${rec.active_pct ?? 0}%). Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`,
+          actionLabel,
+          muteLabel,
+        ),
+      ).then(async (picked) => {
+        if (this.disposed || this.isBusy) return;
+        if (picked === actionLabel) {
+          await this.runSwitch(bestAlternative, 'all', false);
+        } else if (picked === muteLabel) {
+          await this.config.saveMuteMap(withMutedAccount(this.config.getMuteMap(), active));
+          appendSafeLog(
+            this.output,
+            `[QuotaAlert] Muted low-quota prompt for ${active.email} until the next reset window.`,
+          );
+        }
+      });
     } finally {
       this.autoCheckInFlight = false;
     }

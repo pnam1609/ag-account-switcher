@@ -9,7 +9,7 @@ Distilled from `microsoft/vscode-docs/api/extension-guides/webview.md`, `getsent
 ### 1.1 Safe Subprocess Invocation (`coreClient.ts`)
 - **Always** invoke `ag-switcher-core` via `child_process.execFile(binaryPath, ['--json', ...args], options)` (or `child_process.spawn(binaryPath, ['--json', ...args], { shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })` for NDJSON streaming commands) — NEVER `exec()`, `execSync()`, or `shell: true`.
 - **Always** enforce explicit bounds on one-shot `execFile` commands:
-  - `timeout`: `5_000ms` (`ping`), `10_000–15_000ms` (`list`/`status`/`backup`/`conv-catalog`), `30_000–60_000ms` (`capture`/`quota`), `45_000ms` (`switch`/`add-token`).
+  - `timeout`: `5_000ms` (`ping`), `10_000–20_000ms` (`list`/`status`/`backup`/`conv-catalog`), `30_000–60_000ms` (`capture`/`quota`), `45_000ms` (`switch`/`add-token`).
   - `maxBuffer`: `4 * 1024 * 1024` (4 MB ceiling).
   - `windowsHide: true` (prevents flashing console windows on Windows).
 - **Stdin Secret Delivery (Zero-Argv Exposure):**
@@ -48,10 +48,10 @@ Generate a fresh 128-bit+ random nonce via `crypto.randomBytes(16).toString('bas
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="
     default-src 'none';
-    img-src ${webview.cspSource} https: data:;
-    font-src ${webview.cspSource};
     style-src ${webview.cspSource};
     script-src 'nonce-${nonce}';
+    img-src ${webview.cspSource} data:;
+    font-src ${webview.cspSource};
   " />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="stylesheet" href="${styleUri}" />

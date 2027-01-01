@@ -34,6 +34,15 @@ Covers `core/src/{auth,telemetry,policy}/mod.rs`, `core/src/utils/redact.rs`, `e
 - **Trigger:** Convert arbitrary `u64` bit patterns (`NaN`, `+Inf`, `-Inf`, `-0.0`, subnormals, `> 1.0`) via `f64::from_bits` into `fraction_to_pct`.
 - **Expected Invariants:** Always returns `0..=100` with zero panics or undefined casts.
 
+## `TC-POL-003` — Live Hub Quota Override (`--active-pct`), Settings/Webview Trigger Parity & Fail-Closed CLI Auto-Switch Loop (Chaos Tour 3.4 & 7.1–7.3)
+- **Tier:** `[AI-SANDBOX]` · **OS:** Windows, Linux, macOS
+- **Automated In:** `core/tests/telemetry_and_policy.rs::policy_live_active_pct_override_handles_missing_and_stale_snapshots_and_boundaries`, `core/tests/cli_contract.rs::cli_recommend_fallback_supports_live_active_pct_and_rejects_malformed_arg`, `core/tests/domain_spec_codec_and_targets.rs::auto_switch_cli_safety_enforces_fail_closed_host_and_wsl_guards`, and `extension/test/run-qa.mjs` (`Full-Loop Auto-Switch & Low-Quota Alert E2E`)
+- **Trigger:** Seed an isolated vault where active account disk quota is stale (`45%`) or missing (`None`) while live `agy --hub` telemetry (`lastLocalData`) reports `4%` (`<= 10%` threshold); exercise Auto-Switch OFF (`Low Quota` prompt + `Mute` + auto-unmute on `75%` recovery), enabling Auto-Switch from Webview (`updateAutoSwitch`), changing `quotaAlertThreshold` from native VS Code Settings (`handleConfigurationChange`), back-to-back refreshes within `60s` cooldown, and standalone host/WSL `agy` CLI active probes.
+- **Expected Invariants:**
+  1. `resolveLiveActivePoolPct` forwards `--active-pct 4` to `ag-switcher-core recommend-fallback`, triggering immediate failover or low-quota alert with `0s` lag; malformed `--active-pct` rejects with `INVALID_ARGS`.
+  2. Both Webview and native VS Code Settings triggers evaluate failover immediately, respect the `60s` `AUTO_SWITCH_COOLDOWN_MS` guard, and never close IDE windows (`0` `workbench.action.quit`).
+  3. `verify_auto_switch_cli_safety_with` allows manual switches unconditionally, aborts `--auto` fail-closed when host or WSL standalone `agy` CLI is active or `WslCliSafety::Unverifiable`, and logs silently to `OutputChannel` without modal error spam.
+
 ## `TC-SEC-001` — End-to-End Zero-Secret Redaction Across Rust, IPC, Logs & UI (Chaos Tour 2.5)
 - **Tier:** `[AI-AUTO]` (`proptest` 128 cases + E2E probes) · **OS:** Windows, Linux, macOS
 - **Automated In:** `core/tests/proptest_invariants.rs::prop_secret_redaction_never_leaks_tokens`, `core/tests/cli_contract.rs::cli_error_envelopes_and_stdin_secret_redaction_never_leak_credentials`, and `extension/test/run-qa.mjs` (`redact.ts`, `logger.ts`, `lsClient.ts`, `CoreClient`)
