@@ -8,18 +8,22 @@ let currentHubPort = undefined;
 let reconnectCount = 0;
 let lastReconnectAt = 0;
 let rpcPollTimer = null;
-let lastRpcId = '';
-let rpcBusy = false;
+const inFlightRpcIds = new Set();
 
 function getSandboxPaths() {
   const sb = (process.env.AG_SWITCHER_SANDBOX_ROOT || '').trim();
   if (!sb) return null;
+  const slot = (process.env.AG_E2E_WINDOW_SLOT || 'win-0').trim() || 'win-0';
+  const slotDir = path.join(sb, 'slots', slot);
+  fs.mkdirSync(slotDir, { recursive: true });
   return {
     sandboxRoot: sb,
-    controlFile: path.join(sb, 'hub-control.json'),
-    companionStateFile: path.join(sb, 'companion-state.json'),
-    rpcReqFile: path.join(sb, 'companion-rpc-req.json'),
-    rpcResFile: path.join(sb, 'companion-rpc-res.json'),
+    slot,
+    slotDir,
+    controlFile: path.join(slotDir, 'hub-control.json'),
+    companionStateFile: path.join(slotDir, 'companion-state.json'),
+    rpcReqFile: path.join(slotDir, 'companion-rpc-req.json'),
+    rpcResFile: path.join(slotDir, 'companion-rpc-res.json'),
     hubScript: path.resolve(__dirname, '..', 'fake-agy-hub.mjs'),
   };
 }
@@ -104,6 +108,8 @@ async function spawnChildHub(incrementGen = false) {
     paths.hubScript,
     '--ag-fake-hub',
     '--hub',
+    '--hub-slot',
+    paths.slot,
     '--sandbox-root',
     paths.sandboxRoot,
     '--state-file',
@@ -168,13 +174,24 @@ async function resetExtensionSettings(overrides = {}) {
 async function handleRpcRequest(req) {
   switch (req.action) {
     case 'ping':
-      return { ready: true, pid: process.pid };
+      return {
+        ready: true,
+        pid: process.pid,
+        appName: vscode.env.appName,
+        slot: getSandboxPaths()?.slot || 'win-0',
+      };
     case 'resetForNextTest': {
-      // Let any pending 1.2s `reconnectVerifyTimer` from the previous test fire while `currentHubPort`
-      // is still populated so it never spills into the next test after `stopChildHub()`.
+      const priorCfg = vscode.workspace.getConfiguration('antigravitySwitcher');
+      const wasAutoSwitchEnabled = priorCfg.get('autoSwitchEnabled') === true;
+      // Let any pending 1.2s `reconnectVerifyTimer` or 1.5s `AG_SWITCHER_SANDBOX_COOLDOWN_MS`
+      // from a previous Auto-Switch test expire cleanly so cooldown state never bleeds across tests.
       const elapsedSinceReconnect = Date.now() - lastReconnectAt;
-      if (lastReconnectAt > 0 && elapsedSinceReconnect < 1_350) {
-        await new Promise((r) => setTimeout(r, 1_350 - elapsedSinceReconnect));
+      const settleWaitMs = Math.max(
+        lastReconnectAt > 0 && elapsedSinceReconnect < 1_350 ? 1_350 - elapsedSinceReconnect : 0,
+        wasAutoSwitchEnabled ? 1_550 : 0,
+      );
+      if (settleWaitMs > 0) {
+        await new Promise((r) => setTimeout(r, settleWaitMs));
       }
       stopChildHub();
       reconnectCount = 0;
@@ -224,32 +241,51 @@ async function handleRpcRequest(req) {
   }
 }
 
-async function pollRpcFile() {
-  if (rpcBusy) return;
-  const paths = getSandboxPaths();
-  if (!paths || !fs.existsSync(paths.rpcReqFile)) return;
-
+async function processOneRpcRequest(paths, reqPath) {
   let req;
   try {
-    req = JSON.parse(fs.readFileSync(paths.rpcReqFile, 'utf8'));
+    req = JSON.parse(fs.readFileSync(reqPath, 'utf8'));
   } catch {
     return;
   }
-  if (!req || !req.id || req.id === lastRpcId) return;
+  try {
+    fs.unlinkSync(reqPath);
+  } catch {
+    // ignore if already removed
+  }
+  if (!req || !req.id || inFlightRpcIds.has(req.id)) return;
 
-  rpcBusy = true;
-  lastRpcId = req.id;
+  inFlightRpcIds.add(req.id);
+  const resPath = path.join(paths.slotDir, `rpc-res-${req.id}.json`);
   try {
     const data = await handleRpcRequest(req);
-    writeJsonAtomic(paths.rpcResFile, { id: req.id, ok: true, data });
+    writeJsonAtomic(resPath, { id: req.id, ok: true, data });
   } catch (err) {
-    writeJsonAtomic(paths.rpcResFile, {
+    writeJsonAtomic(resPath, {
       id: req.id,
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     });
   } finally {
-    rpcBusy = false;
+    inFlightRpcIds.delete(req.id);
+  }
+}
+
+function pollRpcFile() {
+  const paths = getSandboxPaths();
+  if (!paths || !fs.existsSync(paths.slotDir)) return;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(paths.slotDir);
+  } catch {
+    return;
+  }
+
+  for (const name of entries) {
+    if (name.startsWith('rpc-req-') && name.endsWith('.json') && !name.includes('.tmp.')) {
+      void processOneRpcRequest(paths, path.join(paths.slotDir, name));
+    }
   }
 }
 

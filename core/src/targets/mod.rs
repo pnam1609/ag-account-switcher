@@ -590,7 +590,7 @@ pub async fn execute_account_switch(
         outcomes.push(outcome);
     }
 
-    if sync_wsl {
+    if sync_wsl && wants_agy {
         if let Ok(count) = sync_credentials_to_wsl_async(&profile).await {
             if count > 0 {
                 outcomes.push(ClientSwitchOutcome {

@@ -56,25 +56,21 @@ e2e.describe('03 — Auto-Switch Failover, Live Hub Override, Settings Parity, C
     await wb.executeCommand('antigravitySwitcher.refreshAll');
 
     // Ensure notification toast or notification center displays the low-quota warning
-    let toast = page
+    const toast = page
       .locator('.notification-list-item')
       .filter({ hasText: `Antigravity quota for ${alpha.email} is low` })
       .first();
-    if ((await toast.count()) === 0) {
-      await wb.executeCommand('Notifications: Show Notifications').catch(() => undefined);
-      await wb.executeCommand('workbench.action.showNotifications').catch(() => undefined);
-      toast = page
-        .locator('.notification-list-item')
-        .filter({ hasText: `Antigravity quota for ${alpha.email} is low` })
-        .first();
+    if (!(await toast.isVisible().catch(() => false))) {
+      await wb.executeCommand('notifications.showList').catch(() => undefined);
     }
 
     await expect(toast).toBeVisible();
     await expect(toast).toContainText(`Switch to ${beta.email}`);
 
-    // Click Mute -> active stays Alpha, and subsequent refreshes while low do not re-prompt
+    // Click Mute -> active stays Alpha, and subsequent refreshes while low in the same 5h window do not re-prompt
     await toast.locator('a.monaco-button, .monaco-button').filter({ hasText: /^Mute$/ }).click();
     await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(alpha.email);
+    await wb.executeCommand('notifications.clearAll').catch(() => undefined);
 
     await new Promise((r) => setTimeout(r, 1_650));
     await wb.executeCommand('antigravitySwitcher.refreshAll');
@@ -92,7 +88,7 @@ e2e.describe('03 — Auto-Switch Failover, Live Hub Override, Settings Parity, C
     wb.mockGoogle.updateQuotaByEmail(alpha.email, { gemini5h: 0.03 });
     wb.updateHubControl({ gemini5hFraction: 0.03 });
     await wb.executeCommand('antigravitySwitcher.refreshAll');
-    await wb.executeCommand('workbench.action.showNotifications').catch(() => undefined);
+    await wb.executeCommand('notifications.showList').catch(() => undefined);
     await expect(
       page
         .locator('.notification-list-item')
@@ -239,6 +235,55 @@ e2e.describe('03 — Auto-Switch Failover, Live Hub Override, Settings Parity, C
       classic_running: false,
       agy_cli_active: false,
     });
+    await new Promise((r) => setTimeout(r, 1_650));
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+  });
+
+  e2e('fails closed on WSL active agy CLI & Unverifiable WSL probe, unlocks when syncWsl is disabled, and rotates on Claude-only low pool', async ({
+    wb,
+    sidebar,
+  }) => {
+    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(buildAutoSwitchProfiles(), alpha.email);
+
+    // Gemini 5h is healthy (92%), ONLY Claude 5h drops to 3%
+    wb.mockGoogle.updateQuotaByEmail(alpha.email, { gemini5h: 0.92, claude5h: 0.03 });
+    await wb.startFakeHub({
+      activeEmail: alpha.email,
+      gemini5hFraction: 0.92,
+      claude5hFraction: 0.03,
+    });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+
+    // Select Claude pool in Control Pod
+    await sidebar.locator('#asPoolBtn').click();
+    await sidebar.locator('#asPoolMenu [data-action="select-as-pool"][data-value="claude"]').click();
+
+    // 1. WSL active standalone `agy` CLI blocks Auto-Switch fail-closed
+    wb.writeRuntimeState({
+      ide_running: true,
+      classic_running: false,
+      agy_cli_active: false,
+      wsl_active_distro: 'Ubuntu-24.04',
+    });
+    await sidebar.locator('[data-action="toggle-autoswitch"]').click();
+    await new Promise((r) => setTimeout(r, 400));
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(alpha.email);
+
+    // 2. Unverifiable WSL `/proc` probe ALSO fails closed (`SWT-004`)
+    await new Promise((r) => setTimeout(r, 1_650));
+    wb.writeRuntimeState({
+      ide_running: true,
+      classic_running: false,
+      agy_cli_active: false,
+      wsl_unverifiable_reason: 'Simulated wsl.exe /proc timeout',
+    });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(alpha.email);
+
+    // 3. Disabling `syncWsl` skips WSL probe -> next refresh after cooldown fails over Alpha (Claude 3%) -> Beta (Claude 89%)!
+    await wb.companionRpc('setSetting', { key: 'syncWsl', value: false });
     await new Promise((r) => setTimeout(r, 1_650));
     await wb.executeCommand('antigravitySwitcher.refreshAll');
     await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);

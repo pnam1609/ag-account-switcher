@@ -239,4 +239,72 @@ e2e.describe('05 — Activity Tab, Cost Explorer Panel, 4-Theme Parity & Real We
     expect(securityAudit.anyImgTag).toBe(0);
     expect(securityAudit.xssFired).toBeUndefined();
   });
+
+  e2e('renders Zero-Activity empty window across 24h/7d, recovers from Activity LS error via [Retry], and rejects negative/NaN modelPricing', async ({
+    wb,
+    sidebar,
+  }) => {
+    const [alpha] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(
+      [
+        {
+          id: 'acc-alpha',
+          email: alpha.email,
+          refreshToken: alpha.refreshToken,
+          tier: alpha.tier,
+          gemini5h: alpha.gemini5h,
+          gemini7d: alpha.gemini7d,
+        },
+      ],
+      alpha.email,
+    );
+
+    // 1. Zero-Activity Empty Window (`24h` + `7d` chips) must render "No activity in this window"
+    await wb.startFakeHub({ activeEmail: alpha.email, emptyActivity: true });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+
+    await sidebar.locator('#tab-btn-activity').click();
+    const chip24h = sidebar.locator('[data-action="set-activity-range"][data-range="24h"]');
+    await chip24h.click();
+    await expect(chip24h).toHaveAttribute('aria-pressed', 'true');
+    await expect(sidebar.locator('#panel-activity .placeholder-title')).toHaveText(
+      'No activity in this window',
+    );
+
+    await sidebar.locator('[data-action="set-activity-range"][data-range="7d"]').click();
+    await expect(sidebar.locator('#panel-activity .placeholder-title')).toHaveText(
+      'No activity in this window',
+    );
+
+    // 2. Activity LS RPC failure -> renders error state with `[Retry]` CTA, then recovers cleanly when clicked
+    wb.updateHubControl({ emptyActivity: false, activityError: true });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+    const retryBtn = sidebar.locator('#panel-activity [data-action="refresh"]');
+    await expect(retryBtn).toBeVisible();
+
+    wb.updateHubControl({ emptyActivity: false, activityError: false });
+    await retryBtn.click();
+    await sidebar.locator('[data-action="set-activity-range"][data-range="30d"]').click();
+    await expect(sidebar.locator('.models-card .model-row')).toHaveCount(4);
+
+    // Click `+1 more in Explorer` link -> opens Explorer; clicking again reveals singleton (0 duplicate panels)
+    await sidebar.locator('.models-card [data-action="open-activity-explorer"]').click();
+    const explorer = await wb.getExplorerFrame();
+    await expect(explorer.locator('h1.explorer-title')).toHaveText('Activity & Cost Explorer');
+    await sidebar.locator('.threads-card [data-action="open-activity-explorer"]').click();
+
+    // Inject hostile negative rates -> Est. Cost remains valid non-negative `$...` (never `-$` or `$NaN`)
+    await wb.companionRpc('setSetting', {
+      key: 'modelPricing',
+      value: {
+        sonnet: { input: -999, output: -500, cache: -10 },
+        'gemini-3-pro': { input: -100, output: 12, cache: 0.2 },
+      },
+    });
+    await explorer.locator('.explorer-refresh-btn[data-action="refresh"]').click();
+    const costText = (await explorer.locator('.kpi-card').nth(1).locator('.kpi-val').textContent())?.trim() || '';
+    expect(costText.startsWith('$')).toBe(true);
+    expect(costText).not.toContain('NaN');
+    expect(costText).not.toContain('-');
+  });
 });

@@ -446,7 +446,14 @@ fn kill_process_tree(pid: u32) {
 }
 
 pub fn terminate_client_language_servers(role: DetectedBinaryRole) -> Vec<u32> {
-    if crate::sandbox::is_sandboxed() {
+    if let Some(sb) = crate::sandbox::read_runtime_state() {
+        if matches!(role, DetectedBinaryRole::DesktopApp) && sb.classic_running {
+            return if sb.classic_ls_pids.is_empty() {
+                vec![99_001]
+            } else {
+                sb.classic_ls_pids
+            };
+        }
         return Vec::new();
     }
     let sys = capture_system_full();
@@ -463,6 +470,9 @@ pub fn await_language_server_respawn(
     max_wait_secs: u64,
     previous_pids: &[u32],
 ) -> bool {
+    if let Some(sb) = crate::sandbox::read_runtime_state() {
+        return matches!(role, DetectedBinaryRole::DesktopApp) && sb.classic_running;
+    }
     let deadline = Instant::now() + Duration::from_secs(max_wait_secs);
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(120));

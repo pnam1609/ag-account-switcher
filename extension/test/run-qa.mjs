@@ -2471,6 +2471,25 @@ async function runSuiteA() {
         0,
         'Unchanged mtime_ms conversation must be served from cache without re-fetching trajectory metadata',
       );
+
+      // 4. Deleting all conversations (`items: []`) MUST prune stale cached entries instead of freezing old totals
+      catalogItems = [];
+      const sumEmpty = await actSvc.getSummary('7d', endpoint, false);
+      assert.equal(sumEmpty.totalTokens, 0, 'Empty convCatalog must prune deleted conversations from RAM/disk cache');
+      assert.equal(sumEmpty.apiTurns, 0);
+      assert.equal(sumEmpty.error ?? null, null);
+
+      // 5. Language Server HTTP 500 failure surfaces `activity.error` for `[Retry]` CTA and heals once LS recovers
+      catalogItems = [{ id: 'conv-beta', title: '', mtime_ms: Date.now() }];
+      lsMode = 'err-secret';
+      const sumErr = await actSvc.getSummary('7d', endpoint, true);
+      assert.ok(sumErr.error && sumErr.error.length > 0, 'LS trajectory 500 failure must surface activity.error');
+      assert.ok(!sumErr.error.includes('SECRET_LS_LEAK_PROBE'), 'activity.error must never leak raw upstream tokens');
+
+      lsMode = 'ok';
+      const sumHealed = await actSvc.getSummary('7d', endpoint, true);
+      assert.equal(sumHealed.error ?? null, null, 'Retry after LS recovery must clear activity.error');
+      assert.ok(sumHealed.totalTokens >= 4600, 'Retry after LS recovery must populate trajectory tokens');
     } finally {
       lsServer.closeAllConnections?.();
       lsServer.close();

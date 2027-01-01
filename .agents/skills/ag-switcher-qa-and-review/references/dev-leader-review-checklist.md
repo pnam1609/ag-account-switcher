@@ -17,7 +17,7 @@ Perform reviews **read-only** on the checkout (never mutate `HEAD` or working tr
 Trace every boundary touched by the diff:
 - **Extension Host inputs:** VS Code settings, `QuickPick`/`InputBox` values, file open/save paths, `postMessage` payloads, OAuth callback URLs.
 - **IPC boundary (`coreClient.ts` <-> `protocol.rs`):** `execFile` args (zero shell interpolation), timeout/buffer caps, strict `ResponseEnvelope<T>` parsing, zero raw secrets in DTO/stdout/OutputChannel.
-- **Rust Core boundaries (`core/`):** Offline-only SQLite `state.vscdb` (`busy_timeout` + `.vscdb.backup`), OS Keyring FFI, AES-256-GCM vault atomicity, `sysinfo` process termination (only verified child `agy --hub` / `language_server` daemons or standalone Desktop `2.40+` shutdown; never close IDE windows or auto-launch stopped apps), WSL path handling.
+- **Rust Core boundaries (`core/`):** Offline-only SQLite `state.vscdb` (`busy_timeout` + `.vscdb.backup`), OS Keyring FFI, AES-256-GCM vault atomicity, `sysinfo` process termination (only verified child `agy --hub` / `language_server` daemons; never close IDE or standalone Desktop windows or auto-launch stopped apps), WSL path handling.
 - **Lifecycle & Memory:** `context.subscriptions`, `EventEmitter.dispose()`, `MutableDisposable` in repeated handlers, `setInterval`/`setTimeout` cleanup, `onDidDispose` cleanup.
 
 ### Phase 3 — High-Confidence Security & Bug Checklist
@@ -68,7 +68,7 @@ Report ONLY **HIGH-CONFIDENCE** issues traced through actual data flow (skip the
 **Iron Law:** NO fixes without completing Phase 1 Root Cause Investigation.
 
 1. **Phase 1 — Root Cause Investigation:**
-   - Read complete error messages, `stderr` from `ag-switcher-core`, and `Antigravity Switcher` OutputChannel logs.
+   - Read complete error messages, `stderr` from `ag-switcher-core`, and `AG Account Switcher` OutputChannel logs.
    - Reproduce consistently; check `git diff` for recent regressions.
    - In multi-layer bugs (VS Code UI -> `CoreClient` -> `ag-switcher-core` -> SQLite/Keyring/Process), inspect data entering and exiting EACH boundary to pinpoint the exact failing layer before touching code.
 2. **Phase 2 — Pattern Analysis:**
@@ -92,6 +92,6 @@ Run this checklist whenever reviewing `.github/workflows/*.yml`, `scripts/build-
   - Gate marketplace secrets (`VSCE_PAT`, `OVSX_PAT`) strictly behind `refs/tags/v*` pushes (never expose to `pull_request` workflows).
 - [ ] **6-Target + Universal VSIX Packaging Hygiene:**
   - Confirm `chmod +x` is preserved on staged POSIX sidecars (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`) before `vsce package`.
-  - Verify `npx @vscode/vsce ls --no-dependencies` includes `dist/extension.js`, `dist/webview.js`, `media/*`, and `bin/.../ag-switcher-core(.exe)` while excluding `src/`, `test/`, `node_modules/`, and `*.map`.
+  - Verify `npx @vscode/vsce ls --no-dependencies` includes `dist/extension.js`, `dist/webview.js`, `media/*`, and `bin/.../ag-switcher-core(.exe)` while excluding `src/`, `test/`, `e2e/`, `playwright.config.*`, `test-results/`, `playwright-report/`, `.vscode-test/`, `node_modules/`, `*.map`, `.env*`, and `.agents/`.
   - Confirm `SHA256SUMS.txt` covers all 6 platform `.vsix` archives plus the Universal `.vsix`.
 - [ ] **Dependency & Static-Link Audit:** Ensure `core/Cargo.toml` avoids native system OpenSSL/SQLite dynamic links (`rustls-tls`, `rusqlite` `bundled`) and contains zero unvetted/typosquatted crates or `extension/` runtime `dependencies`.

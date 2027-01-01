@@ -36,7 +36,9 @@ export class ActivityService {
   private convos: Record<string, CachedConvo> = {};
   private cacheLoaded = false;
   private rates: Record<string, PricingRate> = { ...DEFAULT_RATES };
+  private explicitRateKeys = new Set<string>();
   private refreshInFlight: Promise<void> | null = null;
+  private lastSyncError: string | null = null;
 
   constructor(
     private readonly core: CoreClient,
@@ -49,17 +51,33 @@ export class ActivityService {
     overrides: Record<string, { input?: number; output?: number; cache?: number; reasoning?: number }> | undefined,
   ): void {
     this.rates = { ...DEFAULT_RATES };
+    this.explicitRateKeys.clear();
     if (!overrides) return;
+    const isValidNonNeg = (n: unknown): n is number =>
+      typeof n === 'number' && Number.isFinite(n) && n >= 0;
     for (const [k, v] of Object.entries(overrides)) {
-      if (!v || typeof v.input !== 'number') continue;
+      if (!v || !isValidNonNeg(v.input)) continue;
       const base = this.rates[k] ?? DEFAULT_RATES.sonnet;
-      const out = typeof v.output === 'number' ? v.output : base.output;
-      this.rates[k] = {
+      const out = isValidNonNeg(v.output) ? v.output : base.output;
+      const cache = isValidNonNeg(v.cache) ? v.cache : base.cache;
+      const reasoning = isValidNonNeg(v.reasoning) ? v.reasoning : out;
+      const def = DEFAULT_RATES[k];
+      const nextRate: PricingRate = {
         input: v.input,
         output: out,
-        cache: typeof v.cache === 'number' ? v.cache : base.cache,
-        reasoning: typeof v.reasoning === 'number' ? v.reasoning : out,
+        cache,
+        reasoning,
       };
+      this.rates[k] = nextRate;
+      if (
+        !def ||
+        def.input !== nextRate.input ||
+        def.output !== nextRate.output ||
+        def.cache !== nextRate.cache ||
+        (def.reasoning !== undefined && def.reasoning !== nextRate.reasoning)
+      ) {
+        this.explicitRateKeys.add(k);
+      }
     }
   }
 
@@ -72,12 +90,22 @@ export class ActivityService {
     if (serverInfo) {
       await this.syncFromSources(serverInfo, forceScan);
     }
-    return aggregateActivity(this.convos, range, this.rates);
+    const view = aggregateActivity(this.convos, range, this.rates, undefined, this.explicitRateKeys);
+    if (this.lastSyncError && view.totalTokens === 0 && view.apiTurns === 0) {
+      return { ...view, error: this.lastSyncError };
+    }
+    return view;
   }
 
   public getCachedSummary(range: ActivityRange, scanning = false): ActivitySummaryView {
-    const view = aggregateActivity(this.convos, range, this.rates);
-    return scanning ? { ...view, scanning: true } : view;
+    const view = aggregateActivity(this.convos, range, this.rates, undefined, this.explicitRateKeys);
+    if (scanning) {
+      return { ...view, scanning: true };
+    }
+    if (this.lastSyncError && view.totalTokens === 0 && view.apiTurns === 0) {
+      return { ...view, error: this.lastSyncError };
+    }
+    return view;
   }
 
   private async loadCache(): Promise<void> {
@@ -119,13 +147,18 @@ export class ActivityService {
   }
 
   private async runSync(serverInfo: ServerInfo, forceScan: boolean): Promise<void> {
+    this.lastSyncError = null;
     try {
-      const [catalog, lsTitles] = await Promise.all([
-        this.core.convCatalog().catch(() => ({ items: [] })),
+      const [catalog, titleRes] = await Promise.all([
+        this.core.convCatalog().catch((err: unknown) => {
+          this.lastSyncError = err instanceof Error ? err.message : String(err);
+          return null;
+        }),
         this.fetchTrajectoryTitles(serverInfo),
       ]);
+      if (!catalog) return;
+      const lsTitles = titleRes.titles;
       const items = catalog.items ?? [];
-      if (items.length === 0) return;
 
       const activeIds = new Set(items.map((i) => i.id));
       let mutated = false;
@@ -134,6 +167,14 @@ export class ActivityService {
           delete this.convos[cachedId];
           mutated = true;
         }
+      }
+
+      if (items.length === 0) {
+        if (mutated) await this.saveCache();
+        if (titleRes.failed) {
+          this.lastSyncError = 'Unable to query local Antigravity Language Server trajectories.';
+        }
+        return;
       }
 
       const dirty = items.filter((item) => {
@@ -149,24 +190,41 @@ export class ActivityService {
         return true;
       });
 
+      let dirtyFailures = 0;
       if (dirty.length > 0) {
         await runPool(dirty, LS_CONCURRENCY, async (item) => {
-          const turns = await this.fetchConvoTurns(serverInfo, item.id, item.mtime_ms);
+          const turnRes = await this.fetchConvoTurns(serverInfo, item.id, item.mtime_ms);
+          if (turnRes.failed && turnRes.turns.length === 0) {
+            dirtyFailures++;
+            if (forceScan && this.convos[item.id]) {
+              delete this.convos[item.id];
+              mutated = true;
+            }
+            return;
+          }
           const title =
             item.title?.trim() || lsTitles.get(item.id) || this.convos[item.id]?.title || 'Conversation';
-          this.convos[item.id] = { mtimeMs: item.mtime_ms, title, turns };
+          this.convos[item.id] = { mtimeMs: item.mtime_ms, title, turns: turnRes.turns };
+          mutated = true;
         });
-        mutated = true;
+      }
+
+      if (dirty.length > 0 && dirtyFailures === dirty.length) {
+        this.lastSyncError = 'Unable to query local Antigravity Language Server trajectories.';
       }
 
       if (mutated) await this.saveCache();
     } catch (err) {
+      this.lastSyncError = err instanceof Error ? err.message : String(err);
       log.warn('Activity scan skipped:', err);
     }
   }
 
-  private async fetchTrajectoryTitles(serverInfo: ServerInfo): Promise<Map<string, string>> {
+  private async fetchTrajectoryTitles(
+    serverInfo: ServerInfo,
+  ): Promise<{ titles: Map<string, string>; failed: boolean }> {
     const map = new Map<string, string>();
+    let descFailed = false;
     const ingest = (resp: unknown) => {
       if (!isRecord(resp)) return;
       const src = resp.trajectoryDescriptions ?? resp.trajectory_descriptions ?? resp.trajectorySummaries;
@@ -185,21 +243,32 @@ export class ActivityService {
         }
       }
     };
-    ingest(await callLsJson(serverInfo, 'GetUserTrajectoryDescriptions', {}, 5_000).catch(() => null));
-    if (map.size === 0) {
+    ingest(
+      await callLsJson(serverInfo, 'GetUserTrajectoryDescriptions', {}, 5_000).catch(() => {
+        descFailed = true;
+        return null;
+      }),
+    );
+    if (map.size === 0 && !descFailed) {
       ingest(await callLsJson(serverInfo, 'GetAllCascadeTrajectories', {}, 5_000).catch(() => null));
     }
-    return map;
+    return { titles: map, failed: descFailed };
   }
 
-  private async fetchConvoTurns(serverInfo: ServerInfo, cid: string, fallbackMs: number): Promise<TokenTurn[]> {
-    const [metaRows, stepRows] = await Promise.all([
+  private async fetchConvoTurns(
+    serverInfo: ServerInfo,
+    cid: string,
+    fallbackMs: number,
+  ): Promise<{ turns: TokenTurn[]; failed: boolean }> {
+    const [metaRes, stepRes] = await Promise.all([
       this.paginateLs(serverInfo, 'GetCascadeTrajectoryGeneratorMetadata', cid, 'generator_metadata_offset', [
         'generatorMetadata',
         'generator_metadata',
       ]),
       this.paginateLs(serverInfo, 'GetCascadeTrajectorySteps', cid, 'step_offset', ['steps']),
     ]);
+    const metaRows = metaRes.rows;
+    const stepRows = stepRes.rows;
 
     const byKey = new Map<string, TokenTurn>();
     const add = (turn: TokenTurn) => {
@@ -235,7 +304,7 @@ export class ActivityService {
       if (t) add(t);
     }
 
-    return [...byKey.values()];
+    return { turns: [...byKey.values()], failed: metaRes.failed };
   }
 
   private async paginateLs(
@@ -244,18 +313,22 @@ export class ActivityService {
     cid: string,
     offsetKey: string,
     listKeys: string[],
-  ): Promise<unknown[]> {
+  ): Promise<{ rows: unknown[]; failed: boolean }> {
     const out: unknown[] = [];
+    let failed = false;
     for (let page = 0; page < MAX_PAGES; page++) {
       const resp = await callLsJson(serverInfo, method, { cascade_id: cid, [offsetKey]: out.length }, 8_000).catch(
-        () => null,
+        () => {
+          failed = true;
+          return null;
+        },
       );
       if (!isRecord(resp)) break;
       const items = listKeys.map((k) => resp[k]).find(Array.isArray) as unknown[] | undefined;
       if (!items || items.length === 0) break;
       out.push(...items);
     }
-    return out;
+    return { rows: out, failed };
   }
 }
 

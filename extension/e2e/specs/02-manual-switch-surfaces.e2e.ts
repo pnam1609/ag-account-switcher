@@ -234,4 +234,93 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context
     expect(fs.readFileSync(`${desktopDbPath}.backup`).toString('latin1')).toContain(alpha.email);
     expect(fs.readFileSync(desktopDbPath).toString('latin1')).toContain(beta.email);
   });
+
+  e2e('handles Standby & QuickPick inline [🔑] token copy, keyboard tab navigation, rapid-click single-flight guard, and running classic Desktop hot_switch without WSL leak', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha, beta, gamma] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
+
+    // 1. Click Standby Card `[🔑]` Copy Token button -> copies Beta's refresh token to sandbox clipboard
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="copy-account-token"]')
+      .click();
+    await expect.poll(() => wb.readSandboxClipboard()).toBe(beta.refreshToken);
+
+    // 2. Open QuickPick -> click inline `[🔑]` item button on Gamma's row, then click QuickPick header `[⚙]` Settings button
+    void wb.executeCommand('antigravitySwitcher.openQuickPick');
+    const qpWidget = page.locator('.quick-input-widget');
+    await expect(qpWidget).toBeVisible();
+
+    const gammaRow = qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: gamma.email })
+      .first();
+    await gammaRow.hover();
+    await gammaRow.locator('.action-label, .monaco-action-bar .action-item').first().click();
+    await expect.poll(() => wb.readSandboxClipboard()).toBe(gamma.refreshToken);
+
+    // Inline item action finishes & closes QuickPick; re-open QuickPick to test header `[⚙]` Settings button
+    void wb.executeCommand('antigravitySwitcher.openQuickPick');
+    await expect(qpWidget).toBeVisible();
+    await qpWidget.locator('[aria-label="Open Switcher Settings"]').click();
+    await expect(page.locator('.settings-editor')).toBeVisible();
+
+    // 3. Keyboard tab navigation (`ArrowRight` -> Activity, `ArrowLeft` -> Accounts)
+    const accountsTab = sidebar.locator('#tab-btn-accounts');
+    await accountsTab.focus();
+    await accountsTab.press('ArrowRight');
+    await expect(sidebar.locator('#tab-btn-activity')).toHaveAttribute('aria-selected', 'true');
+    await sidebar.locator('#tab-btn-activity').press('ArrowLeft');
+    await expect(accountsTab).toHaveAttribute('aria-selected', 'true');
+
+    // 4. Running `classic` Desktop (`classic_running: true`) + `--targets classic` (`Antigravity Desktop (AG App)`):
+    //    leaves running Desktop `state.vscdb` untouched in RAM (`hot_switch`) and does NOT write WSL files!
+    const desktopDbPath = path.join(
+      wb.sandboxRoot,
+      'appdata',
+      'Antigravity',
+      'User',
+      'globalStorage',
+      'state.vscdb',
+    );
+    fs.mkdirSync(path.dirname(desktopDbPath), { recursive: true });
+    fs.writeFileSync(desktopDbPath, 'LIVE_DESKTOP_RAM_DB_DO_NOT_TOUCH', 'utf8');
+    wb.writeRuntimeState({
+      ide_running: true,
+      classic_running: true,
+      classic_ls_pids: [88_123],
+      agy_cli_active: false,
+      wsl_active_distro: 'Ubuntu-24.04',
+    });
+
+    const targetPromise = wb.executeCommand('antigravitySwitcher.switchAccountTarget', {
+      accountId: 'acc-beta',
+    });
+    const desktopTargetRow = page
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: 'Antigravity Desktop' })
+      .first();
+    await expect(desktopTargetRow).toBeVisible();
+    await desktopTargetRow.click();
+    await targetPromise;
+
+    expect(fs.readFileSync(desktopDbPath, 'utf8')).toBe('LIVE_DESKTOP_RAM_DB_DO_NOT_TOUCH');
+    expect(
+      fs.existsSync(path.join(wb.sandboxRoot, 'wsl-home', '.gemini', 'google_accounts.json')),
+    ).toBe(false);
+
+    // 5. Rapid 4x double-click on Standby `[⇄]` -> single-flight `isBusy` guard prevents racing crashes
+    const gammaSwap = sidebar.locator(
+      '.standby-card[data-account-id="acc-gamma"] [data-action="switch-account"]',
+    );
+    await Promise.all([
+      gammaSwap.click().catch(() => undefined),
+      wb.executeCommand('antigravitySwitcher.switchAccount', { accountId: 'acc-gamma' }),
+      wb.executeCommand('antigravitySwitcher.switchAccount', { accountId: 'acc-gamma' }),
+    ]);
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(gamma.email);
+  });
 });

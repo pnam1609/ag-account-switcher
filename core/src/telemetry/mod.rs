@@ -49,6 +49,8 @@ enum QuotaQueryError {
         reason: String,
         appeal_url: Option<String>,
     },
+    #[error("Account quota access forbidden: {reason}")]
+    Forbidden { reason: String },
     #[error("Quota endpoint unavailable")]
     Unavailable,
 }
@@ -150,6 +152,35 @@ async fn refresh_single_profile(
     endpoints: &CloudCodeEndpoints<'_>,
 ) -> AccountQuotaRefreshResult {
     if let Err(refresh_err) = ensure_fresh_grants(profile, false).await {
+        let lower_err = refresh_err.to_ascii_lowercase();
+        if lower_err.contains("invalid_grant")
+            || lower_err.contains("token has been expired or revoked")
+        {
+            let now = chrono::Utc::now().timestamp();
+            profile.validation_blocked = false;
+            profile.banned = false;
+            profile.validation_url = None;
+            profile.appeal_url = None;
+            let safe_reason = crate::utils::redact::redact_secrets(&refresh_err);
+            match profile.quota {
+                Some(ref mut q) => {
+                    q.is_forbidden = true;
+                    q.forbidden_reason = Some(safe_reason);
+                    q.last_updated = now;
+                }
+                None => {
+                    profile.quota = Some(QuotaSnapshot {
+                        groups: Vec::new(),
+                        models: Vec::new(),
+                        subscription_tier: None,
+                        last_updated: now,
+                        is_forbidden: true,
+                        forbidden_reason: Some(safe_reason),
+                    });
+                }
+            }
+            let _ = vault.save_account_if_exists(profile);
+        }
         return AccountQuotaRefreshResult {
             account_id: profile.id.clone(),
             email: profile.email.clone(),
@@ -316,6 +347,45 @@ async fn refresh_single_profile(
                 appeal_url,
             }
         }
+        Err(QuotaQueryError::Forbidden { reason }) => {
+            profile.validation_blocked = false;
+            profile.banned = false;
+            profile.validation_url = None;
+            profile.appeal_url = None;
+            let safe_reason = crate::utils::redact::redact_secrets(&reason);
+            match profile.quota {
+                Some(ref mut q) => {
+                    q.is_forbidden = true;
+                    q.forbidden_reason = Some(safe_reason);
+                    q.last_updated = now;
+                    if q.subscription_tier.is_none() {
+                        q.subscription_tier = tier.clone();
+                    }
+                }
+                None => {
+                    profile.quota = Some(QuotaSnapshot {
+                        groups: Vec::new(),
+                        models: Vec::new(),
+                        subscription_tier: tier.clone(),
+                        last_updated: now,
+                        is_forbidden: true,
+                        forbidden_reason: Some(safe_reason),
+                    });
+                }
+            }
+            let _ = vault.save_account_if_exists(profile);
+            AccountQuotaRefreshResult {
+                account_id: profile.id.clone(),
+                email: profile.email.clone(),
+                ok: false,
+                claude_pct: None,
+                gemini_pct: None,
+                subscription_tier: tier,
+                error: Some(reason),
+                validation_url: None,
+                appeal_url: None,
+            }
+        }
         Err(QuotaQueryError::Unavailable) => {
             let models = query_available_models(
                 http,
@@ -338,8 +408,9 @@ async fn refresh_single_profile(
                     appeal_url: None,
                 };
             }
+            let synthesized_groups = synthesize_groups_from_models(&models);
             let snapshot = QuotaSnapshot {
-                groups: Vec::new(),
+                groups: synthesized_groups,
                 models,
                 subscription_tier: tier,
                 last_updated: now,
@@ -467,7 +538,7 @@ async fn query_grouped_summary(
                     attach_consumer_header = true;
                     continue;
                 }
-                break;
+                return Err(QuotaQueryError::Forbidden { reason: err_text });
             }
             if !code.is_success() {
                 break;
@@ -513,6 +584,60 @@ async fn query_grouped_summary(
     }
 
     Err(QuotaQueryError::Unavailable)
+}
+
+fn synthesize_groups_from_models(models: &[ModelQuotaEntry]) -> Vec<QuotaGroup> {
+    let mut best_gemini: Option<&ModelQuotaEntry> = None;
+    let mut best_claude: Option<&ModelQuotaEntry> = None;
+
+    for m in models {
+        let sig = format!(
+            "{} {}",
+            m.model_id,
+            m.display_name.as_deref().unwrap_or_default()
+        )
+        .to_ascii_lowercase();
+        if (sig.contains("claude")
+            || sig.contains("sonnet")
+            || sig.contains("opus")
+            || sig.contains("haiku")
+            || sig.contains("gpt"))
+            && best_claude.map_or(true, |cur| m.remaining_pct < cur.remaining_pct)
+        {
+            best_claude = Some(m);
+        } else if sig.contains("gemini")
+            && best_gemini.map_or(true, |cur| m.remaining_pct < cur.remaining_pct)
+        {
+            best_gemini = Some(m);
+        }
+    }
+
+    let mut groups = Vec::new();
+    if let Some(g) = best_gemini {
+        groups.push(QuotaGroup {
+            display_name: "Gemini".to_string(),
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-5h".to_string(),
+                window: "5h".to_string(),
+                remaining_fraction: (f64::from(g.remaining_pct) / 100.0).clamp(0.0, 1.0),
+                reset_time: g.reset_time.clone(),
+                display_name: g.display_name.clone(),
+            }],
+        });
+    }
+    if let Some(c) = best_claude {
+        groups.push(QuotaGroup {
+            display_name: "Claude / 3P".to_string(),
+            buckets: vec![QuotaBucket {
+                bucket_id: "claude-5h".to_string(),
+                window: "5h".to_string(),
+                remaining_fraction: (f64::from(c.remaining_pct) / 100.0).clamp(0.0, 1.0),
+                reset_time: c.reset_time.clone(),
+                display_name: c.display_name.clone(),
+            }],
+        });
+    }
+    groups
 }
 
 async fn query_available_models(

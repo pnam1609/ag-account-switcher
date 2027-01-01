@@ -57,7 +57,7 @@ export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMe
       return (
         typeof raw.ms === 'number' &&
         Number.isFinite(raw.ms) &&
-        raw.ms >= 15_000 &&
+        raw.ms >= 30_000 &&
         raw.ms <= 3_600_000
       );
     case 'updateAutoSwitch': {

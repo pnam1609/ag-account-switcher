@@ -14,7 +14,7 @@ description: >-
 
 ## 1. Iron Laws (Non-Negotiable)
 
-1. **Verification Before Completion:** NEVER claim "passing", "fixed", or "ready" without running fresh verification commands in the current turn and reading full output (`npm run typecheck`, `npm run compile`, `npm test` via `extension/test/run-qa.mjs`, and `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`).
+1. **Verification Before Completion:** NEVER claim "passing", "fixed", or "ready" without running fresh verification commands in the current turn and reading full output (`npm run typecheck`, `npm run typecheck:e2e`, `npm run compile`, `npm test` via `extension/test/run-qa.mjs`, `npm run test:e2e` for UI/command/setting/switch flows, and `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`).
 2. **Root Cause Before Fix:** Complete 4-phase systematic debugging before editing code (reproduce & trace Extension <-> CoreClient <-> Rust Core -> compare working reference -> single minimal hypothesis -> failing regression test first). **3-Fix Stop Rule:** if `>= 3` fixes fail, STOP and question the architecture.
 3. **Complete Diff & High-Confidence Reporting:** Read the entire diff and surrounding files; report only confirmed, actionable findings (`file:line`, trigger, user/engineering impact, concrete fix). List any deferred checks explicitly in `Declined to judge` — never drop silently.
 4. **Honest Automation Gaps:** Classify any check that cannot run automatically as `needs: human` (e.g., real OAuth browser login, macOS Keychain ACLs) or `needs: infrastructure` (missing harness) — never weaken an assertion to make a test pass.
@@ -26,9 +26,9 @@ Reject merge immediately if ANY gate fails:
 | Gate | Auto-Reject Trigger |
 | :--- | :--- |
 | **G1 — Macro-UX & Narrow Sidebar** | Horizontal tablist scroll (`overflow-x: auto` on tabs) or `> 2` top-level sidebar tabs at `240px`; Webview duplicating native Settings/wizards; `> 1` StatusBar item; unthrottled notification spam; unbounded `.map()` on badges/channels/tags (`> 4` inline without `+N` fold). |
-| **G2 — Theme Parity & A11y** | Hardcoded hex colors in UI code; broken legibility or missing contrast borders in Light, HC Dark, or HC Light; missing `:focus-visible`; clipped single-line text without ellipsis + full-text tooltip; icon-only button missing `aria-label`. |
+| **G2 — Theme Parity & A11y** | Hardcoded hex colors in Webview CSS/TS UI code (sole runtime exception: 4-theme `ColorThemeKind` palettes inside isolated `MarkdownString` `data:image/svg+xml` `<img>` tooltips in `statusBarTooltip.ts`); broken legibility or missing contrast borders in Light, HC Dark, or HC Light; missing `:focus-visible`; clipped single-line text without ellipsis + full-text tooltip; icon-only button missing `aria-label`. |
 | **G3 — Lifecycle & Memory** | `"*"` activation event; un-disposed `EventEmitter`, `StatusBarItem`, `WebviewViewProvider`, `setInterval`, or `onDidReceiveMessage`; pushing disposables inside repeated commands/handlers; unjustified `retainContextWhenHidden: true`. |
-| **G4 — Security & CI Invariants** | Webview CSP missing per-render `nonce` or allowing `unsafe-inline` scripts; `exec()` shell interpolation; secrets in CLI `argv`, `protocol.rs`, `.reconnect-peers.json`, `OutputChannel`, `globalState`, or UI; OAuth callback binding non-loopback (`0.0.0.0`); closing IDE or Desktop windows on switch or auto-launching stopped apps; calling `GetAuthStatus` or `/Restart` RPC on an active-thread live hub (`Case 1`); mutating `state.vscdb` while target client is open in RAM or skipping `.vscdb.backup` / `busy_timeout`; writing a Standard (`1071006060591`) refresh token into `gemini:antigravity-unified` instead of `"token": null`; `.vscodeignore` leaking `src/`/`test/`/`*.map` or non-`.md` scripts inside `.agents/skills/`. |
+| **G4 — Security & CI Invariants** | Webview CSP missing per-render `nonce` or allowing `unsafe-inline` scripts; `exec()` shell interpolation; secrets in CLI `argv`, `protocol.rs`, `.reconnect-peers.json`, `OutputChannel`, `globalState`, or UI; OAuth callback binding non-loopback (`0.0.0.0`); closing IDE or Desktop windows on switch or auto-launching stopped apps; calling `GetAuthStatus` or `/Restart` RPC on an active-thread live hub (`Case 1`); mutating `state.vscdb` while target client is open in RAM or skipping `.vscdb.backup` / `busy_timeout`; writing a Standard (`1071006060591`) refresh token into `gemini:antigravity-unified` instead of `"token": null`; `.vscodeignore` leaking `src/`/`test/`/`e2e/`/`playwright.config.*`/`test-results/`/`playwright-report/`/`.vscode-test/`/`node_modules/`/`*.map`/`.env*` or non-`.md` files anywhere under `.agents/`. |
 | **G5 — Dirty Stress Unverified** | UI, 2-Tab Webview, Activity Explorer, QuickPick, or Status Bar changes submitted without passing the Dirty Stress Fixture matrix (`npm test`). |
 
 ## 3. Mandatory Dirty Stress Fixture Gate
@@ -43,14 +43,15 @@ Before signing off ANY UI or state-handling change, exercise **all 6 hostile sce
 
 ## 4. Verification Execution Order
 
-1. **Static & Rust Core Gate:** `cd core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`, then `cd ../extension && npm run typecheck && npm run compile -- --production`.
-2. **Adversarial Host & Headless Chromium Suite:** run `cd extension && npm test` (`extension/test/run-qa.mjs` — Suite A mocked Host/CSP/zero-shell-exec audit + Suite B real Headless Chromium CDP asserting DOM/ARIA/computed styles across `240px`/`340px`/`600px`, 4 themes, HC focus precedence, 30+ dupes, 150-char strings, XSS, and 10x re-render disposal).
-3. **Adversarial Review:** perform a read-only Dev Leader audit using the severity rubric (`Critical / Important / Minor`) and emit an explicit `Ready to merge: Yes | No | With fixes` verdict.
+1. **Static & Rust Core Gate:** `cd core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`, then `cd ../extension && npm run typecheck && npm run typecheck:e2e && npm run compile -- --production`.
+2. **Adversarial Host & Headless Chromium Suite:** run `cd extension && npm test` (`extension/test/run-qa.mjs` — Suite A mocked Host/CSP/zero-shell-exec audit + Suite B real Headless Chromium CDP asserting DOM/ARIA/computed styles across `240px`/`320px`/`600px`, 4 themes, HC focus precedence, 30+ dupes, 150-char strings, XSS, and 10x re-render disposal).
+3. **Real-IDE Sandbox Playwright E2E Suite:** run `cd extension && npm run test:e2e` (`scripts/run-e2e-hidden.mjs` under `AG_SWITCHER_SANDBOX_ROOT`) whenever user-facing UI surfaces, commands, settings, recovery CTAs, or switching/hot-reconnect flows are touched.
+4. **Adversarial Review:** perform a read-only Dev Leader audit using the severity rubric (`Critical / Important / Minor`) and emit an explicit `Ready to merge: Yes | No | With fixes` verdict.
 
 ## 5. On-Demand References (Load Only What You Need)
 
 | Task | Load Reference |
 | :--- | :--- |
-| Dirty Stress JSON fixtures, Headless Chromium / `@vscode/test-cli` UI assertions, evidence rules | [references/dirty-stress-fixtures.md](./references/dirty-stress-fixtures.md) |
+| Dirty Stress JSON fixtures, Headless Chromium CDP (`run-qa.mjs`) & `@vscode/test-electron` + Playwright UI assertions, evidence rules | [references/dirty-stress-fixtures.md](./references/dirty-stress-fixtures.md) |
 | Dev Leader 5-phase Code & Security Review, CI/VSIX Supply-Chain Audit, Systematic Debugging | [references/dev-leader-review-checklist.md](./references/dev-leader-review-checklist.md) |
 | Cross-OS CI (`macos-15` slots, `preflight` dedup, `shell: bash`, SHA pinning), Paths/Case/CRLF/Locks, foreign `#[cfg]` Clippy, Ubuntu/Windows Chromium HC, Release notes | [references/cross-os-ci-and-release-guardrails.md](./references/cross-os-ci-and-release-guardrails.md) |

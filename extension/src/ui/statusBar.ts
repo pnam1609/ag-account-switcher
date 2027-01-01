@@ -128,10 +128,19 @@ export class SwitcherStatusBar implements vscode.Disposable {
     }
 
     const active = resolved.account;
-    const isBlocked = Boolean(active.banned || active.validation_blocked);
+    const isForbidden = Boolean(active.quota?.is_forbidden);
+    const isBlocked = Boolean(active.banned || active.validation_blocked || isForbidden);
 
     if (isBlocked) {
-      this.item.text = active.banned ? `${LOGO_ICON} Suspended` : `${LOGO_ICON} Verify`;
+      const reason = (active.quota?.forbidden_reason ?? '').toLowerCase();
+      const isExpired = reason.includes('invalid_grant') || reason.includes('expired or revoked');
+      this.item.text = active.banned
+        ? `${LOGO_ICON} Suspended`
+        : active.validation_blocked
+          ? `${LOGO_ICON} Verify`
+          : isExpired
+            ? `${LOGO_ICON} Re-auth`
+            : `${LOGO_ICON} Forbidden`;
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
       this.item.tooltip = buildStreamlinedTooltip(
         active,
@@ -142,7 +151,8 @@ export class SwitcherStatusBar implements vscode.Disposable {
       return;
     }
 
-    // Status Bar always displays Gemini 5h & 7d by default (email omitted)
+    // Status Bar always displays Gemini 5h & 7d by default (email omitted), and its background
+    // reflects Gemini 5h (plus blocked/forbidden states) so "5h: 94%" never turns amber confusingly.
     const groups = convertRustGroupsToSummary(active.quota?.groups);
     const gemini = pickGeminiQuotaGroup(groups);
     const gemini5h = gemini?.fiveHour?.percentage ?? active.quota?.gemini_pct ?? undefined;

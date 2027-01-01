@@ -45,11 +45,24 @@ const conversationsDir = path.join(agDir, 'conversations');
 fs.mkdirSync(daemonDir, { recursive: true });
 fs.mkdirSync(conversationsDir, { recursive: true });
 
-// Ensure synthetic conversation catalog files exist so `ag-switcher-core conv-catalog` discovers them
-for (const cid of ['conv-e2e-01', 'conv-e2e-02', 'conv-e2e-03', 'conv-e2e-04']) {
-  const pbFile = path.join(conversationsDir, `${cid}.pb`);
-  if (!fs.existsSync(pbFile)) {
-    fs.writeFileSync(pbFile, '');
+function ensureCatalogFiles(emptyActivity) {
+  const cids = ['conv-e2e-01', 'conv-e2e-02', 'conv-e2e-03', 'conv-e2e-04'];
+  if (emptyActivity) {
+    for (const cid of cids) {
+      try {
+        fs.rmSync(path.join(conversationsDir, `${cid}.pb`), { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+  fs.mkdirSync(conversationsDir, { recursive: true });
+  for (const cid of cids) {
+    const pbFile = path.join(conversationsDir, `${cid}.pb`);
+    if (!fs.existsSync(pbFile)) {
+      fs.writeFileSync(pbFile, '');
+    }
   }
 }
 
@@ -92,30 +105,131 @@ function readDiskActiveEmail() {
   return null;
 }
 
-/**
- * Checks whether `<agDir>/agyhub_summaries_proto.pb` contains tag `(5 << 3) | 0 = 0x28`
- * followed by `CASCADE_RUN_STATUS_RUNNING = 0x02` (`[0x28, 0x02]`) for active cascade recovery.
- */
-function hasRunningStatusInSummariesProto() {
-  try {
-    const pbPath = path.join(agDir, 'agyhub_summaries_proto.pb');
-    if (!fs.existsSync(pbPath)) return false;
-    const buf = fs.readFileSync(pbPath);
-    for (let i = 0; i + 1 < buf.length; i++) {
-      if (buf[i] === 0x28 && buf[i + 1] === 0x02) {
-        return true;
+function readVarint(buf, offset) {
+  let result = 0n;
+  let shift = 0n;
+  let pos = offset;
+  while (pos < buf.length) {
+    const byte = buf[pos++];
+    result |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      return [Number(result), pos];
+    }
+    shift += 7n;
+    if (shift > 63n) return null;
+  }
+  return null;
+}
+
+function skipProtoField(buf, offset, wireType) {
+  if (wireType === 0) {
+    const v = readVarint(buf, offset);
+    return v ? v[1] : null;
+  }
+  if (wireType === 1) {
+    return offset + 8 <= buf.length ? offset + 8 : null;
+  }
+  if (wireType === 2) {
+    const lenPair = readVarint(buf, offset);
+    if (!lenPair) return null;
+    const end = lenPair[1] + lenPair[0];
+    return end <= buf.length ? end : null;
+  }
+  if (wireType === 5) {
+    return offset + 4 <= buf.length ? offset + 4 : null;
+  }
+  return null;
+}
+
+function summaryBlobHasActiveRunningFlags(blob) {
+  let offset = 0;
+  let isRunning = false;
+  let notFullyIdle = false;
+  while (offset < blob.length) {
+    const tagPair = readVarint(blob, offset);
+    if (!tagPair) return false;
+    const [tag, afterTag] = tagPair;
+    const wireType = tag & 7;
+    const fieldNum = tag >>> 3;
+    const nextOffset = skipProtoField(blob, afterTag, wireType);
+    if (nextOffset === null) return false;
+    if (wireType === 0) {
+      const valPair = readVarint(blob, afterTag);
+      if (valPair) {
+        if (fieldNum === 5 && valPair[0] === 2) isRunning = true;
+        if (fieldNum === 21 && valPair[0] !== 0) notFullyIdle = true;
       }
     }
-  } catch {
-    // ignore
+    offset = nextOffset;
   }
-  return false;
+  return isRunning && notFullyIdle;
+}
+
+/**
+ * Decodes `<agDir>/agyhub_summaries_proto.pb` (`SummariesState` protobuf map) and returns the
+ * exact sorted list of `cascade_id` keys currently marked `CASCADE_RUN_STATUS_RUNNING (2)` +
+ * `not_fully_idle = true (1)` at the exact moment this hub process boots.
+ */
+function readRunningCascadeIdsFromSummariesProto() {
+  try {
+    const pbPath = path.join(agDir, 'agyhub_summaries_proto.pb');
+    if (!fs.existsSync(pbPath)) return [];
+    const buf = fs.readFileSync(pbPath);
+    const runningIds = [];
+    let offset = 0;
+
+    while (offset < buf.length) {
+      const tagPair = readVarint(buf, offset);
+      if (!tagPair) break;
+      const [tag, afterTag] = tagPair;
+      const wireType = tag & 7;
+      const fieldNum = tag >>> 3;
+      const fieldEnd = skipProtoField(buf, afterTag, wireType);
+      if (fieldEnd === null) break;
+
+      if (fieldNum === 1 && wireType === 2) {
+        const lenPair = readVarint(buf, afterTag);
+        if (lenPair) {
+          const entryBuf = buf.subarray(lenPair[1], lenPair[1] + lenPair[0]);
+          let ePos = 0;
+          let key = '';
+          let valBlob = null;
+          while (ePos < entryBuf.length) {
+            const eTagPair = readVarint(entryBuf, ePos);
+            if (!eTagPair) break;
+            const [eTag, eAfter] = eTagPair;
+            const eWire = eTag & 7;
+            const eField = eTag >>> 3;
+            const eEnd = skipProtoField(entryBuf, eAfter, eWire);
+            if (eEnd === null) break;
+            if (eWire === 2) {
+              const vLen = readVarint(entryBuf, eAfter);
+              if (vLen) {
+                const slice = entryBuf.subarray(vLen[1], vLen[1] + vLen[0]);
+                if (eField === 1) key = slice.toString('utf8');
+                else if (eField === 2) valBlob = slice;
+              }
+            }
+            ePos = eEnd;
+          }
+          if (key && valBlob && summaryBlobHasActiveRunningFlags(valBlob)) {
+            runningIds.push(key);
+          }
+        }
+      }
+      offset = fieldEnd;
+    }
+
+    return [...new Set(runningIds)].sort();
+  } catch {
+    return [];
+  }
 }
 
 const csrfToken = `e2e-csrf-${hubSlot}-${process.pid}`;
 let hubFilePath = '';
 
-// On respawn after Case 1 hot-reconnect, adopt disk credentials and check RUNNING proto checkpoint!
+// On respawn after Case 1 hot-reconnect, adopt disk credentials and check exact RUNNING proto map entries!
 const bootState = writeControlState((st) => {
   const diskEmail = readDiskActiveEmail();
   if ((st.bootGeneration ?? 1) >= 2 && diskEmail) {
@@ -126,21 +240,27 @@ const bootState = writeControlState((st) => {
       st.claude5hFraction = 0.89;
     }
   }
-  if ((st.bootGeneration ?? 1) >= 2 && Array.isArray(st.expectedResumeCascades) && st.expectedResumeCascades.length > 0) {
-    const preserved = hasRunningStatusInSummariesProto();
-    st.resumedFromRunningProto = preserved;
-    if (preserved) {
-      st.runningCascades = [...st.expectedResumeCascades];
-      st.streamedChunks = [
-        ...(st.streamedChunks || []),
-        `resumed-gen${st.bootGeneration}-as-${st.activeEmail}`,
-      ];
-    } else {
-      st.runningCascades = [];
+  if ((st.bootGeneration ?? 1) >= 2) {
+    const protoRunningIds = readRunningCascadeIdsFromSummariesProto();
+    st.bootProtoRunningIds = protoRunningIds;
+    if (Array.isArray(st.expectedResumeCascades) && st.expectedResumeCascades.length > 0) {
+      const resumedIds = st.expectedResumeCascades.filter((cid) => protoRunningIds.includes(cid));
+      const allExpectedPreserved =
+        resumedIds.length === st.expectedResumeCascades.length && resumedIds.length > 0;
+      st.resumedFromRunningProto = allExpectedPreserved;
+      st.runningCascades = resumedIds;
+      if (resumedIds.length > 0) {
+        st.streamedChunks = [
+          ...(st.streamedChunks || []),
+          `resumed-gen${st.bootGeneration}-as-${st.activeEmail}`,
+          `resumed-cascades:${resumedIds.join(',')}`,
+        ];
+      }
     }
   }
   st.currentPid = process.pid;
 });
+ensureCatalogFiles(Boolean(bootState.emptyActivity));
 
 const server = http.createServer(async (req, res) => {
   let rawBody = '';
@@ -222,6 +342,17 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.endsWith('/GetUserTrajectoryDescriptions')) {
+    ensureCatalogFiles(Boolean(st.emptyActivity));
+    if (st.activityError) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Simulated Language Server trajectory failure' }));
+      return;
+    }
+    if (st.emptyActivity) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ trajectoryDescriptions: [] }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
@@ -237,6 +368,16 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+    if (st.activityError) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Simulated Language Server generator metadata failure' }));
+      return;
+    }
+    if (st.emptyActivity) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ generatorMetadata: [] }));
+      return;
+    }
     const offset = Number(reqJson.generator_metadata_offset || 0);
     if (offset > 0) {
       res.writeHead(200, { 'Content-Type': 'application/json' });

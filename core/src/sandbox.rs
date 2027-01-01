@@ -27,6 +27,8 @@ pub struct SandboxRuntimeState {
     #[serde(default)]
     pub classic_running: bool,
     #[serde(default)]
+    pub classic_ls_pids: Vec<u32>,
+    #[serde(default)]
     pub agy_cli_active: bool,
     #[serde(default)]
     pub wsl_active_distro: Option<String>,

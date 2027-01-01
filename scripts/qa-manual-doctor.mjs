@@ -140,7 +140,7 @@ check('[INV-01] Sidecar ping --json & SemVer parity with extension/package.json'
 check('[INV-02] Sidecar list --json & hub-status --json zero-secret DTO contract', () => {
   listData = invokeCoreJson(bin, ['list']);
   hubData = invokeCoreJson(bin, ['hub-status']);
-  return `listed=${listData.accounts.length}, live_hub_found=${Boolean(hubData.found)}`;
+  return `listed=${listData.accounts.length}, live_hub_found=${(hubData.hubs?.length ?? 0) > 0}`;
 });
 
 check('[INV-03] Vault at-rest encryption (`agsv3:`) & zero stuck `.vault.lock`', () => {

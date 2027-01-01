@@ -230,12 +230,17 @@ e2e.describe('01 — Onboarding, HKDF Vault, Dirty Stress Layout & Tombstone Hyg
       .poll(() => wb.readSandboxClipboard(), { timeout: 8_000 })
       .toBe(alpha.refreshToken);
 
-    // 2. Export portable backup before removing Beta so we can test tombstone vs explicit re-import
+    // 2. Export portable backup via real VS Code command (`files.simpleDialog.enable` QuickInput)
     const backupPath = path.join(wb.sandboxRoot, 'portable-backup.json');
-    wb.invokeCoreCliJson(['export-backup', '--out', backupPath]);
+    const exportPromise = wb.executeCommand('antigravitySwitcher.exportBackup');
+    const dialogInput = page.locator('.quick-input-widget input.input');
+    await expect(dialogInput).toBeVisible();
+    await dialogInput.fill(backupPath);
+    await dialogInput.press('Enter');
+    await exportPromise;
     expect(fs.existsSync(backupPath)).toBe(true);
 
-    // 3. Trigger Remove Account command (non-blocking because it awaits custom HTML confirmation modal)
+    // 3. Trigger Remove Account command (non-blocking because it awaits custom modal confirmation)
     const removePromise = wb.executeCommand('antigravitySwitcher.removeAccount', {
       accountId: 'acc-beta',
     });
@@ -255,9 +260,12 @@ e2e.describe('01 — Onboarding, HKDF Vault, Dirty Stress Layout & Tombstone Hyg
     ) as { tombstone_digests?: string[] };
     expect((vaultIndex.tombstone_digests || []).length).toBeGreaterThan(0);
 
-    // Explicit portable backup import clears tombstone and restores Beta cleanly
-    wb.invokeCoreCliJson(['import-backup', '--in', backupPath]);
-    await wb.executeCommand('antigravitySwitcher.refreshAll');
+    // Explicit portable backup import via real VS Code command clears tombstone and restores Beta cleanly
+    const importPromise = wb.executeCommand('antigravitySwitcher.importBackup');
+    await expect(dialogInput).toBeVisible();
+    await dialogInput.fill(backupPath);
+    await dialogInput.press('Enter');
+    await importPromise;
     await expect(sidebar.locator('.standby-card')).toHaveCount(1);
     await expect(sidebar.locator('.standby-card .acct-email')).toHaveText(beta.email);
   });

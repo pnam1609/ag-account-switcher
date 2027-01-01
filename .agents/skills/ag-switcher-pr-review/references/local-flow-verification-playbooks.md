@@ -30,7 +30,7 @@ Verify target-branch governance immediately from metadata (`trailofbits/github-t
 
 ## 2. `spec-to-code-compliance` Requirement Verdicts & Sandboxed Post-Patch Playbooks (`Step 4`)
 
-**Hard Gate:** Execute local checkout/builds **ONLY AFTER** Step 2 (`SUP-001..006`) clears 100% clean.
+**Hard Gate:** Execute local checkout/builds **ONLY AFTER** Step 2 (`SUP-001..007`) clears 100% clean.
 
 ### 2.1 Six `spec-to-code-compliance` Verdicts (`trailofbits/skills:spec-to-code-compliance`)
 Decompose the PR description + linked issue into atomic claims `CLM-001..CLM-N` and assign each one of six exact verdicts:
@@ -51,23 +51,29 @@ $prId = "<PR_NUMBER>"
 $baseBranch = "<BASE_REF_NAME>" # Dynamically resolved from PR metadata (e.g., "develop" or "main")
 $wtBase = Join-Path ([System.IO.Path]::GetTempPath()) "ag-base-$prId"
 $wtDir  = Join-Path ([System.IO.Path]::GetTempPath()) "ag-pr-$prId"
-$vaultDir = Join-Path ([System.IO.Path]::GetTempPath()) "ag-pr-$prId-vault"
+$sandboxDir = Join-Path ([System.IO.Path]::GetTempPath()) "ag-pr-$prId-sandbox"
 foreach ($d in @($wtBase, $wtDir)) {
   if (Test-Path $d) { git worktree remove --force $d 2>$null; Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }
 }
-New-Item -ItemType Directory -Force -Path $vaultDir | Out-Null
+New-Item -ItemType Directory -Force -Path $sandboxDir | Out-Null
 
 git fetch origin $baseBranch "pull/$prId/head"
 git worktree add --detach $wtBase "origin/$baseBranch"
 git worktree add --detach $wtDir FETCH_HEAD
-$env:AG_SWITCHER_VAULT_DIR = $vaultDir
+Remove-Item Env:AG_SWITCHER_VAULT_DIR -ErrorAction SilentlyContinue
+Remove-Item Env:AG_SWITCHER_SANDBOX_USE_REAL_KEYRING -ErrorAction SilentlyContinue
+$env:AG_SWITCHER_SANDBOX_ROOT = $sandboxDir
 ```
 
 **Guaranteed Teardown (`finally`):**
 ```powershell
+Remove-Item Env:AG_SWITCHER_SANDBOX_ROOT -ErrorAction SilentlyContinue
+Remove-Item Env:AG_SWITCHER_VAULT_DIR -ErrorAction SilentlyContinue
+Remove-Item Env:AG_SWITCHER_SANDBOX_USE_REAL_KEYRING -ErrorAction SilentlyContinue
+Remove-Item Env:AG_SWITCHER_TEST_GOOGLE_BASE_URL -ErrorAction SilentlyContinue
 git worktree remove --force $wtBase 2>$null
 git worktree remove --force $wtDir 2>$null
-Remove-Item -Recurse -Force $vaultDir -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $sandboxDir -ErrorAction SilentlyContinue
 ```
 
 ### 2.3 Four Local Post-Patch Validation Playbooks (`trailofbits/skills:post-patch-validation`)
@@ -94,7 +100,7 @@ Distilled from `trailofbits/post-patch-validation` Evidence Contract (comparing 
 
 #### Playbook C — Rust Core / Vault / Offline SQLite / Per-Window Adaptive Hub Switch Feature PR
 1. Build `$wtDir/core` (`cargo build`).
-2. Seed `$env:AG_SWITCHER_VAULT_DIR`, create a temp offline `state.vscdb` (`ItemTable`), and (when Hub Adaptive Switch is touched) boot a loopback mock Hub HTTP server (`127.0.0.1:0`) + temp `hub_<port>.json` simulating `/GetAllCascadeTrajectories` (`CASCADE_RUN_STATUS_RUNNING` vs idle) — verifying `switch` partitions windows per `window_host_pid` into `Case 2` (idle -> `GetAuthStatus` in-place `<= 1.5s`, `0` hub kills, `initiator_reconnect_required = false`) vs `Case 1` (active -> never calls `/GetAuthStatus` or `/Restart`, recycles child hub, guards staggered resume checkpoints across temp `.pb` & `conversation_summaries.db`, `initiator_reconnect_required = true`), and never mutates a running client's `state.vscdb`.
+2. Seed `$env:AG_SWITCHER_SANDBOX_ROOT` (`<sandbox>/vault`, `<sandbox>/appdata/*/state.vscdb`, `<sandbox>/home/.gemini/antigravity/daemon/hub_<port>.json`, and `AG_SWITCHER_TEST_GOOGLE_BASE_URL` on `127.0.0.1:0` when HTTP refresh is exercised — never run `switch`/`capture`/`quota`/`copy-token` with `AG_SWITCHER_VAULT_DIR` alone!), simulating `/GetAllCascadeTrajectories` (`CASCADE_RUN_STATUS_RUNNING` vs idle) — verifying `switch` partitions windows per `window_host_pid` into `Case 2` (idle -> `GetAuthStatus` in-place `<= 1.5s`, `0` hub kills, `initiator_reconnect_required = false`) vs `Case 1` (active -> never calls `/GetAuthStatus` or `/Restart`, recycles child hub, guards staggered resume checkpoints across temp `.pb` & `conversation_summaries.db`, `initiator_reconnect_required = true`), and never mutates a running client's `state.vscdb`.
 3. Execute `ag-switcher-core --json <subcommand>` via `execFile` (argv array, never shell string) and verify `ResponseEnvelope` JSON, offline `.vscdb.backup` creation, and zero raw secrets in `stdout`/`stderr`.
 
 #### Playbook D — Multi-Window Peer Reconnect (`.reconnect-peers.json`), Loopback PKCE OAuth & Fail-Closed WSL Guard PR
@@ -108,9 +114,9 @@ Distilled from `trailofbits/post-patch-validation` Evidence Contract (comparing 
    cd core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
    cd ../extension && npm run typecheck && npm run typecheck:e2e && npm run compile -- --production && npm test && npm run test:e2e
    ```
-2. **Cross-Branch Anti-Fake-UT Check (`TST-002` & `TST-003`):**
-   - Audit every `-` line in touched test files to confirm zero silent assertion deletions, `#[ignore]`, or weakened checks (`TST-002`).
-   - Copy or cherry-pick ONLY the PR's new unit test(s) onto `$wtBase` (`origin/<baseRefName>`) (or temporarily invert the changed guard in `$wtDir`) and run `cargo test <new_test_name>` / `npm test`: confirm the new test **FAILS (`RED`)** without the PR's production code change (`TST-003`). If it still passes on unpatched base code (for a bugfix/behavior change), deduct `TST-003` and flag the UT as failed verification!
+2. **Cross-Branch Anti-Fake-UT & Anti-Fake-E2E Check (`TST-002` & `TST-003`):**
+   - Audit every `-` line across `#[cfg(test)]`, `core/tests/**`, `extension/test/**`, and `extension/e2e/**` to confirm zero silent assertion deletions, `#[ignore]` / `.skip`, or weakened checks (`TST-002`).
+   - Copy or cherry-pick ONLY the PR's new unit test(s) and/or new Playwright E2E regression spec(s) onto `$wtBase` (`origin/<baseRefName>`) (or temporarily invert the changed guard in `$wtDir`) and run `cargo test <new_test_name>` / `npm test` / `npm run test:e2e`: confirm the new test **FAILS (`RED`)** without the PR's production code change (`TST-003`). If it still passes on unpatched base code (for a bugfix/behavior change), deduct `TST-003` and flag the test as failed verification!
 
 ---
 
@@ -119,14 +125,14 @@ Distilled from `trailofbits/post-patch-validation` Evidence Contract (comparing 
 | Scoring Category | Max | Deduction Formula (Floored at `0` per Category) |
 | :--- | :-: | :--- |
 | **1. Security, Secrets & Supply-Chain** (`SUP-*`, `SEC-*`) | **25** | `-25` per 🔴 Critical, `-10` per 🟠 High, `-4` per 🟡 Medium, `-1` per 🔵 Low |
-| **2. Spec Compliance, UT/E2E Adequacy & Post-Patch Proof** (`CLM-*` + `TST-*` + `PPV_REACHED` + Suite) | **25** | `-25` per failing UT/E2E suite or `🔴 Critical` `TST-002`/`TST-003`, `-15` per `contradicted`/`absent` primary claim, `-8` per `🟠 High` `TST-001`/`TST-004`/`TST-006`/`TST-007` or `partial` claim / failed `variant`, `-4` per `🟡 Medium` `TST-005` |
+| **2. Spec Compliance, UT/E2E Adequacy & Post-Patch Proof** (`CLM-*` + `TST-*` + `PPV_REACHED` + Suite) | **25** | `-25` per failing UT/E2E suite or `🔴 Critical` `TST-002`/`TST-003`, `-15` per `contradicted`/`absent` primary claim, `-8` per `🟠 High` `TST-001`/`TST-003`/`TST-004`/`TST-006`/`TST-007` or `partial` claim / failed `variant`, `-4` per `🟡 Medium` `TST-005` |
 | **3. Core Switcher, Concurrency & Vault Invariants** (`CON-*`, `SWT-*`, `VLT-*`) | **20** | `-15` per 🔴 Critical, `-8` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
 | **4. Extension Lifecycle, Performance & Disposables** (`EXT-*`) | **10** | `-5` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
 | **5. 2-Tab UI/UX, `240px` Layout, 4-Theme & A11y** (`UIX-*`) *(full `10` if N/A)* | **10** | `-5` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
-| **6. Code Quality, Differential Blast Radius & Docs** (`CQL-*`) | **10** | `-5` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
+| **6. Code Quality, Differential Blast Radius & Docs** (`CQL-*`) | **10** | `-10` per 🔴 Critical, `-5` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
 
 ### Hard Veto Caps
-1. **Pre-Flight Malware / Symlink / Governance Poisoning (`SUP-001`, `SUP-002`, `SUP-006`, adversarial `SUP-007`):** Final Score = **`0/100`** (`🔴 REJECT_SECURITY_BLOCK`).
+1. **Pre-Flight Malware / Symlink / Governance Poisoning / Workflow RCE (`SUP-001`, `SUP-002`, `SUP-006`, adversarial `SUP-007`, or active RCE/exfiltration under `SUP-003..004`/`SEC-001..002`):** Final Score = **`0/100`** (`🔴 REJECT_SECURITY_BLOCK`).
 2. **Any Unresolved `🔴 Critical` Rule OR `contradicted`/`absent` Primary Claim OR Failing Regression Suite:** Final Score capped at **`<= 49/100`** (`🔴 REJECT_OR_REWORK`).
 3. **Any Unresolved `🟠 High` Rule OR `partial` Primary Claim:** Final Score capped at **`<= 74/100`** (`🟠 REQUEST_CHANGES`).
 
@@ -191,7 +197,7 @@ Distilled from `trailofbits/post-patch-validation` Evidence Contract (comparing 
 
 ---
 
-## Master Checklist Results (`CHK-001` to `CHK-017`)
+## Master Checklist Results (`CHK-001` to `CHK-018`)
 
 | ID | Check | Status | Notes |
 | :- | :--- | :-: | :--- |

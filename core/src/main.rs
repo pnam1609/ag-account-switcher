@@ -748,6 +748,8 @@ fn print_help() {
          COMMANDS:\n\
            ping               Verify core health and vault path\n\
            status             Detect active accounts & running clients (--passive for silent watcher polls)\n\
+           hub-status         Inspect running Antigravity Hub daemons and active cascade trajectories\n\
+           recommend-fallback Evaluate Auto-Switch failover candidate against monitored quota threshold\n\
            list               List accounts in ~/.antigravity-switcher/\n\
            capture            Capture active account(s) from local IDE / Desktop / Keyring\n\
            oauth-login        Authenticate via Google OAuth PKCE (Standard / Unified / GCP)\n\

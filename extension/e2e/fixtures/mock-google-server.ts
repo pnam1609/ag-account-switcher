@@ -12,7 +12,14 @@ export interface MockGoogleAccountSeed {
   claude5h: number;
   claude7d: number;
   validationBlocked?: boolean;
+  validationUrl?: string;
   suspended?: boolean;
+  appealUrl?: string;
+  genericForbidden?: boolean;
+  revokedGrant?: boolean;
+  summaryStatus503?: boolean;
+  totalOutage?: boolean;
+  omitUserInfoEmail?: boolean;
 }
 
 export const DEFAULT_MOCK_ACCOUNTS: readonly MockGoogleAccountSeed[] = [
@@ -69,6 +76,8 @@ export class MockGoogleCloudServer {
   private readonly byAccess = new Map<string, MockGoogleAccountSeed>();
   private readonly byAuthCode = new Map<string, string>();
   private nextOAuthCodeRefreshToken = DEFAULT_MOCK_ACCOUNTS[0].refreshToken;
+  private stableReset5h = new Date(Date.now() + 4 * 3600_000 + 15 * 60_000).toISOString();
+  private stableReset7d = new Date(Date.now() + 5 * 86400_000 + 2 * 3600_000).toISOString();
 
   constructor() {
     this.resetDefaults();
@@ -83,6 +92,8 @@ export class MockGoogleCloudServer {
     this.byAccess.clear();
     this.byAuthCode.clear();
     this.nextOAuthCodeRefreshToken = DEFAULT_MOCK_ACCOUNTS[0].refreshToken;
+    this.stableReset5h = new Date(Date.now() + 4 * 3600_000 + 15 * 60_000).toISOString();
+    this.stableReset7d = new Date(Date.now() + 5 * 86400_000 + 2 * 3600_000).toISOString();
     for (const acc of DEFAULT_MOCK_ACCOUNTS) {
       this.registerAccount({ ...acc });
     }
@@ -99,7 +110,24 @@ export class MockGoogleCloudServer {
 
   public updateQuotaByEmail(
     email: string,
-    patch: Partial<Pick<MockGoogleAccountSeed, 'gemini5h' | 'gemini7d' | 'claude5h' | 'claude7d' | 'validationBlocked' | 'suspended'>>,
+    patch: Partial<
+      Pick<
+        MockGoogleAccountSeed,
+        | 'gemini5h'
+        | 'gemini7d'
+        | 'claude5h'
+        | 'claude7d'
+        | 'validationBlocked'
+        | 'validationUrl'
+        | 'suspended'
+        | 'appealUrl'
+        | 'genericForbidden'
+        | 'revokedGrant'
+        | 'summaryStatus503'
+        | 'totalOutage'
+        | 'omitUserInfoEmail'
+      >
+    >,
   ): void {
     const lower = email.toLowerCase();
     for (const acc of this.byRefresh.values()) {
@@ -107,6 +135,28 @@ export class MockGoogleCloudServer {
         Object.assign(acc, patch);
       }
     }
+  }
+
+  /**
+   * Simulates the user completing Google sign-in in their browser by following the
+   * `302` redirect from `authUrl` back to `ag-switcher-core`'s loopback `127.0.0.1:<port>` listener.
+   */
+  public async completeLoopbackOAuthFromAuthUrl(authUrl: string): Promise<void> {
+    const resp = await fetch(authUrl, { redirect: 'follow' });
+    await resp.text().catch(() => '');
+  }
+
+  /**
+   * Mints an OAuth authorization code without hitting `ag-switcher-core`'s loopback socket
+   * directly, returning the full callback URL for Remote/SSH `'Paste Callback URL'` QuickInput tests.
+   */
+  public mintManualCallbackUrl(authUrl: string, overrideState?: string): string {
+    const parsed = new URL(authUrl);
+    const redirectUri = parsed.searchParams.get('redirect_uri') || 'http://127.0.0.1:9/oauth-callback';
+    const state = overrideState ?? (parsed.searchParams.get('state') || '');
+    const code = `mock_oauth_manual_code_${this.seq++}`;
+    this.byAuthCode.set(code, this.nextOAuthCodeRefreshToken);
+    return `${redirectUri}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
   }
 
   public async start(): Promise<string> {
@@ -169,26 +219,34 @@ export class MockGoogleCloudServer {
         refreshToken = this.byAuthCode.get(code) || '';
       }
       const acc = this.byRefresh.get(refreshToken);
-      if (!acc) {
+      if (!acc || (grantType === 'refresh_token' && acc.revokedGrant)) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
             error: 'invalid_grant',
-            error_description: 'Mock Google server rejected unknown or revoked refresh_token.',
+            error_description: 'Token has been expired or revoked.',
           }),
         );
         return;
       }
 
+      // Completing an interactive authorization_code OAuth exchange heals a previously revoked grant
+      if (grantType === 'authorization_code' && acc.revokedGrant) {
+        acc.revokedGrant = false;
+      }
+
       const accessToken = `ya29.e2e_mock_access_${this.seq++}_${Buffer.from(acc.email).toString('hex').slice(0, 16)}`;
       this.byAccess.set(accessToken, acc);
-      const idToken = makeUnsignedJwt({
-        email: acc.email,
-        email_verified: true,
+      const jwtClaims: Record<string, unknown> = {
         name: acc.name,
         iat: Math.floor(Date.now() / 1000),
         exp: Math.floor(Date.now() / 1000) + 3600,
-      });
+      };
+      if (!acc.omitUserInfoEmail && acc.email) {
+        jwtClaims.email = acc.email;
+        jwtClaims.email_verified = true;
+      }
+      const idToken = makeUnsignedJwt(jwtClaims);
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
@@ -219,14 +277,15 @@ export class MockGoogleCloudServer {
         res.end(JSON.stringify({ error: 'unauthorized' }));
         return;
       }
+      const userInfoBody: Record<string, unknown> = {
+        name: authedAcc.name,
+      };
+      if (!authedAcc.omitUserInfoEmail && authedAcc.email) {
+        userInfoBody.email = authedAcc.email;
+        userInfoBody.verified_email = true;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          email: authedAcc.email,
-          name: authedAcc.name,
-          verified_email: true,
-        }),
-      );
+      res.end(JSON.stringify(userInfoBody));
       return;
     }
 
@@ -255,18 +314,86 @@ export class MockGoogleCloudServer {
         res.end(JSON.stringify({ error: 'unauthorized' }));
         return;
       }
+      if (authedAcc.totalOutage || authedAcc.summaryStatus503) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 503,
+              message: 'The service is currently unavailable.',
+              status: 'UNAVAILABLE',
+            },
+          }),
+        );
+        return;
+      }
       if (authedAcc.validationBlocked) {
+        const validationUrl =
+          authedAcc.validationUrl ??
+          `https://accounts.google.com/signin/v2/challenge/selection?flowName=GlifWebSignIn&email=${encodeURIComponent(authedAcc.email)}`;
         res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'VALIDATION_REQUIRED: Verify account' } }));
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 403,
+              message: 'Verify your account to continue using Gemini Code Assist.',
+              status: 'PERMISSION_DENIED',
+              details: [
+                {
+                  '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                  reason: 'VALIDATION_REQUIRED',
+                  domain: 'cloudcode-pa.googleapis.com',
+                  metadata: {
+                    validation_url: validationUrl,
+                  },
+                },
+              ],
+            },
+          }),
+        );
         return;
       }
       if (authedAcc.suspended) {
+        const appealUrl =
+          authedAcc.appealUrl ??
+          `https://support.google.com/accounts/contact/disabled2?email=${encodeURIComponent(authedAcc.email)}`;
         res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'TOS_VIOLATION: Account suspended' } }));
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 403,
+              message: 'Account has been disabled due to Terms of Service violation.',
+              status: 'PERMISSION_DENIED',
+              details: [
+                {
+                  '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                  reason: 'TOS_VIOLATION',
+                  domain: 'cloudcode-pa.googleapis.com',
+                  metadata: {
+                    appeal_url: appealUrl,
+                  },
+                },
+              ],
+            },
+          }),
+        );
         return;
       }
-      const future5h = new Date(Date.now() + 4 * 3600_000 + 15 * 60_000).toISOString();
-      const future7d = new Date(Date.now() + 5 * 86400_000 + 2 * 3600_000).toISOString();
+      if (authedAcc.genericForbidden) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 403,
+              message: 'SUBSCRIPTION_REQUIRED: No active Code Assist entitlement on project.',
+              status: 'PERMISSION_DENIED',
+            },
+          }),
+        );
+        return;
+      }
+      const future5h = this.stableReset5h;
+      const future7d = this.stableReset7d;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -298,8 +425,27 @@ export class MockGoogleCloudServer {
         res.end(JSON.stringify({ error: 'unauthorized' }));
         return;
       }
+      if (authedAcc.totalOutage) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 503, status: 'UNAVAILABLE' } }));
+        return;
+      }
+      const future5h = this.stableReset5h;
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ models: [] }));
+      res.end(
+        JSON.stringify({
+          models: {
+            'gemini-3.1-pro': {
+              displayName: 'Gemini 3.1 Pro',
+              quotaInfo: { remainingFraction: authedAcc.gemini5h, resetTime: future5h },
+            },
+            'claude-sonnet-4-6': {
+              displayName: 'Claude Sonnet 4.6',
+              quotaInfo: { remainingFraction: authedAcc.claude5h, resetTime: future5h },
+            },
+          },
+        }),
+      );
       return;
     }
 

@@ -732,3 +732,57 @@ fn cli_sandbox_root_isolates_vault_keyring_clipboard_vscdb_runtime_and_loopback_
     stop_flag.store(true, Ordering::Relaxed);
     let _ = server_handle.join();
 }
+
+#[test]
+fn cli_help_documents_all_15_subcommands_and_redacts_all_secret_families() {
+    let tmp = tempdir().expect("tempdir");
+    let help = run_cli(tmp.path(), &["--help"], None);
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+
+    for cmd in [
+        "ping",
+        "status",
+        "hub-status",
+        "recommend-fallback",
+        "conv-catalog",
+        "list",
+        "remove",
+        "copy-token",
+        "oauth-login",
+        "add-token",
+        "capture",
+        "switch",
+        "quota",
+        "export-backup",
+        "import-backup",
+    ] {
+        assert!(
+            help_text.contains(cmd),
+            "--help output must document subcommand '{}'",
+            cmd
+        );
+    }
+
+    let sample = "err ya29.a0AfH6SMBx1234567890 1//0gRefresh9876543210 eyJhbGciOi.eyJzdWIiOi.sig \
+                  GOCSPX-secretClientKey12345 AIzaSyD1234567890abcdefghijklmnop \
+                  refresh_token=tok_abc_123 csrf_token=csrf_xyz_999 api_key=key_val_777";
+    let redacted = ag_switcher_core::utils::redact::redact_secrets(sample);
+    for raw in [
+        "a0AfH6SMBx1234567890",
+        "0gRefresh9876543210",
+        "eyJzdWIiOi",
+        "secretClientKey12345",
+        "SyD1234567890abcdefghijklmnop",
+        "tok_abc_123",
+        "csrf_xyz_999",
+        "key_val_777",
+    ] {
+        assert!(
+            !redacted.contains(raw),
+            "Redacted output leaked '{}': {}",
+            raw,
+            redacted
+        );
+    }
+}

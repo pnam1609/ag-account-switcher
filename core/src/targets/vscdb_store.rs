@@ -148,7 +148,6 @@ fn open_vscdb_readonly(db_path: &Path) -> Result<Connection, String> {
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .or_else(|_| Connection::open(db_path))
     .map_err(|e| format!("Failed opening SQLite {:?}: {}", db_path, e))?;
     let _ = conn.busy_timeout(Duration::from_millis(1500));
     Ok(conn)
@@ -747,6 +746,8 @@ mod tests {
                 disabled: false,
                 banned: false,
                 validation_blocked: false,
+                validation_url: None,
+                appeal_url: None,
                 created_at: 1_900_000_000,
                 last_used: 1_900_000_000,
             }

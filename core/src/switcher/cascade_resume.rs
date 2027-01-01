@@ -219,7 +219,11 @@ fn read_authoritative_trajectory_meta(ag_dir: &Path, cascade_id: &str) -> Option
     if !db_file.exists() {
         return None;
     }
-    let conn = Connection::open(db_file).ok()?;
+    let conn = Connection::open_with_flags(
+        db_file,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
     let _ = conn.busy_timeout(Duration::from_millis(500));
     let traj_id: Option<String> = conn
         .query_row(

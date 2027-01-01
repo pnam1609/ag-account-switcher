@@ -26,6 +26,11 @@ const DIAG_CACHE_TTL_MS = 5_000;
 let cachedDiagFlag: boolean | null = null;
 let cachedDiagTs = 0;
 
+export function resetDiagCache(): void {
+  cachedDiagFlag = null;
+  cachedDiagTs = 0;
+}
+
 export function isDiagEnabled(): boolean {
   const now = Date.now();
   if (cachedDiagFlag !== null && now - cachedDiagTs < DIAG_CACHE_TTL_MS) {

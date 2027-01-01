@@ -12,7 +12,7 @@ flowchart TD
     L2["Layer 2 — Sidecar Binary CLI Contract & Hermetic Sandbox Isolation\ncore/tests/{cli_contract,telemetry_and_policy,vscdb_and_keyring_targets,domain_spec_codec_and_targets}.rs"]
     L3["Layer 3 — Extension Host, All 14 Commands & Real CoreClient <-> Sidecar IPC E2E\nextension/test/run-qa.mjs (Suite A — isolated Unicode temp vaults)"]
     L4["Layer 4 — Real Headless Chromium CDP Dirty Stress Matrix\nextension/test/run-qa.mjs (Suite B — 240px..960px · 4 VS Code Themes · 30+ Dupes · XSS)"]
-    L5["Layer 5 — Hermetic Real-VS-Code Electron Playwright E2E & Optional Live Google Free-Account E2E\nextension/e2e/specs/01..06-*.e2e.ts (_electron.launch + AG_SWITCHER_SANDBOX_ROOT + FakeAgyHub Case 1/2)"]
+    L5["Layer 5 — Hermetic Real-IDE Electron Playwright E2E (VS Code + Multi-Window + Antigravity IDE + Live Google)\nextension/e2e/specs/01..10-*.e2e.ts (Win32 CreateDesktopW Hidden Desktop + AG_SWITCHER_SANDBOX_ROOT + Closed-Loop Recovery)"]
     L6["Layer 6 — 3-OS GitHub Actions CI Evidence + Pre-Release Manual Smoke Doctor\n.github/workflows/{ci,e2e-live-google}.yml (Win · Ubuntu Xvfb · macOS-15) + qa-manual-doctor.mjs"]
 
     L1 --> L2 --> L3 --> L4 --> L5 --> L6
@@ -20,10 +20,10 @@ flowchart TD
 
 | Layer | Command | Verification Scope |
 | :--- | :--- | :--- |
-| **Unified Pre-Push Gate** | `node scripts/verify-pre-push.mjs [--full]` | Blocks accidental direct pushes to `main`/`develop`, runs Rust `fmt` + `clippy -D warnings` + `cargo test`, stages `ag-switcher-core`, and runs Extension `typecheck` + production `esbuild` + `npm test`. |
+| **Unified Pre-Push Gate** | `node scripts/verify-pre-push.mjs [--full]` | Blocks accidental direct pushes to `main`/`develop`, runs Rust `fmt` + `clippy -D warnings` + `cargo test`, stages `ag-switcher-core`, and runs Extension `typecheck` + `typecheck:e2e` + production `esbuild` + `npm test`. |
 | **Rust Core, `proptest` & CLI** | `cd core && cargo test` | `agsv3:` HKDF-AEAD AAD tampering, secret redaction fuzzing, `prost` consumer-ToS guards, IEEE-754 `NaN`/`Inf` safety, CloudCode `200/403/503` fallback mocks, offline SQLite `SQLITE_BUSY` & `.vscdb.backup`, `Case 1`/`Case 2` Per-Window Adaptive Switch, staggered `cascade_resume`, and real `ag-switcher-core --json` CLI / PKCE loopback contracts. |
 | **Extension Host & Chromium CDP** | `cd extension && npm test` | **Suite A:** Pure services, `ConfigStore` `CON-005` clamping, `Logger` redaction, all `14` commands, `extension.ts` `activate`/`deactivate` zero-leak lifecycle, `lsClient`/`litellmPricing`/`activityService`, real `CoreClient` IPC E2E, and static manifest/workflow/skill/doc-link audits.<br>**Suite B:** Headless Chromium CDP across `240px..960px`, 4 VS Code themes, 30+ duplicate accounts, 150-char strings, XSS payloads, and 10× snapshot re-renders. |
-| **Real-VS-Code Playwright E2E** | `cd extension && npm run test:e2e` | Launches real VS Code Electron (`_electron.launch`, off-screen locally via `--window-position=-32000,-32000`) isolated strictly inside `AG_SWITCHER_SANDBOX_ROOT`: drives real Workbench DOM (`.statusbar-item`, `.quick-input-widget`, `.notification-list-item`, `.monaco-dialog-box`, `.settings-editor`) + nested `vscode-webview://` `<iframe>`s + `FakeAgyHub` (`Case 2` idle `GetAuthStatus` vs `Case 1` active cascade `agyhub_summaries_proto.pb` `RUNNING` preservation & `antigravity.reconnect`) + optional Live Free-Google-Account rotation (`06-live-google-free-accounts.e2e.ts`). |
+| **Real-IDE Playwright E2E** | `cd extension && npm run test:e2e` | Launches real VS Code & Antigravity IDE Electron processes invisibly (`scripts/run-e2e-hidden.mjs` Win32 `CreateDesktopW` Hidden Desktop on Windows, `xvfb-run` on Linux, `app.dock.hide()` on macOS) inside `AG_SWITCHER_SANDBOX_ROOT`: covers all 14 commands, all 9 settings, all 17 Webview `[data-action]` triggers, degraded account states `S3..S8` & closed-loop `[Verify]`/`[Appeal]`/`[Save]`/`[Retry]` recovery (`09`), interactive OAuth PKCE loopback + Remote-SSH `Copy Auth URL`/`Paste Callback URL`, `EMAIL_REQUIRED`, `VLT-004` `.wire` nulling & `simpleDialog` backups (`10`), 3-concurrent-thread & 2–3-project staggered hot-reconnect (`04`, `07`), real `Antigravity IDE` <-> `VS Code` cross-app switching (`08`), and Live Free-Google-Account rotation (`06`). |
 | **3-OS GitHub Actions CI & Evidence** | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | Runs full Rust, Extension QA, and Real-VS-Code Playwright E2E across `windows-latest`, `ubuntu-latest` (`xvfb-run -a` + headless no-D-Bus `0600`), and `macos-15` (ephemeral Keychain + Mach-O Suite A + Electron E2E), publishing `$GITHUB_STEP_SUMMARY` Markdown tables and `e2e-evidence-*` screenshot/trace artifacts on every code PR. |
 | **Manual Smoke Doctor (`<= 2%`)** | `node scripts/qa-manual-doctor.mjs [--before\|--after]` | Read-only pre/post invariant verifier around physical release boundaries (interactive Google browser consent with anti-bot protection and proprietary live `Antigravity IDE` / `Antigravity Desktop` binaries). |
 
@@ -43,10 +43,10 @@ node scripts/verify-pre-push.mjs --full
 ```
 
 ### 2.2 AI QA, Unit-Testing & Playwright E2E Skills (`.agents/skills/`)
-- **Test-Case & Ad-Hoc Architect:** `.agents/skills/ag-switcher-test-cases/SKILL.md` (SFDPOT + Boundary Value Analysis + 7 Ad-hoc Chaos Tours incl. Hybrid Seam & Entry-Point Parity + 3-Tier Triage).
-- **Post-Code Deep UT & Safe Migration:** `.agents/skills/ag-switcher-unit-testing/SKILL.md` (100% diff-branch coverage + Full-Loop Trigger -> Sidecar seam tests + `proptest` + `RED -> GREEN` anti-tautology proof).
-- **Real-VS-Code Sandbox Playwright E2E:** `.agents/skills/ag-switcher-e2e-testing/SKILL.md` (6 modular feature E2E suites `01..06-*.e2e.ts`, `AG_SWITCHER_SANDBOX_ROOT` isolation, `FakeAgyHub` `Case 1`/`Case 2`, and `.env.e2e.local` Live Free-Account E2E).
-- **PR UT & Playwright E2E Adequacy Gate:** `.agents/skills/ag-switcher-pr-review/SKILL.md` (Knowledge Rules `TST-001..007` & `CHK-018`).
+- **Test-Case & Ad-Hoc Architect:** `.agents/skills/ag-switcher-test-cases/SKILL.md` (Stage 0 9-registry live inventory + SFDPOT + Boundary Value Analysis + 8 Ad-hoc Chaos Tours incl. Closed-Loop Error-to-Recovery + 4-Tier Triage).
+- **Post-Code Deep UT & Safe Migration:** `.agents/skills/ag-switcher-unit-testing/SKILL.md` (100% diff-branch coverage + Zero Mocked-Middle Trigger -> Sidecar seam tests + `proptest` + `RED -> GREEN` anti-tautology proof).
+- **Real-IDE Sandbox Playwright E2E:** `.agents/skills/ag-switcher-e2e-testing/SKILL.md` (10 modular feature E2E suites `01..10-*.e2e.ts`, 5 `TST-007` E2E Completeness & Realism Laws, Win32 Hidden Desktop zero-focus-steal runner, multi-window staggered anti-hijack E2E, `Antigravity IDE` host E2E, and `.env.e2e.local` Live Free-Account E2E).
+- **PR UT & Playwright E2E Adequacy Gate:** `.agents/skills/ag-switcher-pr-review/SKILL.md` (57 Knowledge Rules `SUP-001`..`TST-007` & `PPV_REACHED` post-patch validation).
 
 ---
 

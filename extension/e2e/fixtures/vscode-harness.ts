@@ -56,6 +56,52 @@ export function getLiveGoogleTestTokens(): string[] {
   ].filter((t) => t.length > 0);
 }
 
+/**
+ * Resolves the locally installed Google Antigravity IDE Electron executable if present on disk.
+ * Returns `null` on clean hosted CI VMs where only `@vscode/test-electron` VS Code is available.
+ */
+export function resolveInstalledAntigravityIdeBinary(): string | null {
+  const explicit = process.env.AG_E2E_ANTIGRAVITY_EXECUTABLE_PATH?.trim();
+  if (explicit && fs.existsSync(explicit)) {
+    return explicit;
+  }
+
+  const candidates: string[] = [];
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    candidates.push(
+      path.join(localAppData, 'Programs', 'Antigravity IDE', 'Antigravity IDE.exe'),
+      path.join(localAppData, 'Programs', 'antigravity-ide', 'Antigravity IDE.exe'),
+    );
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Antigravity IDE.app/Contents/MacOS/Electron',
+      '/Applications/Antigravity IDE.app/Contents/MacOS/Antigravity IDE',
+      path.join(os.homedir(), 'Applications', 'Antigravity IDE.app', 'Contents', 'MacOS', 'Electron'),
+    );
+  } else {
+    candidates.push(
+      '/usr/bin/antigravity-ide',
+      '/usr/local/bin/antigravity-ide',
+      '/opt/Antigravity IDE/antigravity-ide',
+      '/opt/antigravity-ide/antigravity-ide',
+    );
+  }
+
+  return candidates.find((p) => fs.existsSync(p)) ?? null;
+}
+
+export async function resolveDownloadedVSCodeBinary(): Promise<string> {
+  return (
+    process.env.VSCODE_EXECUTABLE_PATH?.trim() ||
+    (await downloadAndUnzipVSCode({
+      cachePath: path.join(EXT_ROOT_DIR, '.vscode-test'),
+      version: 'stable',
+      reporter: new SilentReporter(),
+    }))
+  );
+}
+
 export interface PortableProfileSeed {
   id: string;
   email: string;
@@ -63,6 +109,7 @@ export interface PortableProfileSeed {
   preferredTrack?: 'standard' | 'unified' | 'gcp';
   refreshToken: string;
   accessToken?: string;
+  expiresAtOffsetSec?: number;
   tier?: string;
   gemini5h?: number;
   gemini7d?: number;
@@ -70,8 +117,12 @@ export interface PortableProfileSeed {
   claude7d?: number;
   disabled?: boolean;
   banned?: boolean;
+  appealUrl?: string;
   validationBlocked?: boolean;
+  validationUrl?: string;
   isForbidden?: boolean;
+  forbiddenReason?: string;
+  totalOutage?: boolean;
   omitQuota?: boolean;
   lastUpdatedOffsetSec?: number;
 }
@@ -79,6 +130,7 @@ export interface PortableProfileSeed {
 export interface SandboxRuntimeStatePatch {
   ide_running?: boolean;
   classic_running?: boolean;
+  classic_ls_pids?: number[];
   agy_cli_active?: boolean;
   wsl_active_distro?: string | null;
   wsl_unverifiable_reason?: string | null;
@@ -93,8 +145,11 @@ export interface FakeHubControlState {
   stallGetAuthStatusMs?: number;
   refuseEmailAdoption?: boolean;
   pinLowQuotaAfterReconnect?: boolean;
+  emptyActivity?: boolean;
+  activityError?: boolean;
   getAuthStatusCalls?: number;
   bootGeneration?: number;
+  bootProtoRunningIds?: string[];
   resumedFromRunningProto?: boolean;
   streamedChunks?: string[];
   currentPort?: number;
@@ -110,12 +165,28 @@ export interface CompanionDiagnostics {
 interface WorkerWorkbenchSession {
   app: ElectronApplication;
   page: Page;
+  slot: string;
+  executablePath: string;
   sandboxRoot: string;
   userDataDir: string;
   extensionsDir: string;
   workspaceDir: string;
   mockGoogle: MockGoogleCloudServer | null;
   coreBinPath: string;
+  activePeers: PeerWorkbenchHandle[];
+}
+
+export interface SpawnPeerWorkbenchOptions {
+  slot?: string;
+  executablePath?: string;
+  workspaceName?: string;
+}
+
+export interface PeerWorkbenchHandle {
+  wb: WorkbenchTestController;
+  page: Page;
+  getSidebarFrame(): Promise<Frame>;
+  close(): Promise<void>;
 }
 
 export class WorkbenchTestController {
@@ -135,6 +206,20 @@ export class WorkbenchTestController {
     return this.session.sandboxRoot;
   }
 
+  public get slot(): string {
+    return this.session.slot;
+  }
+
+  public get executablePath(): string {
+    return this.session.executablePath;
+  }
+
+  private get slotDir(): string {
+    const d = path.join(this.sandboxRoot, 'slots', this.session.slot);
+    fs.mkdirSync(d, { recursive: true });
+    return d;
+  }
+
   public get mockGoogle(): MockGoogleCloudServer {
     if (!this.session.mockGoogle) {
       throw new Error('MockGoogleCloudServer is disabled in Live Google E2E mode');
@@ -151,26 +236,56 @@ export class WorkbenchTestController {
     this.cachedSidebarFrame = null;
     this.session.mockGoogle?.resetDefaults();
 
+    // 0. Tear down any extra peer IDE windows opened by the previous test
+    while (this.session.activePeers.length > 0) {
+      const peer = this.session.activePeers.pop();
+      await peer?.close().catch(() => undefined);
+    }
+
     // 1. Stop any running fake hub first before wiping sandbox files
     await this.companionRpc('stopHub').catch(() => undefined);
 
-    // 2. Wipe mutable sandbox directories while preserving RPC channel directory
-    for (const sub of ['vault', 'home', 'appdata', 'keyring', 'wsl-home']) {
-      const target = path.join(this.sandboxRoot, sub);
-      rmSyncWithRetries(target);
+    // 2. Wipe mutable sandbox contents WITHOUT deleting watched directory inodes (`vault`, `home/.gemini/*`)
+    //    so `ExternalSyncWatcher`'s `fs.watch` handles stay live across every test in the worker!
+    ensureWatchedSandboxDirectories(this.sandboxRoot);
+    clearDirectoryChildrenPreservingDirs(path.join(this.sandboxRoot, 'vault'), new Set(['accounts']));
+    clearDirectoryChildrenPreservingDirs(path.join(this.sandboxRoot, 'vault', 'accounts'));
+    clearDirectoryChildrenPreservingDirs(
+      path.join(this.sandboxRoot, 'home', '.gemini'),
+      new Set(['antigravity-cli', 'antigravity']),
+    );
+    clearDirectoryChildrenPreservingDirs(
+      path.join(this.sandboxRoot, 'home', '.gemini', 'antigravity-cli'),
+    );
+    clearDirectoryChildrenPreservingDirs(
+      path.join(this.sandboxRoot, 'home', '.gemini', 'antigravity'),
+      new Set(['daemon']),
+    );
+    clearDirectoryChildrenPreservingDirs(
+      path.join(this.sandboxRoot, 'home', '.gemini', 'antigravity', 'daemon'),
+    );
+    for (const sub of ['appdata', 'keyring', 'wsl-home']) {
+      rmSyncWithRetries(path.join(this.sandboxRoot, sub));
     }
-    for (const file of ['clipboard.txt', 'runtime-state.json', 'hub-control.json']) {
+    for (const file of ['clipboard.txt', 'runtime-state.json']) {
       rmSyncWithRetries(path.join(this.sandboxRoot, file));
     }
-
-    fs.mkdirSync(path.join(this.sandboxRoot, 'vault', 'accounts'), { recursive: true });
-    fs.mkdirSync(path.join(this.sandboxRoot, 'home', '.gemini', 'antigravity', 'daemon'), {
-      recursive: true,
-    });
+    rmSyncWithRetries(path.join(this.slotDir, 'hub-control.json'));
+    rmSyncWithRetries(path.join(this.slotDir, 'opened-urls.json'));
+    rmSyncWithRetries(
+      path.join(
+        this.session.userDataDir,
+        'User',
+        'globalStorage',
+        'antigravity-Tools.ag-account-switcher',
+        'activity-cache-v2.json',
+      ),
+    );
     fs.mkdirSync(path.join(this.sandboxRoot, 'appdata'), { recursive: true });
 
     // 3. Reset extension settings, close extra editors, focus sidebar, and refresh snapshot
     await this.companionRpc('resetForNextTest');
+    await dismissHostWelcomeOverlays(this.page);
 
     // 4. Ensure persisted Webview `vscode.getState()` starts on the default `Accounts` tab
     const frame = await this.getSidebarFrame().catch(() => null);
@@ -188,8 +303,8 @@ export class WorkbenchTestController {
     timeoutMs = 15_000,
   ): Promise<T> {
     const id = `${Date.now()}-${crypto.randomUUID()}`;
-    const reqPath = path.join(this.sandboxRoot, 'companion-rpc-req.json');
-    const resPath = path.join(this.sandboxRoot, 'companion-rpc-res.json');
+    const reqPath = path.join(this.slotDir, `rpc-req-${id}.json`);
+    const resPath = path.join(this.slotDir, `rpc-res-${id}.json`);
 
     const tmpReq = `${reqPath}.tmp.${process.pid}.${Date.now()}`;
     fs.writeFileSync(tmpReq, JSON.stringify({ id, action, ...extra }), 'utf8');
@@ -206,6 +321,7 @@ export class WorkbenchTestController {
             error?: string;
           };
           if (parsed.id === id) {
+            rmSyncWithRetries(resPath);
             if (!parsed.ok) {
               throw new Error(`Companion RPC '${action}' failed: ${parsed.error || 'unknown'}`);
             }
@@ -217,8 +333,9 @@ export class WorkbenchTestController {
           }
         }
       }
-      await new Promise((r) => setTimeout(r, 35));
+      await new Promise((r) => setTimeout(r, 25));
     }
+    rmSyncWithRetries(reqPath);
     throw new Error(`Timed out after ${timeoutMs}ms waiting for companion RPC '${action}'`);
   }
 
@@ -228,6 +345,7 @@ export class WorkbenchTestController {
   }
 
   public async getSidebarFrame(): Promise<Frame> {
+    await dismissHostWelcomeOverlays(this.page);
     if (this.cachedSidebarFrame && !this.cachedSidebarFrame.isDetached()) {
       try {
         const count = await this.cachedSidebarFrame
@@ -299,6 +417,8 @@ export class WorkbenchTestController {
       ...process.env,
       AG_SWITCHER_SANDBOX_ROOT: this.sandboxRoot,
     };
+    delete env.AG_SWITCHER_VAULT_DIR;
+    delete env.AG_SWITCHER_SANDBOX_USE_REAL_KEYRING;
     if (this.session.mockGoogle) {
       env.AG_SWITCHER_TEST_GOOGLE_BASE_URL = this.session.mockGoogle.baseUrl;
     }
@@ -335,8 +455,14 @@ export class WorkbenchTestController {
         gemini7d: p.gemini7d ?? 0.9,
         claude5h: p.claude5h ?? 0.78,
         claude7d: p.claude7d ?? 0.84,
+        validationBlocked: p.validationBlocked,
+        validationUrl: p.validationUrl,
+        suspended: p.banned,
+        appealUrl: p.appealUrl,
+        totalOutage: p.totalOutage,
       });
 
+      const expiryOffset = p.expiresAtOffsetSec ?? 3600;
       return {
         id: p.id,
         email: p.email,
@@ -347,7 +473,7 @@ export class WorkbenchTestController {
             access_token: access,
             refresh_token: p.refreshToken,
             expires_in: 3600,
-            expires_at: nowSec + 3600,
+            expires_at: nowSec + expiryOffset,
             token_type: 'Bearer',
           },
         },
@@ -357,6 +483,7 @@ export class WorkbenchTestController {
               subscription_tier: p.tier ?? 'Google AI Pro',
               last_updated: nowSec - (p.lastUpdatedOffsetSec ?? 10),
               is_forbidden: Boolean(p.isForbidden),
+              forbidden_reason: p.forbiddenReason ?? null,
               models: [],
               groups: [
                 {
@@ -398,6 +525,8 @@ export class WorkbenchTestController {
         disabled: Boolean(p.disabled),
         banned: Boolean(p.banned),
         validation_blocked: Boolean(p.validationBlocked),
+        validation_url: p.validationUrl ?? null,
+        appeal_url: p.appealUrl ?? null,
         created_at: nowSec - 600,
         last_used: nowSec - idx * 30,
       };
@@ -442,7 +571,7 @@ export class WorkbenchTestController {
       const next = raw.endsWith('\n\n') ? `${raw.trimEnd()}\n` : `${raw.trimEnd()}\n\n`;
       fs.writeFileSync(indexPath, next, 'utf8');
     }
-    await new Promise((r) => setTimeout(r, 650));
+    await new Promise((r) => setTimeout(r, 1_100));
   }
 
   public writeRuntimeState(state: SandboxRuntimeStatePatch): void {
@@ -451,7 +580,7 @@ export class WorkbenchTestController {
   }
 
   public async startFakeHub(initial: FakeHubControlState): Promise<void> {
-    const controlPath = path.join(this.sandboxRoot, 'hub-control.json');
+    const controlPath = path.join(this.slotDir, 'hub-control.json');
     const fullState: FakeHubControlState = {
       gemini5hFraction: 0.92,
       claude5hFraction: 0.64,
@@ -460,6 +589,7 @@ export class WorkbenchTestController {
       stallGetAuthStatusMs: 0,
       getAuthStatusCalls: 0,
       bootGeneration: 1,
+      bootProtoRunningIds: [],
       resumedFromRunningProto: false,
       streamedChunks: [],
       ...initial,
@@ -469,12 +599,12 @@ export class WorkbenchTestController {
   }
 
   public readHubControl(): FakeHubControlState {
-    const controlPath = path.join(this.sandboxRoot, 'hub-control.json');
+    const controlPath = path.join(this.slotDir, 'hub-control.json');
     return JSON.parse(fs.readFileSync(controlPath, 'utf8')) as FakeHubControlState;
   }
 
   public updateHubControl(patch: Partial<FakeHubControlState>): FakeHubControlState {
-    const controlPath = path.join(this.sandboxRoot, 'hub-control.json');
+    const controlPath = path.join(this.slotDir, 'hub-control.json');
     const curr = this.readHubControl();
     const next = { ...curr, ...patch };
     const tmp = `${controlPath}.tmp.${Date.now()}`;
@@ -484,16 +614,113 @@ export class WorkbenchTestController {
   }
 
   public readCompanionDiagnostics(): CompanionDiagnostics {
-    const p = path.join(this.sandboxRoot, 'companion-state.json');
+    const p = path.join(this.slotDir, 'companion-state.json');
     if (!fs.existsSync(p)) {
       return { reconnectCount: 0, currentHubPort: null, hubPid: null };
     }
     return JSON.parse(fs.readFileSync(p, 'utf8')) as CompanionDiagnostics;
   }
 
+  /**
+   * Launches an additional real Electron IDE window (either a 2nd/3rd VS Code project window
+   * or a real `Antigravity IDE` window when `executablePath` is specified) sharing the exact
+   * same `AG_SWITCHER_SANDBOX_ROOT` (`vault/`, `home/.gemini/*`, `.reconnect-peers.json`).
+   */
+  public async spawnPeerWorkbench(
+    opts: SpawnPeerWorkbenchOptions = {},
+  ): Promise<PeerWorkbenchHandle> {
+    const slot = opts.slot || `peer-${this.session.activePeers.length + 1}-${Date.now()}`;
+    const exePath = opts.executablePath || this.session.executablePath;
+    const peerUserDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-e2e-pud-'));
+    const peerExtensionsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-e2e-pex-'));
+    const wsParent = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-e2e-pws-'));
+    const peerWorkspaceDir = path.join(wsParent, opts.workspaceName || slot);
+    fs.mkdirSync(peerWorkspaceDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(peerWorkspaceDir, 'README.md'),
+      `# Peer Workspace (${slot})\n`,
+      'utf8',
+    );
+
+    writeIsolatedUserSettings(peerUserDataDir);
+    const app = await launchIsolatedElectronIde({
+      executablePath: exePath,
+      sandboxRoot: this.sandboxRoot,
+      slot,
+      userDataDir: peerUserDataDir,
+      extensionsDir: peerExtensionsDir,
+      workspaceDir: peerWorkspaceDir,
+      mockGoogleBaseUrl: this.session.mockGoogle?.baseUrl,
+    });
+
+    const page = await app.firstWindow();
+    await page.locator('.monaco-workbench').waitFor({ state: 'visible', timeout: 45_000 });
+    await dismissHostWelcomeOverlays(page);
+
+    const peerSession: WorkerWorkbenchSession = {
+      app,
+      page,
+      slot,
+      executablePath: exePath,
+      sandboxRoot: this.sandboxRoot,
+      userDataDir: peerUserDataDir,
+      extensionsDir: peerExtensionsDir,
+      workspaceDir: peerWorkspaceDir,
+      mockGoogle: this.session.mockGoogle,
+      coreBinPath: this.session.coreBinPath,
+      activePeers: [],
+    };
+    const peerCtrl = new WorkbenchTestController(peerSession);
+    await peerCtrl.companionRpc('ping', {}, 30_000);
+
+    let closed = false;
+    const handle: PeerWorkbenchHandle = {
+      wb: peerCtrl,
+      page,
+      getSidebarFrame: () => peerCtrl.getSidebarFrame(),
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        await peerCtrl.companionRpc('stopHub').catch(() => undefined);
+        await closeElectronAppSafely(app);
+        rmSyncWithRetries(path.join(this.sandboxRoot, 'slots', slot));
+        rmSyncWithRetries(peerUserDataDir);
+        rmSyncWithRetries(peerExtensionsDir);
+        rmSyncWithRetries(wsParent);
+      },
+    };
+    this.session.activePeers.push(handle);
+    return handle;
+  }
+
   public readSandboxClipboard(): string {
     const p = path.join(this.sandboxRoot, 'clipboard.txt');
     return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+  }
+
+  public readOpenedUrls(): Array<{ url: string; ts: number }> {
+    const p = path.join(this.slotDir, 'opened-urls.json');
+    if (!fs.existsSync(p)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+      return Array.isArray(parsed) ? (parsed as Array<{ url: string; ts: number }>) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public clearOpenedUrls(): void {
+    rmSyncWithRetries(path.join(this.slotDir, 'opened-urls.json'));
+  }
+
+  public readKeyringWire(service: string, account: string): string | null {
+    const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const file = path.join(
+      this.sandboxRoot,
+      'keyring',
+      `${sanitize(service)}__${sanitize(account)}.wire`,
+    );
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
   }
 
   public async saveEvidenceScreenshot(slug: string): Promise<string> {
@@ -533,6 +760,28 @@ function rmSyncWithRetries(target: string): void {
   }
 }
 
+function ensureWatchedSandboxDirectories(sandboxRoot: string): void {
+  fs.mkdirSync(path.join(sandboxRoot, 'vault', 'accounts'), { recursive: true });
+  fs.mkdirSync(path.join(sandboxRoot, 'home', '.gemini', 'antigravity-cli'), { recursive: true });
+  fs.mkdirSync(path.join(sandboxRoot, 'home', '.gemini', 'antigravity', 'daemon'), {
+    recursive: true,
+  });
+  fs.mkdirSync(path.join(sandboxRoot, 'appdata'), { recursive: true });
+}
+
+function clearDirectoryChildrenPreservingDirs(
+  dirPath: string,
+  preserveSubdirs: ReadonlySet<string> = new Set(),
+): void {
+  if (!fs.existsSync(dirPath)) return;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    if (entry.isDirectory() && preserveSubdirs.has(entry.name)) {
+      continue;
+    }
+    rmSyncWithRetries(path.join(dirPath, entry.name));
+  }
+}
+
 function resolveStagedCoreBinary(): string {
   const exe = process.platform === 'win32' ? 'ag-switcher-core.exe' : 'ag-switcher-core';
   const candidates = [
@@ -546,6 +795,37 @@ function resolveStagedCoreBinary(): string {
     throw new Error(`ag-switcher-core binary not found. Run 'node scripts/build-local.mjs' first.`);
   }
   return found;
+}
+
+/**
+ * Dismisses host-specific first-run modal overlays (such as Google Antigravity IDE's
+ * `.antigravity-ide-welcome.visible` dialog in fresh `--user-data-dir` sandboxes) and
+ * installs an idempotent `MutationObserver` so asynchronous welcome overlays never
+ * intercept pointer events over the Sidebar or Workbench during automated E2E runs.
+ */
+async function dismissHostWelcomeOverlays(page: Page): Promise<void> {
+  await page
+    .evaluate(() => {
+      const clearOverlays = () => {
+        const overlays = Array.from(
+          document.querySelectorAll<HTMLElement>(
+            '.antigravity-ide-welcome, [aria-labelledby="antigravity-ide-welcome-title"]',
+          ),
+        );
+        for (const el of overlays) {
+          el.classList.remove('visible');
+          el.remove();
+        }
+      };
+      clearOverlays();
+      const win = window as unknown as { __agE2eWelcomeObserver?: boolean };
+      if (!win.__agE2eWelcomeObserver && document.body) {
+        win.__agE2eWelcomeObserver = true;
+        const obs = new MutationObserver(() => clearOverlays());
+        obs.observe(document.body, { childList: true, subtree: true, attributes: true });
+      }
+    })
+    .catch(() => undefined);
 }
 
 async function closeElectronAppSafely(app: ElectronApplication): Promise<void> {
@@ -578,33 +858,7 @@ async function closeElectronAppSafely(app: ElectronApplication): Promise<void> {
   }
 }
 
-async function createWorkbenchSession(useLiveGoogle: boolean): Promise<WorkerWorkbenchSession> {
-  const coreBinPath = resolveStagedCoreBinary();
-  const executablePath =
-    process.env.VSCODE_EXECUTABLE_PATH?.trim() ||
-    (await downloadAndUnzipVSCode({
-      cachePath: path.join(EXT_ROOT_DIR, '.vscode-test'),
-      version: 'stable',
-      reporter: new SilentReporter(),
-    }));
-
-  const mockGoogle = useLiveGoogle ? null : new MockGoogleCloudServer();
-  if (mockGoogle) {
-    await mockGoogle.start();
-  }
-
-  const sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-e2e-sb-'));
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-e2e-ud-'));
-  const extensionsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-e2e-ex-'));
-  const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-e2e-ws-'));
-
-  fs.mkdirSync(path.join(sandboxRoot, 'vault', 'accounts'), { recursive: true });
-  fs.mkdirSync(path.join(sandboxRoot, 'home', '.gemini', 'antigravity', 'daemon'), {
-    recursive: true,
-  });
-  fs.mkdirSync(path.join(sandboxRoot, 'appdata'), { recursive: true });
-  fs.writeFileSync(path.join(workspaceDir, 'README.md'), '# AG Account Switcher E2E Workspace\n', 'utf8');
-
+function writeIsolatedUserSettings(userDataDir: string): void {
   const userSettingsDir = path.join(userDataDir, 'User');
   fs.mkdirSync(userSettingsDir, { recursive: true });
   fs.writeFileSync(
@@ -622,6 +876,7 @@ async function createWorkbenchSession(useLiveGoogle: boolean): Promise<WorkerWor
         'extensions.autoCheckUpdates': false,
         'window.restoreWindows': 'none',
         'window.dialogStyle': 'custom',
+        'files.simpleDialog.enable': true,
         'antigravitySwitcher.autoCaptureOnStartup': false,
         'antigravitySwitcher.liveExternalSync': true,
         'antigravitySwitcher.pollIntervalSeconds': 60,
@@ -631,48 +886,113 @@ async function createWorkbenchSession(useLiveGoogle: boolean): Promise<WorkerWor
     ),
     'utf8',
   );
+}
 
+async function launchIsolatedElectronIde(params: {
+  executablePath: string;
+  sandboxRoot: string;
+  slot: string;
+  userDataDir: string;
+  extensionsDir: string;
+  workspaceDir: string;
+  mockGoogleBaseUrl?: string;
+}): Promise<ElectronApplication> {
   const launchEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (typeof v === 'string') {
       launchEnv[k] = v;
     }
   }
-  launchEnv.AG_SWITCHER_SANDBOX_ROOT = sandboxRoot;
+  delete launchEnv.AG_SWITCHER_VAULT_DIR;
+  delete launchEnv.AG_SWITCHER_SANDBOX_USE_REAL_KEYRING;
+  launchEnv.AG_SWITCHER_SANDBOX_ROOT = params.sandboxRoot;
+  launchEnv.AG_E2E_WINDOW_SLOT = params.slot;
   launchEnv.AG_SWITCHER_SANDBOX_COOLDOWN_MS = '1500';
   launchEnv.AG_SWITCHER_SANDBOX_ALERT_COOLDOWN_MS = '1500';
   launchEnv.AG_E2E_NODE_BINARY = process.execPath;
-  if (mockGoogle) {
-    launchEnv.AG_SWITCHER_TEST_GOOGLE_BASE_URL = mockGoogle.baseUrl;
+  if (params.mockGoogleBaseUrl) {
+    launchEnv.AG_SWITCHER_TEST_GOOGLE_BASE_URL = params.mockGoogleBaseUrl;
   } else {
     delete launchEnv.AG_SWITCHER_TEST_GOOGLE_BASE_URL;
   }
 
-  const hideOffscreenLocally = !process.env.CI && !process.env.AG_E2E_HEADED;
+  const isAntigravityHost = params.executablePath.toLowerCase().includes('antigravity');
   const launchArgs = [
     '--no-sandbox',
     '--disable-crash-reporter',
     '--disable-updates',
     '--disable-workspace-trust',
     '--disable-extensions',
+    ...(isAntigravityHost ? ['--disable-extension=google.antigravity-code-executor'] : []),
     '--skip-welcome',
     '--skip-release-notes',
     '--disable-gpu',
     '--disable-renderer-backgrounding',
     '--disable-backgrounding-occluded-windows',
     '--window-size=1280,860',
-    ...(hideOffscreenLocally ? ['--window-position=-32000,-32000'] : []),
-    `--user-data-dir=${userDataDir}`,
-    `--extensions-dir=${extensionsDir}`,
+    `--user-data-dir=${params.userDataDir}`,
+    `--extensions-dir=${params.extensionsDir}`,
     `--extensionDevelopmentPath=${EXT_ROOT_DIR}`,
     `--extensionDevelopmentPath=${COMPANION_EXT_DIR}`,
-    workspaceDir,
+    params.workspaceDir,
   ];
 
   const app = await electron.launch({
-    executablePath,
+    executablePath: params.executablePath,
     env: launchEnv,
     args: launchArgs,
+  });
+
+  if (process.platform === 'darwin' && process.env.AG_E2E_HIDE_MACOS_DOCK === '1') {
+    await app
+      .evaluate(({ app: electronApp }) => {
+        electronApp.dock?.hide();
+      })
+      .catch(() => undefined);
+  }
+
+  return app;
+}
+
+async function createWorkbenchSession(
+  useLiveGoogle: boolean,
+  explicitExecutablePath?: string,
+): Promise<WorkerWorkbenchSession> {
+  const coreBinPath = resolveStagedCoreBinary();
+  const executablePath =
+    explicitExecutablePath ||
+    process.env.VSCODE_EXECUTABLE_PATH?.trim() ||
+    (await downloadAndUnzipVSCode({
+      cachePath: path.join(EXT_ROOT_DIR, '.vscode-test'),
+      version: 'stable',
+      reporter: new SilentReporter(),
+    }));
+
+  const mockGoogle = useLiveGoogle ? null : new MockGoogleCloudServer();
+  if (mockGoogle) {
+    await mockGoogle.start();
+  }
+
+  const sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-e2e-sb-'));
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-e2e-ud-'));
+  const extensionsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-e2e-ex-'));
+  const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-e2e-ws-'));
+  const slot = 'win-0';
+
+  fs.mkdirSync(path.join(sandboxRoot, 'slots', slot), { recursive: true });
+  ensureWatchedSandboxDirectories(sandboxRoot);
+  fs.writeFileSync(path.join(workspaceDir, 'README.md'), '# AG Account Switcher E2E Workspace\n', 'utf8');
+
+  writeIsolatedUserSettings(userDataDir);
+
+  const app = await launchIsolatedElectronIde({
+    executablePath,
+    sandboxRoot,
+    slot,
+    userDataDir,
+    extensionsDir,
+    workspaceDir,
+    mockGoogleBaseUrl: mockGoogle?.baseUrl,
   });
 
   const page = await app.firstWindow();
@@ -681,22 +1001,30 @@ async function createWorkbenchSession(useLiveGoogle: boolean): Promise<WorkerWor
   const session: WorkerWorkbenchSession = {
     app,
     page,
+    slot,
+    executablePath,
     sandboxRoot,
     userDataDir,
     extensionsDir,
     workspaceDir,
     mockGoogle,
     coreBinPath,
+    activePeers: [],
   };
 
   // Wait until the companion extension's RPC listener inside the Extension Host is live
   const ctrl = new WorkbenchTestController(session);
   await ctrl.companionRpc('ping', {}, 30_000);
+  await dismissHostWelcomeOverlays(page);
 
   return session;
 }
 
 async function teardownWorkbenchSession(session: WorkerWorkbenchSession): Promise<void> {
+  while (session.activePeers.length > 0) {
+    const peer = session.activePeers.pop();
+    await peer?.close().catch(() => undefined);
+  }
   await closeElectronAppSafely(session.app);
   await session.mockGoogle?.stop();
   rmSyncWithRetries(session.sandboxRoot);
@@ -705,7 +1033,7 @@ async function teardownWorkbenchSession(session: WorkerWorkbenchSession): Promis
   rmSyncWithRetries(session.workspaceDir);
 }
 
-function buildE2eTest(useLiveGoogle: boolean) {
+function buildE2eTest(useLiveGoogle: boolean, useAntigravityHost = false) {
   return base.extend<
     {
       wb: WorkbenchTestController;
@@ -718,7 +1046,8 @@ function buildE2eTest(useLiveGoogle: boolean) {
   >({
     workerSession: [
       async ({}, use) => {
-        const session = await createWorkbenchSession(useLiveGoogle);
+        const agExe = useAntigravityHost ? resolveInstalledAntigravityIdeBinary() : null;
+        const session = await createWorkbenchSession(useLiveGoogle, agExe ?? undefined);
         try {
           await use(session);
         } finally {
@@ -743,9 +1072,12 @@ function buildE2eTest(useLiveGoogle: boolean) {
 }
 
 /** Hermetic Real-VS-Code E2E test fixture (runs on every PR across Windows, Linux, and macOS). */
-export const e2e = buildE2eTest(false);
+export const e2e = buildE2eTest(false, false);
 
 /** Live Real-Google-API E2E test fixture (uses 2-3 dedicated Free Google Test Account refresh tokens). */
-export const e2eLiveGoogle = buildE2eTest(true);
+export const e2eLiveGoogle = buildE2eTest(true, false);
+
+/** Hermetic Real-Antigravity-IDE E2E test fixture (boots installed `Antigravity IDE` binary in sandbox). */
+export const e2eAntigravityIde = buildE2eTest(false, true);
 
 export { expect };
