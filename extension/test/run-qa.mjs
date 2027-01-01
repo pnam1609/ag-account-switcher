@@ -1537,8 +1537,11 @@ async function runSuiteA() {
     assert.ok(accItems[0].detail.includes('$(clock) Gemini 5h:'), 'Detail must use native $(clock) Codicon');
     assert.ok(accItems[0].detail.includes('Active (IDE, agy)'), 'Active detail must format friendly client labels');
     assert.ok(!accItems[0].detail.includes('Channels:'), 'QuickPick detail must omit internal OAuth channel noise');
-    assert.equal(accItems[0].buttons?.length, 1, 'Account rows must expose inline Copy Refresh Token button');
-    assert.equal(accItems[0].buttons[0].iconPath.id, 'key');
+    assert.equal(accItems[0].buttons?.length, 2, 'Account rows must expose inline Copy Refresh Token and Delete Account buttons');
+    assert.deepEqual(
+      accItems[0].buttons.map((b) => b.iconPath.id),
+      ['key', 'trash'],
+    );
     assert.equal(accItems[0].action, 'switch');
 
     // Standby accounts must sort healthiest Gemini 5h first and push blocked accounts to the bottom
@@ -1573,7 +1576,7 @@ async function runSuiteA() {
     assert.equal(chosen?.action, 'switch');
     assert.equal(chosen?.account?.id, 'dup-12');
 
-    // 2. Inline item button: Copy Refresh Token
+    // 2. Inline item buttons: Copy Refresh Token & Delete Account
     ctx.setNextQuickPickDriver((qp) => {
       const target = qp.items.find((i) => i.account?.id === 'dup-02');
       qp.fireTriggerItemButton(target, target.buttons[0]);
@@ -1581,6 +1584,14 @@ async function runSuiteA() {
     const copied = await quickPick.showAccountQuickPick(fixture, 5);
     assert.equal(copied?.action, 'copyToken');
     assert.equal(copied?.account?.id, 'dup-02');
+
+    ctx.setNextQuickPickDriver((qp) => {
+      const target = qp.items.find((i) => i.account?.id === 'dup-02');
+      qp.fireTriggerItemButton(target, target.buttons[1]);
+    });
+    const removed = await quickPick.showAccountQuickPick(fixture, 5);
+    assert.equal(removed?.action, 'remove');
+    assert.equal(removed?.account?.id, 'dup-02');
 
     // 3. Title buttons: Refresh & Settings
     ctx.setNextQuickPickDriver((qp) => qp.fireTriggerButton(qp.buttons[0]));
@@ -3513,13 +3524,57 @@ async function runSuiteA() {
     );
     ctx.configMap.clear();
 
-    // 3. All 14 Command Handlers (`registerCommands.ts`): validation, modal cancel vs confirm, EMAIL_REQUIRED retry
+    // 3. All 14 Command Handlers (`registerCommands.ts`): validation, modal cancel vs confirm, EMAIL_REQUIRED retry, active delete fallback
     const sampleAcc = {
       id: 'cmd-acc-01',
       email: 'cmd.user@example.com',
       channels: ['unified'],
       active_on: [],
     };
+    const activeAcc = {
+      id: 'cmd-acc-active',
+      email: 'active.user@example.com',
+      channels: ['unified'],
+      active_on: ['ide'],
+      quota: { gemini_pct: 40, claude_pct: 40, is_forbidden: false, groups: [] },
+    };
+    const blockedFallbackAcc = {
+      id: 'cmd-acc-blocked',
+      email: 'aaa.blocked@example.com',
+      channels: ['unified'],
+      active_on: [],
+      validation_blocked: true,
+      quota: { gemini_pct: 100, claude_pct: 100, is_forbidden: true, groups: [] },
+    };
+    const lowHealthyAcc = {
+      id: 'cmd-acc-low',
+      email: 'low.healthy@example.com',
+      channels: ['unified'],
+      active_on: [],
+      quota: { gemini_pct: 55, claude_pct: 90, is_forbidden: false, groups: [] },
+    };
+    const bestFallbackAcc = {
+      id: 'cmd-acc-best',
+      email: 'best.healthy@example.com',
+      channels: ['unified'],
+      active_on: [],
+      quota: { gemini_pct: 92, claude_pct: 50, is_forbidden: false, groups: [] },
+    };
+    assert.equal(
+      switcherController.pickFallbackAccountAfterDelete(
+        [activeAcc, blockedFallbackAcc, lowHealthyAcc, bestFallbackAcc],
+        activeAcc.id,
+      )?.id,
+      bestFallbackAcc.id,
+      'Fallback picker must prefer healthy highest-Gemini account over blocked/lower candidates',
+    );
+    assert.equal(
+      switcherController.pickFallbackAccountAfterDelete([activeAcc], activeAcc.id),
+      undefined,
+      'Fallback picker must return undefined when deleting the only account',
+    );
+
+    let fakeAccounts = [sampleAcc];
     const calls = {
       switched: [],
       removed: [],
@@ -3568,8 +3623,11 @@ async function runSuiteA() {
           return { imported: 1, merged: 0, skipped: 0, warnings: [] };
         },
       },
-      getLastList: () => ({ clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: [sampleAcc] }),
-      findAccount: (id) => (id === sampleAcc.id ? sampleAcc : undefined),
+      getLastList: () => ({ clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: fakeAccounts }),
+      findAccount: (id) => fakeAccounts.find((a) => a.id === id),
+      isAccountActive: (acc) => acc.active_on.length > 0,
+      getFallbackAccountForDeletion: (id) =>
+        switcherController.pickFallbackAccountAfterDelete(fakeAccounts, id),
       runSwitch: async (acc, target) => {
         calls.switched.push({ id: acc.id, target });
       },
@@ -3579,11 +3637,11 @@ async function runSuiteA() {
       verifyOrReauthAccount: async (accId) => {
         calls.oauth.push({ ch: 'verify', accId });
       },
-      refreshState: async () => ({ clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: [sampleAcc] }),
+      refreshState: async () => ({ clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } }, accounts: fakeAccounts }),
       refreshActivity: async () => undefined,
       maybePromptWindowReloadAfterUpgrade: () => undefined,
-      removeAccount: async (acc) => {
-        calls.removed.push(acc.id);
+      removeAccount: async (acc, fallback) => {
+        calls.removed.push({ id: acc.id, fallbackId: fallback?.id });
       },
       openActivityExplorer: () => {
         calls.explorerOpened++;
@@ -3637,14 +3695,39 @@ async function runSuiteA() {
       assert.equal(calls.addToken.length, 2, 'EMAIL_REQUIRED must retry addAccountByToken once email is supplied');
       assert.equal(calls.addToken[1].opts.email, 'resolved@example.com');
 
-      // 3b. `removeAccount`: modal Cancel does NOT delete; modal 'Remove' deletes
+      // 3b. `removeAccount`: standby modal Cancel vs 'Delete', active delete with fallback switch, active delete as only account
+      ctx.warningPrompts.length = 0;
       ctx.setNextWarningResponse(undefined);
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount', sampleAcc.id);
-      assert.equal(calls.removed.length, 0, 'Canceling modal remove warning must not delete account');
+      assert.equal(calls.removed.length, 0, 'Canceling modal delete warning must not delete account');
+      assert.ok(ctx.warningPrompts[0].message.includes(sampleAcc.email));
+      assert.ok(!/switch to/i.test(ctx.warningPrompts[0].message), 'Standby delete message must not mention switching');
 
-      ctx.setNextWarningResponse('Remove');
+      ctx.setNextWarningResponse('Delete');
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount', { accountId: sampleAcc.id });
-      assert.deepEqual(calls.removed, ['cmd-acc-01']);
+      assert.deepEqual(calls.removed, [{ id: 'cmd-acc-01', fallbackId: undefined }]);
+
+      fakeAccounts = [activeAcc, blockedFallbackAcc, lowHealthyAcc, bestFallbackAcc];
+      ctx.warningPrompts.length = 0;
+      ctx.setNextWarningResponse('Delete');
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount', { accountId: activeAcc.id });
+      assert.ok(
+        ctx.warningPrompts[0].message.includes(activeAcc.email) &&
+          ctx.warningPrompts[0].message.includes(bestFallbackAcc.email),
+        `Active delete modal must name both active and fallback emails (got: ${ctx.warningPrompts[0].message})`,
+      );
+      assert.deepEqual(calls.removed[1], { id: activeAcc.id, fallbackId: bestFallbackAcc.id });
+
+      fakeAccounts = [activeAcc];
+      ctx.warningPrompts.length = 0;
+      ctx.setNextWarningResponse('Delete');
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.removeAccount', { accountId: activeAcc.id });
+      assert.ok(
+        /no other saved accounts remain/i.test(ctx.warningPrompts[0].message),
+        `Deleting sole active account must warn no other saved accounts remain (got: ${ctx.warningPrompts[0].message})`,
+      );
+      assert.deepEqual(calls.removed[2], { id: activeAcc.id, fallbackId: undefined });
+      fakeAccounts = [sampleAcc];
 
       // 3c. `switchAccount`, `switchAccountTarget`, `copyAccountToken`, `addAccountChannel`, `captureCurrent`, `exportBackup`, `importBackup`, `openActivityExplorer`, `openSettings`
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.switchAccount', sampleAcc.id);
@@ -3813,9 +3896,23 @@ async function runSuiteA() {
       pkg.contributes.commands.some((c) => c.command === 'antigravitySwitcher.copyAccountToken'),
       'copyAccountToken command must be registered',
     );
+    const webviewContextMenus = pkg.contributes.menus['webview/context'] || [];
+    assert.ok(webviewContextMenus.length > 0, 'menus["webview/context"] must define account card context actions');
     assert.ok(
-      pkg.contributes.menus['webview/context'].some((m) => m.command === 'antigravitySwitcher.copyAccountToken'),
+      webviewContextMenus.every((m) => String(m.when || '').includes('webviewId == antigravitySwitcher.accountsView')),
+      'Every webview/context item must use webviewId == antigravitySwitcher.accountsView',
+    );
+    assert.ok(
+      webviewContextMenus.every((m) => !String(m.when || '').includes('view == antigravitySwitcher.accountsView')),
+      'webview/context items must NEVER use view == (workbench only injects webviewId)',
+    );
+    assert.ok(
+      webviewContextMenus.some((m) => m.command === 'antigravitySwitcher.copyAccountToken'),
       'copyAccountToken must be registered in webview/context menu',
+    );
+    assert.ok(
+      webviewContextMenus.some((m) => m.command === 'antigravitySwitcher.removeAccount'),
+      'removeAccount must be registered in webview/context menu',
     );
 
     const cpItems = pkg.contributes.menus.commandPalette || [];
@@ -3830,8 +3927,12 @@ async function runSuiteA() {
       'menus["commandPalette"] items must not declare an invalid "group" property',
     );
     assert.ok(
-      cpItems.some((m) => m.command === 'antigravitySwitcher.copyAccountToken' && m.when === 'false'),
-      'copyAccountToken must be hidden from Command Palette via when="false"',
+      !cpItems.some((m) => m.command === 'antigravitySwitcher.copyAccountToken' && m.when === 'false'),
+      'copyAccountToken must remain visible in Command Palette',
+    );
+    assert.ok(
+      !cpItems.some((m) => m.command === 'antigravitySwitcher.removeAccount' && m.when === 'false'),
+      'removeAccount must remain visible in Command Palette',
     );
 
     assert.ok(!pkgRaw.includes('openContextDetail'), 'Zero openContextDetail leftovers in package.json');
@@ -4911,7 +5012,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(afterLeft.activeId, 'tab-btn-accounts');
     });
 
-    await test('v2.1 UI Polish: separated centered Auto-Switch chips, 5h/7d clock + individual reset timers, collapsible Standby + [🔑] Copy Token', async () => {
+    await test('v2.1 UI Polish: separated centered Auto-Switch chips, 5h/7d clock + individual reset timers, collapsible Standby + [⋯] Overflow Menu', async () => {
       await setViewport(320);
       const v21 = await cdp.evalJson(`(() => {
         const chips = [...document.querySelectorAll('.pod-as-chips .as-chip')];
@@ -4939,28 +5040,41 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         const hasPoolReset = Boolean(document.querySelector('.pool-reset'));
         const heroCreditsEl = document.querySelector('.hero-card .hero-credits');
         const heroHdrText = document.querySelector('.hero-card .hero-header')?.textContent || '';
+        const headerKeyBtnCount = document.querySelectorAll('.key-copy-btn').length;
+        const heroEmailEl = document.querySelector('.hero-card .hero-email');
+        const heroEmailFlexGrow = heroEmailEl ? getComputedStyle(heroEmailEl).flexGrow : '0';
         const heroTierEl = document.querySelector('.hero-card .tier-pill');
-        const heroKeyBtn = document.querySelector('.hero-card .key-copy-btn');
+        const heroMoreBtn = document.querySelector('.hero-card .card-more-btn');
         const heroCardR = document.querySelector('.hero-card')?.getBoundingClientRect();
         const heroTierR = heroTierEl?.getBoundingClientRect();
-        const heroKeyR = heroKeyBtn?.getBoundingClientRect();
+        const heroMoreR = heroMoreBtn?.getBoundingClientRect();
+
         window.__postedMessages = [];
-        heroKeyBtn?.click();
-        const heroKeyClickMsgs = [...window.__postedMessages];
+        heroMoreBtn?.click();
+        const heroMenuEl = document.querySelector('.hero-card .card-menu');
+        const heroMenuRect = heroMenuEl?.getBoundingClientRect();
+        const heroMenuLabels = heroMenuEl
+          ? [...heroMenuEl.querySelectorAll('.card-menu-opt')].map(el => el.textContent?.trim())
+          : [];
+        const heroMenuHiddenWhenOpen = heroMenuEl ? heroMenuEl.classList.contains('hidden') : true;
+        heroMenuEl?.querySelector('[data-action="copy-account-token"]')?.click();
+        const heroCopyMsgs = [...window.__postedMessages];
+        const heroMenuClosedAfterCopy = Boolean(document.querySelector('.hero-card .card-menu.hidden'));
 
         const standbyHdrText = document.querySelector('.standby-section .section-hdr')?.textContent || '';
         const card1 = document.querySelector('.standby-card[data-account-id="dup-01"]');
         const card2 = document.querySelector('.standby-card[data-account-id="dup-02"]');
         const tierR = card1.querySelector('.tier-pill').getBoundingClientRect();
-        const keyR = card1.querySelector('.key-copy-btn').getBoundingClientRect();
         const swapR = card1.querySelector('.swap-btn').getBoundingClientRect();
+        const moreR = card1.querySelector('.card-more-btn').getBoundingClientRect();
         const card1RowsCollapsed = [...card1.querySelectorAll('.meter-row')];
         const card2Resets = [...card2.querySelectorAll('.meter-reset')].map(n => n.textContent?.trim());
 
         window.__postedMessages = [];
-        card1.querySelector('.key-copy-btn').click();
-        const keyClickMsgs = [...window.__postedMessages];
-        const expandedAfterKeyClick = card1.querySelector('.standby-toggle-btn').getAttribute('aria-expanded');
+        document.querySelector('.standby-card[data-account-id="dup-01"] .card-more-btn').click();
+        document.querySelector('.standby-card[data-account-id="dup-01"] .card-menu [data-action="remove-account"]').click();
+        const standbyDeleteMsgs = [...window.__postedMessages];
+        const expandedAfterMenuClick = document.querySelector('.standby-card[data-account-id="dup-01"] .standby-toggle-btn').getAttribute('aria-expanded');
 
         return {
           chipCount: chips.length,
@@ -4974,22 +5088,29 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
           hasPoolReset,
           hasHeroCreditsEl: Boolean(heroCreditsEl),
           hasHeroCreditsText: /\bcredits\b/i.test(heroHdrText),
-          heroKeyRightOfTier: Boolean(
+          headerKeyBtnCount,
+          heroEmailFlexGrow,
+          heroTierRightOfEmailAndLeftOfMore: Boolean(
             heroTierR &&
-              heroKeyR &&
+              heroMoreR &&
               heroCardR &&
-              heroTierR.right <= heroKeyR.left + 0.5 &&
-              heroKeyR.right <= heroCardR.right + 0.5,
+              heroTierR.right <= heroMoreR.left + 1 &&
+              heroMoreR.right <= heroCardR.right + 0.5 &&
+              heroCardR.right - heroMoreR.right <= 16,
           ),
-          heroKeyClickMsgs,
+          heroMenuLabels,
+          heroMenuHiddenWhenOpen,
+          heroMenuInsideViewport: Boolean(heroMenuRect && heroMenuRect.left >= 0 && heroMenuRect.right <= window.innerWidth + 0.5),
+          heroCopyMsgs,
+          heroMenuClosedAfterCopy,
           has5hRemainingHint: /5h\s+remaining/i.test(standbyHdrText),
-          keyBetweenTierAndSwap: tierR.right <= keyR.left + 0.5 && keyR.right <= swapR.left + 0.5,
+          standbyOrderTierSwapMore: tierR.right <= swapR.left + 1 && swapR.right <= moreR.left + 1,
           card1CollapsedRows: card1RowsCollapsed.length,
           card1CollapsedClocks: card1RowsCollapsed.every(r => Boolean(r.querySelector('.meter-clock'))),
           card1CollapsedWins: card1RowsCollapsed.map(r => r.querySelector('.meter-win')?.textContent?.trim()),
           card2EmptyResetFallback: card2Resets[1],
-          keyClickMsgs,
-          expandedAfterKeyClick,
+          standbyDeleteMsgs,
+          expandedAfterMenuClick,
         };
       })()`);
 
@@ -5006,16 +5127,43 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(v21.hasPoolReset, false, 'Old single pool-header reset must be removed');
       assert.equal(v21.hasHeroCreditsEl, false, 'Deprecated .hero-credits badge must NOT render');
       assert.equal(v21.hasHeroCreditsText, false, 'Active Hero header must NOT show legacy credits text');
-      assert.equal(v21.heroKeyRightOfTier, true, 'Active Hero [🔑] Copy Token button must sit cleanly to the right of Tier Pill inside card bounds');
-      assert.deepEqual(v21.heroKeyClickMsgs, [{ type: 'copyAccountToken', accountId: 'acc-long-01' }]);
+      assert.equal(v21.headerKeyBtnCount, 0, 'Header [🔑] .key-copy-btn must be removed from all cards');
+      assert.equal(v21.heroEmailFlexGrow, '1', 'Active Hero email must flex-grow to right-align Tier Pill beside [⋯]');
+      assert.equal(v21.heroTierRightOfEmailAndLeftOfMore, true, 'Active Hero Tier Pill must be right-aligned beside [⋯] inside card bounds');
+      assert.equal(v21.heroMenuHiddenWhenOpen, false, 'Card [⋯] menu must open visibly on click');
+      assert.equal(v21.heroMenuInsideViewport, true, 'Card [⋯] menu must stay within viewport bounds');
+      assert.deepEqual(v21.heroMenuLabels, ['Copy Refresh Token', 'Delete Account']);
+      assert.deepEqual(v21.heroCopyMsgs, [{ type: 'copyAccountToken', accountId: 'acc-long-01' }]);
+      assert.equal(v21.heroMenuClosedAfterCopy, true, 'Card [⋯] menu must close after clicking Copy Refresh Token');
       assert.equal(v21.has5hRemainingHint, false, 'STANDBY header must NOT show "5h remaining"');
-      assert.equal(v21.keyBetweenTierAndSwap, true, '[🔑] Copy Token button must sit strictly between Tier Pill and [⇄] Switch');
+      assert.equal(v21.standbyOrderTierSwapMore, true, 'Standby header order must be [Tier] [⇄] [⋯]');
       assert.equal(v21.card1CollapsedRows, 2, 'Collapsed Standby card must display Gemini 5h + 7d rows');
       assert.equal(v21.card1CollapsedClocks, true, 'Standby rows must include clock icons');
       assert.deepEqual(v21.card1CollapsedWins, ['5h', '7d']);
       assert.equal(v21.card2EmptyResetFallback, '—', 'Missing resetTime must fall back cleanly to "—"');
-      assert.deepEqual(v21.keyClickMsgs, [{ type: 'copyAccountToken', accountId: 'dup-01' }]);
-      assert.equal(v21.expandedAfterKeyClick, 'false', 'Clicking [🔑] must NOT toggle Standby expansion');
+      assert.deepEqual(v21.standbyDeleteMsgs, [{ type: 'removeAccount', accountId: 'dup-01' }]);
+      assert.equal(v21.expandedAfterMenuClick, 'false', 'Clicking [⋯] menu must NOT toggle Standby expansion');
+
+      // Test card [⋯] menu ArrowDown navigation, Escape focus return & outside-click close
+      await cdp.evalJson(`document.querySelector('.hero-card .card-more-btn').click();`);
+      await waitFrames();
+      await pressKey('ArrowDown', 'ArrowDown', 40);
+      const focusedOpt = await cdp.evalJson(`document.activeElement?.dataset?.action`);
+      assert.equal(focusedOpt, 'remove-account', 'ArrowDown inside card [⋯] menu must move focus to Delete Account');
+      await pressKey('Escape', 'Escape', 27);
+      const cardMenuAfterEsc = await cdp.evalJson(`({
+        hidden: Boolean(document.querySelector('.hero-card .card-menu.hidden')),
+        focusedMore: document.activeElement?.classList?.contains('card-more-btn'),
+      })`);
+      assert.equal(cardMenuAfterEsc.hidden, true, 'Escape must close card [⋯] menu');
+      assert.equal(cardMenuAfterEsc.focusedMore, true, 'Escape must return focus to card [⋯] button');
+
+      await cdp.evalJson(`document.querySelector('.hero-card .card-more-btn').click();`);
+      await waitFrames();
+      await cdp.evalJson(`document.querySelector('.section-title')?.click();`);
+      await waitFrames();
+      const cardMenuAfterOutside = await cdp.evalJson(`Boolean(document.querySelector('.hero-card .card-menu.hidden'))`);
+      assert.equal(cardMenuAfterOutside, true, 'Clicking outside must close card [⋯] menu');
 
       // Test custom VS Code-styled Auto-Switch dropdown menus (width, padding, viewport bounds, Escape, selection)
       await cdp.evalJson(`document.getElementById('asThresholdBtn').click();`);
@@ -5303,10 +5451,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         const heroCard = document.querySelector('.hero-card');
         const longStandbyCard = document.querySelector('.standby-card[data-account-id="dup-02"]');
         const longStandbyEmail = longStandbyCard?.querySelector('.acct-email');
-        const longStandbyKey = longStandbyCard?.querySelector('.key-copy-btn');
+        const longStandbyMore = longStandbyCard?.querySelector('.card-more-btn');
         const longStandbySwap = longStandbyCard?.querySelector('.swap-btn');
         const blockedCard = document.querySelector('.standby-card[data-account-id="acc-blocked-02"]');
         const blockedBtn = blockedCard?.querySelector('.pill-btn');
+        const blockedMore = blockedCard?.querySelector('.card-more-btn');
         const blockedErrFull = blockedCard?.querySelector('.err-full')?.textContent || '';
         const blockedErrShort = blockedCard?.querySelector('.err-short')?.textContent || '';
 
@@ -5323,10 +5472,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
           standbyTruncated: longStandbyEmail.scrollWidth > longStandbyEmail.clientWidth,
           standbyOverflow: standbyCs.overflow,
           standbyEllipsis: standbyCs.textOverflow,
-          keyInsideCard: longStandbyKey.getBoundingClientRect().right <= longStandbyCard.getBoundingClientRect().right + 0.5,
+          moreInsideCard: longStandbyMore.getBoundingClientRect().right <= longStandbyCard.getBoundingClientRect().right + 0.5,
           swapInsideCard: longStandbySwap.getBoundingClientRect().right <= longStandbyCard.getBoundingClientRect().right + 0.5,
           swapInsideViewport: longStandbySwap.getBoundingClientRect().right <= window.innerWidth + 0.5,
           verifyInsideCard: blockedBtn.getBoundingClientRect().right <= blockedCard.getBoundingClientRect().right + 0.5,
+          blockedMoreInsideCard: blockedMore.getBoundingClientRect().right <= blockedCard.getBoundingClientRect().right + 0.5,
           blockedErrFull,
           blockedErrShort,
           blockedBtnText: blockedBtn?.textContent?.trim() || '',
@@ -5343,10 +5493,11 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(acctCheck.standbyTruncated, true, '150-char standby email must truncate via ellipsis');
       assert.equal(acctCheck.standbyOverflow, 'hidden');
       assert.equal(acctCheck.standbyEllipsis, 'ellipsis');
-      assert.equal(acctCheck.keyInsideCard, true, 'Copy token key button must remain inside standby card at 240px');
+      assert.equal(acctCheck.moreInsideCard, true, 'Overflow [⋯] button must remain inside standby card at 240px');
       assert.equal(acctCheck.swapInsideCard, true, 'Swap action button must remain inside standby card');
       assert.equal(acctCheck.swapInsideViewport, true, 'Swap action button must remain inside 240px viewport');
       assert.equal(acctCheck.verifyInsideCard, true, 'Verify action button must remain inside blocked card');
+      assert.equal(acctCheck.blockedMoreInsideCard, true, 'Overflow [⋯] button must remain inside blocked card at 240px');
       assert.equal(acctCheck.blockedBtnText, 'Verify');
       assert.ok(
         acctCheck.blockedErrFull.includes('Validation blocked') &&
@@ -5355,6 +5506,23 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       );
       assert.equal(acctCheck.blockedErrShort, 'Validation required', '240px short label must state Validation required');
       assert.equal(acctCheck.heroInsideViewport, true);
+
+      // Open card [⋯] menu at 240px and verify viewport bounds + 0 overflow
+      await cdp.evalJson(`document.querySelector('.standby-card[data-account-id="dup-02"] .card-more-btn').click();`);
+      await waitFrames();
+      const narrowCardMenu = await cdp.evalJson(`(() => {
+        const menu = document.querySelector('.standby-card[data-account-id="dup-02"] .card-menu');
+        const mr = menu?.getBoundingClientRect();
+        return {
+          hidden: menu ? menu.classList.contains('hidden') : true,
+          insideViewport: Boolean(mr && mr.left >= 0 && mr.right <= window.innerWidth + 0.5),
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        };
+      })()`);
+      assert.equal(narrowCardMenu.hidden, false, 'Standby card [⋯] menu must open at 240px');
+      assert.equal(narrowCardMenu.insideViewport, true, 'Standby card [⋯] menu must stay inside 240px viewport');
+      assert.equal(narrowCardMenu.overflow, false, 'Open Standby card [⋯] menu at 240px must have 0 horizontal overflow');
+      await pressKey('Escape', 'Escape', 27);
 
       // Expand a Standby card at 240px and confirm 0 horizontal overflow
       await cdp.evalJson(`document.querySelector('.standby-card[data-account-id="dup-02"] .standby-toggle-btn').click();`);
@@ -5514,6 +5682,22 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         await waitFrames();
 
         if (t.isHc) {
+          await cdp.evalJson(`document.querySelector('.hero-card .card-more-btn').click();`);
+          await waitFrames();
+          const hcCardMenu = await cdp.evalJson(`(() => {
+            const menu = document.querySelector('.hero-card .card-menu');
+            const mcs = menu ? getComputedStyle(menu) : null;
+            return {
+              shadow: mcs?.boxShadow,
+              borderColor: mcs?.borderTopColor,
+              borderW: mcs?.borderTopWidth,
+            };
+          })()`);
+          assert.equal(hcCardMenu.shadow, 'none', `${t.cls}: card [⋯] menu boxShadow must be none`);
+          assert.equal(hcCardMenu.borderW, '1px', `${t.cls}: card [⋯] menu must have 1px contrastBorder`);
+          assert.equal(hcCardMenu.borderColor, t.expectedContrastBorderRgb, `${t.cls}: card [⋯] menu border must use --vscode-contrastBorder`);
+          await pressKey('Escape', 'Escape', 27);
+
           assert.equal(acctMetrics.heroShadow, 'none', `${t.cls}: hero card boxShadow must be none`);
           assert.equal(acctMetrics.standbyShadow, 'none', `${t.cls}: standby card boxShadow must be none`);
           assert.equal(acctMetrics.podShadow, 'none', `${t.cls}: control pod boxShadow must be none`);
@@ -5814,6 +5998,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         const detailsOpen = Boolean(document.querySelector('details.claude-compact-fold')?.open);
         const standbyExpanded = document.querySelector('.standby-card[data-account-id="dup-03"] .standby-toggle-btn')?.getAttribute('aria-expanded');
         window.__postedMessages = [];
+        document.querySelector('.standby-card[data-account-id="dup-17"] .card-more-btn').click();
         document.querySelector('button[data-action="copy-account-token"][data-id="dup-17"]').click();
         document.querySelector('button[data-action="switch-account"][data-id="dup-17"]').click();
         document.querySelector('button[data-action="reauth-account"][data-id="acc-blocked-02"]').click();

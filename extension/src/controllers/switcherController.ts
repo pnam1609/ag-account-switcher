@@ -24,10 +24,11 @@ import type {
 } from '../core/types';
 import {
   buildAccountCardsFromRust,
+  convertRustGroupsToSummary,
   resolveLiveActivePoolPct,
 } from '../services/accountCardBuilder';
 import { ActivityService } from '../services/activityService';
-import { errorMessage } from '../shared/helpers';
+import { errorMessage, pickGeminiQuotaGroup } from '../shared/helpers';
 import {
   isLowQuotaAlertMuted,
   withMutedAccount,
@@ -40,6 +41,58 @@ import { appendSafeLog } from '../utils/logger';
 import { openExternalUrl, writeClipboardText } from '../utils/sandboxEnv';
 import { redactSecrets } from '../utils/redact';
 import { ConfigStore } from './configStore';
+
+function scoreAccountPct(value: number | undefined): number {
+  return value == null ? -1 : value;
+}
+
+function isAccountBlockedForFallback(account: AccountView): boolean {
+  return Boolean(account.banned || account.validation_blocked || account.quota?.is_forbidden);
+}
+
+/**
+ * Picks the best remaining saved account to switch to after deleting the active account.
+ * Ranking mirrors QuickPick Standby sorting:
+ *   1. Healthy before blocked/expired
+ *   2. Highest Gemini 5h remaining %
+ *   3. Highest Gemini 7d remaining %
+ *   4. Highest Claude 5h remaining %
+ *   5. Alphabetical email
+ */
+export function pickFallbackAccountAfterDelete(
+  accounts: readonly AccountView[],
+  deletingAccountId: string,
+): AccountView | undefined {
+  const candidates = accounts.filter((a) => a.id !== deletingAccountId);
+  if (candidates.length === 0) return undefined;
+
+  const scored = candidates.map((account) => {
+    const groups = convertRustGroupsToSummary(account.quota?.groups);
+    const gemini = pickGeminiQuotaGroup(groups);
+    const claude = groups.find((g) => /claude|gpt|3p/i.test(g.shortName));
+    return {
+      account,
+      isBlocked: isAccountBlockedForFallback(account),
+      g5: gemini?.fiveHour?.percentage ?? account.quota?.gemini_pct ?? undefined,
+      g7: gemini?.weekly?.percentage ?? undefined,
+      c5: claude?.fiveHour?.percentage ?? account.quota?.claude_pct ?? undefined,
+    };
+  });
+
+  scored.sort((a, b) => {
+    const blockedDiff = Number(a.isBlocked) - Number(b.isBlocked);
+    if (blockedDiff !== 0) return blockedDiff;
+    const g5Diff = scoreAccountPct(b.g5) - scoreAccountPct(a.g5);
+    if (g5Diff !== 0) return g5Diff;
+    const g7Diff = scoreAccountPct(b.g7) - scoreAccountPct(a.g7);
+    if (g7Diff !== 0) return g7Diff;
+    const c5Diff = scoreAccountPct(b.c5) - scoreAccountPct(a.c5);
+    if (c5Diff !== 0) return c5Diff;
+    return a.account.email.localeCompare(b.account.email);
+  });
+
+  return scored[0]?.account;
+}
 
 export class SwitcherController implements vscode.Disposable {
   private readonly externalWatcher: ExternalSyncWatcher;
@@ -104,6 +157,15 @@ export class SwitcherController implements vscode.Disposable {
   public getActiveAccount(): AccountView | undefined {
     if (!this.lastList) return undefined;
     return pickPrimaryActiveAccount(this.lastList, this.preferredDisplayTarget, this.lastLocalData);
+  }
+
+  public isAccountActive(account: AccountView): boolean {
+    if (this.getActiveAccount()?.id === account.id) return true;
+    return account.active_on.length > 0;
+  }
+
+  public getFallbackAccountForDeletion(accountId: string): AccountView | undefined {
+    return pickFallbackAccountAfterDelete(this.lastList?.accounts ?? [], accountId);
   }
 
   public buildSnapshot(): SidebarSnapshot {
@@ -395,7 +457,17 @@ export class SwitcherController implements vscode.Disposable {
     }
   }
 
-  public async removeAccount(account: AccountView): Promise<void> {
+  public async removeAccount(
+    account: AccountView,
+    fallbackAccount?: AccountView,
+  ): Promise<void> {
+    if (fallbackAccount && this.isBusy) {
+      void vscode.window.showWarningMessage(
+        'An account switch is already in progress. Try removing the active account again once it completes.',
+      );
+      return;
+    }
+
     this.externalWatcher.setPaused(true);
     this.vaultMutationEpoch++;
     if (
@@ -409,9 +481,13 @@ export class SwitcherController implements vscode.Disposable {
     try {
       await this.core.removeAccount(account.id);
       await this.config.saveMuteMap(withoutMutedAccount(this.config.getMuteMap(), account.id));
-      const refreshed = await this.refreshState(false);
-      if (refreshed) {
-        this.externalWatcher.syncBaseline(refreshed.clients);
+      if (fallbackAccount) {
+        await this.runSwitch(fallbackAccount, 'all', false);
+      } else {
+        const refreshed = await this.refreshState(false);
+        if (refreshed) {
+          this.externalWatcher.syncBaseline(refreshed.clients);
+        }
       }
     } catch (err) {
       this.handleCommandError('Remove account failed', err);

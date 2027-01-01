@@ -243,7 +243,10 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context
     const [alpha, beta, gamma] = DEFAULT_MOCK_ACCOUNTS;
     await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
 
-    // 1. Click Standby Card `[🔑]` Copy Token button -> copies Beta's refresh token to sandbox clipboard
+    // 1. Open Standby Card `[⋯]` overflow menu -> click Copy Refresh Token -> copies Beta's refresh token to sandbox clipboard
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="toggle-card-menu"]')
+      .click();
     await sidebar
       .locator('.standby-card[data-account-id="acc-beta"] [data-action="copy-account-token"]')
       .click();

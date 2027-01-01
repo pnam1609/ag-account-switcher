@@ -16,8 +16,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added adaptive live `cli-server.json` switching (`core/src/switcher/cli_server.rs`): idle `agy server` daemons switch silently via `GetAuthStatus`, while active-turn `agy server` daemons preserve `RUNNING` checkpoints across `~/.gemini/antigravity-cli/jetbox_summaries_proto.pb` and `conversation_summaries.db` and immediately respawn via `agy server start` so open terminal `agy` TUIs auto-reconnect (`tryRediscover`) and resume streaming turns in-place.
   - Synchronized per-slot `*-unified-session` markers across `~/.gemini/*` and WSL2, and refined Auto-Switch CLI safety guards on Host and WSL2 to seamlessly rotate & resume `Shared Server` CLI sessions while continuing to fail closed on unmanaged `agy --no-server` sessions.
 
+### Changed
+
+- **Cleaner Account Card Headers with `[⋯]` Overflow Menu & Right-Aligned Active Tier Badge:**
+  - Removed the standalone `[🔑]` Copy Token button from Active Hero and Standby card headers and replaced it with a compact **`[⋯]` overflow menu** (`Copy Refresh Token` and `Delete Account`, with keyboard `ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape` navigation and High Contrast theme parity).
+  - Right-aligned the Active Account Hero Card's tier badge directly beside `[⋯]` to match Standby cards (`[Tier] [⇄] [⋯]`), freeing horizontal space for long emails at `240px`.
+  - Added a per-row `$(trash)` Delete Account button alongside `$(key)` Copy Refresh Token in the QuickPick switcher, and upgraded the delete confirmation modal for active accounts to name the fallback standby account and automatically switch to it on confirmation.
+
 ### Fixed
 
+- **Account Card Right-Click Context Menu & Command Palette Discovery:**
+  - Fixed `menus["webview/context"]` in `extension/package.json` to use `webviewId == antigravitySwitcher.accountsView` instead of `view == antigravitySwitcher.accountsView` so right-clicking any account card in VS Code / Antigravity IDE displays Switch, Copy Refresh Token, Add Channel, Add by Token, and Remove Account actions.
+  - Enabled `Antigravity: Remove Account` and `Antigravity: Copy Account Refresh Token` in the Command Palette with an interactive account picker when invoked without an argument.
 - **Queued Auto-Switch Re-Evaluation During In-Flight Background Quota Checks:**
   - Queued follow-up Auto-Switch policy evaluation (`autoCheckPending`) and re-read the latest `autoSwitchEnabled` configuration after `recommend-fallback` resolves so enabling Auto-Switch or updating threshold/pool during a concurrent background refresh never drops immediate failover.
 - **Google Account Verification (`VALIDATION_REQUIRED`) & Suspended Account Action Flow:**

@@ -296,12 +296,14 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     await exportPromise;
     expect(fs.existsSync(exportedPath)).toBe(true);
 
-    // 2. Modal `removeAccount` on ACTIVE account: first click Cancel (no deletion), then click Remove
+    // 2. Modal `removeAccount` on ACTIVE account: names fallback Beta, Cancel keeps Alpha, 'Delete' deletes Alpha & auto-switches to Beta
     const cancelRemovePromise = wb.executeCommand('antigravitySwitcher.removeAccount', {
       accountId: 'acc-alpha',
     });
     const modal = page.locator('.monaco-dialog-box');
     await expect(modal).toBeVisible();
+    await expect(modal).toContainText(alpha.email);
+    await expect(modal).toContainText(beta.email);
     await modal.locator('.monaco-button').filter({ hasText: /Cancel/i }).click();
     await cancelRemovePromise;
     await expect(sidebar.locator('[data-account-id="acc-alpha"]')).toHaveCount(1);
@@ -310,9 +312,12 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
       accountId: 'acc-alpha',
     });
     await expect(modal).toBeVisible();
-    await modal.locator('.monaco-button').filter({ hasText: /^Remove$/ }).click();
+    await expect(modal).toContainText(alpha.email);
+    await expect(modal).toContainText(beta.email);
+    await modal.locator('.monaco-button').filter({ hasText: /^Delete$/ }).click();
     await confirmRemovePromise;
     await expect(sidebar.locator('[data-account-id="acc-alpha"]')).toHaveCount(0);
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
 
     // 3. Corrupt archive via real `antigravitySwitcher.importBackup` -> surfaces clean error without losing Beta
     const corruptPath = path.join(wb.sandboxRoot, 'corrupt-backup.json');
