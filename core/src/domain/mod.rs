@@ -45,7 +45,7 @@ impl GrantTrack {
 }
 
 /// Single OAuth2 grant bound to a specific `GrantTrack`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthGrant {
     pub access_token: String,
     pub refresh_token: String,
@@ -55,6 +55,33 @@ pub struct OAuthGrant {
     pub token_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token: Option<String>,
+}
+
+impl std::fmt::Debug for OAuthGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthGrant")
+            .field(
+                "access_token",
+                &if self.access_token.is_empty() {
+                    "<empty>"
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "refresh_token",
+                &if self.refresh_token.is_empty() {
+                    "<empty>"
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("expires_in", &self.expires_in)
+            .field("expires_at", &self.expires_at)
+            .field("token_type", &self.token_type)
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 fn default_bearer_kind() -> String {
@@ -193,15 +220,34 @@ impl QuotaSnapshot {
         }
 
         if claude_pct.is_none() || gemini_pct.is_none() {
+            let mut model_claude_min: Option<i32> = None;
+            let mut model_gemini_min: Option<i32> = None;
+
             for m in &self.models {
-                let lower = m.model_id.to_ascii_lowercase();
-                if lower.contains("claude") || lower.contains("sonnet") || lower.contains("opus") {
-                    if claude_pct.is_none() {
-                        claude_pct = Some(m.remaining_pct);
-                    }
-                } else if lower.contains("gemini") && gemini_pct.is_none() {
-                    gemini_pct = Some(m.remaining_pct);
+                let sig = format!(
+                    "{} {}",
+                    m.model_id,
+                    m.display_name.as_deref().unwrap_or_default()
+                )
+                .to_ascii_lowercase();
+                let pct = m.remaining_pct.clamp(0, 100);
+                if sig.contains("claude")
+                    || sig.contains("sonnet")
+                    || sig.contains("opus")
+                    || sig.contains("haiku")
+                    || sig.contains("gpt")
+                {
+                    model_claude_min = Some(model_claude_min.map_or(pct, |cur| cur.min(pct)));
+                } else if sig.contains("gemini") {
+                    model_gemini_min = Some(model_gemini_min.map_or(pct, |cur| cur.min(pct)));
                 }
+            }
+
+            if claude_pct.is_none() {
+                claude_pct = model_claude_min;
+            }
+            if gemini_pct.is_none() {
+                gemini_pct = model_gemini_min;
             }
         }
 
@@ -473,5 +519,113 @@ impl From<RawVaultManifest> for VaultManifest {
             last_active_id: raw.last_active_id.or(raw.last_active_account_id),
             tombstone_digests: merged_tombstones,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_grant_debug_redacts_secrets_while_preserving_serde() {
+        let grant = OAuthGrant {
+            access_token: "ya29.super_secret_access_123".to_string(),
+            refresh_token: "1//0g_super_secret_refresh_456".to_string(),
+            expires_in: 3600,
+            expires_at: 1_900_000_000,
+            token_type: "Bearer".to_string(),
+            id_token: Some("eyJhbGciOiJSUzI1NiJ9.payload.sig789".to_string()),
+        };
+
+        let dbg = format!("{:?}", grant);
+        assert!(!dbg.contains("ya29.super_secret_access_123"));
+        assert!(!dbg.contains("1//0g_super_secret_refresh_456"));
+        assert!(!dbg.contains("eyJhbGciOiJSUzI1NiJ9"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Serde wire representation must remain 100% intact
+        let json = serde_json::to_string(&grant).unwrap();
+        let roundtrip: OAuthGrant = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, grant);
+    }
+
+    #[test]
+    fn quota_summary_percentages_computes_clamped_min_across_models_and_preserves_groups() {
+        let models_only = QuotaSnapshot {
+            groups: Vec::new(),
+            models: vec![
+                ModelQuotaEntry {
+                    model_id: "claude-sonnet-4".to_string(),
+                    display_name: None,
+                    remaining_pct: 80,
+                    reset_time: None,
+                },
+                ModelQuotaEntry {
+                    model_id: "claude-haiku-4".to_string(),
+                    display_name: None,
+                    remaining_pct: 25,
+                    reset_time: None,
+                },
+                ModelQuotaEntry {
+                    model_id: "partner-model-1".to_string(),
+                    display_name: Some("GPT-5 Pro".to_string()),
+                    remaining_pct: -12,
+                    reset_time: None,
+                },
+                ModelQuotaEntry {
+                    model_id: "gemini-2.5-flash".to_string(),
+                    display_name: None,
+                    remaining_pct: 145,
+                    reset_time: None,
+                },
+                ModelQuotaEntry {
+                    model_id: "custom-model-2".to_string(),
+                    display_name: Some("Gemini 3 Pro".to_string()),
+                    remaining_pct: 37,
+                    reset_time: None,
+                },
+            ],
+            subscription_tier: None,
+            last_updated: 1_900_000_000,
+            is_forbidden: false,
+            forbidden_reason: None,
+        };
+        assert_eq!(models_only.summary_percentages(), (Some(0), Some(37)));
+
+        // Positive clamping check (> 100 clamped to 100) and non-overwrite when group already set
+        let group_plus_models = QuotaSnapshot {
+            groups: vec![QuotaGroup {
+                display_name: "Claude / 3P".to_string(),
+                buckets: vec![QuotaBucket {
+                    bucket_id: "claude-5h".to_string(),
+                    window: "5h".to_string(),
+                    remaining_fraction: 0.62,
+                    reset_time: None,
+                    display_name: None,
+                }],
+            }],
+            models: vec![
+                ModelQuotaEntry {
+                    model_id: "claude-haiku".to_string(),
+                    display_name: None,
+                    remaining_pct: 5,
+                    reset_time: None,
+                },
+                ModelQuotaEntry {
+                    model_id: "gemini-3-pro".to_string(),
+                    display_name: None,
+                    remaining_pct: 130,
+                    reset_time: None,
+                },
+            ],
+            subscription_tier: None,
+            last_updated: 1_900_000_000,
+            is_forbidden: false,
+            forbidden_reason: None,
+        };
+        assert_eq!(
+            group_plus_models.summary_percentages(),
+            (Some(62), Some(100))
+        );
     }
 }
