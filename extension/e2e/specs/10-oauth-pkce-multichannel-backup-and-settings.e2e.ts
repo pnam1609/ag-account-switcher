@@ -25,13 +25,18 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     const browserAuthUrl = wb.readOpenedUrls().find((u) => u.url.includes('/o/oauth2/v2/auth'))!.url;
 
     // Exercise Remote/SSH `Copy Auth URL` toast action before completing loopback callback
-    await wb.executeCommand('workbench.action.showNotifications').catch(() => undefined);
     const copyUrlBtn = page
       .locator('.notification-list-item')
       .filter({ hasText: 'Running over Remote/SSH?' })
       .locator('a.monaco-button, .monaco-button')
       .filter({ hasText: 'Copy Auth URL' })
       .first();
+    if (!(await copyUrlBtn.isVisible().catch(() => false))) {
+      await wb.executeCommand('notifications.showList').catch(() => undefined);
+    }
+    if (!(await copyUrlBtn.isVisible().catch(() => false))) {
+      await page.locator('#status\\.notifications').click().catch(() => undefined);
+    }
     await expect(copyUrlBtn).toBeVisible();
     await copyUrlBtn.click();
     await expect.poll(() => wb.readSandboxClipboard()).toBe(browserAuthUrl);
@@ -254,13 +259,40 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
       alpha.email,
     );
 
+    const submitSimpleFileDialog = async (targetPath: string) => {
+      const widget = page.locator('.quick-input-widget');
+      const input = widget.locator('input.input');
+      await expect(input).toBeVisible({ timeout: 10_000 });
+      // Wait for VS Code SimpleFileDialog to populate its initial default path so async init never overwrites fill()
+      await expect
+        .poll(async () => (await input.inputValue()).trim().length, { timeout: 5_000 })
+        .toBeGreaterThan(0);
+      await input.fill(targetPath);
+      await expect(input).toHaveValue(targetPath);
+      const okBtn = widget
+        .locator('.quick-input-action .monaco-button')
+        .filter({ hasText: /^OK$/ })
+        .first();
+      if (await okBtn.isVisible().catch(() => false)) {
+        await okBtn.click();
+      } else {
+        await input.press('Enter');
+      }
+      const closedFirstTry = await widget
+        .waitFor({ state: 'hidden', timeout: 2_500 })
+        .then(() => true)
+        .catch(() => false);
+      if (!closedFirstTry && (await input.isVisible().catch(() => false))) {
+        await input.fill(targetPath);
+        await input.press('Enter');
+      }
+      await expect(widget).toBeHidden({ timeout: 8_000 });
+    };
+
     // 1. Real `antigravitySwitcher.exportBackup` via VS Code's `files.simpleDialog.enable` QuickInput
     const exportedPath = path.join(wb.sandboxRoot, 'ui-command-backup.json');
     const exportPromise = wb.executeCommand('antigravitySwitcher.exportBackup');
-    const dialogInput = page.locator('.quick-input-widget input.input');
-    await expect(dialogInput).toBeVisible();
-    await dialogInput.fill(exportedPath);
-    await dialogInput.press('Enter');
+    await submitSimpleFileDialog(exportedPath);
     await exportPromise;
     expect(fs.existsSync(exportedPath)).toBe(true);
 
@@ -286,17 +318,13 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     const corruptPath = path.join(wb.sandboxRoot, 'corrupt-backup.json');
     fs.writeFileSync(corruptPath, '{"magic":"invalid-archive"}', 'utf8');
     const badImportPromise = wb.executeCommand('antigravitySwitcher.importBackup');
-    await expect(dialogInput).toBeVisible();
-    await dialogInput.fill(corruptPath);
-    await dialogInput.press('Enter');
+    await submitSimpleFileDialog(corruptPath);
     await badImportPromise;
     await expect(sidebar.locator('[data-account-id="acc-beta"]')).toHaveCount(1);
 
     // 4. Valid restore via real `antigravitySwitcher.importBackup` -> restores Alpha cleanly
     const goodImportPromise = wb.executeCommand('antigravitySwitcher.importBackup');
-    await expect(dialogInput).toBeVisible();
-    await dialogInput.fill(exportedPath);
-    await dialogInput.press('Enter');
+    await submitSimpleFileDialog(exportedPath);
     await goodImportPromise;
     await expect(sidebar.locator('[data-account-id]')).toHaveCount(2);
   });

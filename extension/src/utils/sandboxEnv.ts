@@ -16,10 +16,12 @@ function getWindowSlot(): string {
   return process.env.AG_E2E_WINDOW_SLOT?.trim() || 'win-0';
 }
 
+let atomicWriteSeq = 0;
+
 function writeAtomicUtf8(targetPath: string, content: string): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${++atomicWriteSeq}`;
   fs.writeFileSync(tmpPath, content, 'utf8');
   for (let attempt = 1; attempt <= 6; attempt++) {
     try {
@@ -72,4 +74,20 @@ export async function writeClipboardText(text: string): Promise<void> {
     return;
   }
   await vscode.env.clipboard.writeText(text);
+}
+
+/**
+ * Mirrors redacted OutputChannel lines into `<sandbox>/slots/<slot>/output.log`
+ * strictly when `AG_SWITCHER_SANDBOX_ROOT` is set, enabling zero-leakage E2E assertions.
+ */
+export function appendSandboxOutputLog(redactedLine: string): void {
+  const sandboxRoot = getSandboxRoot();
+  if (!sandboxRoot) return;
+  try {
+    const logPath = path.join(sandboxRoot, 'slots', getWindowSlot(), 'output.log');
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.appendFileSync(logPath, `${redactedLine}\n`, 'utf8');
+  } catch {
+    // Non-fatal in sandbox diagnostics
+  }
 }

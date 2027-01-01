@@ -404,14 +404,7 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     const readStatusBarHoverSvg = async (labelNeedle: string): Promise<string> => {
       const statusBar = page.locator('.statusbar-item').filter({ hasText: labelNeedle }).first();
       await expect(statusBar).toBeVisible();
-      await statusBar.hover();
-      const hoverImg = page
-        .locator('.monaco-hover img[src^="data:image/svg+xml;base64,"]')
-        .first();
-      await expect(hoverImg).toBeVisible({ timeout: 10_000 });
-      const src = (await hoverImg.getAttribute('src')) ?? '';
-      await page.mouse.move(10, 10);
-      return Buffer.from(src.slice('data:image/svg+xml;base64,'.length), 'base64').toString('utf8');
+      return (await wb.readStatusBarHoverSvg(statusBar)).svg;
     };
 
     await wb.seedAccounts(
@@ -870,5 +863,280 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     const healedAlpha = afterList.accounts.find((a) => a.email === alpha.email);
     expect(healedAlpha?.validation_blocked).toBe(false);
     expect(healedAlpha?.validation_url).toBeUndefined();
+  });
+
+  e2e('PR #29 Fixes (Hero .is-blocked/.active-dot.is-error, Auto-Switch-OFF unhealthy toast, 240px drag, loadCodeAssist 403 tier preservation & ?plt= zero-leakage)', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
+    const validationUrlWithPlt =
+      'https://accounts.google.com/signin/v2/challenge/selection?plt=SENSITIVE_E2E_PLT_TOKEN_999&flowName=GlifWebSignIn';
+    const appealUrl = 'https://support.google.com/accounts/contact/disabled2?case=pr29-tier-keep';
+
+    await wb.seedAccounts(
+      [
+        {
+          id: 'acc-alpha',
+          email: alpha.email,
+          preferredTrack: 'unified',
+          refreshToken: alpha.refreshToken,
+          tier: alpha.tier,
+          gemini5h: 0.92,
+          gemini7d: 0.88,
+        },
+        {
+          id: 'acc-beta',
+          email: beta.email,
+          preferredTrack: 'unified',
+          refreshToken: beta.refreshToken,
+          tier: beta.tier,
+          gemini5h: 0.86,
+          gemini7d: 0.91,
+        },
+      ],
+      alpha.email,
+    );
+
+    const hero = sidebar.locator('.hero-card');
+
+    // 1. Active Hero enters VALIDATION_REQUIRED -> `.is-blocked` + `.active-dot.is-error`,
+    //    Auto-Switch-OFF toast states verification required (NEVER "quota is low (0%)"),
+    //    and `?plt=` verification URL query param NEVER leaks into OutputChannel `output.log`!
+    wb.clearSandboxOutputLog();
+    await wb.executeCommand('notifications.clearAll').catch(() => undefined);
+    wb.mockGoogle.updateQuotaByEmail(alpha.email, {
+      validationBlocked: true,
+      validationUrl: validationUrlWithPlt,
+    });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+
+    await expect(hero).toHaveClass(/is-blocked/);
+    await expect(hero.locator('.active-dot')).toHaveClass(/is-error/);
+    await wb.executeCommand('notifications.showList').catch(() => undefined);
+    await expect(
+      page
+        .locator('.notification-list-item')
+        .filter({ hasText: `Antigravity account ${alpha.email} requires Google verification.` })
+        .first(),
+    ).toBeVisible({ timeout: 8_000 });
+    await expect(
+      page
+        .locator('.notification-list-item')
+        .filter({ hasText: `Antigravity quota for ${alpha.email} is low` }),
+    ).toHaveCount(0);
+
+    // Real 240px narrow sidebar width drag -> `.err-short` visible + 0px horizontal overflow
+    await wb.setSidebarWidth(240);
+    await expect(hero.locator('.err-short')).toBeVisible();
+    await expect(hero.locator('.err-short')).toHaveText('Validation required');
+    const narrowOverflow = await sidebar.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+    );
+    expect(narrowOverflow).toBe(false);
+    await wb.setSidebarWidth(320);
+
+    // Trigger [Verify] so logger runs, then assert zero `?plt=` / refresh-token leakage in `output.log`
+    wb.clearOpenedUrls();
+    await hero.locator('[data-action="reauth-account"]').click();
+    await expect
+      .poll(() => wb.readOpenedUrls().map((u) => u.url), { timeout: 10_000 })
+      .toEqual([validationUrlWithPlt]);
+    const outputLog = wb.readSandboxOutputLog();
+    expect(outputLog).not.toContain('SENSITIVE_E2E_PLT_TOKEN_999');
+    expect(outputLog).not.toContain('?plt=');
+    expect(outputLog).not.toContain(alpha.refreshToken);
+
+    // 2. Suspended account where `loadCodeAssist` ALSO returns 403 MUST preserve `Ultra` tier
+    //    (never drop to `Free`) and show suspended Auto-Switch-OFF toast (not "quota is low (0%)")!
+    await wb.executeCommand('notifications.clearAll').catch(() => undefined);
+    wb.mockGoogle.updateQuotaByEmail(alpha.email, {
+      validationBlocked: false,
+      validationUrl: undefined,
+      suspended: true,
+      appealUrl,
+      loadCodeAssistStatus: 403,
+    });
+    // Wait out 1.5s sandbox low-quota prompt cooldown so the new suspended toast is emitted
+    await new Promise((r) => setTimeout(r, 1_650));
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+
+    await expect(hero).toHaveClass(/is-blocked/);
+    await expect(hero.locator('.active-dot')).toHaveClass(/is-error/);
+    await expect(hero.locator('.tier-pill')).toHaveText('Ultra');
+    const suspendedBar = page.locator('.statusbar-item').filter({ hasText: 'Suspended' }).first();
+    await expect(suspendedBar).toBeVisible();
+    const suspendedSvg = await wb.readStatusBarHoverSvg(suspendedBar);
+    expect(suspendedSvg.svg).toContain('Account Suspended');
+    expect(suspendedSvg.svg).toContain('Ultra');
+
+    await wb.executeCommand('notifications.showList').catch(() => undefined);
+    await expect(
+      page
+        .locator('.notification-list-item')
+        .filter({ hasText: `Antigravity account ${alpha.email} is suspended by Google.` })
+        .first(),
+    ).toBeVisible({ timeout: 8_000 });
+  });
+
+  e2e('PR #29 Fixes (Generic 403 Hero + Hover SVG + OAuth recovery clearing quota.is_forbidden & 400 invalid_client OAuth fallback)', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
+    const staleValidationUrl =
+      'https://accounts.google.com/signin/v2/challenge/selection?flowName=StaleBeforeInvalidClient';
+
+    await wb.seedAccounts(
+      [
+        {
+          id: 'acc-alpha',
+          email: alpha.email,
+          preferredTrack: 'unified',
+          refreshToken: alpha.refreshToken,
+          tier: alpha.tier,
+          gemini5h: 0.92,
+          gemini7d: 0.88,
+        },
+        {
+          id: 'acc-beta',
+          email: beta.email,
+          preferredTrack: 'unified',
+          refreshToken: beta.refreshToken,
+          tier: beta.tier,
+          gemini5h: 0.86,
+          gemini7d: 0.91,
+        },
+      ],
+      alpha.email,
+    );
+
+    const hero = sidebar.locator('.hero-card');
+    const standbyBeta = sidebar.locator('.standby-card[data-account-id="acc-beta"]');
+
+    // 1. Generic 403 as active Hero Card -> `Forbidden` Status Bar + Hover SVG + `.active-dot.is-error`
+    //    -> clicking `[Verify]` triggers interactive OAuth PKCE & clears `quota.is_forbidden` on upsert_grant!
+    wb.mockGoogle.updateQuotaByEmail(alpha.email, { genericForbidden: true });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+
+    await expect(hero).toHaveClass(/is-blocked/);
+    await expect(hero.locator('.active-dot')).toHaveClass(/is-error/);
+    await expect(hero.locator('.err-full')).toHaveText(
+      'Access forbidden · Re-authentication required',
+    );
+    const forbiddenBar = page.locator('.statusbar-item').filter({ hasText: 'Forbidden' }).first();
+    await expect(forbiddenBar).toBeVisible();
+    const forbiddenSvg = await wb.readStatusBarHoverSvg(forbiddenBar);
+    expect(forbiddenSvg.svg).toContain('Access Forbidden');
+
+    // Close QuickPick cleanly after inspecting active row
+    await forbiddenBar.click();
+    const qpWidget = page.locator('.quick-input-widget');
+    await expect(qpWidget).toBeVisible();
+    await expect(
+      qpWidget.locator('.quick-input-list .monaco-list-row').filter({ hasText: alpha.email }).first(),
+    ).toContainText('Access Forbidden');
+    await wb.executeCommand('workbench.action.closeQuickOpen');
+    await expect(qpWidget).toBeHidden({ timeout: 5_000 });
+
+    // OAuth recovery clears `quota.is_forbidden` via `vault::upsert_grant` and restores normal Hero state
+    wb.clearOpenedUrls();
+    wb.mockGoogle.updateQuotaByEmail(alpha.email, { genericForbidden: false });
+    wb.mockGoogle.setNextOAuthLoginAccount(alpha.refreshToken);
+    await hero.locator('[data-action="reauth-account"]').click();
+    await expect
+      .poll(() => wb.readOpenedUrls().some((u) => u.url.includes('/o/oauth2/v2/auth')), {
+        timeout: 12_000,
+      })
+      .toBe(true);
+    const alphaAuthUrl = wb.readOpenedUrls().find((u) => u.url.includes('/o/oauth2/v2/auth'))!.url;
+    await wb.mockGoogle.completeLoopbackOAuthFromAuthUrl(alphaAuthUrl);
+
+    await expect(hero).not.toHaveClass(/is-blocked/, { timeout: 15_000 });
+    await expect(hero.locator('.active-dot')).not.toHaveClass(/is-error/);
+    await expect(hero.locator('.pool-gemini .meter-pct').first()).toHaveText('92%');
+
+    // 2. Non-`invalid_grant` 400 token endpoint rejection (`invalid_client` -> Rust `Token endpoint rejected grant (400)`)
+    //    on a previously `validation_blocked` account with an expired `access_token` pivots directly to OAuth PKCE
+    //    (never opens stale `validation_url`)!
+    const nowSec = Math.floor(Date.now() / 1000);
+    const invalidClientSeed = path.join(wb.sandboxRoot, 'invalid-client-beta.json');
+    fs.writeFileSync(
+      invalidClientSeed,
+      JSON.stringify({
+        magic: 'ag-account-switcher-archive-v2',
+        exported_at: nowSec,
+        profiles: [
+          {
+            id: 'acc-beta-expired',
+            email: 'beta.expired@corp.example',
+            display_name: 'Beta Expired Client',
+            preferred_track: 'unified',
+            grants: {
+              unified: {
+                access_token: '',
+                refresh_token: '1//0gE2EBetaExpiredInvalidClientToken4444444444',
+                expires_in: 3600,
+                expires_at: nowSec - 180,
+                token_type: 'Bearer',
+              },
+            },
+            quota: {
+              subscription_tier: 'Google AI Pro',
+              last_updated: nowSec - 120,
+              is_forbidden: true,
+              forbidden_reason: 'VALIDATION_REQUIRED',
+              models: [],
+              groups: [],
+            },
+            disabled: false,
+            banned: false,
+            validation_blocked: true,
+            validation_url: staleValidationUrl,
+            appeal_url: null,
+            created_at: nowSec - 600,
+            last_used: nowSec - 60,
+          },
+        ],
+      }),
+      'utf8',
+    );
+    wb.mockGoogle.registerAccount({
+      ...beta,
+      email: 'beta.expired@corp.example',
+      name: 'Beta Expired Client',
+      refreshToken: '1//0gE2EBetaExpiredInvalidClientToken4444444444',
+      validationBlocked: false,
+      validationUrl: undefined,
+      tokenError: {
+        status: 400,
+        error: 'invalid_client',
+        description: 'The OAuth client was not found.',
+      },
+    });
+    wb.invokeCoreCliJson(['import-backup', '--in', invalidClientSeed]);
+    await wb.refreshLocalOnly();
+
+    const expiredBetaCard = sidebar.locator('.standby-card[data-account-id="acc-beta-expired"]');
+    await expect(expiredBetaCard.locator('[data-action="reauth-account"]')).toHaveText('Verify');
+
+    wb.clearOpenedUrls();
+    wb.mockGoogle.setNextOAuthLoginAccount('1//0gE2EBetaExpiredInvalidClientToken4444444444');
+    await expiredBetaCard.locator('[data-action="reauth-account"]').click();
+
+    await expect
+      .poll(() => wb.readOpenedUrls().some((u) => u.url.includes('/o/oauth2/v2/auth')), {
+        timeout: 12_000,
+      })
+      .toBe(true);
+    expect(wb.readOpenedUrls().some((u) => u.url === staleValidationUrl)).toBe(false);
+    const betaAuthUrl = wb.readOpenedUrls().find((u) => u.url.includes('/o/oauth2/v2/auth'))!.url;
+    await wb.mockGoogle.completeLoopbackOAuthFromAuthUrl(betaAuthUrl);
+
+    await expect(expiredBetaCard).not.toHaveClass(/is-blocked/, { timeout: 15_000 });
+    await expect(expiredBetaCard.locator('.pool-gemini .meter-pct').first()).toHaveText('86%');
+    await expect(standbyBeta).toBeVisible();
   });
 });

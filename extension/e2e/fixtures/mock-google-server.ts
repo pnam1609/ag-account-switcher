@@ -1,6 +1,18 @@
 import * as http from 'node:http';
 import { URL, URLSearchParams } from 'node:url';
 
+export interface MockGoogleHelpLink {
+  description: string;
+  url: string;
+}
+
+export interface MockGoogleRequestRecord {
+  method: string;
+  pathname: string;
+  email?: string;
+  query: string;
+}
+
 export interface MockGoogleAccountSeed {
   refreshToken: string;
   email: string;
@@ -12,13 +24,19 @@ export interface MockGoogleAccountSeed {
   claude5h: number;
   claude7d: number;
   validationBlocked?: boolean;
-  validationUrl?: string;
+  validationUrl?: string | null;
   validationUrlMode?: 'metadata' | 'help_links' | 'learn_more' | 'omit';
+  validationLearnMoreUrl?: string;
+  validationHelpLinks?: MockGoogleHelpLink[];
   suspended?: boolean;
-  appealUrl?: string;
+  appealUrl?: string | null;
   appealUrlMode?: 'metadata' | 'omit';
+  appealHelpLinks?: MockGoogleHelpLink[];
   genericForbidden?: boolean;
   revokedGrant?: boolean;
+  tokenError?: { status: number; error: string; description?: string } | null;
+  loadCodeAssistStatus?: number;
+  quotaSummaryDelayMs?: number;
   summaryStatus503?: boolean;
   totalOutage?: boolean;
   omitUserInfoEmail?: boolean;
@@ -78,6 +96,7 @@ export class MockGoogleCloudServer {
   private readonly byRefresh = new Map<string, MockGoogleAccountSeed>();
   private readonly byAccess = new Map<string, MockGoogleAccountSeed>();
   private readonly byAuthCode = new Map<string, string>();
+  private readonly requestLog: MockGoogleRequestRecord[] = [];
   private nextOAuthCodeRefreshToken = DEFAULT_MOCK_ACCOUNTS[0].refreshToken;
   private stableReset5h = new Date(Date.now() + 4 * 3600_000 + 15 * 60_000).toISOString();
   private stableReset7d = new Date(Date.now() + 5 * 86400_000 + 2 * 3600_000).toISOString();
@@ -94,6 +113,7 @@ export class MockGoogleCloudServer {
     this.byRefresh.clear();
     this.byAccess.clear();
     this.byAuthCode.clear();
+    this.requestLog.length = 0;
     this.nextOAuthCodeRefreshToken = DEFAULT_MOCK_ACCOUNTS[0].refreshToken;
     this.stableReset5h = new Date(Date.now() + 4 * 3600_000 + 15 * 60_000).toISOString();
     this.stableReset7d = new Date(Date.now() + 5 * 86400_000 + 2 * 3600_000).toISOString();
@@ -111,6 +131,14 @@ export class MockGoogleCloudServer {
     this.nextOAuthCodeRefreshToken = refreshToken;
   }
 
+  public getRequestLog(): MockGoogleRequestRecord[] {
+    return [...this.requestLog];
+  }
+
+  public clearRequestLog(): void {
+    this.requestLog.length = 0;
+  }
+
   public updateQuotaByEmail(
     email: string,
     patch: Partial<
@@ -123,11 +151,17 @@ export class MockGoogleCloudServer {
         | 'validationBlocked'
         | 'validationUrl'
         | 'validationUrlMode'
+        | 'validationLearnMoreUrl'
+        | 'validationHelpLinks'
         | 'suspended'
         | 'appealUrl'
         | 'appealUrlMode'
+        | 'appealHelpLinks'
         | 'genericForbidden'
         | 'revokedGrant'
+        | 'tokenError'
+        | 'loadCodeAssistStatus'
+        | 'quotaSummaryDelayMs'
         | 'summaryStatus503'
         | 'totalOutage'
         | 'omitUserInfoEmail'
@@ -200,6 +234,11 @@ export class MockGoogleCloudServer {
 
     // 1. Interactive OAuth authorize endpoint -> auto-generates an auth code
     if (req.method === 'GET' && reqUrl.pathname === '/o/oauth2/v2/auth') {
+      this.requestLog.push({
+        method: 'GET',
+        pathname: reqUrl.pathname,
+        query: reqUrl.search,
+      });
       const redirectUri = reqUrl.searchParams.get('redirect_uri') || '';
       const state = reqUrl.searchParams.get('state') || '';
       const code = `mock_oauth_code_${this.seq++}`;
@@ -225,6 +264,22 @@ export class MockGoogleCloudServer {
         refreshToken = this.byAuthCode.get(code) || '';
       }
       const acc = this.byRefresh.get(refreshToken);
+      this.requestLog.push({
+        method: 'POST',
+        pathname: reqUrl.pathname,
+        email: acc?.email,
+        query: reqUrl.search,
+      });
+      if (acc && grantType === 'refresh_token' && acc.tokenError) {
+        res.writeHead(acc.tokenError.status, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: acc.tokenError.error,
+            error_description: acc.tokenError.description ?? 'OAuth token rejected.',
+          }),
+        );
+        return;
+      }
       if (!acc || (grantType === 'refresh_token' && acc.revokedGrant)) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(
@@ -237,8 +292,9 @@ export class MockGoogleCloudServer {
       }
 
       // Completing an interactive authorization_code OAuth exchange heals a previously revoked grant
-      if (grantType === 'authorization_code' && acc.revokedGrant) {
-        acc.revokedGrant = false;
+      if (grantType === 'authorization_code') {
+        if (acc.revokedGrant) acc.revokedGrant = false;
+        if (acc.tokenError) acc.tokenError = null;
       }
 
       const accessToken = `ya29.e2e_mock_access_${this.seq++}_${Buffer.from(acc.email).toString('hex').slice(0, 16)}`;
@@ -297,9 +353,28 @@ export class MockGoogleCloudServer {
 
     // 4. CloudCode loadCodeAssist
     if (req.method === 'POST' && reqUrl.pathname === '/v1internal:loadCodeAssist') {
+      this.requestLog.push({
+        method: 'POST',
+        pathname: reqUrl.pathname,
+        email: authedAcc?.email,
+        query: reqUrl.search,
+      });
       if (!authedAcc) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      if (authedAcc.loadCodeAssistStatus && authedAcc.loadCodeAssistStatus >= 400) {
+        res.writeHead(authedAcc.loadCodeAssistStatus, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: authedAcc.loadCodeAssistStatus,
+              message: 'Cloud Code loadCodeAssist denied.',
+              status: 'PERMISSION_DENIED',
+            },
+          }),
+        );
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -315,13 +390,20 @@ export class MockGoogleCloudServer {
 
     // 5. CloudCode retrieveUserQuotaSummary
     if (req.method === 'POST' && reqUrl.pathname === '/v1internal:retrieveUserQuotaSummary') {
+      this.requestLog.push({
+        method: 'POST',
+        pathname: reqUrl.pathname,
+        email: authedAcc?.email,
+        query: reqUrl.search,
+      });
       if (!authedAcc) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'unauthorized' }));
         return;
       }
-      if (authedAcc.quotaDelayMs && authedAcc.quotaDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, authedAcc.quotaDelayMs));
+      const summaryDelayMs = authedAcc.quotaSummaryDelayMs ?? authedAcc.quotaDelayMs ?? 0;
+      if (summaryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, summaryDelayMs));
       }
       if (authedAcc.totalOutage || authedAcc.summaryStatus503) {
         res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -338,11 +420,11 @@ export class MockGoogleCloudServer {
       }
       if (authedAcc.validationBlocked) {
         const validationUrl =
-          authedAcc.validationUrl ??
-          `https://accounts.google.com/signin/v2/challenge/selection?flowName=GlifWebSignIn&email=${encodeURIComponent(authedAcc.email)}`;
-        const mode = authedAcc.validationUrlMode ?? 'metadata';
-        let details: unknown[];
-        if (mode === 'omit') {
+          authedAcc.validationUrl === undefined
+            ? `https://accounts.google.com/signin/v2/challenge/selection?flowName=GlifWebSignIn&email=${encodeURIComponent(authedAcc.email)}`
+            : authedAcc.validationUrl;
+        let details: Array<Record<string, unknown>>;
+        if (authedAcc.validationUrlMode === 'omit') {
           details = [
             {
               '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
@@ -350,7 +432,7 @@ export class MockGoogleCloudServer {
               domain: 'cloudcode-pa.googleapis.com',
             },
           ];
-        } else if (mode === 'help_links') {
+        } else if (authedAcc.validationUrlMode === 'help_links') {
           details = [
             {
               '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
@@ -366,33 +448,48 @@ export class MockGoogleCloudServer {
                 },
                 {
                   description: 'Verify your account',
-                  url: validationUrl,
+                  url:
+                    validationUrl ??
+                    `https://accounts.google.com/signin/v2/challenge/selection?flowName=GlifWebSignIn&email=${encodeURIComponent(authedAcc.email)}`,
                 },
               ],
             },
           ];
-        } else if (mode === 'learn_more') {
+        } else if (authedAcc.validationUrlMode === 'learn_more') {
           details = [
             {
               '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
               reason: 'VALIDATION_REQUIRED',
               domain: 'cloudcode-pa.googleapis.com',
               metadata: {
-                validation_learn_more_url: validationUrl,
+                validation_learn_more_url:
+                  validationUrl ??
+                  `https://accounts.google.com/signin/v2/challenge/selection?flowName=GlifWebSignIn&email=${encodeURIComponent(authedAcc.email)}`,
               },
             },
           ];
         } else {
+          const metadata: Record<string, string> = {};
+          if (validationUrl) {
+            metadata.validation_url = validationUrl;
+          }
+          if (authedAcc.validationLearnMoreUrl) {
+            metadata.validation_learn_more_url = authedAcc.validationLearnMoreUrl;
+          }
           details = [
             {
               '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
               reason: 'VALIDATION_REQUIRED',
               domain: 'cloudcode-pa.googleapis.com',
-              metadata: {
-                validation_url: validationUrl,
-              },
+              metadata,
             },
           ];
+          if (authedAcc.validationHelpLinks && authedAcc.validationHelpLinks.length > 0) {
+            details.push({
+              '@type': 'type.googleapis.com/google.rpc.Help',
+              links: authedAcc.validationHelpLinks,
+            });
+          }
         }
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(
@@ -409,16 +506,27 @@ export class MockGoogleCloudServer {
       }
       if (authedAcc.suspended) {
         const appealUrl =
-          authedAcc.appealUrl ??
-          `https://support.google.com/accounts/contact/disabled2?email=${encodeURIComponent(authedAcc.email)}`;
-        const mode = authedAcc.appealUrlMode ?? 'metadata';
+          authedAcc.appealUrl === undefined
+            ? `https://support.google.com/accounts/contact/disabled2?email=${encodeURIComponent(authedAcc.email)}`
+            : authedAcc.appealUrl;
+        const metadata: Record<string, string> = {};
+        if (authedAcc.appealUrlMode !== 'omit' && appealUrl) {
+          metadata.appeal_url = appealUrl;
+        }
         const errorInfo: Record<string, unknown> = {
           '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
           reason: 'TOS_VIOLATION',
           domain: 'cloudcode-pa.googleapis.com',
         };
-        if (mode !== 'omit') {
-          errorInfo.metadata = { appeal_url: appealUrl };
+        if (Object.keys(metadata).length > 0) {
+          errorInfo.metadata = metadata;
+        }
+        const details: Array<Record<string, unknown>> = [errorInfo];
+        if (authedAcc.appealHelpLinks && authedAcc.appealHelpLinks.length > 0) {
+          details.push({
+            '@type': 'type.googleapis.com/google.rpc.Help',
+            links: authedAcc.appealHelpLinks,
+          });
         }
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(
@@ -427,7 +535,7 @@ export class MockGoogleCloudServer {
               code: 403,
               message: 'Account has been disabled due to Terms of Service violation.',
               status: 'PERMISSION_DENIED',
-              details: [errorInfo],
+              details,
             },
           }),
         );

@@ -157,9 +157,9 @@ export interface PortableProfileSeed {
   claude7d?: number;
   disabled?: boolean;
   banned?: boolean;
-  appealUrl?: string;
+  appealUrl?: string | null;
   validationBlocked?: boolean;
-  validationUrl?: string;
+  validationUrl?: string | null;
   isForbidden?: boolean;
   forbiddenReason?: string;
   totalOutage?: boolean;
@@ -344,6 +344,7 @@ export class WorkbenchTestController {
     rmSyncWithRetries(path.join(this.slotDir, 'desktop-hub-control.json'));
     rmSyncWithRetries(path.join(this.slotDir, 'cli-server-control.json'));
     rmSyncWithRetries(path.join(this.slotDir, 'opened-urls.json'));
+    rmSyncWithRetries(path.join(this.slotDir, 'output.log'));
     rmSyncWithRetries(
       path.join(
         this.session.userDataDir,
@@ -355,13 +356,22 @@ export class WorkbenchTestController {
     );
     fs.mkdirSync(path.join(this.sandboxRoot, 'appdata'), { recursive: true });
 
-    // 3. Reset extension settings, close extra editors, focus sidebar, and refresh snapshot
+    // 3. Reset extension settings, close extra editors/quick-picks/hovers/notifications, focus sidebar, and refresh snapshot
+    await this.executeCommand('workbench.action.closeQuickOpen').catch(() => undefined);
+    await this.executeCommand('notifications.clearAll').catch(() => undefined);
+    await this.executeCommand('notifications.hideList').catch(() => undefined);
+    await this.page.mouse.move(600, 120).catch(() => undefined);
     await this.companionRpc('resetForNextTest');
     await dismissHostWelcomeOverlays(this.page);
 
     // 4. Ensure persisted Webview `vscode.getState()` starts on the default `Accounts` tab
+    //    and restore default wide sidebar width if a previous test narrowed it to 240px.
     const frame = await this.getSidebarFrame().catch(() => null);
     if (frame) {
+      const width = await frame.evaluate(() => document.documentElement.clientWidth).catch(() => 320);
+      if (width < 280) {
+        await this.setSidebarWidth(320).catch(() => undefined);
+      }
       const accountsTab = frame.locator('#tab-btn-accounts[aria-selected="false"]');
       if ((await accountsTab.count().catch(() => 0)) > 0) {
         await accountsTab.click().catch(() => undefined);
@@ -507,7 +517,11 @@ export class WorkbenchTestController {
     return parsed.data as T;
   }
 
-  public async seedAccounts(profiles: PortableProfileSeed[], activeEmail?: string): Promise<void> {
+  public async seedAccounts(
+    profiles: PortableProfileSeed[],
+    activeEmail?: string,
+    opts: { skipInitialRefresh?: boolean } = {},
+  ): Promise<void> {
     const nowSec = Math.floor(Date.now() / 1000);
     const future5h = new Date(Date.now() + 4 * 3600_000).toISOString();
     const future7d = new Date(Date.now() + 5 * 86400_000).toISOString();
@@ -628,7 +642,11 @@ export class WorkbenchTestController {
       }
     }
 
-    await this.executeCommand('antigravitySwitcher.refreshAll');
+    if (opts.skipInitialRefresh) {
+      await this.refreshLocalOnly();
+    } else {
+      await this.executeCommand('antigravitySwitcher.refreshAll');
+    }
   }
 
   /**
@@ -638,12 +656,18 @@ export class WorkbenchTestController {
    */
   public async refreshLocalOnly(): Promise<void> {
     const indexPath = path.join(this.sandboxRoot, 'vault', 'index.json');
-    if (fs.existsSync(indexPath)) {
-      const raw = fs.readFileSync(indexPath, 'utf8');
-      const next = raw.endsWith('\n\n') ? `${raw.trimEnd()}\n` : `${raw.trimEnd()}\n\n`;
-      fs.writeFileSync(indexPath, next, 'utf8');
-    }
-    await new Promise((r) => setTimeout(r, 1_100));
+    const touchIndex = () => {
+      if (fs.existsSync(indexPath)) {
+        const raw = fs.readFileSync(indexPath, 'utf8');
+        const next = raw.endsWith('\n\n') ? `${raw.trimEnd()}\n` : `${raw.trimEnd()}\n\n`;
+        fs.writeFileSync(indexPath, next, 'utf8');
+      }
+    };
+    touchIndex();
+    await new Promise((r) => setTimeout(r, 2_050));
+    // Re-touch after any prior `refreshState(true)` `suppressVaultEvents(1500..2000)` window expires
+    touchIndex();
+    await new Promise((r) => setTimeout(r, 700));
   }
 
   public writeRuntimeState(state: SandboxRuntimeStatePatch): void {
@@ -931,38 +955,6 @@ export class WorkbenchTestController {
     }
   }
 
-  public async readStatusBarHoverSvg(
-    statusBarLocator: Locator,
-  ): Promise<{ alt: string; svg: string }> {
-    await this.page.mouse.move(4, 4);
-    await statusBarLocator.hover();
-    const img = this.page
-      .locator('.monaco-hover img[src^="data:image/svg+xml;base64,"]')
-      .first();
-    try {
-      await img.waitFor({ state: 'visible', timeout: 8_000 });
-    } catch {
-      await this.page.mouse.move(4, 4);
-      await new Promise((r) => setTimeout(r, 150));
-      await statusBarLocator.hover();
-      await img.waitFor({ state: 'visible', timeout: 8_000 });
-    }
-
-    const src = (await img.getAttribute('src')) || '';
-    const alt = (await img.getAttribute('alt')) || '';
-    const b64 = src.slice('data:image/svg+xml;base64,'.length);
-    const svg = Buffer.from(b64, 'base64').toString('utf8');
-
-    await this.page.mouse.move(4, 4);
-    await this.page
-      .locator('.monaco-hover')
-      .first()
-      .waitFor({ state: 'hidden', timeout: 4_000 })
-      .catch(() => undefined);
-
-    return { alt, svg };
-  }
-
   public updateHubControl(patch: Partial<FakeHubControlState>): FakeHubControlState {
     const controlPath = path.join(this.slotDir, 'hub-control.json');
     const curr = this.readHubControl();
@@ -1058,6 +1050,107 @@ export class WorkbenchTestController {
   public readSandboxClipboard(): string {
     const p = path.join(this.sandboxRoot, 'clipboard.txt');
     return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+  }
+
+  public clearSandboxClipboard(): void {
+    rmSyncWithRetries(path.join(this.sandboxRoot, 'clipboard.txt'));
+  }
+
+  public readSandboxOutputLog(): string {
+    const p = path.join(this.slotDir, 'output.log');
+    return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+  }
+
+  public clearSandboxOutputLog(): void {
+    rmSyncWithRetries(path.join(this.slotDir, 'output.log'));
+  }
+
+  /**
+   * Hovers a Status Bar item in real VS Code Electron and decodes the rendered
+   * base64 SVG data URI inside `.monaco-hover`, then dismisses the hover cleanly.
+   */
+  public async readStatusBarHoverSvg(
+    statusBarLocator: Locator,
+  ): Promise<{ alt: string; svg: string }> {
+    await this.page.mouse.move(4, 4);
+    await statusBarLocator.hover();
+    const img = this.page
+      .locator('.monaco-hover img[src^="data:image/svg+xml;base64,"]')
+      .first();
+    try {
+      await img.waitFor({ state: 'visible', timeout: 8_000 });
+    } catch {
+      await this.page.mouse.move(4, 4);
+      await new Promise((r) => setTimeout(r, 150));
+      await statusBarLocator.hover();
+      await img.waitFor({ state: 'visible', timeout: 8_000 });
+    }
+
+    const src = (await img.getAttribute('src')) || '';
+    const alt = (await img.getAttribute('alt')) || '';
+    const b64 = src.slice('data:image/svg+xml;base64,'.length);
+    const svg = Buffer.from(b64, 'base64').toString('utf8');
+
+    await this.page.mouse.move(600, 120);
+    const hoverBox = this.page.locator('.monaco-hover').first();
+    const hiddenQuickly = await hoverBox
+      .waitFor({ state: 'hidden', timeout: 1_500 })
+      .then(() => true)
+      .catch(() => false);
+    if (!hiddenQuickly) {
+      await this.page.mouse.move(10, 400);
+      await this.page.keyboard.press('Escape').catch(() => undefined);
+      await hoverBox.waitFor({ state: 'hidden', timeout: 3_000 }).catch(() => undefined);
+    }
+
+    return { alt, svg };
+  }
+
+  /**
+   * Drags VS Code's sidebar split sash horizontally to test real responsive narrow (`240px`)
+   * vs wide (`320px+`) `@container` layouts inside the live sidebar iframe.
+   */
+  public async setSidebarWidth(targetPx: number): Promise<number> {
+    const sidebarPart = this.page.locator('.part.sidebar').first();
+    await sidebarPart.waitFor({ state: 'visible', timeout: 10_000 });
+    const frame = await this.getSidebarFrame();
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const box = await sidebarPart.boundingBox();
+      if (!box) break;
+      const curWidth = await frame.evaluate(() => document.documentElement.clientWidth);
+      const delta = targetPx - curWidth;
+      if (Math.abs(delta) <= 12) {
+        return curWidth;
+      }
+
+      // Find the vertical sash closest to the sidebar's right border
+      const rightEdge = box.x + box.width;
+      const sashes = this.page.locator('.monaco-sash.vertical');
+      const count = await sashes.count();
+      let bestX = rightEdge;
+      let bestY = box.y + Math.min(box.height / 2, 220);
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < count; i++) {
+        const sb = await sashes.nth(i).boundingBox().catch(() => null);
+        if (!sb || sb.height < 100) continue;
+        const centerX = sb.x + sb.width / 2;
+        const dist = Math.abs(centerX - rightEdge);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestX = centerX;
+          bestY = sb.y + Math.min(sb.height / 2, 220);
+        }
+      }
+
+      await this.page.mouse.move(bestX, bestY);
+      await this.page.mouse.down();
+      await this.page.mouse.move(bestX + delta, bestY, { steps: 10 });
+      await this.page.mouse.up();
+      await new Promise((r) => setTimeout(r, 180));
+    }
+
+    return frame.evaluate(() => document.documentElement.clientWidth);
   }
 
   public readOpenedUrls(): Array<{ url: string; ts: number }> {

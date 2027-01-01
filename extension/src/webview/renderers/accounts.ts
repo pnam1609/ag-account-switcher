@@ -286,9 +286,9 @@ function renderHeroCard(
   }
 
   return (
-    `<article class="hero-card" data-account-id="${safeId}"${ctxAttr} aria-label="Active account ${safeEmail}">` +
+    `<article class="hero-card${blockedUi ? ' is-blocked' : ''}" data-account-id="${safeId}"${ctxAttr} aria-label="Active account ${safeEmail}">` +
     `<div class="hero-header">` +
-    `<span class="active-dot" aria-hidden="true" title="Active account"></span>` +
+    `<span class="active-dot${blockedUi ? ' is-error' : ''}" aria-hidden="true" title="${blockedUi ? 'Active account needs attention' : 'Active account'}"></span>` +
     `<span class="acct-email hero-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
     `<span class="tier-pill tier-${tier.variant}" title="${escHtml(tier.tooltip)}">${escHtml(tier.label)}</span>` +
     rightMeta +
