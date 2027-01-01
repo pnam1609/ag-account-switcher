@@ -34,6 +34,8 @@ const SIDEBAR_MAX_MODELS = 4;
 const EXPLORER_MAX_MODELS = 20;
 const SIDEBAR_MAX_THREADS = 3;
 const EXPLORER_MAX_THREADS = 20;
+const SIDEBAR_MAX_BUCKETS = 30;
+const EXPLORER_MAX_BUCKETS = 60;
 
 function renderRangeBar(activeRange: ActivityRange, dateLabel: string): string {
   const chips = RANGES.map(
@@ -46,7 +48,9 @@ function renderRangeBar(activeRange: ActivityRange, dateLabel: string): string {
   return (
     `<div class="activity-range-bar" role="group" aria-label="Activity time range">` +
     `<div class="range-chips">${chips}</div>` +
-    (dateLabel ? `<span class="range-date tabular-nums">${escHtml(dateLabel)}</span>` : '') +
+    (dateLabel
+      ? `<span class="range-date tabular-nums" title="${escHtml(dateLabel)}">${escHtml(dateLabel)}</span>`
+      : '') +
     `</div>`
   );
 }
@@ -57,6 +61,12 @@ function renderKpiGrid(activity: ActivitySummaryView): string {
   const hitNote =
     hitPct >= 75 ? 'Optimal reuse' : hitPct >= 40 ? 'Steady reuse' : activity.totalTokens > 0 ? 'Warming cache' : 'No cache hits';
   const threadSub = `${fmtInt(activity.activeThreads)} active thread${activity.activeThreads !== 1 ? 's' : ''}`;
+  const totalTokensVal = fmtCompactNum(activity.totalTokens);
+  const totalTokensSub = `${fmtCompactNum(activity.cacheTokens)} cache · ${fmtCompactNum(ioTokens)} io`;
+  const estCostVal = fmtUsd(activity.estimatedCostUsd);
+  const estCostSub = `${fmtUsd(activity.cacheSavedUsd)} cache saved`;
+  const cacheHitVal = `${hitPct.toFixed(1)}%`;
+  const apiTurnsVal = fmtInt(activity.apiTurns);
 
   const hasSavings = (activity.cacheSavedUsd || 0) > 0;
   const hitPositive = hitPct >= 75;
@@ -65,33 +75,92 @@ function renderKpiGrid(activity: ActivitySummaryView): string {
     `<div class="kpi-grid">` +
     `<div class="kpi-card">` +
     `<div class="kpi-label">Total Tokens</div>` +
-    `<div class="kpi-val tabular-nums">${escHtml(fmtCompactNum(activity.totalTokens))}</div>` +
-    `<div class="kpi-sub tabular-nums">${escHtml(fmtCompactNum(activity.cacheTokens))} cache · ${escHtml(fmtCompactNum(ioTokens))} io</div>` +
+    `<div class="kpi-val tabular-nums" title="${escHtml(totalTokensVal)}">${escHtml(totalTokensVal)}</div>` +
+    `<div class="kpi-sub tabular-nums" title="${escHtml(totalTokensSub)}">${escHtml(totalTokensSub)}</div>` +
     `</div>` +
     `<div class="kpi-card">` +
     `<div class="kpi-label">Est. Cost</div>` +
-    `<div class="kpi-val tabular-nums">${escHtml(fmtUsd(activity.estimatedCostUsd))}</div>` +
-    `<div class="kpi-sub tabular-nums${hasSavings ? ' is-positive' : ''}">${escHtml(fmtUsd(activity.cacheSavedUsd))} cache saved</div>` +
+    `<div class="kpi-val tabular-nums" title="${escHtml(estCostVal)}">${escHtml(estCostVal)}</div>` +
+    `<div class="kpi-sub tabular-nums${hasSavings ? ' is-positive' : ''}" title="${escHtml(estCostSub)}">${escHtml(estCostSub)}</div>` +
     `</div>` +
     `<div class="kpi-card">` +
     `<div class="kpi-label">Cache Hit</div>` +
-    `<div class="kpi-val tabular-nums">${hitPct.toFixed(1)}%</div>` +
-    `<div class="kpi-sub${hitPositive ? ' is-positive' : ''}">${escHtml(hitNote)}</div>` +
+    `<div class="kpi-val tabular-nums" title="${escHtml(cacheHitVal)}">${escHtml(cacheHitVal)}</div>` +
+    `<div class="kpi-sub${hitPositive ? ' is-positive' : ''}" title="${escHtml(hitNote)}">${escHtml(hitNote)}</div>` +
     `</div>` +
     `<div class="kpi-card">` +
     `<div class="kpi-label">API Turns</div>` +
-    `<div class="kpi-val tabular-nums">${escHtml(fmtInt(activity.apiTurns))}</div>` +
-    `<div class="kpi-sub tabular-nums">${escHtml(threadSub)}</div>` +
+    `<div class="kpi-val tabular-nums" title="${escHtml(apiTurnsVal)}">${escHtml(apiTurnsVal)}</div>` +
+    `<div class="kpi-sub tabular-nums" title="${escHtml(threadSub)}">${escHtml(threadSub)}</div>` +
     `</div>` +
     `</div>`
   );
 }
 
-function shouldShowAxisLabel(index: number, total: number, surface: WebviewSurface): boolean {
-  if (total <= 8) return true;
-  const maxTicks = surface === 'explorer' ? 12 : 6;
-  const step = Math.max(1, Math.ceil(total / maxTicks));
-  return index === 0 || index === total - 1 || index % step === 0;
+function downsampleBuckets(
+  buckets: readonly ActivityBucketPoint[],
+  maxBuckets: number,
+): ActivityBucketPoint[] {
+  if (buckets.length <= maxBuckets) {
+    return [...buckets];
+  }
+  const out: ActivityBucketPoint[] = [];
+  const total = buckets.length;
+  for (let i = 0; i < maxBuckets; i++) {
+    const start = Math.floor((i * total) / maxBuckets);
+    const end = Math.max(start + 1, Math.floor(((i + 1) * total) / maxBuckets));
+    let tokens = 0;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheTokens = 0;
+    let costUsd = 0;
+    let turns = 0;
+    let isCurrent = false;
+    for (let j = start; j < end; j++) {
+      const b = buckets[j];
+      tokens += b.tokens;
+      inputTokens += b.inputTokens;
+      outputTokens += b.outputTokens;
+      cacheTokens += b.cacheTokens;
+      costUsd += b.costUsd;
+      turns += b.turns;
+      if (b.isCurrent) isCurrent = true;
+    }
+    const first = buckets[start];
+    const last = buckets[end - 1];
+    const label = i === maxBuckets - 1 ? last.label : first.label;
+    const firstFull = first.fullLabel || first.label;
+    const lastFull = last.fullLabel || last.label;
+    const fullLabel =
+      end - start === 1 || firstFull === lastFull ? firstFull : `${firstFull} – ${lastFull}`;
+    out.push({
+      label,
+      fullLabel,
+      tokens,
+      inputTokens,
+      outputTokens,
+      cacheTokens,
+      costUsd,
+      turns,
+      isCurrent,
+    });
+  }
+  return out;
+}
+
+function computeAxisTickIndices(total: number, surface: WebviewSurface): Set<number> {
+  const ticks = new Set<number>();
+  if (total <= 0) return ticks;
+  if (total <= 8) {
+    for (let i = 0; i < total; i++) ticks.add(i);
+    return ticks;
+  }
+  const maxTicks = surface === 'explorer' ? 10 : 5;
+  const slots = Math.min(total, maxTicks);
+  for (let i = 0; i < slots; i++) {
+    ticks.add(Math.round((i * (total - 1)) / (slots - 1)));
+  }
+  return ticks;
 }
 
 function renderVolumeChart(
@@ -109,17 +178,21 @@ function renderVolumeChart(
     );
   }
 
+  const maxBuckets = surface === 'explorer' ? EXPLORER_MAX_BUCKETS : SIDEBAR_MAX_BUCKETS;
+  const renderedBuckets = downsampleBuckets(buckets, maxBuckets);
+  const axisTicks = computeAxisTickIndices(renderedBuckets.length, surface);
+
   let peak = 0;
-  for (const b of buckets) {
+  for (const b of renderedBuckets) {
     if (b.tokens > peak) peak = b.tokens;
   }
 
-  const cols = buckets
+  const cols = renderedBuckets
     .map((b, idx) => {
       const ratio = peak > 0 ? Math.round((b.tokens / peak) * 100) : 0;
       const bh = b.tokens > 0 ? Math.max(6, Math.min(100, ratio)) : 0;
       const tooltip = `${b.fullLabel || b.label}: ${fmtCompactNum(b.tokens)} tokens · ${fmtUsd(b.costUsd)} · ${fmtInt(b.turns)} turns`;
-      const showLbl = shouldShowAxisLabel(idx, buckets.length, surface);
+      const showLbl = axisTicks.has(idx);
       const currentCls = b.isCurrent ? ' is-current' : '';
 
       return (
@@ -131,13 +204,20 @@ function renderVolumeChart(
     })
     .join('');
 
+  const densityCls =
+    renderedBuckets.length > 36
+      ? ' is-ultra-dense'
+      : renderedBuckets.length > 14
+        ? ' is-dense'
+        : '';
+
   return (
     `<section class="panel-card chart-card" aria-label="${title}">` +
     `<div class="card-hdr">` +
     `<span class="card-title">${title}</span>` +
     `<span class="card-meta tabular-nums">Peak ${escHtml(fmtCompactNum(peak))}</span>` +
     `</div>` +
-    `<div class="vol-bars${buckets.length > 14 ? ' is-dense' : ''}">${cols}</div>` +
+    `<div class="vol-bars${densityCls}">${cols}</div>` +
     `</section>`
   );
 }
@@ -286,8 +366,10 @@ function renderRecentThreads(
     .join('');
 
   const overflowHtml =
-    overflow > 0 && surface === 'sidebar'
-      ? `<button type="button" class="overflow-link-btn" data-action="open-activity-explorer">+${overflow} more threads</button>`
+    overflow > 0
+      ? surface === 'sidebar'
+        ? `<button type="button" class="overflow-link-btn" data-action="open-activity-explorer">+${overflow} more threads</button>`
+        : `<div class="overflow-note tabular-nums">+${overflow} more threads</div>`
       : '';
 
   return (
@@ -314,7 +396,7 @@ export function renderActivityView(
       `<header class="explorer-hdr">` +
       `<div class="explorer-title-group">` +
       `<h1 class="explorer-title">Activity &amp; Cost Explorer</h1>` +
-      `<span class="explorer-sub tabular-nums">${escHtml(formatRelativeUpdated(lastUpdatedMs))}</span>` +
+      `<span id="lastUpdatedText" class="explorer-sub tabular-nums">${escHtml(formatRelativeUpdated(lastUpdatedMs))}</span>` +
       `</div>` +
       `<button type="button" class="pill-btn explorer-refresh-btn" data-action="refresh" aria-label="Refresh activity data">${ICON_REFRESH}<span>Refresh</span></button>` +
       `</header>`,

@@ -7,11 +7,11 @@ import type {
   ListResponse,
   LocalQuotaData,
 } from '../core/types';
-import { convertRustGroupsToSummary } from '../services/accountCardBuilder';
 import { pickGeminiQuotaGroup } from '../shared/helpers';
 import {
   buildExternalAccountTooltip,
   buildStreamlinedTooltip,
+  resolveEffectiveQuotaGroups,
   type StatusBarTooltipContext,
 } from './statusBarTooltip';
 
@@ -39,6 +39,7 @@ export class SwitcherStatusBar implements vscode.Disposable {
   private lastPreferredTarget?: ClientTargetKey;
   private lastLocalData: LocalQuotaData | null = null;
   private autoSwitchConfig: AutoSwitchConfigView | null = null;
+  private loadingLabel: string | null = null;
 
   constructor() {
     this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -57,13 +58,16 @@ export class SwitcherStatusBar implements vscode.Disposable {
   }
 
   public setLoading(label = 'Switching…'): void {
+    this.loadingLabel = label;
     this.item.text = `$(sync~spin) ${label}`;
     this.item.backgroundColor = undefined;
   }
 
   public setLocalData(localData: LocalQuotaData | null): void {
     this.lastLocalData = localData;
-    this.render();
+    if (this.lastState) {
+      this.render();
+    }
   }
 
   public setAutoSwitchConfig(config: AutoSwitchConfigView | null): void {
@@ -78,6 +82,7 @@ export class SwitcherStatusBar implements vscode.Disposable {
     alertThreshold: number,
     preferredTarget?: ClientTargetKey,
   ): void {
+    this.loadingLabel = null;
     this.lastState = state;
     this.lastThreshold = alertThreshold;
     this.lastPreferredTarget = preferredTarget;
@@ -88,10 +93,17 @@ export class SwitcherStatusBar implements vscode.Disposable {
     return {
       autoSwitch: this.autoSwitchConfig,
       themeKind: vscode.window.activeColorTheme?.kind,
+      localData: this.lastLocalData,
     };
   }
 
   private render(): void {
+    if (this.loadingLabel !== null) {
+      this.item.text = `$(sync~spin) ${this.loadingLabel}`;
+      this.item.backgroundColor = undefined;
+      return;
+    }
+
     const state = this.lastState;
     const alertThreshold = this.lastThreshold;
     const preferredTarget = this.lastPreferredTarget;
@@ -153,7 +165,7 @@ export class SwitcherStatusBar implements vscode.Disposable {
 
     // Status Bar always displays Gemini 5h & 7d by default (email omitted), and its background
     // reflects Gemini 5h (plus blocked/forbidden states) so "5h: 94%" never turns amber confusingly.
-    const groups = convertRustGroupsToSummary(active.quota?.groups);
+    const groups = resolveEffectiveQuotaGroups(active, this.lastLocalData);
     const gemini = pickGeminiQuotaGroup(groups);
     const gemini5h = gemini?.fiveHour?.percentage ?? active.quota?.gemini_pct ?? undefined;
     const gemini7d = gemini?.weekly?.percentage ?? undefined;

@@ -4621,6 +4621,329 @@ async function runSuiteA() {
     );
   });
 
+  // === Audit S7 Regression Tests ===
+  await test('Audit S7 (S7-02, S7-03, S7-04, S7-11): StatusBar live Hub fallback, setLocalData startup guard, setLoading preservation, past reset filter & SVG email clipPath/alt sanitization', () => {
+    const decodeSvg = (mdVal) => {
+      const m = mdVal.match(/src="data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+)"/);
+      assert.ok(m, 'Tooltip must contain base64 SVG');
+      return Buffer.from(m[1], 'base64').toString('utf8');
+    };
+
+    // S7-02 & S7-11: Past reset_time never renders "Resets in Reset"; email clipPath & alt newline sanitization
+    const pastIso = new Date(Date.now() - 120_000).toISOString();
+    const pastFixture = createDirtyStressList(0);
+    pastFixture.accounts[0].email = 'MMMMMWWWWW.wide@corp.example\r\ninjected-line';
+    pastFixture.accounts[0].quota.groups = [
+      {
+        display_name: 'Gemini',
+        buckets: [
+          { bucket_id: 'g-5h', window: '5h', remaining_fraction: 1.0, reset_time: pastIso },
+          { bucket_id: 'g-wk', window: '7d', remaining_fraction: 0.4, reset_time: pastIso },
+        ],
+      },
+      {
+        display_name: 'Claude / 3P',
+        buckets: [
+          { bucket_id: 'c-5h', window: '5h', remaining_fraction: 0.45, reset_time: pastIso },
+        ],
+      },
+    ];
+    const pastMd = ctx.mods.statusBarTooltip.buildStreamlinedTooltip(
+      pastFixture.accounts[0],
+      pastFixture,
+      5,
+      { themeKind: 2 },
+    );
+    const pastSvg = decodeSvg(pastMd.value);
+    assert.ok(!pastSvg.includes('Resets in Reset'), 'Past reset_time must NEVER render "Resets in Reset"');
+    assert.ok(!pastMd.value.includes('resets in Reset'), 'Alt text must NEVER contain "resets in Reset"');
+    assert.ok(pastSvg.includes('>Ready<'), '100% bucket with elapsed reset_time must render "Ready"');
+    assert.ok(pastSvg.includes('>—<'), 'Sub-100% bucket with elapsed reset_time must render "—"');
+    assert.ok(
+      pastSvg.includes('<clipPath id="ag-email-clip">') &&
+        pastSvg.includes('clip-path="url(#ag-email-clip)"'),
+      'Header email must be clipped via SVG <clipPath id="ag-email-clip">',
+    );
+    const altMatch = pastMd.value.match(/alt="([^"]*)"/);
+    assert.ok(altMatch, 'Tooltip <img> must include alt attribute');
+    assert.equal(/[\r\n]/.test(altMatch[1]), false, 'Tooltip alt attribute must strip CR/LF newlines');
+
+    // S7-03 & S7-04: Startup setLocalData guard, live Hub fallback, and setLoading preservation
+    const prevCount = ctx.statusBarItemsCreated.length;
+    const sb = new statusBar.SwitcherStatusBar();
+    const item = ctx.statusBarItemsCreated[prevCount];
+    assert.equal(item.text, '$(ag-switcher-logo) 5h: — · 7d: —');
+
+    // Startup setLocalData before first update() must NOT flash "Sign In"
+    const liveEmail = 'live.hub.only@example.com';
+    const liveLocal = {
+      userStatus: {
+        email: liveEmail,
+        userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            {
+              label: 'Gemini 3.1 Pro',
+              modelOrAlias: { model: 'MODEL_GOOGLE_GEMINI_3_1_PRO' },
+              quotaInfo: {
+                remainingFraction: 0.85,
+                resetTime: new Date(Date.now() + 3 * 3600_000).toISOString(),
+              },
+            },
+            {
+              label: 'Claude Sonnet 4.6',
+              modelOrAlias: { model: 'MODEL_ANTHROPIC_CLAUDE_SONNET_4_6' },
+              quotaInfo: {
+                remainingFraction: 0.2,
+                resetTime: new Date(Date.now() + 2 * 3600_000).toISOString(),
+              },
+            },
+            {
+              label: 'Tab Autocomplete',
+              modelId: 'tab_autocomplete',
+              quotaInfo: { remainingFraction: 0.01 },
+            },
+          ],
+        },
+      },
+    };
+    sb.setLocalData(liveLocal);
+    assert.equal(
+      item.text,
+      '$(ag-switcher-logo) 5h: — · 7d: —',
+      'setLocalData() before first list update must NOT flash "Sign In"',
+    );
+
+    const noQuotaList = {
+      clients: {
+        ide: { running: true, active_account_id: 'acc-live-01', active_email: liveEmail },
+        classic: { running: false },
+        agy: { running: true, active_account_id: 'acc-live-01', active_email: liveEmail },
+      },
+      accounts: [
+        {
+          id: 'acc-live-01',
+          email: liveEmail,
+          channels: ['unified'],
+          has_device_profile: false,
+          disabled: false,
+          banned: false,
+          validation_blocked: false,
+          active_on: ['ide', 'agy'],
+          last_used: Math.floor(Date.now() / 1000),
+          quota: undefined,
+        },
+      ],
+    };
+    sb.update(noQuotaList, 5);
+    assert.equal(
+      item.text,
+      '$(ag-switcher-logo) 5h: 85%',
+      'StatusBar must fall back to matching live Hub Gemini 5h quota when stored quota is absent',
+    );
+    const liveSvg = decodeSvg(item.tooltip.value);
+    assert.ok(liveSvg.includes('>Pro<'), 'Hover SVG must resolve live Hub userTier badge');
+    assert.ok(liveSvg.includes('>85%<') && liveSvg.includes('>20%<'), 'Hover SVG must render live Hub Gemini & Claude pools');
+    assert.ok(!liveSvg.includes('Waiting for quota data'), 'Hover SVG must not show Waiting placeholder when live Hub has pools');
+
+    // Non-matching localData email must NOT bleed live Hub quotas into a different account
+    const mismatchList = structuredClone(noQuotaList);
+    mismatchList.accounts[0].email = 'different.user@example.com';
+    mismatchList.clients.ide.active_email = 'different.user@example.com';
+    mismatchList.clients.agy.active_email = 'different.user@example.com';
+    const mismatchMd = ctx.mods.statusBarTooltip.buildStreamlinedTooltip(
+      mismatchList.accounts[0],
+      mismatchList,
+      5,
+      { localData: liveLocal, themeKind: 2 },
+    );
+    assert.ok(
+      decodeSvg(mismatchMd.value).includes('Waiting for quota data'),
+      'Mismatched localData email must NOT leak live Hub quotas into another account',
+    );
+
+    // S7-04: setLoading() must survive setLocalData(), setAutoSwitchConfig() & theme changes until update()
+    sb.setLoading('Switching…');
+    assert.equal(item.text, '$(sync~spin) Switching…');
+    sb.setLocalData(liveLocal);
+    sb.setAutoSwitchConfig({ enabled: true, threshold: 10, pool: 'gemini' });
+    ctx.setMockColorThemeKind(1);
+    assert.equal(
+      item.text,
+      '$(sync~spin) Switching…',
+      'Loading spinner must NOT be clobbered by setLocalData/setAutoSwitchConfig/theme changes',
+    );
+    assert.equal(item.backgroundColor, undefined);
+    ctx.setMockColorThemeKind(2);
+    sb.update(noQuotaList, 5);
+    assert.equal(item.text, '$(ag-switcher-logo) 5h: 85%', 'update() must clear loading state and render latest quota');
+    sb.dispose();
+  });
+
+  await test('Audit S7 (S7-13, S7-14): Provider unhandled-rejection guards, Explorer setError snapshot mirror & per-pool mute isolation', async () => {
+    // S7-13: SidebarProvider catches rejecting actions & postMessage failures with redacted logs
+    const sidebarLogs = [];
+    let visibilityCb = null;
+    let msgCb = null;
+    const provider = new sidebarProvider.SidebarProvider(
+      ctx.mockVscode.Uri.file(extDir),
+      {
+        onReady: async () => {},
+        onRefresh: async () => {
+          throw new Error('refresh boom ya29.a0SECRET_SIDEBAR_LEAK');
+        },
+        onCaptureCurrent: async () => {},
+        onAddAccount: async () => {},
+        onAddAccountByToken: async () => {},
+        onSwitchAccount: async () => {
+          throw new Error('switch boom 1//0gSECRET_REFRESH_LEAK');
+        },
+        onReauthAccount: async () => {},
+        onAttachToken: async () => {},
+        onCopyAccountToken: async () => {},
+        onRemoveAccount: async () => {},
+        onUpdateAutoSwitch: async () => {},
+        onSetActivityRange: async () => {},
+        onOpenActivityExplorer: async () => {},
+        onSetPollInterval: async () => {},
+      },
+      (line) => sidebarLogs.push(line),
+    );
+    const mockView = {
+      visible: true,
+      webview: {
+        cspSource: 'vscode-webview://test',
+        html: '',
+        options: undefined,
+        asWebviewUri: (u) => u,
+        postMessage: async () => {
+          throw new Error('webview disposed mid-post');
+        },
+        onDidReceiveMessage: (cb, _t, disposables) => {
+          msgCb = cb;
+          const d = { dispose() {} };
+          disposables?.push(d);
+          return d;
+        },
+      },
+      onDidChangeVisibility: (cb, _t, disposables) => {
+        visibilityCb = cb;
+        const d = { dispose() {} };
+        disposables?.push(d);
+        return d;
+      },
+      onDidDispose: (_cb, _t, disposables) => {
+        const d = { dispose() {} };
+        disposables?.push(d);
+        return d;
+      },
+    };
+    provider.resolveWebviewView(mockView);
+    visibilityCb();
+    msgCb({ type: 'switchAccount', accountId: 'acc-1' });
+    await new Promise((r) => setTimeout(r, 20));
+    const joinedSidebarLogs = sidebarLogs.join('\n');
+    assert.ok(joinedSidebarLogs.includes('Unhandled refresh error'), 'SidebarProvider must catch and log onRefresh rejections');
+    assert.ok(joinedSidebarLogs.includes('Unhandled message error'), 'SidebarProvider must catch and log handleMessage rejections');
+    assert.equal(joinedSidebarLogs.includes('SECRET_SIDEBAR_LEAK'), false, 'Logged errors must redact access tokens');
+    assert.equal(joinedSidebarLogs.includes('SECRET_REFRESH_LEAK'), false, 'Logged errors must redact refresh tokens');
+    provider.dispose();
+
+    // S7-13: ActivityExplorerPanel.setError() persists into latestSnapshot across ready handshake & catches rejecting actions
+    const explorerLogs = [];
+    const explorer = new activityExplorerPanel.ActivityExplorerPanel(
+      ctx.mockVscode.Uri.file(extDir),
+      {
+        onReady: async () => {},
+        onRefresh: async () => {
+          throw new Error('explorer refresh ya29.a0SECRET_EXPLORER_LEAK');
+        },
+        onSetActivityRange: async () => {},
+      },
+      (line) => explorerLogs.push(line),
+    );
+    const snap = {
+      accountCards: [],
+      autoSwitch: { enabled: false, threshold: 5, pool: 'any' },
+      activity: createDirtyActivitySummary('7d', 2),
+      pollIntervalMs: 60_000,
+      lastUpdatedMs: Date.now(),
+      errorBanner: null,
+    };
+    explorer.show(snap);
+    const panel = ctx.createdPanels[ctx.createdPanels.length - 1];
+    explorer.setError('Explorer transient failure');
+    panel.postedMessages.length = 0;
+    panel.simulateMessage({ type: 'ready' });
+    panel.simulateMessage({ type: 'refresh' });
+    await new Promise((r) => setTimeout(r, 20));
+    const readySnapshotMsg = panel.postedMessages.find((m) => m.type === 'snapshot');
+    assert.equal(
+      readySnapshotMsg?.snapshot?.errorBanner,
+      'Explorer transient failure',
+      'Explorer ready handshake must preserve errorBanner set via setError()',
+    );
+    assert.ok(
+      explorerLogs.some((l) => l.includes('Unhandled message error') && !l.includes('SECRET_EXPLORER_LEAK')),
+      'ActivityExplorerPanel must catch & redact action errors',
+    );
+    panel.dispose();
+    explorer.dispose();
+
+    // S7-14: Per-pool low-quota mute isolation — healthy pool rollover must NOT unmute depleted pool
+    const tGem1 = '2027-01-01T20:00:00.000Z';
+    const tGem2 = '2027-01-02T01:00:00.000Z';
+    const tClaude1 = '2027-01-01T19:00:00.000Z';
+    const tClaude2 = '2027-01-02T00:00:00.000Z';
+    const baseAcc = createDirtyStressList(0).accounts[0];
+    baseAcc.quota.groups = [
+      {
+        display_name: 'Claude / 3P',
+        buckets: [{ bucket_id: 'c-5h', window: '5h', remaining_fraction: 0.03, reset_time: tClaude1 }],
+      },
+      {
+        display_name: 'Gemini',
+        buckets: [{ bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.94, reset_time: tGem1 }],
+      },
+    ];
+    const muted = alerts.withMutedAccount({}, baseAcc, 1_000_000);
+    assert.equal(muted[baseAcc.id].windowKey, `c-5h:${tClaude1}`, 'Mute key must target only the depleted/low 5h bucket');
+
+    // Healthy Gemini pool rolls over while Claude stays depleted -> MUST stay muted!
+    const healthyRolled = structuredClone(baseAcc);
+    healthyRolled.quota.groups[1].buckets[0].reset_time = tGem2;
+    assert.equal(
+      alerts.isLowQuotaAlertMuted(muted, healthyRolled, 1_001_000),
+      true,
+      'Rollover of unrelated healthy Gemini 5h window must NOT break active mute for depleted Claude',
+    );
+
+    // Depleted Claude pool rolls over -> MUST unmute!
+    const lowRolled = structuredClone(baseAcc);
+    lowRolled.quota.groups[0].buckets[0].reset_time = tClaude2;
+    assert.equal(
+      alerts.isLowQuotaAlertMuted(muted, lowRolled, 1_001_000),
+      false,
+      'Rollover of depleted Claude 5h window must unmute',
+    );
+
+    // Newly depleted Gemini pool (2% < 3%) while only Claude was muted -> MUST unmute to warn!
+    const geminiNewlyDepleted = structuredClone(baseAcc);
+    geminiNewlyDepleted.quota.groups[1].buckets[0].remaining_fraction = 0.02;
+    assert.equal(
+      alerts.isLowQuotaAlertMuted(muted, geminiNewlyDepleted, 1_001_000),
+      false,
+      'A different pool newly depleting must unmute to notify the user',
+    );
+
+    // Legacy multi-bucket persisted key remains compatible when healthy pool rolls over
+    const legacyMuteMap = {
+      [baseAcc.id]: { mutedAt: 1_000_000, windowKey: `c-5h:${tClaude1}|g-5h:${tGem1}` },
+    };
+    assert.equal(alerts.isLowQuotaAlertMuted(legacyMuteMap, healthyRolled, 1_001_000), true);
+    assert.equal(alerts.isLowQuotaAlertMuted(legacyMuteMap, lowRolled, 1_001_000), false);
+  });
+
   return { cardBuilder, statusBarTooltip: ctx.mods.statusBarTooltip };
 }
 
@@ -6334,6 +6657,395 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(probe.imgLoaded.ok, true, 'StatusBar hover SVG data URI must decode cleanly in Chromium');
       assert.equal(probe.imgLoaded.w, 304, 'Unified hover SVG naturalWidth must be 304px');
       assert.ok(probe.imgLoaded.h >= 220, `Unified hover SVG naturalHeight must cover header, both pools & footer (got ${probe.imgLoaded.h})`);
+    });
+
+    // === Audit S7 Regression Tests ===
+    await test('Audit S7 (S7-01, S7-05, S7-08, S7-15): Blocked card error styling (4 themes), 0% coral & 7d low/depleted severity, 240px pending standby & Re-auth label', async () => {
+      currentHtml = buildHarnessHtml({
+        surface: 'sidebar',
+        sidebarCss,
+        explorerCss,
+        jsText,
+        preSeededState: null,
+      });
+      await navigateAndWait(240, 900);
+      await applyThemeInPage('vscode-dark');
+
+      const future5h = new Date(Date.now() + 3 * 3600_000).toISOString();
+      const future7d = new Date(Date.now() + 4 * 86400_000).toISOString();
+
+      // 1. Compare healthy green hero border vs blocked error hero border in Dark, Light, HC Dark & HC Light
+      const healthySnap = {
+        accountCards: [
+          {
+            id: 'hero-ok',
+            trackingId: 'hero-ok',
+            email: 'healthy.hero@gmail.com',
+            tierName: 'Pro',
+            isActive: true,
+            isLocal: true,
+            isError: false,
+            resetTime: future5h,
+            quotaGroups: [
+              {
+                shortName: 'Gemini',
+                name: 'Gemini',
+                fiveHour: { bucketId: 'g-5h', window: '5h', percentage: 0, resetTime: future5h },
+                weekly: { bucketId: 'g-7d', window: '7d', percentage: 4, resetTime: future7d },
+              },
+              {
+                shortName: 'Claude / 3P',
+                name: 'Claude / 3P',
+                fiveHour: { bucketId: 'c-5h', window: '5h', percentage: 50, resetTime: future5h },
+                weekly: { bucketId: 'c-7d', window: '7d', percentage: 0, resetTime: future7d },
+              },
+            ],
+          },
+          {
+            id: 'standby-pending',
+            trackingId: 'standby-pending',
+            email: 'pending.low.enterprise@corp.example',
+            tierName: 'Enterprise',
+            isActive: false,
+            isLocal: false,
+            isError: false,
+            isPendingTarget: true,
+            resetTime: future5h,
+            quotaGroups: [
+              {
+                shortName: 'Gemini',
+                name: 'Gemini',
+                fiveHour: { bucketId: 'g-5h', window: '5h', percentage: 0, resetTime: future5h },
+                weekly: { bucketId: 'g-7d', window: '7d', percentage: 45, resetTime: future7d },
+              },
+            ],
+          },
+        ],
+        autoSwitch: { enabled: true, threshold: 10, pool: 'any' },
+        activity: null,
+        pollIntervalMs: 60_000,
+        lastUpdatedMs: Date.now(),
+        errorBanner: null,
+      };
+      await postToWebview({ type: 'snapshot', snapshot: healthySnap });
+
+      const healthyMetrics = await cdp.evalJson(`(() => {
+        const hero = document.querySelector('.hero-card');
+        const g5Pct = hero.querySelector('.pool-gemini .meter-row:nth-of-type(2) .meter-pct');
+        const g7Pct = hero.querySelector('.pool-gemini .meter-row:nth-of-type(3) .meter-pct');
+        const g7Bar = hero.querySelector('.pool-gemini .meter-row:nth-of-type(3) .bar-fill');
+        const foldMeta = hero.querySelector('.claude-compact-fold .fold-meta');
+        const pendingCard = document.querySelector('.standby-card[data-account-id="standby-pending"]');
+        const toggleBtn = pendingCard.querySelector('.standby-toggle-btn');
+        const tierPill = pendingCard.querySelector('.tier-pill');
+        const swapBtn = pendingCard.querySelector('.swap-btn');
+        const leadErr = pendingCard.querySelector('.lead-ico.is-error');
+        return {
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          heroBorder: getComputedStyle(hero).borderTopColor,
+          heroBg: getComputedStyle(hero).backgroundColor,
+          g5Depleted: g5Pct?.classList.contains('is-depleted'),
+          g5Color: g5Pct ? getComputedStyle(g5Pct).color : '',
+          g7Low: g7Pct?.classList.contains('is-low'),
+          g7BarColor: g7Bar ? getComputedStyle(g7Bar).backgroundColor : '',
+          foldDepleted: foldMeta?.classList.contains('is-depleted'),
+          foldColor: foldMeta ? getComputedStyle(foldMeta).color : '',
+          pendingHasClass: pendingCard.classList.contains('is-pending'),
+          toggleOverflow: getComputedStyle(toggleBtn).overflow,
+          tierHiddenNarrow: getComputedStyle(tierPill).display === 'none',
+          noCollisionWithSwap: toggleBtn.getBoundingClientRect().right <= swapBtn.getBoundingClientRect().left + 0.5,
+          leadErrTitle: leadErr?.getAttribute('title') || '',
+        };
+      })()`);
+      assert.equal(healthyMetrics.overflow, false, '240px depleted/pending cards must have 0 horizontal overflow');
+      assert.equal(healthyMetrics.g5Depleted, true, '0% 5h bucket must carry .is-depleted');
+      assert.equal(healthyMetrics.g5Color, 'rgb(241, 76, 76)', '0% 5h meter-pct must use --vscode-errorForeground');
+      assert.equal(healthyMetrics.g7Low, true, '4% 7d bucket (<= 10% threshold) must carry .is-low');
+      assert.equal(healthyMetrics.g7BarColor, 'rgb(204, 167, 0)', 'Low 7d bar must use --vscode-editorWarning-foreground');
+      assert.equal(healthyMetrics.foldDepleted, true, 'Claude fold with 0% 7d must carry .is-depleted');
+      assert.equal(healthyMetrics.foldColor, 'rgb(241, 76, 76)', 'Depleted Claude fold-meta must use coral --ag-error');
+      assert.equal(healthyMetrics.pendingHasClass, true);
+      assert.equal(healthyMetrics.toggleOverflow, 'hidden', '.standby-toggle-btn must clip overflow');
+      assert.equal(healthyMetrics.tierHiddenNarrow, true, '240px pending standby hides tier pill to avoid collision');
+      assert.equal(healthyMetrics.noCollisionWithSwap, true, 'Pending standby toggle must not collide with swap button');
+      assert.equal(healthyMetrics.leadErrTitle, 'Quota depleted', '0% standby must show coral Quota depleted lead icon');
+
+      // 2. Blocked Hero (expired OAuth -> Re-auth) + Blocked Standby styling across Dark, Light, HC Dark & HC Light
+      const blockedSnap = {
+        ...healthySnap,
+        accountCards: [
+          {
+            id: 'hero-expired',
+            trackingId: 'hero-expired',
+            email: 'expired.hero@gmail.com',
+            tierName: 'Ultra',
+            isActive: true,
+            isLocal: true,
+            isError: true,
+            banned: false,
+            validationBlocked: false,
+            errorMessage: 'Session expired · Re-authentication required',
+            resetTime: '',
+          },
+          {
+            id: 'standby-blocked',
+            trackingId: 'standby-blocked',
+            email: 'forbidden.standby@gmail.com',
+            tierName: 'Pro',
+            isActive: false,
+            isLocal: false,
+            isError: true,
+            banned: false,
+            validationBlocked: false,
+            errorMessage: 'Access forbidden · Re-authentication required',
+            resetTime: '',
+          },
+        ],
+      };
+      await postToWebview({ type: 'snapshot', snapshot: blockedSnap });
+
+      const darkBlocked = await cdp.evalJson(`(() => {
+        const hero = document.querySelector('.hero-card.is-blocked');
+        const standby = document.querySelector('.standby-card.is-blocked');
+        const btn = hero.querySelector('[data-action="reauth-account"]');
+        return {
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          heroBorder: getComputedStyle(hero).borderTopColor,
+          heroBg: getComputedStyle(hero).backgroundColor,
+          standbyBorder: getComputedStyle(standby).borderTopColor,
+          btnText: btn.textContent?.trim(),
+          btnAria: btn.getAttribute('aria-label'),
+        };
+      })()`);
+      assert.equal(darkBlocked.overflow, false, 'Blocked hero with Re-auth button at 240px must have 0 overflow');
+      assert.notEqual(darkBlocked.heroBorder, healthyMetrics.heroBorder, 'Blocked hero border must NOT remain healthy green in Dark theme');
+      assert.notEqual(darkBlocked.heroBg, healthyMetrics.heroBg, 'Blocked hero background must NOT remain healthy green tint in Dark theme');
+      assert.equal(darkBlocked.btnText, 'Re-auth', 'Expired OAuth card must label CTA "Re-auth" (reserving "Verify" for validationBlocked)');
+      assert.equal(darkBlocked.btnAria, 'Re-authenticate expired.hero@gmail.com');
+
+      await applyThemeInPage('vscode-high-contrast');
+      const hcDarkBlocked = await cdp.evalJson(`(() => {
+        const hero = document.querySelector('.hero-card.is-blocked');
+        const standby = document.querySelector('.standby-card.is-blocked');
+        return {
+          heroBg: getComputedStyle(hero).backgroundColor,
+          heroBorder: getComputedStyle(hero).borderTopColor,
+          standbyBorder: getComputedStyle(standby).borderTopColor,
+        };
+      })()`);
+      assert.equal(hcDarkBlocked.heroBg, 'rgb(0, 0, 0)', 'HC Dark blocked hero must preserve solid editor background');
+      assert.equal(hcDarkBlocked.heroBorder, 'rgb(111, 195, 223)', 'HC Dark blocked hero must preserve contrastBorder');
+      assert.equal(hcDarkBlocked.standbyBorder, 'rgb(111, 195, 223)', 'HC Dark blocked standby must preserve contrastBorder');
+
+      await applyThemeInPage('vscode-high-contrast-light');
+      const hcLightBlocked = await cdp.evalJson(`(() => {
+        const hero = document.querySelector('.hero-card.is-blocked');
+        return {
+          heroBg: getComputedStyle(hero).backgroundColor,
+          heroBorder: getComputedStyle(hero).borderTopColor,
+        };
+      })()`);
+      assert.equal(hcLightBlocked.heroBg, 'rgb(255, 255, 255)', 'HC Light blocked hero must preserve solid editor background');
+      assert.equal(hcLightBlocked.heroBorder, 'rgb(15, 74, 133)', 'HC Light blocked hero must preserve contrastBorder');
+      await applyThemeInPage('vscode-dark');
+    });
+
+    await test('Audit S7 (S7-06, S7-12, S7-13): Tab/focusin menu dismissal, non-preset 35% threshold, data-value focus bookmark & dismissed error recurrence', async () => {
+      await setViewport(320);
+      await postToWebview({
+        type: 'snapshot',
+        snapshot: {
+          ...dirtySnapshot,
+          autoSwitch: { enabled: true, threshold: 35, pool: 'gemini' },
+          errorBanner: 'Transient sync error',
+        },
+      });
+
+      // S7-12: Custom non-preset threshold 35% rendered & selected; focus bookmark preserves data-value across snapshot
+      await cdp.evalJson(`document.getElementById('asThresholdBtn').click();`);
+      await waitFrames();
+      const customTh = await cdp.evalJson(`(() => {
+        const opt35 = document.querySelector('#asThresholdMenu .as-menu-opt[data-value="35"]');
+        const opt15 = document.querySelector('#asThresholdMenu .as-menu-opt[data-value="15"]');
+        opt15?.focus();
+        return {
+          has35: Boolean(opt35),
+          selected35: opt35?.getAttribute('aria-selected'),
+          focusedBefore: document.activeElement?.dataset?.value,
+        };
+      })()`);
+      assert.equal(customTh.has35, true, 'Custom threshold 35% must be appended to #asThresholdMenu');
+      assert.equal(customTh.selected35, 'true', 'Custom threshold 35% must be marked aria-selected="true"');
+      assert.equal(customTh.focusedBefore, '15');
+
+      // Background snapshot while focused on data-value="15" must NOT jump back to data-value="0"
+      await postToWebview({
+        type: 'snapshot',
+        snapshot: {
+          ...dirtySnapshot,
+          autoSwitch: { enabled: true, threshold: 35, pool: 'gemini' },
+          lastUpdatedMs: Date.now(),
+          errorBanner: 'Transient sync error',
+        },
+      });
+      const focusedAfterSnap = await cdp.evalJson(`document.activeElement?.dataset?.value`);
+      assert.equal(focusedAfterSnap, '15', 'Snapshot re-render must preserve focused option data-value');
+
+      // S7-06: Real CDP Tab closes Auto-Switch dropdown & moves focus cleanly to #asPoolBtn
+      await pressKey('Tab', 'Tab', 9);
+      const afterAsTab = await cdp.evalJson(`({
+        menuHidden: document.getElementById('asThresholdMenu')?.classList.contains('hidden'),
+        expanded: document.getElementById('asThresholdBtn')?.getAttribute('aria-expanded'),
+        activeId: document.activeElement?.id,
+      })`);
+      assert.equal(afterAsTab.menuHidden, true, 'Tab must dismiss open Auto-Switch dropdown');
+      assert.equal(afterAsTab.expanded, 'false');
+      assert.equal(afterAsTab.activeId, 'asPoolBtn', 'Tab from threshold menu must advance focus naturally to #asPoolBtn');
+
+      // S7-06: Real CDP Tab closes Hero [⋯] card menu & advances focus outside .card-menu-wrap
+      await cdp.evalJson(`document.querySelector('.hero-card .card-more-btn').click();`);
+      await waitFrames();
+      await pressKey('Tab', 'Tab', 9);
+      const afterCardTab = await cdp.evalJson(`({
+        menuHidden: document.querySelector('.hero-card .card-menu')?.classList.contains('hidden'),
+        expanded: document.querySelector('.hero-card .card-more-btn')?.getAttribute('aria-expanded'),
+        insideWrap: Boolean(document.activeElement?.closest('.hero-card .card-menu-wrap')),
+      })`);
+      assert.equal(afterCardTab.menuHidden, true, 'Tab must dismiss open card [⋯] overflow menu');
+      assert.equal(afterCardTab.expanded, 'false');
+      assert.equal(afterCardTab.insideWrap, false, 'Tab must advance focus outside .card-menu-wrap');
+
+      // S7-06: Programmatic focusin outside open card menu closes it cleanly
+      await cdp.evalJson(`document.querySelector('.hero-card .card-more-btn').click();`);
+      await waitFrames();
+      await cdp.evalJson(`document.getElementById('tab-btn-activity').focus();`);
+      await waitFrames();
+      const afterFocusOut = await cdp.evalJson(`({
+        menuHidden: document.querySelector('.hero-card .card-menu')?.classList.contains('hidden'),
+        activeId: document.activeElement?.id,
+      })`);
+      assert.equal(afterFocusOut.menuHidden, true, 'focusin outside card menu must close it');
+      assert.equal(afterFocusOut.activeId, 'tab-btn-activity');
+
+      // S7-13: Dismissed errorBanner resets when snapshot clears to null and reappears if same error recurs
+      await cdp.evalJson(`document.querySelector('button[data-action="dismiss-error"]').click();`);
+      await waitFrames();
+      assert.equal(await cdp.evalJson(`Boolean(document.querySelector('.error-banner'))`), false);
+      await postToWebview({
+        type: 'snapshot',
+        snapshot: { ...dirtySnapshot, errorBanner: null },
+      });
+      await postToWebview({
+        type: 'snapshot',
+        snapshot: { ...dirtySnapshot, errorBanner: 'Transient sync error' },
+      });
+      const recurred = await cdp.evalJson(
+        `document.querySelector('.error-banner .error-banner-text')?.textContent?.trim()`,
+      );
+      assert.equal(
+        recurred,
+        'Transient sync error',
+        'Recurrence of same errorBanner after a cleared snapshot must render again',
+      );
+    });
+
+    await test('Audit S7 (S7-07, S7-09, S7-10): 90-bucket volume cap & non-colliding axis labels at 240px, KPI title tooltips & Explorer parity', async () => {
+      await setViewport(240);
+      await cdp.evalJson(`document.getElementById('tab-btn-activity').click();`);
+      await waitFrames();
+
+      const ninetyBuckets = Array.from({ length: 90 }, (_, idx) => ({
+        label: `Dec ${String((idx % 28) + 1).padStart(2, '0')}`,
+        fullLabel: `2026-12-${String((idx % 28) + 1).padStart(2, '0')}`,
+        tokens: 100_000 + idx * 5_000,
+        inputTokens: 25_000,
+        outputTokens: 15_000,
+        cacheTokens: 60_000,
+        costUsd: 0.42,
+        turns: 3,
+        isCurrent: idx === 89,
+      }));
+      await postToWebview({
+        type: 'snapshot',
+        snapshot: {
+          ...dirtySnapshot,
+          activity: {
+            ...createDirtyActivitySummary('all', 24),
+            range: 'all',
+            dateLabel: 'All time · Oct 2026 – Dec 2026',
+            buckets: ninetyBuckets,
+          },
+        },
+      });
+
+      const chartMetrics = await cdp.evalJson(`(() => {
+        const bars = document.querySelector('.vol-bars');
+        const barsR = bars.getBoundingClientRect();
+        const cols = [...document.querySelectorAll('.vol-col')];
+        const visibleLbls = [...document.querySelectorAll('.vol-lbl')]
+          .filter(el => (el.textContent || '').trim().length > 0)
+          .map(el => {
+            const r = el.getBoundingClientRect();
+            return { text: el.textContent.trim(), left: r.left, right: r.right };
+          });
+        let anyLabelCollision = false;
+        for (let i = 1; i < visibleLbls.length; i++) {
+          if (visibleLbls[i - 1].right > visibleLbls[i].left + 0.5) {
+            anyLabelCollision = true;
+          }
+        }
+        const allLabelsInsideBars = visibleLbls.every(
+          l => l.left >= barsR.left - 0.5 && l.right <= barsR.right + 0.5,
+        );
+        const rangeDateTitle = document.querySelector('.range-date')?.getAttribute('title') || '';
+        const kpiValTitles = [...document.querySelectorAll('.kpi-val')].map(el => el.getAttribute('title') || '');
+        const kpiSubTitles = [...document.querySelectorAll('.kpi-sub')].map(el => el.getAttribute('title') || '');
+        return {
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          colCount: cols.length,
+          visibleLblCount: visibleLbls.length,
+          anyLabelCollision,
+          allLabelsInsideBars,
+          rangeDateTitle,
+          kpiValTitles,
+          kpiSubTitles,
+        };
+      })()`);
+      assert.equal(chartMetrics.overflow, false, '90-bucket All-time chart at 240px must have 0 horizontal overflow');
+      assert.equal(chartMetrics.colCount, 30, '90-bucket Sidebar chart must downsample to <= 30 bars');
+      assert.ok(chartMetrics.visibleLblCount >= 2 && chartMetrics.visibleLblCount <= 5);
+      assert.equal(chartMetrics.anyLabelCollision, false, 'Axis labels must NEVER collide horizontally at 240px');
+      assert.equal(chartMetrics.allLabelsInsideBars, true, 'First/last axis labels must align inward within .vol-bars');
+      assert.equal(chartMetrics.rangeDateTitle, 'All time · Oct 2026 – Dec 2026', '.range-date must expose full title');
+      assert.equal(chartMetrics.kpiValTitles.filter(Boolean).length, 4, 'All 4 .kpi-val elements must expose title');
+      assert.equal(chartMetrics.kpiSubTitles.filter(Boolean).length, 4, 'All 4 .kpi-sub elements must expose title');
+
+      // S7-10: Explorer surface parity (+N more threads, #lastUpdatedText, .explorer-shell.is-loading)
+      currentHtml = buildHarnessHtml({
+        surface: 'explorer',
+        sidebarCss,
+        explorerCss,
+        jsText,
+        preSeededState: null,
+      });
+      await navigateAndWait(960, 900);
+      await postToWebview({ type: 'snapshot', snapshot: dirtySnapshot });
+      await postToWebview({ type: 'loading', loading: true });
+
+      const expParity = await cdp.evalJson(`({
+        threadsOverflowNote: document.querySelector('.threads-card .overflow-note')?.textContent?.trim() || '',
+        subId: document.querySelector('.explorer-sub')?.id || '',
+        hasLoadingClass: document.querySelector('.explorer-shell')?.classList.contains('is-loading') || false,
+      })`);
+      assert.equal(expParity.threadsOverflowNote, '+4 more threads', 'Explorer must render "+N more threads" overflow note');
+      assert.equal(expParity.subId, 'lastUpdatedText', 'Explorer .explorer-sub must have id="lastUpdatedText" for 15s ticker');
+      assert.equal(expParity.hasLoadingClass, true, 'Explorer loading message must toggle .explorer-shell.is-loading');
+
+      await postToWebview({ type: 'loading', loading: false });
+      const loadingCleared = await cdp.evalJson(
+        `document.querySelector('.explorer-shell')?.classList.contains('is-loading') || false`,
+      );
+      assert.equal(loadingCleared, false, 'Explorer loading=false must clear .explorer-shell.is-loading');
     });
 
     await test('Zero Console Errors & Zero Uncaught Page Exceptions across entire Chromium Suite B', () => {
