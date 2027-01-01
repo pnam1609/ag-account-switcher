@@ -60,6 +60,7 @@ export class ExternalSyncWatcher implements vscode.Disposable {
   private started = false;
   private disposed = false;
   private paused = false;
+  private vaultSuppressionDepth = 0;
   private suppressVaultUntilMs = 0;
   private pendingVaultChange = false;
   private lastHandledReconnectNonce = '';
@@ -118,6 +119,17 @@ export class ExternalSyncWatcher implements vscode.Disposable {
 
   public setPaused(paused: boolean): void {
     this.paused = paused;
+  }
+
+  public beginVaultSuppression(): void {
+    this.vaultSuppressionDepth++;
+  }
+
+  public endVaultSuppression(graceMs = 1_500): void {
+    this.vaultSuppressionDepth = Math.max(0, this.vaultSuppressionDepth - 1);
+    if (this.vaultSuppressionDepth === 0) {
+      this.suppressVaultUntilMs = Date.now() + Math.max(0, graceMs);
+    }
   }
 
   public suppressVaultEvents(durationMs = 1_500): void {
@@ -270,7 +282,10 @@ export class ExternalSyncWatcher implements vscode.Disposable {
               return;
             }
           }
-          if (target.isVault && Date.now() < this.suppressVaultUntilMs) {
+          if (
+            target.isVault &&
+            (this.vaultSuppressionDepth > 0 || Date.now() < this.suppressVaultUntilMs)
+          ) {
             return;
           }
           this.scheduleCheck(FS_DEBOUNCE_MS, target.isVault);
@@ -426,6 +441,7 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     }
     this.disposed = true;
     this.pendingRecheck = false;
+    this.vaultSuppressionDepth = 0;
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;

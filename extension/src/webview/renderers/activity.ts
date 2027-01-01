@@ -148,15 +148,24 @@ function downsampleBuckets(
   return out;
 }
 
-function computeAxisTickIndices(total: number, surface: WebviewSurface): Set<number> {
+function computeAxisTickIndices(
+  buckets: readonly ActivityBucketPoint[],
+  surface: WebviewSurface,
+): Set<number> {
+  const total = buckets.length;
   const ticks = new Set<number>();
   if (total <= 0) return ticks;
-  if (total <= 8) {
+  const maxLabelLen = buckets.reduce((max, b) => Math.max(max, (b.label || '').length), 0);
+  if (total <= 8 && (surface === 'explorer' || maxLabelLen <= 3)) {
     for (let i = 0; i < total; i++) ticks.add(i);
     return ticks;
   }
-  const maxTicks = surface === 'explorer' ? 10 : 5;
+  const maxTicks = surface === 'explorer' ? 10 : 3;
   const slots = Math.min(total, maxTicks);
+  if (slots === 1) {
+    ticks.add(0);
+    return ticks;
+  }
   for (let i = 0; i < slots; i++) {
     ticks.add(Math.round((i * (total - 1)) / (slots - 1)));
   }
@@ -180,7 +189,7 @@ function renderVolumeChart(
 
   const maxBuckets = surface === 'explorer' ? EXPLORER_MAX_BUCKETS : SIDEBAR_MAX_BUCKETS;
   const renderedBuckets = downsampleBuckets(buckets, maxBuckets);
-  const axisTicks = computeAxisTickIndices(renderedBuckets.length, surface);
+  const axisTicks = computeAxisTickIndices(renderedBuckets, surface);
 
   let peak = 0;
   for (const b of renderedBuckets) {

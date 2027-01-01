@@ -97,8 +97,6 @@ export function pickFallbackAccountAfterDelete(
   return scored[0]?.account;
 }
 
-const VAULT_SUPPRESS_SLICE_MS = 2_500;
-const VAULT_SUPPRESS_HEARTBEAT_MS = 1_000;
 const VAULT_SUPPRESS_GRACE_MS = 1_500;
 
 interface RefreshStateOptions {
@@ -126,8 +124,6 @@ export class SwitcherController implements vscode.Disposable {
   private readonly verifyInFlight = new Set<string>();
   private isBusy = false;
   private vaultMutationEpoch = 0;
-  private vaultSuppressionDepth = 0;
-  private vaultSuppressionTimer: NodeJS.Timeout | undefined;
   private watcherPauseDepth = 0;
   private lastAutoSwitchAt = 0;
   private lastLowQuotaPromptAt = 0;
@@ -224,12 +220,8 @@ export class SwitcherController implements vscode.Disposable {
   }
 
   /**
-   * Serializes vault mutation epoch fencing and ExternalSyncWatcher vault-event suppression
-   * around every vault-mutating sidecar call (`S6-01`, `S6-04`, `S6-R2-01`).
-   *
-   * Uses a short 2.5s sliding suppression slice renewed every 1.0s while any mutation is
-   * active (instead of a sticky 65s deadline) so slow sidecar writes stay continuously
-   * covered while fast mutations leave at most a <= 2.5s suppression tail once complete.
+   * Serializes vault mutation epoch fencing and ref-counted ExternalSyncWatcher vault-event
+   * suppression around every vault-mutating sidecar call (`S6-01`, `S6-04`, `S6-R2-01`).
    */
   public async runVaultMutation<T>(
     fn: () => Promise<T>,
@@ -239,41 +231,14 @@ export class SwitcherController implements vscode.Disposable {
     if (bumpEpoch) {
       this.vaultMutationEpoch++;
     }
-    this.vaultSuppressionDepth++;
-    if (this.vaultSuppressionDepth === 1) {
-      this.externalWatcher.suppressVaultEvents(VAULT_SUPPRESS_SLICE_MS);
-      if (!this.disposed) {
-        this.vaultSuppressionTimer = setInterval(() => {
-          if (this.disposed || this.vaultSuppressionDepth <= 0) {
-            this.clearVaultSuppressionTimer();
-            return;
-          }
-          this.externalWatcher.suppressVaultEvents(VAULT_SUPPRESS_SLICE_MS);
-        }, VAULT_SUPPRESS_HEARTBEAT_MS);
-      }
-    } else if (!this.disposed) {
-      this.externalWatcher.suppressVaultEvents(VAULT_SUPPRESS_SLICE_MS);
-    }
+    this.externalWatcher.beginVaultSuppression();
     try {
       return await fn();
     } finally {
       if (bumpEpoch) {
         this.vaultMutationEpoch++;
       }
-      this.vaultSuppressionDepth = Math.max(0, this.vaultSuppressionDepth - 1);
-      if (this.vaultSuppressionDepth === 0) {
-        this.clearVaultSuppressionTimer();
-        if (!this.disposed) {
-          this.externalWatcher.suppressVaultEvents(VAULT_SUPPRESS_GRACE_MS);
-        }
-      }
-    }
-  }
-
-  private clearVaultSuppressionTimer(): void {
-    if (this.vaultSuppressionTimer) {
-      clearInterval(this.vaultSuppressionTimer);
-      this.vaultSuppressionTimer = undefined;
+      this.externalWatcher.endVaultSuppression(VAULT_SUPPRESS_GRACE_MS);
     }
   }
 
@@ -1325,7 +1290,6 @@ export class SwitcherController implements vscode.Disposable {
       clearTimeout(this.reconnectVerifyTimer);
       this.reconnectVerifyTimer = undefined;
     }
-    this.clearVaultSuppressionTimer();
     this.externalWatcher.dispose();
   }
 }

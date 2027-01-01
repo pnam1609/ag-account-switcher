@@ -873,7 +873,7 @@ async function loadExtensionModules() {
           process.execPath,
           [
             '-e',
-            'process.stderr.write("HEAD_SENTINEL_" + "E".repeat(400 * 1024) + "_TAIL_SENTINEL"); process.exit(1);',
+            'process.stderr.write("HEAD_SENTINEL_" + "E".repeat(400 * 1024) + "_TAIL_SENTINEL", () => process.exit(1));',
           ],
           opts,
         );
@@ -5222,11 +5222,16 @@ async function runSuiteA() {
       out,
     );
 
-    const suppressCalls = [];
-    const origSuppress = ctrl.externalWatcher.suppressVaultEvents.bind(ctrl.externalWatcher);
-    ctrl.externalWatcher.suppressVaultEvents = (ms) => {
-      suppressCalls.push(ms);
-      origSuppress(ms);
+    const suppressEvents = [];
+    const origBeginSuppress = ctrl.externalWatcher.beginVaultSuppression.bind(ctrl.externalWatcher);
+    ctrl.externalWatcher.beginVaultSuppression = () => {
+      suppressEvents.push({ op: 'begin' });
+      origBeginSuppress();
+    };
+    const origEndSuppress = ctrl.externalWatcher.endVaultSuppression.bind(ctrl.externalWatcher);
+    ctrl.externalWatcher.endVaultSuppression = (graceMs) => {
+      suppressEvents.push({ op: 'end', graceMs });
+      origEndSuppress(graceMs);
     };
     const pauseEvents = [];
     const origSetPaused = ctrl.externalWatcher.setPaused.bind(ctrl.externalWatcher);
@@ -5338,64 +5343,67 @@ async function runSuiteA() {
       assert.equal(ctrl.isBusy, false, 'S6-03: isBusy must release after teardown completes');
       assert.deepEqual(pauseEvents, [true, false], 'S6-03: ExternalSyncWatcher must unpause strictly after teardown completes');
 
-      // 4. S6-04 + S6-R2-01: Sliding 2.5s heartbeat suppression (zero sticky 65s blind window),
-      //    nested depth tracking, renewal across >1s slow mutations & clean timer teardown on completion/dispose
-      suppressCalls.length = 0;
+      // 4. S6-04 + S6-R2-01: Ref-counted ExternalSyncWatcher beginVaultSuppression/endVaultSuppression
+      //    (zero timers, zero Math.max overhang past 1.5s grace, nested depth & throw safety)
+      suppressEvents.length = 0;
       await ctrl.runVaultMutation(async () => 'fast');
       const fastTailMs = ctrl.externalWatcher.suppressVaultUntilMs - Date.now();
+      assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 0, 'S6-04: Depth must return to 0 after fast mutation');
       assert.ok(
-        fastTailMs > 0 && fastTailMs <= 3_500,
-        `S6-R2-01: Fast vault mutation must leave <= 3.5s suppression tail (got ${fastTailMs}ms; must not leave sticky 65s blind window)`,
+        fastTailMs > 0 && fastTailMs <= 1_600,
+        `S6-R2-01: Fast vault mutation must leave exact <= 1.5s grace tail with zero Math.max overhang (got ${fastTailMs}ms)`,
       );
-      assert.equal(
-        ctrl.vaultSuppressionTimer,
-        undefined,
-        'S6-R2-01: vaultSuppressionTimer must be cleared immediately when fast mutation completes',
-      );
-      assert.deepEqual(suppressCalls, [2_500, 1_500]);
+      assert.deepEqual(suppressEvents, [{ op: 'begin' }, { op: 'end', graceMs: 1_500 }]);
 
-      // Nested + slow (>1s) mutation: inner exit must NOT stop heartbeat or emit 1500ms grace,
-      // and heartbeat must renew suppressVaultUntilMs before outer resolves
-      suppressCalls.length = 0;
+      // Nested + slow mutation: depth stays > 0 until outer completes; inner exit must NOT drop depth to 0
+      suppressEvents.length = 0;
       let releaseOuter;
       const outerDone = new Promise((r) => {
         releaseOuter = r;
       });
       const outerMut = ctrl.runVaultMutation(async () => {
-        await ctrl.runVaultMutation(async () => 'inner');
-        assert.ok(
-          !suppressCalls.includes(1_500),
-          'S6-04: Inner overlapping vault mutation must NOT emit 1500ms grace while outer is active',
-        );
-        assert.ok(
-          ctrl.vaultSuppressionTimer !== undefined,
-          'S6-R2-01: Heartbeat timer must remain active while outer mutation is still in flight',
+        assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 1);
+        await ctrl.runVaultMutation(async () => {
+          assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 2);
+          return 'inner';
+        });
+        assert.equal(
+          ctrl.externalWatcher.vaultSuppressionDepth,
+          1,
+          'S6-04: Inner overlapping vault mutation exit must keep depth > 0 while outer is active',
         );
         await outerDone;
         return 'outer';
       });
-      const initialUntilMs = ctrl.externalWatcher.suppressVaultUntilMs;
-      // Wait for at least one real 1s sliding heartbeat renewal
-      for (let i = 0; i < 40 && ctrl.externalWatcher.suppressVaultUntilMs <= initialUntilMs; i++) {
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      assert.ok(
-        ctrl.externalWatcher.suppressVaultUntilMs > initialUntilMs,
-        'S6-R2-01: Slow in-flight mutation must renew suppressVaultUntilMs via sliding heartbeat',
-      );
-      assert.ok(
-        suppressCalls.filter((ms) => ms === 2_500).length >= 3,
-        `S6-R2-01: Expected entry + nested + heartbeat 2500ms slices, got: ${JSON.stringify(suppressCalls)}`,
-      );
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 1);
       releaseOuter();
       await outerMut;
-      assert.equal(ctrl.vaultSuppressionTimer, undefined, 'S6-R2-01: Heartbeat timer must clear when depth returns to 0');
-      assert.equal(suppressCalls.at(-1), 1_500, 'S6-04: Final grace 1500ms must emit once depth returns to 0');
+      assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 0, 'S6-04: Depth must return to 0 when outer completes');
+      assert.deepEqual(suppressEvents, [
+        { op: 'begin' },
+        { op: 'begin' },
+        { op: 'end', graceMs: 1_500 },
+        { op: 'end', graceMs: 1_500 },
+      ]);
       const slowTailMs = ctrl.externalWatcher.suppressVaultUntilMs - Date.now();
       assert.ok(
-        slowTailMs > 0 && slowTailMs <= 3_500,
-        `S6-R2-01: Slow mutation exit must leave <= 3.5s tail (got ${slowTailMs}ms)`,
+        slowTailMs > 0 && slowTailMs <= 1_600,
+        `S6-R2-01: Slow mutation exit must leave exact <= 1.5s grace tail (got ${slowTailMs}ms)`,
       );
+
+      // Throwing mutation must still decrement depth to 0 and apply 1500ms grace
+      suppressEvents.length = 0;
+      await assert.rejects(
+        () =>
+          ctrl.runVaultMutation(async () => {
+            assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 1);
+            throw new Error('simulated sidecar mutation failure');
+          }),
+        /simulated sidecar mutation failure/,
+      );
+      assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 0, 'S6-04: Depth must return to 0 on throw');
+      assert.deepEqual(suppressEvents, [{ op: 'begin' }, { op: 'end', graceMs: 1_500 }]);
 
       // 4b. S6-04 + S6-16b: All vault-mutating commands in registerCommands route through runVaultMutation,
       //     and exportBackup uses an absolute defaultUri path
@@ -5403,38 +5411,58 @@ async function runSuiteA() {
       const origShowSaveDialog = ctx.mockVscode.window.showSaveDialog;
       try {
         // addAccountByToken
-        suppressCalls.length = 0;
+        suppressEvents.length = 0;
         const epochBeforeTok = ctrl.vaultMutationEpoch;
         ctx.setNextInputBoxResponse('1//0gValidS6Token');
         await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.addAccountByToken');
         assert.ok(ctrl.vaultMutationEpoch > epochBeforeTok, 'S6-01: addAccountByToken must bump vaultMutationEpoch');
-        assert.ok(suppressCalls.includes(2_500), 'S6-04: addAccountByToken must suppress vault events');
         assert.ok(
-          ctrl.externalWatcher.suppressVaultUntilMs - Date.now() <= 3_500,
-          'S6-R2-01: addAccountByToken must not leave sticky 65s blind window',
+          suppressEvents.some((e) => e.op === 'begin') &&
+            suppressEvents.some((e) => e.op === 'end' && e.graceMs === 1_500),
+          'S6-04: addAccountByToken must pair beginVaultSuppression/endVaultSuppression(1500)',
+        );
+        assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 0);
+        assert.ok(
+          ctrl.externalWatcher.suppressVaultUntilMs - Date.now() <= 1_600,
+          'S6-R2-01: addAccountByToken must leave <= 1.5s grace tail',
         );
 
         // captureCurrent
-        suppressCalls.length = 0;
+        suppressEvents.length = 0;
         const epochBeforeCap = ctrl.vaultMutationEpoch;
         await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.captureCurrent');
         assert.ok(ctrl.vaultMutationEpoch > epochBeforeCap, 'S6-01: captureCurrent must bump vaultMutationEpoch');
-        assert.ok(suppressCalls.includes(2_500), 'S6-04: captureCurrent must suppress vault events');
+        assert.ok(
+          suppressEvents.some((e) => e.op === 'begin') &&
+            suppressEvents.some((e) => e.op === 'end' && e.graceMs === 1_500),
+          'S6-04: captureCurrent must pair beginVaultSuppression/endVaultSuppression(1500)',
+        );
+        assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 0);
 
         // refreshAll auto-capture
-        suppressCalls.length = 0;
+        suppressEvents.length = 0;
         const epochBeforeRef = ctrl.vaultMutationEpoch;
         await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.refreshAll');
         assert.ok(ctrl.vaultMutationEpoch > epochBeforeRef, 'S6-01: refreshAll auto-capture must bump vaultMutationEpoch');
-        assert.ok(suppressCalls.includes(2_500), 'S6-04: refreshAll auto-capture must suppress vault events');
+        assert.ok(
+          suppressEvents.some((e) => e.op === 'begin') &&
+            suppressEvents.some((e) => e.op === 'end' && e.graceMs === 1_500),
+          'S6-04: refreshAll auto-capture must pair beginVaultSuppression/endVaultSuppression(1500)',
+        );
+        assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 0);
 
         // importBackup
-        suppressCalls.length = 0;
+        suppressEvents.length = 0;
         const epochBeforeImp = ctrl.vaultMutationEpoch;
         ctx.setNextOpenDialogUris([{ fsPath: path.join(os.tmpdir(), 's6-imp.json') }]);
         await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.importBackup');
         assert.ok(ctrl.vaultMutationEpoch > epochBeforeImp, 'S6-01: importBackup must bump vaultMutationEpoch');
-        assert.ok(suppressCalls.includes(2_500), 'S6-04: importBackup must suppress vault events');
+        assert.ok(
+          suppressEvents.some((e) => e.op === 'begin') &&
+            suppressEvents.some((e) => e.op === 'end' && e.graceMs === 1_500),
+          'S6-04: importBackup must pair beginVaultSuppression/endVaultSuppression(1500)',
+        );
+        assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 0);
 
         // S6-16b: exportBackup absolute defaultUri
         let capturedSaveOpts = null;
@@ -5456,7 +5484,7 @@ async function runSuiteA() {
         for (const d of cmdDisps) d.dispose();
       }
 
-      // 4c. S6-R2-01 (EXT-002): dispose() clears active vaultSuppressionTimer immediately (zero timer leak)
+      // 4c. S6-R2-01 (EXT-002): dispose() resets externalWatcher.vaultSuppressionDepth cleanly
       let releaseDisposedMut;
       const disposedMut = ctrl.runVaultMutation(
         () =>
@@ -5464,17 +5492,16 @@ async function runSuiteA() {
             releaseDisposedMut = r;
           }),
       );
-      assert.ok(ctrl.vaultSuppressionTimer !== undefined, 'Active mutation must hold heartbeat timer before dispose');
+      assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 1, 'Active mutation must hold suppression depth = 1 before dispose');
       ctrl.dispose();
       assert.equal(
-        ctrl.vaultSuppressionTimer,
-        undefined,
-        'S6-R2-01: dispose() must clear active vaultSuppressionTimer immediately',
+        ctrl.externalWatcher.vaultSuppressionDepth,
+        0,
+        'S6-R2-01: dispose() must reset externalWatcher.vaultSuppressionDepth to 0 immediately',
       );
       releaseDisposedMut();
       await disposedMut;
-      assert.equal(ctrl.vaultSuppressionTimer, undefined);
-      assert.equal(ctrl.vaultSuppressionDepth, 0);
+      assert.equal(ctrl.externalWatcher.vaultSuppressionDepth, 0);
     } finally {
       ctrl.dispose();
       sbProv.dispose();
