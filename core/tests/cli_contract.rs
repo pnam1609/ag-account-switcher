@@ -18,10 +18,12 @@ fn core_bin() -> &'static str {
 
 fn run_cli(vault_dir: &Path, args: &[&str], stdin_data: Option<&str>) -> Output {
     let isolated_gemini = vault_dir.join("__isolated_gemini");
+    let isolated_sandbox = vault_dir.join("__sandbox");
     let mut cmd = Command::new(core_bin());
     cmd.args(args)
         .env("AG_SWITCHER_VAULT_DIR", vault_dir)
         .env("AG_SWITCHER_GEMINI_DIR", &isolated_gemini)
+        .env("AG_SWITCHER_SANDBOX_ROOT", &isolated_sandbox)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -34,7 +36,8 @@ fn run_cli(vault_dir: &Path, args: &[&str], stdin_data: Option<&str>) -> Output 
     let mut child = cmd.spawn().expect("spawn ag-switcher-core");
     if let Some(input) = stdin_data {
         if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(input.as_bytes()).expect("write stdin");
+            // Child may exit early on INVALID_ARGS / >1 MiB limit, causing BrokenPipe.
+            let _ = pipe.write_all(input.as_bytes());
         }
     }
     child.wait_with_output().expect("wait ag-switcher-core")
@@ -206,11 +209,13 @@ fn cli_oauth_login_streams_ndjson_pkce_auth_url_and_rejects_csrf_state_mismatch(
     let tmp = tempdir().expect("tempdir");
     let vault_dir = tmp.path().join("oauth-vault");
     let gemini_dir = tmp.path().join("oauth-gemini");
+    let sandbox_dir = tmp.path().join("oauth-sandbox");
 
     let mut child = Command::new(core_bin())
         .args(["--json", "oauth-login", "--channel", "unified"])
         .env("AG_SWITCHER_VAULT_DIR", &vault_dir)
         .env("AG_SWITCHER_GEMINI_DIR", &gemini_dir)
+        .env("AG_SWITCHER_SANDBOX_ROOT", &sandbox_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -437,6 +442,7 @@ fn cli_ping_ensure_cli_shared_server_provisions_isolated_home_without_clobbering
     let tmp = tempdir().expect("tempdir");
     let fake_gemini = tmp.path().join("isolated-gemini");
     let vault_dir = tmp.path().join("isolated-vault");
+    let sandbox_dir = tmp.path().join("isolated-sandbox");
     std::fs::create_dir_all(&fake_gemini).expect("create fake_gemini");
 
     let run_isolated_ping = |extra_args: &[&str]| -> Output {
@@ -446,6 +452,7 @@ fn cli_ping_ensure_cli_shared_server_provisions_isolated_home_without_clobbering
             .args(extra_args)
             .env("AG_SWITCHER_VAULT_DIR", &vault_dir)
             .env("AG_SWITCHER_GEMINI_DIR", &fake_gemini)
+            .env("AG_SWITCHER_SANDBOX_ROOT", &sandbox_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -816,4 +823,153 @@ fn cli_help_documents_all_15_subcommands_and_redacts_all_secret_families() {
             redacted
         );
     }
+}
+
+#[test]
+fn cli_rejects_refresh_token_argv_and_oversized_stdin_without_leaking_secret() {
+    let tmp = tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("sec-cli-vault");
+
+    // 1. `--refresh-token <secret>` rejected explicitly with INVALID_ARGS and zero secret echo
+    let secret_space = "1//0gArgvSecretSpaceProbe999999";
+    let out_space = run_cli(
+        &vault_dir,
+        &["--json", "add-token", "--refresh-token", secret_space],
+        None,
+    );
+    assert!(!out_space.status.success());
+    assert!(!String::from_utf8_lossy(&out_space.stdout).contains(secret_space));
+    assert!(!String::from_utf8_lossy(&out_space.stderr).contains(secret_space));
+    let env_space = parse_single_json_envelope(&out_space);
+    assert_eq!(env_space["ok"], false);
+    assert_eq!(env_space["error"]["code"], "INVALID_ARGS");
+    assert!(env_space["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("stdin"));
+
+    // 2. `--refresh-token=<secret>` rejected explicitly with INVALID_ARGS and zero secret echo
+    let secret_eq = "1//0gArgvSecretEqualsProbe888888";
+    let eq_arg = format!("--refresh-token={}", secret_eq);
+    let out_eq = run_cli(&vault_dir, &["--json", "add-token", &eq_arg], None);
+    assert!(!out_eq.status.success());
+    assert!(!String::from_utf8_lossy(&out_eq.stdout).contains(secret_eq));
+    assert!(!String::from_utf8_lossy(&out_eq.stderr).contains(secret_eq));
+    let env_eq = parse_single_json_envelope(&out_eq);
+    assert_eq!(env_eq["ok"], false);
+    assert_eq!(env_eq["error"]["code"], "INVALID_ARGS");
+
+    // 3. Oversized stdin (> 1 MiB) rejected cleanly with INVALID_ARGS
+    let huge_stdin = "a".repeat(1_048_577);
+    let out_huge = run_cli(&vault_dir, &["--json", "add-token"], Some(&huge_stdin));
+    assert!(!out_huge.status.success());
+    let env_huge = parse_single_json_envelope(&out_huge);
+    assert_eq!(env_huge["ok"], false);
+    assert_eq!(env_huge["error"]["code"], "INVALID_ARGS");
+    assert!(env_huge["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("1 MiB"));
+}
+
+#[test]
+fn cli_flag_parsing_prevents_flag_swallowing_validates_bounds_and_creates_sandbox_clipboard_dir() {
+    let tmp = tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("flags-vault");
+
+    // 1. Missing flag values must NEVER be treated as positional IDs or file paths
+    for args in [
+        vec!["--json", "remove", "--id"],
+        vec!["--json", "remove", "--id="],
+        vec!["--json", "switch", "--id"],
+        vec!["--json", "copy-token", "--id"],
+        vec!["--json", "export-backup", "--out"],
+        vec!["--json", "import-backup", "--in"],
+        vec!["--json", "quota", "--id"],
+        vec!["--json", "oauth-login", "--account-id"],
+        vec!["--json", "add-token", "--account-id"],
+        vec!["--json", "add-token", "--email"],
+        vec!["--json", "hub-status", "--workspace"],
+        vec!["--json", "recommend-fallback", "--exclude"],
+        vec!["--json", "recommend-fallback", "--pool"],
+        vec!["--json", "recommend-fallback", "--threshold", "abc"],
+        vec!["--json", "recommend-fallback", "--min-gain", "xyz"],
+        vec![
+            "--json",
+            "recommend-fallback",
+            "--threshold",
+            "--min-gain",
+            "10",
+        ],
+        vec![
+            "--json",
+            "recommend-fallback",
+            "--active-pct",
+            "--pool",
+            "gemini",
+        ],
+    ] {
+        let out = run_cli(&vault_dir, &args, None);
+        assert!(!out.status.success(), "Expected failure for {:?}", args);
+        let env = parse_single_json_envelope(&out);
+        assert_eq!(env["ok"], false, "Expected ok=false for {:?}", args);
+        assert_eq!(
+            env["error"]["code"], "INVALID_ARGS",
+            "Expected INVALID_ARGS for {:?}, got {:?}",
+            args, env
+        );
+    }
+
+    // 2. Clamped negative / >100 `--threshold` and `--min-gain` with `--flag=value` syntax succeed
+    let clamped = run_cli(
+        &vault_dir,
+        &[
+            "--json",
+            "recommend-fallback",
+            "--threshold=-5",
+            "--min-gain=250",
+        ],
+        None,
+    );
+    assert!(clamped.status.success());
+    assert_eq!(parse_single_json_envelope(&clamped)["ok"], true);
+
+    // 3. Seed an account -> `copy-token` creates missing sandbox root dir -> `remove --id=<id>` succeeds
+    let vault = Vault::open_at(vault_dir.clone()).expect("open vault");
+    let (acc, _) = vault
+        .upsert_grant(
+            Some("flags@example.com"),
+            None,
+            None,
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: "ya29.flags_acc".to_string(),
+                refresh_token: "1//0g_flags_refresh_secret".to_string(),
+                expires_in: 3600,
+                expires_at: 1_950_000_000,
+                token_type: "Bearer".to_string(),
+                id_token: None,
+            },
+            None,
+            false,
+        )
+        .expect("seed")
+        .expect("created");
+
+    let uncreated_sandbox = vault_dir.join("__sandbox");
+    assert!(!uncreated_sandbox.exists());
+    let copy_out = run_cli(&vault_dir, &["--json", "copy-token", "--id", &acc.id], None);
+    assert!(copy_out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(uncreated_sandbox.join("clipboard.txt")).unwrap(),
+        "1//0g_flags_refresh_secret"
+    );
+
+    let id_eq = format!("--id={}", acc.id);
+    let rem_out = run_cli(&vault_dir, &["--json", "remove", &id_eq], None);
+    assert!(rem_out.status.success());
+    assert_eq!(
+        parse_single_json_envelope(&rem_out)["data"]["removed"],
+        true
+    );
 }

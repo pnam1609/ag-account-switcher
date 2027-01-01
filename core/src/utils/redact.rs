@@ -101,28 +101,37 @@ fn try_match_jwt(bytes: &[u8], pos: usize) -> Option<usize> {
 
 const SECRET_KV_KEYS: &[&[u8]] = &[
     b"client_secret",
+    b"clientsecret",
     b"x-codeium-csrf-token",
     b"x-ag-admin-token",
     b"refresh_token",
+    b"refreshtoken",
     b"access_token",
+    b"accesstoken",
     b"admin_token",
+    b"admintoken",
     b"csrf_token",
     b"csrf-token",
+    b"csrftoken",
     b"id_token",
+    b"idtoken",
     b"api_key",
+    b"apikey",
 ];
 
-fn try_match_secret_kv(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
-    if !is_key_boundary_before(bytes, pos) {
-        return None;
-    }
-    let matched_key = SECRET_KV_KEYS
-        .iter()
-        .copied()
-        .find(|key| starts_with_ignore_ascii_case(&bytes[pos..], key))?;
-    let mut cursor = pos + matched_key.len();
-    // Optional closing quote around key in JSON/YAML (`"client_secret": "..."`)
-    if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
+/// Scans the delimiter (`=` or `:`) and value span following a matched key name.
+/// Supports raw and backslash-escaped quotes (`"..."`, `'...'`, `\"...\"`, `\'...\'`)
+/// as well as unquoted query/form/header values.
+/// Returns `(val_start, val_end, is_quoted)`.
+fn scan_kv_value_span(bytes: &[u8], after_key: usize) -> Option<(usize, usize, bool)> {
+    let mut cursor = after_key;
+    // Optional closing quote around key in JSON/YAML (`"client_secret": "..."` or `\"client_secret\":\"...\"`)
+    if cursor + 1 < bytes.len()
+        && bytes[cursor] == b'\\'
+        && matches!(bytes[cursor + 1], b'"' | b'\'')
+    {
+        cursor += 2;
+    } else if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
         cursor += 1;
     }
     while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
@@ -139,13 +148,19 @@ fn try_match_secret_kv(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
         return None;
     }
 
-    // Quoted value: `"client_secret": "secret-val"` or `'client_secret': 'secret-val'`
-    if matches!(bytes[cursor], b'"' | b'\'') {
-        let quote = bytes[cursor];
-        let val_start = cursor + 1;
+    // Backslash-escaped quoted value: `\"client_secret\":\"secret-val\"` or `\'client_secret\':\'secret-val\'`
+    if cursor + 1 < bytes.len()
+        && bytes[cursor] == b'\\'
+        && matches!(bytes[cursor + 1], b'"' | b'\'')
+    {
+        let quote = bytes[cursor + 1];
+        let val_start = cursor + 2;
         let mut end = val_start;
         while end < bytes.len() {
-            if bytes[end] == b'\\' && end + 1 < bytes.len() {
+            if bytes[end] == b'\\' && end + 1 < bytes.len() && bytes[end + 1].is_ascii() {
+                if bytes[end + 1] == quote {
+                    break;
+                }
                 end += 2;
                 continue;
             }
@@ -157,19 +172,115 @@ fn try_match_secret_kv(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
         if end == val_start {
             return None;
         }
-        return Some((val_start, end));
+        return Some((val_start, end, true));
+    }
+
+    // Quoted value: `"client_secret": "secret-val"` or `'client_secret': 'secret-val'`
+    if matches!(bytes[cursor], b'"' | b'\'') {
+        let quote = bytes[cursor];
+        let val_start = cursor + 1;
+        let mut end = val_start;
+        while end < bytes.len() {
+            if bytes[end] == b'\\' && end + 1 < bytes.len() && bytes[end + 1].is_ascii() {
+                end += 2;
+                continue;
+            }
+            if bytes[end] == quote {
+                break;
+            }
+            end += 1;
+        }
+        if end == val_start {
+            return None;
+        }
+        return Some((val_start, end, true));
     }
 
     // Unquoted query/form/kv value: `client_secret=GOCSPX-xxx&foo=bar`
     let val_start = cursor;
     let mut end = val_start;
+    if bytes[val_start..].starts_with(REDACTED.as_bytes()) {
+        end += REDACTED.len();
+    }
     while end < bytes.len() && is_query_val_char(bytes[end]) {
+        if bytes[end] == b'\\'
+            && end + 1 < bytes.len()
+            && matches!(bytes[end + 1], b'"' | b'\'' | b'n' | b'r' | b't')
+        {
+            break;
+        }
         end += 1;
     }
     if end == val_start {
         return None;
     }
-    Some((val_start, end))
+    Some((val_start, end, false))
+}
+
+fn try_match_secret_kv(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if !is_key_boundary_before(bytes, pos) {
+        return None;
+    }
+    let matched_key = SECRET_KV_KEYS
+        .iter()
+        .copied()
+        .find(|key| starts_with_ignore_ascii_case(&bytes[pos..], key))?;
+    let (val_start, val_end, _) = scan_kv_value_span(bytes, pos + matched_key.len())?;
+    Some((val_start, val_end))
+}
+
+fn try_match_oauth_code_kv(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    const KEY: &[u8] = b"code";
+    if !is_key_boundary_before(bytes, pos) || !starts_with_ignore_ascii_case(&bytes[pos..], KEY) {
+        return None;
+    }
+    let (val_start, mut val_end, is_quoted) = scan_kv_value_span(bytes, pos + KEY.len())?;
+    if !is_quoted {
+        val_end = trim_trailing_dots(bytes, val_start, val_end);
+    }
+    let val = &bytes[val_start..val_end];
+    let suffix_start = if val.starts_with(b"4/") {
+        2
+    } else if starts_with_ignore_ascii_case(val, b"4%2f") {
+        4
+    } else {
+        return None;
+    };
+    if val.len() <= suffix_start || !val[suffix_start..].iter().any(|&b| b != b'.') {
+        return None;
+    }
+    Some((val_start, val_end))
+}
+
+fn try_match_encoded_refresh_token(bytes: &[u8], pos: usize) -> Option<usize> {
+    const PREFIX: &[u8] = b"1%2f%2f";
+    if !is_word_boundary_before(bytes, pos) || !starts_with_ignore_ascii_case(&bytes[pos..], PREFIX)
+    {
+        return None;
+    }
+    let suffix_start = pos + PREFIX.len();
+    let mut end = suffix_start;
+    while end < bytes.len() {
+        if is_token_char(bytes[end]) {
+            end += 1;
+            continue;
+        }
+        if bytes[end] == b'%'
+            && end + 2 < bytes.len()
+            && (bytes[end + 1..end + 3].eq_ignore_ascii_case(b"2f")
+                || bytes[end + 1..end + 3].eq_ignore_ascii_case(b"2b")
+                || bytes[end + 1..end + 3].eq_ignore_ascii_case(b"3d"))
+        {
+            end += 3;
+            continue;
+        }
+        break;
+    }
+    end = trim_trailing_dots(bytes, suffix_start, end);
+    if end <= suffix_start || !bytes[suffix_start..end].iter().any(|&b| b != b'.') {
+        return None;
+    }
+    Some(end)
 }
 
 fn try_match_bearer_value(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
@@ -219,7 +330,7 @@ pub fn redact_secrets(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        // 1. Secret query, header, or JSON key-value pair
+        // 1. Secret query, header, or JSON key-value pair (and OAuth `code=4/...` / `code=4%2F...`)
         if matches!(
             bytes[i],
             b'c' | b'C' | b'x' | b'X' | b'r' | b'R' | b'a' | b'A' | b'i' | b'I'
@@ -229,6 +340,14 @@ pub fn redact_secrets(input: &str) -> String {
                 out.push_str(REDACTED);
                 i = val_end;
                 continue;
+            }
+            if matches!(bytes[i], b'c' | b'C') {
+                if let Some((val_start, val_end)) = try_match_oauth_code_kv(bytes, i) {
+                    out.push_str(&input[i..val_start]);
+                    out.push_str(REDACTED);
+                    i = val_end;
+                    continue;
+                }
             }
         }
 
@@ -243,10 +362,15 @@ pub fn redact_secrets(input: &str) -> String {
             }
         }
 
-        // 3. OAuth refresh token: `1//[A-Za-z0-9._-]+`
+        // 3. OAuth refresh token: `1//[A-Za-z0-9._-]+` or URL-encoded `1%2F%2F...` / `1%2f%2f...`
         if bytes[i] == b'1' {
             if let Some(end) = try_match_prefix_token(bytes, i, b"1//", is_token_char, true, false)
             {
+                out.push_str(REDACTED);
+                i = end;
+                continue;
+            }
+            if let Some(end) = try_match_encoded_refresh_token(bytes, i) {
                 out.push_str(REDACTED);
                 i = end;
                 continue;
@@ -307,7 +431,9 @@ pub fn redact_secrets(input: &str) -> String {
         }
 
         // Advance safely by one UTF-8 character.
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -375,5 +501,63 @@ mod tests {
     fn preserves_utf8_and_helpful_validation_hints() {
         let hint = "You pasted a short-lived access_token ('ya29...'). Provide a refresh_token ('1//') — 完了";
         assert_eq!(redact_secrets(hint), hint);
+    }
+
+    #[test]
+    fn redacts_camelcase_keys_escaped_json_url_encoded_refresh_and_oauth_codes_idempotently() {
+        // 1. camelCase keys across JSON & query strings
+        let camel = r#"{"clientSecret":"sec1","csrfToken":"csrf2","refreshToken":"rt3","accessToken":"at4","idToken":"id5","apiKey":"key6","adminToken":"adm7"}"#;
+        let camel_out = redact_secrets(camel);
+        assert_eq!(
+            camel_out,
+            r#"{"clientSecret":"[REDACTED]","csrfToken":"[REDACTED]","refreshToken":"[REDACTED]","accessToken":"[REDACTED]","idToken":"[REDACTED]","apiKey":"[REDACTED]","adminToken":"[REDACTED]"}"#
+        );
+        assert_eq!(redact_secrets(&camel_out), camel_out);
+
+        // 2. Backslash-escaped JSON quotes (`\"` and `\'`)
+        let escaped = r#"body="{\"refresh_token\":\"1//0gEscapedSecret\",\"clientSecret\":\"mySecretVal\",\"ok\":false}""#;
+        let escaped_out = redact_secrets(escaped);
+        assert_eq!(
+            escaped_out,
+            r#"body="{\"refresh_token\":\"[REDACTED]\",\"clientSecret\":\"[REDACTED]\",\"ok\":false}""#
+        );
+        assert_eq!(redact_secrets(&escaped_out), escaped_out);
+
+        let single_escaped = r#"\'accessToken\': \'ya29.esc_secret_99\'"#;
+        let single_out = redact_secrets(single_escaped);
+        assert_eq!(single_out, r#"\'accessToken\': \'[REDACTED]\'"#);
+        assert_eq!(redact_secrets(&single_out), single_out);
+
+        // 3. URL-encoded `1%2F%2F` / `1%2f%2f` refresh tokens (case-insensitive)
+        let encoded_rt =
+            "POST /token body=1%2F%2F0gAbC_dEf-456%2Fpart2&alt=1%2f%2f0gLower_789. bare=1%2F%2F";
+        let encoded_out = redact_secrets(encoded_rt);
+        assert_eq!(
+            encoded_out,
+            "POST /token body=[REDACTED]&alt=[REDACTED]. bare=1%2F%2F"
+        );
+        assert_eq!(redact_secrets(&encoded_out), encoded_out);
+
+        // 4. OAuth authorization `code=4/...` and `code=4%2F...` without clobbering normal error codes
+        let cb_url =
+            "GET /oauth-callback?code=4/0AeaYSH_secret123&state=xyz & code=4%2f0Aea_enc456&ok=1";
+        let cb_out = redact_secrets(cb_url);
+        assert_eq!(
+            cb_out,
+            "GET /oauth-callback?code=[REDACTED]&state=xyz & code=[REDACTED]&ok=1"
+        );
+        assert_eq!(redact_secrets(&cb_out), cb_out);
+
+        let benign_codes = r#"HTTP code=400 error code=403 {"code":"INVALID_ARGS"} code=4/"#;
+        assert_eq!(redact_secrets(benign_codes), benign_codes);
+
+        // 5. Strict idempotency on unquoted key=value and bracket-wrapped values
+        let unquoted = "err [refresh_token=raw_secret_123] api_key=abc_456&next=1";
+        let once = redact_secrets(unquoted);
+        assert_eq!(
+            once,
+            "err [refresh_token=[REDACTED]] api_key=[REDACTED]&next=1"
+        );
+        assert_eq!(redact_secrets(&once), once);
     }
 }

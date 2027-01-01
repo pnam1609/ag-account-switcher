@@ -11,7 +11,13 @@ use ag_switcher_core::domain::{
 };
 use ag_switcher_core::spec::{build_hub_user_agent, is_personal_consumer_email};
 use ag_switcher_core::targets::{
-    prepare_account_for_switch, verify_auto_switch_cli_safety_with, wsl_bridge::WslCliSafety,
+    prepare_account_for_switch,
+    runtime_probe::{
+        classify_agy_cli_args, identify_binary_role, should_allow_force_terminate_from_entries,
+        AgyProcessRole, DetectedBinaryRole, ProcessEntrySnapshot,
+    },
+    verify_auto_switch_cli_safety_with,
+    wsl_bridge::WslCliSafety,
 };
 use ag_switcher_core::vault::Vault;
 use base64::{
@@ -405,4 +411,93 @@ async fn auto_switch_cli_safety_enforces_fail_closed_host_and_wsl_guards() {
     verify_auto_switch_cli_safety_with(true, true, || false, || async { WslCliSafety::Idle })
         .await
         .expect("Idle host & WSL allows auto-switch");
+}
+
+#[test]
+fn runtime_probe_cli_bypass_binary_role_and_force_terminate_allowlist_regressions() {
+    use std::path::PathBuf;
+
+    // 1. `--no-server` cannot be bypassed by hub/server/help tokens or `language_server` prompts
+    assert_eq!(
+        classify_agy_cli_args(
+            &[
+                "--no-server".into(),
+                "--hub".into(),
+                "-h".into(),
+                "language_server".into()
+            ],
+            true,
+            true
+        ),
+        AgyProcessRole::CliStandaloneEmbedded
+    );
+    assert_eq!(
+        classify_agy_cli_args(
+            &[
+                "chat".into(),
+                "please fix language_server and server run".into(),
+                "-h".into()
+            ],
+            false,
+            false
+        ),
+        AgyProcessRole::CliStandaloneEmbedded
+    );
+
+    // 2. Bundled hub & crashpad helpers under Antigravity install dirs classify as `Other`
+    assert_eq!(
+        identify_binary_role(
+            "agy.exe",
+            r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\resources\app\bin\agy.exe"
+        ),
+        DetectedBinaryRole::Other
+    );
+    assert_eq!(
+        identify_binary_role(
+            "language_server_darwin_arm64",
+            "/Applications/Antigravity.app/Contents/Resources/app/bin/language_server_darwin_arm64"
+        ),
+        DetectedBinaryRole::Other
+    );
+    assert_eq!(
+        identify_binary_role(
+            "chrome_crashpad_handler.exe",
+            r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\chrome_crashpad_handler.exe"
+        ),
+        DetectedBinaryRole::Other
+    );
+
+    // 3. `should_allow_force_terminate_from_entries` positively requires a hub/LS binary
+    let entries = vec![
+        ProcessEntrySnapshot {
+            pid: 500,
+            ppid: Some(100),
+            name: "ag-switcher-core.exe".into(),
+            exe_path: PathBuf::from(r"C:\bin\ag-switcher-core.exe"),
+            args: vec![],
+        },
+        ProcessEntrySnapshot {
+            pid: 600,
+            ppid: Some(4),
+            name: "explorer.exe".into(),
+            exe_path: PathBuf::from(r"C:\Windows\explorer.exe"),
+            args: vec![],
+        },
+        ProcessEntrySnapshot {
+            pid: 700,
+            ppid: Some(4),
+            name: "agy.exe".into(),
+            exe_path: PathBuf::from(r"C:\Users\dev\.gemini\bin\agy.exe"),
+            args: vec!["--hub".into()],
+        },
+    ];
+    assert!(!should_allow_force_terminate_from_entries(
+        &entries, 600, 500
+    ));
+    assert!(!should_allow_force_terminate_from_entries(
+        &entries, 999, 500
+    ));
+    assert!(should_allow_force_terminate_from_entries(
+        &entries, 700, 500
+    ));
 }

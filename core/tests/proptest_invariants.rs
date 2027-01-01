@@ -13,8 +13,8 @@ use ag_switcher_core::codec::{
     ProtoStateMapEntry, ProtoUnifiedStateEnvelope,
 };
 use ag_switcher_core::domain::{
-    fraction_to_pct, sanitize_google_action_url, AccountProfile, GrantTrack, OAuthGrant,
-    QuotaBucket, QuotaGroup, QuotaSnapshot,
+    fraction_to_pct, sanitize_google_action_url, AccountProfile, GrantTrack, ModelQuotaEntry,
+    OAuthGrant, QuotaBucket, QuotaGroup, QuotaSnapshot,
 };
 use ag_switcher_core::policy::{
     select_failover_candidate, select_failover_candidate_with_live_pct, MonitoredQuotaPool,
@@ -103,6 +103,82 @@ proptest! {
         prop_assert!(!cleaned.contains(&gocspx), "Leaked GOCSPX secret in: {}", cleaned);
         prop_assert!(!cleaned.contains(&sk_key), "Leaked sk- key in: {}", cleaned);
         prop_assert!(!cleaned.contains(&client_sec), "Leaked client_secret in: {}", cleaned);
+        prop_assert_eq!(redact_secrets(&cleaned), cleaned, "redact_secrets must be idempotent");
+    }
+
+    #[test]
+    fn prop_secret_redaction_extended_patterns_and_arbitrary_idempotency(
+        arbitrary in "[A-Za-z0-9_./:=&?\"'\\\\\\[\\]\\(\\)\\{\\}% -]{0,160}",
+        camel_val in "[A-Za-z0-9_-]{12,32}",
+        enc_tail in "[A-Za-z0-9_-]{16,32}",
+        code_tail in "[A-Za-z0-9_-]{16,32}",
+    ) {
+        // 1. Arbitrary text idempotency (`redact(redact(x)) == redact(x)`) and zero panics
+        let once = redact_secrets(&arbitrary);
+        let twice = redact_secrets(&once);
+        prop_assert_eq!(twice, once, "redact_secrets must be idempotent on arbitrary input: {:?}", arbitrary);
+
+        // 2. Extended secret families (camelCase, escaped JSON, 1%2f%2f, code=4/ & code=4%2f)
+        let enc_rt = format!("1%2F%2F{}", enc_tail);
+        let raw_code = format!("4/{}", code_tail);
+        let enc_code = format!("4%2f{}", code_tail);
+        let payload = format!(
+            r#"{{\"refreshToken\":\"{}\",\"csrfToken\":\"{}\"}} {} code={} code={} clientSecret={}"#,
+            camel_val, camel_val, enc_rt, raw_code, enc_code, camel_val
+        );
+        let cleaned = redact_secrets(&payload);
+        prop_assert!(!cleaned.contains(&camel_val), "Leaked camelCase/escaped value: {}", cleaned);
+        prop_assert!(!cleaned.contains(&enc_tail), "Leaked 1%2F%2F refresh token: {}", cleaned);
+        prop_assert!(!cleaned.contains(&code_tail), "Leaked OAuth code: {}", cleaned);
+        prop_assert_eq!(redact_secrets(&cleaned), cleaned, "Extended redaction must be idempotent");
+    }
+
+    #[test]
+    fn prop_quota_summary_models_fallback_is_clamped_minimum(
+        claude_vals in prop::collection::vec(-50i32..=150i32, 1..8),
+        gemini_vals in prop::collection::vec(-50i32..=150i32, 1..8),
+    ) {
+        let mut models = Vec::new();
+        for (i, &pct) in claude_vals.iter().enumerate() {
+            let (id, name) = match i % 3 {
+                0 => (format!("claude-haiku-{}", i), None),
+                1 => (format!("custom-3p-{}", i), Some("GPT-5".to_string())),
+                _ => (format!("claude-sonnet-{}", i), None),
+            };
+            models.push(ModelQuotaEntry {
+                model_id: id,
+                display_name: name,
+                remaining_pct: pct,
+                reset_time: None,
+            });
+        }
+        for (i, &pct) in gemini_vals.iter().enumerate() {
+            let (id, name) = if i % 2 == 0 {
+                (format!("gemini-3-pro-{}", i), None)
+            } else {
+                (format!("alias-{}", i), Some("Gemini Flash".to_string()))
+            };
+            models.push(ModelQuotaEntry {
+                model_id: id,
+                display_name: name,
+                remaining_pct: pct,
+                reset_time: None,
+            });
+        }
+
+        let snap = QuotaSnapshot {
+            groups: Vec::new(),
+            models,
+            subscription_tier: None,
+            last_updated: 1_900_000_000,
+            is_forbidden: false,
+            forbidden_reason: None,
+        };
+        let (c_pct, g_pct) = snap.summary_percentages();
+        let expected_c = claude_vals.iter().map(|v| v.clamp(&0, &100)).copied().min();
+        let expected_g = gemini_vals.iter().map(|v| v.clamp(&0, &100)).copied().min();
+        prop_assert_eq!(c_pct, expected_c);
+        prop_assert_eq!(g_pct, expected_g);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::domain::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
@@ -45,11 +46,16 @@ struct PortableArchive {
 
 struct AdvisoryLock {
     lock_file: PathBuf,
+    owner_token: String,
 }
 
 impl Drop for AdvisoryLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_file);
+        if let Ok(contents) = fs::read_to_string(&self.lock_file) {
+            if contents == self.owner_token {
+                let _ = fs::remove_file(&self.lock_file);
+            }
+        }
     }
 }
 
@@ -105,14 +111,34 @@ impl Vault {
     ) -> Result<AdvisoryLock, String> {
         let lock_file = self.base_dir.join(ADVISORY_LOCK_FILENAME);
         let deadline = Instant::now() + wait_budget;
+        let owner_token = format!("{}:{}", std::process::id(), Uuid::new_v4().simple());
 
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_file)
+            let mut open_opts = OpenOptions::new();
+            open_opts.write(true).create_new(true);
+            #[cfg(unix)]
             {
-                Ok(_) => return Ok(AdvisoryLock { lock_file }),
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            match open_opts.open(&lock_file) {
+                Ok(mut file) => {
+                    if let Err(e) = file
+                        .write_all(owner_token.as_bytes())
+                        .and_then(|()| file.flush())
+                    {
+                        drop(file);
+                        let _ = fs::remove_file(&lock_file);
+                        return Err(format!(
+                            "Unable to write owner token to vault lock {:?}: {}",
+                            lock_file, e
+                        ));
+                    }
+                    return Ok(AdvisoryLock {
+                        lock_file,
+                        owner_token,
+                    });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let is_stale = fs::metadata(&lock_file)
                         .ok()
@@ -138,20 +164,53 @@ impl Vault {
         }
     }
 
-    pub fn load_manifest(&self) -> Result<VaultManifest, String> {
+    fn load_manifest_with_status(&self) -> Result<(VaultManifest, bool), String> {
         let path = self.manifest_path();
         if !path.exists() {
-            return Ok(VaultManifest::default());
+            return Ok((VaultManifest::default(), false));
         }
         let raw = fs::read_to_string(&path)
             .map_err(|e| format!("Failed reading vault manifest {:?}: {}", path, e))?;
-        let Ok(parsed) = serde_json::from_str::<VaultManifest>(&raw) else {
-            return Ok(VaultManifest {
-                version: 0,
-                ..VaultManifest::default()
-            });
-        };
-        Ok(parsed)
+        match serde_json::from_str::<VaultManifest>(&raw) {
+            Ok(parsed) => Ok((parsed, false)),
+            Err(err) => {
+                tracing::warn!(
+                    path = ?path,
+                    error = %err,
+                    "Vault manifest index.json is corrupted; recovering from disk profiles"
+                );
+                Ok((
+                    VaultManifest {
+                        version: 0,
+                        ..VaultManifest::default()
+                    },
+                    true,
+                ))
+            }
+        }
+    }
+
+    fn preserve_corrupt_manifest_once_under_lock(&self) {
+        let src = self.manifest_path();
+        let dst = self.base_dir.join(format!("{}.corrupt", MANIFEST_FILENAME));
+        if src.is_file() && !dst.exists() {
+            if let Ok(bytes) = fs::read(&src) {
+                let _ = write_atomic_private(&dst, &bytes);
+            }
+        }
+    }
+
+    fn load_manifest_for_mutation_under_lock(&self) -> Result<(VaultManifest, bool), String> {
+        let (mut manifest, was_corrupt) = self.load_manifest_with_status()?;
+        if was_corrupt {
+            self.preserve_corrupt_manifest_once_under_lock();
+            manifest.profile_ids = self.discover_disk_profile_ids();
+        }
+        Ok((manifest, was_corrupt))
+    }
+
+    pub fn load_manifest(&self) -> Result<VaultManifest, String> {
+        self.load_manifest_with_status().map(|(m, _)| m)
     }
 
     fn persist_manifest(&self, manifest: &VaultManifest) -> Result<(), String> {
@@ -257,7 +316,10 @@ impl Vault {
     }
 
     fn list_or_reconcile_under_lock(&self) -> Result<Vec<AccountProfile>, String> {
-        let mut manifest = self.load_manifest()?;
+        let (mut manifest, was_corrupt) = self.load_manifest_with_status()?;
+        if was_corrupt {
+            self.preserve_corrupt_manifest_once_under_lock();
+        }
         let disk_ids = self.discover_disk_profile_ids();
         let manifest_set: HashSet<String> = manifest.profile_ids.iter().cloned().collect();
 
@@ -275,16 +337,16 @@ impl Vault {
         let mut survivors: Vec<AccountProfile> = Vec::new();
         let mut dirty_survivor_ids: HashSet<String> = HashSet::new();
         let mut obsolete_file_ids: Vec<String> = Vec::new();
-        let mut manifest_changed = self.manifest_path().exists()
-            && (manifest.schema_version != MANIFEST_SCHEMA_V2
-                || manifest.version != MANIFEST_SCHEMA_V2);
+        let mut manifest_changed = was_corrupt
+            || (self.manifest_path().exists()
+                && (manifest.schema_version != MANIFEST_SCHEMA_V2
+                    || manifest.version != MANIFEST_SCHEMA_V2));
 
         for (candidate_id, is_orphan) in ordered_candidates {
             let (profile, was_legacy) = match self.load_account_with_meta(&candidate_id) {
                 Ok(pair) => pair,
                 Err(err) => {
                     tracing::warn!(profile_id = %candidate_id, error = %err, "Skipping unreadable vault entry during reconciliation");
-                    manifest_changed = true;
                     continue;
                 }
             };
@@ -303,7 +365,7 @@ impl Vault {
 
             if let Some(existing_idx) = survivors
                 .iter()
-                .position(|p| p.email.eq_ignore_ascii_case(&profile.email))
+                .position(|p| p.email.trim().eq_ignore_ascii_case(profile.email.trim()))
             {
                 let merged_away_id = profile.id.clone();
                 let survivor_id = survivors[existing_idx].id.clone();
@@ -377,8 +439,8 @@ impl Vault {
             .map_err(|e| format!("Failed serializing account '{}': {}", profile.id, e))?;
         write_atomic_private(&path, &bytes)?;
 
-        let mut manifest = self.load_manifest()?;
-        let mut changed = false;
+        let (mut manifest, was_corrupt) = self.load_manifest_for_mutation_under_lock()?;
+        let mut changed = was_corrupt;
         if !manifest.profile_ids.iter().any(|x| x == &profile.id) {
             manifest.profile_ids.push(profile.id.clone());
             changed = true;
@@ -403,8 +465,8 @@ impl Vault {
 
     pub fn save_account_if_exists(&self, profile: &AccountProfile) -> Result<bool, String> {
         let _guard = self.acquire_advisory_lock()?;
-        let manifest = self.load_manifest()?;
-        if !manifest.profile_ids.iter().any(|id| id == &profile.id)
+        let (manifest, was_corrupt) = self.load_manifest_with_status()?;
+        if (!was_corrupt && !manifest.profile_ids.iter().any(|id| id == &profile.id))
             || !self.profile_file_path(&profile.id)?.is_file()
         {
             return Ok(false);
@@ -415,7 +477,7 @@ impl Vault {
 
     pub fn set_last_active_account(&self, profile_id: &str) -> Result<(), String> {
         let _guard = self.acquire_advisory_lock()?;
-        let mut manifest = self.load_manifest()?;
+        let (mut manifest, _) = self.load_manifest_for_mutation_under_lock()?;
         if manifest.profile_ids.iter().any(|id| id == profile_id) {
             manifest.last_active_id = Some(profile_id.to_string());
             self.persist_manifest(&manifest)?;
@@ -426,7 +488,7 @@ impl Vault {
     pub fn remove_account(&self, profile_id: &str) -> Result<bool, String> {
         let _guard = self.acquire_advisory_lock()?;
         let path = self.profile_file_path(profile_id)?;
-        let mut manifest = self.load_manifest()?;
+        let (mut manifest, _) = self.load_manifest_for_mutation_under_lock()?;
 
         let removed_digests = self
             .load_account(profile_id)
@@ -462,7 +524,10 @@ impl Vault {
     }
 
     /// Upsert or merge an OAuth grant under `.vault.lock`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Vault grant upsert maps directly to OAuth, token, and auto-capture call sites"
+    )]
     pub fn upsert_grant(
         &self,
         email_opt: Option<&str>,
@@ -490,7 +555,7 @@ impl Vault {
                 .position(|p| p.id == target_id)
                 .ok_or_else(|| format!("Target account '{}' does not exist in vault", target_id))?;
             if let Some(em) = email_opt.map(str::trim).filter(|s| !s.is_empty()) {
-                if !existing_list[idx].email.eq_ignore_ascii_case(em) {
+                if !existing_list[idx].email.trim().eq_ignore_ascii_case(em) {
                     return Err(format!(
                         "OAuth account mismatch: authorized '{}' does not match '{}'",
                         em, existing_list[idx].email
@@ -501,7 +566,7 @@ impl Vault {
         } else if let Some(em) = email_opt.map(str::trim).filter(|s| !s.is_empty()) {
             existing_list
                 .iter()
-                .position(|p| p.email.eq_ignore_ascii_case(em))
+                .position(|p| p.email.trim().eq_ignore_ascii_case(em))
         } else {
             None
         };
@@ -509,6 +574,7 @@ impl Vault {
         let now = chrono::Utc::now().timestamp();
         if let Some(idx) = matched_idx {
             let mut updated = existing_list[idx].clone();
+            updated.email = updated.email.trim().to_string();
             if let Some(name) = display_name.filter(|s| !s.trim().is_empty()) {
                 updated.display_name = Some(name);
             }
@@ -637,6 +703,7 @@ impl Vault {
         // mutating disk state so foreign-machine `agsv3:` payloads fail fast and atomically.
         let mut ready_profiles = Vec::with_capacity(parsed.profiles.len());
         for mut incoming in parsed.profiles {
+            incoming.email = incoming.email.trim().to_string();
             if !incoming.email.contains('@') || incoming.grants.is_empty() {
                 summary.skipped += 1;
                 continue;
@@ -658,9 +725,10 @@ impl Vault {
         for mut incoming in ready_profiles {
             if let Some(existing_idx) = current
                 .iter()
-                .position(|p| p.email.eq_ignore_ascii_case(&incoming.email))
+                .position(|p| p.email.trim().eq_ignore_ascii_case(incoming.email.trim()))
             {
                 let mut merged = current[existing_idx].clone();
+                merged.email = merged.email.trim().to_string();
                 for (track, grant) in incoming.grants {
                     if !grant.refresh_token.trim().is_empty() {
                         merged.grants.insert(track, grant);
@@ -679,6 +747,9 @@ impl Vault {
                 if merged.project_id.is_none() {
                     merged.project_id = incoming.project_id;
                 }
+                if merged.telemetry.is_none() {
+                    merged.telemetry = incoming.telemetry;
+                }
                 merged.validation_blocked = false;
                 merged.banned = false;
                 merged.validation_url = None;
@@ -695,6 +766,25 @@ impl Vault {
                     || current.iter().any(|p| p.id == incoming.id)
                 {
                     incoming.id = Uuid::new_v4().to_string();
+                }
+                if !incoming.grants.contains_key(&incoming.preferred_track) {
+                    if let Some(&first_track) = incoming.grants.keys().next() {
+                        incoming.preferred_track = first_track;
+                    }
+                }
+                if incoming.telemetry.is_none() {
+                    incoming.telemetry = Some(TelemetryIds::generate_random());
+                }
+                if !incoming.validation_blocked {
+                    incoming.validation_url = None;
+                }
+                if !incoming.banned {
+                    incoming.appeal_url = None;
+                }
+                if let Some(ref mut q) = incoming.quota {
+                    if !q.is_forbidden {
+                        q.forbidden_reason = None;
+                    }
                 }
                 self.save_account_under_lock(&incoming)?;
                 current.push(incoming);
@@ -793,6 +883,13 @@ fn parse_and_unseal_account_record(
     raw: &str,
 ) -> Result<(AccountProfile, bool), String> {
     if let Ok(mut v2_profile) = serde_json::from_str::<AccountProfile>(raw) {
+        ensure_safe_identifier(&v2_profile.id, "account_id")?;
+        if v2_profile.id != expected_id {
+            return Err(format!(
+                "Account record ID mismatch for '{}': embedded id is '{}'",
+                expected_id, v2_profile.id
+            ));
+        }
         let had_legacy_cipher = raw.contains("ags_enc_v2_");
         unseal_profile_grants(&mut v2_profile)?;
         return Ok((v2_profile, had_legacy_cipher));
@@ -938,6 +1035,14 @@ fn is_digest_tombstoned(digest: &str, tombstones: &[String]) -> bool {
 }
 
 fn merge_duplicate_profile(survivor: &mut AccountProfile, incoming: AccountProfile) {
+    let is_unblocked_healthy = |p: &AccountProfile| {
+        !p.disabled
+            && !p.banned
+            && !p.validation_blocked
+            && !p.quota.as_ref().is_some_and(|q| q.is_forbidden)
+    };
+    let either_healthy = is_unblocked_healthy(survivor) || is_unblocked_healthy(&incoming);
+
     for (track, inc_grant) in incoming.grants {
         if inc_grant.refresh_token.trim().is_empty() {
             continue;
@@ -987,10 +1092,55 @@ fn merge_duplicate_profile(survivor: &mut AccountProfile, incoming: AccountProfi
     if survivor.telemetry.is_none() {
         survivor.telemetry = incoming.telemetry;
     }
-    match (&survivor.quota, incoming.quota) {
+
+    let had_healthy_quota = survivor.quota.as_ref().is_some_and(|q| !q.is_forbidden)
+        || incoming.quota.as_ref().is_some_and(|q| !q.is_forbidden);
+    let survivor_tier = survivor
+        .quota
+        .as_ref()
+        .and_then(|q| q.subscription_tier.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let incoming_tier = incoming
+        .quota
+        .as_ref()
+        .and_then(|q| q.subscription_tier.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    match (&mut survivor.quota, incoming.quota) {
         (None, Some(q)) => survivor.quota = Some(q),
-        (Some(cur), Some(inc_q)) if inc_q.last_updated > cur.last_updated => {
-            survivor.quota = Some(inc_q);
+        (Some(cur), Some(mut inc_q)) => {
+            if inc_q.last_updated > cur.last_updated {
+                if inc_q
+                    .subscription_tier
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    inc_q.subscription_tier = survivor_tier;
+                }
+                if inc_q.is_forbidden && inc_q.forbidden_reason.is_none() {
+                    inc_q.forbidden_reason = cur.forbidden_reason.clone();
+                }
+                *cur = inc_q;
+            } else {
+                if cur
+                    .subscription_tier
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    cur.subscription_tier = incoming_tier;
+                }
+                if cur.is_forbidden && cur.forbidden_reason.is_none() {
+                    cur.forbidden_reason = inc_q.forbidden_reason;
+                }
+            }
         }
         _ => {}
     }
@@ -1015,6 +1165,18 @@ fn merge_duplicate_profile(survivor: &mut AccountProfile, incoming: AccountProfi
         survivor.appeal_url = None;
     } else if survivor.appeal_url.is_none() {
         survivor.appeal_url = incoming.appeal_url;
+    }
+    if let Some(ref mut q) = survivor.quota {
+        if !survivor.disabled
+            && !survivor.banned
+            && !survivor.validation_blocked
+            && (had_healthy_quota || either_healthy)
+        {
+            q.is_forbidden = false;
+            q.forbidden_reason = None;
+        } else if !q.is_forbidden {
+            q.forbidden_reason = None;
+        }
     }
 }
 
@@ -1111,6 +1273,34 @@ fn unseal_imported_profile_grants(profile: &mut AccountProfile) -> Result<(), St
     Ok(())
 }
 
+fn rename_staging_atomic(staging: &Path, path: &Path) -> Result<(), std::io::Error> {
+    #[cfg(windows)]
+    {
+        const RETRY_DELAYS_MS: [u64; 5] = [10, 20, 30, 40, 50];
+        let mut last_err = match fs::rename(staging, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        for delay_ms in RETRY_DELAYS_MS {
+            let is_transient = last_err.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(last_err.raw_os_error(), Some(5 | 32 | 33));
+            if !is_transient {
+                return Err(last_err);
+            }
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            match fs::rename(staging, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(staging, path)
+    }
+}
+
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let stem = path
         .file_name()
@@ -1118,28 +1308,43 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .unwrap_or("record");
     let staging = path.with_file_name(format!(".{}.tmp.{}", stem, Uuid::new_v4().simple()));
 
-    fs::write(&staging, bytes)
-        .map_err(|e| format!("Failed writing staging file {:?}: {}", staging, e))?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts
+        .open(&staging)
+        .map_err(|e| format!("Failed creating staging file {:?}: {}", staging, e))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o600));
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(&staging);
+            return Err(format!(
+                "Failed setting 0600 permissions on staging file {:?}: {}",
+                staging, e
+            ));
+        }
     }
 
-    if let Err(rename_err) = fs::rename(&staging, path) {
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
         let _ = fs::remove_file(&staging);
-        fs::write(path, bytes).map_err(|e| {
-            format!(
-                "Failed writing {:?} after rename error ({}): {}",
-                path, rename_err, e
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        }
+        return Err(format!("Failed writing staging file {:?}: {}", staging, e));
+    }
+    drop(file);
+
+    if let Err(rename_err) = rename_staging_atomic(&staging, path) {
+        let _ = fs::remove_file(&staging);
+        return Err(format!(
+            "Failed atomically replacing {:?} from staging {:?}: {}",
+            path, staging, rename_err
+        ));
     }
     Ok(())
 }
@@ -1604,5 +1809,560 @@ mod tests {
             .unwrap();
         assert!(created_again);
         assert!(vault.suppressed_fingerprints().is_empty());
+    }
+
+    #[test]
+    fn write_atomic_private_writes_cleanly_fails_atomically_and_cleans_staging() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("secret.json");
+
+        write_atomic_private(&target, b"payload-v1").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"payload-v1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Atomic overwrite succeeds and leaves zero staging files
+        write_atomic_private(&target, b"payload-v2").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"payload-v2");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "Unexpected staging leftovers: {:?}",
+            leftovers
+        );
+
+        // When target path is a directory, rename fails cleanly WITHOUT non-atomic fallback and removes staging
+        let blocking_dir = dir.path().join("cannot-replace-dir");
+        fs::create_dir(&blocking_dir).unwrap();
+        let err = write_atomic_private(&blocking_dir, b"should-fail").unwrap_err();
+        assert!(err.contains("Failed atomically replacing"));
+        assert!(blocking_dir.is_dir());
+        let leftovers_after_err: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers_after_err.is_empty(),
+            "Staging file must be cleaned up after failed rename: {:?}",
+            leftovers_after_err
+        );
+    }
+
+    #[test]
+    fn list_accounts_does_not_rewrite_manifest_when_unreadable_orphan_exists() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::open_at(dir.path().to_path_buf()).unwrap();
+
+        let (acc, _) = vault
+            .upsert_grant(
+                Some("stable@example.com"),
+                None,
+                None,
+                GrantTrack::Unified,
+                sample_grant("1//0g_stable_rt"),
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+
+        // Write valid single-line compact v2 manifest; `persist_manifest` always writes pretty multi-line JSON
+        let compact_manifest = format!(
+            r#"{{"schema_version":2,"version":2,"profile_ids":["{}"],"tombstone_digests":[]}}"#,
+            acc.id
+        );
+        let manifest_path = dir.path().join("index.json");
+        fs::write(&manifest_path, &compact_manifest).unwrap();
+
+        // Place an unreadable orphan JSON file (not tracked in index.json)
+        fs::write(
+            dir.path().join("accounts").join("unreadable-orphan.json"),
+            b"{not-valid-json",
+        )
+        .unwrap();
+
+        let listed = vault.list_accounts().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, acc.id);
+        assert_eq!(
+            fs::read_to_string(&manifest_path).unwrap(),
+            compact_manifest,
+            "Unreadable orphan file must NOT cause index.json to be rewritten on every list/ping poll"
+        );
+
+        // Counterpart: a manifest-tracked unreadable entry MUST still be pruned and rewrite index.json
+        let broken_tracked = format!(
+            r#"{{"schema_version":2,"version":2,"profile_ids":["{}","unreadable-orphan"],"tombstone_digests":[]}}"#,
+            acc.id
+        );
+        fs::write(&manifest_path, &broken_tracked).unwrap();
+        let after_prune = vault.list_accounts().unwrap();
+        assert_eq!(after_prune.len(), 1);
+        let rewritten = fs::read_to_string(&manifest_path).unwrap();
+        assert!(!rewritten.contains("unreadable-orphan"));
+    }
+
+    #[test]
+    fn merge_duplicate_profile_preserves_subscription_tier_and_clears_sticky_forbidden_state() {
+        let make_profile = |id: &str, quota: Option<QuotaSnapshot>, banned: bool, blocked: bool| {
+            let mut grants = BTreeMap::new();
+            grants.insert(GrantTrack::Unified, sample_grant("1//0g_dup_rt"));
+            AccountProfile {
+                id: id.to_string(),
+                email: "dup@example.com".to_string(),
+                display_name: None,
+                project_id: None,
+                preferred_track: GrantTrack::Unified,
+                grants,
+                telemetry: None,
+                quota,
+                disabled: false,
+                banned,
+                validation_blocked: blocked,
+                validation_url: blocked.then(|| "https://accounts.google.com/verify".to_string()),
+                appeal_url: banned.then(|| "https://support.google.com/appeal".to_string()),
+                created_at: 1_800_000_000,
+                last_used: 1_850_000_000,
+            }
+        };
+
+        // Case 1: newer incoming snapshot lacks subscription_tier -> preserves survivor's tier
+        let mut s1 = make_profile(
+            "s1",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Google AI Ultra".to_string()),
+                last_updated: 200,
+                is_forbidden: true,
+                forbidden_reason: Some("old 403".to_string()),
+            }),
+            true,
+            false,
+        );
+        let inc1 = make_profile(
+            "inc1",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: None,
+                last_updated: 250,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        merge_duplicate_profile(&mut s1, inc1);
+        assert!(!s1.banned);
+        assert_eq!(s1.appeal_url, None);
+        let q1 = s1.quota.as_ref().unwrap();
+        assert!(!q1.is_forbidden);
+        assert_eq!(q1.forbidden_reason, None);
+        assert_eq!(q1.subscription_tier.as_deref(), Some("Google AI Ultra"));
+
+        // Case 2: survivor has newer forbidden quota, incoming has older healthy quota + tier -> clears sticky forbidden & adopts tier
+        let mut s2 = make_profile(
+            "s2",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: None,
+                last_updated: 300,
+                is_forbidden: true,
+                forbidden_reason: Some("stale 403".to_string()),
+            }),
+            false,
+            true,
+        );
+        let inc2 = make_profile(
+            "inc2",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Google AI Pro".to_string()),
+                last_updated: 100,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        merge_duplicate_profile(&mut s2, inc2);
+        assert!(!s2.validation_blocked);
+        assert_eq!(s2.validation_url, None);
+        let q2 = s2.quota.as_ref().unwrap();
+        assert!(!q2.is_forbidden);
+        assert_eq!(q2.forbidden_reason, None);
+        assert_eq!(q2.subscription_tier.as_deref(), Some("Google AI Pro"));
+
+        // Case 3: both records forbidden -> remains forbidden
+        let mut s3 = make_profile(
+            "s3",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: None,
+                last_updated: 300,
+                is_forbidden: true,
+                forbidden_reason: Some("403 forbidden".to_string()),
+            }),
+            false,
+            false,
+        );
+        let inc3 = make_profile(
+            "inc3",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: None,
+                last_updated: 200,
+                is_forbidden: true,
+                forbidden_reason: Some("403 forbidden".to_string()),
+            }),
+            false,
+            false,
+        );
+        merge_duplicate_profile(&mut s3, inc3);
+        assert!(s3.quota.as_ref().unwrap().is_forbidden);
+
+        // Case 4: blocked + forbidden quota merged with healthy fresh duplicate (`quota: None`)
+        let mut s4 = make_profile(
+            "s4",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Google AI Pro".to_string()),
+                last_updated: 300,
+                is_forbidden: true,
+                forbidden_reason: Some("validation required".to_string()),
+            }),
+            false,
+            true,
+        );
+        let inc4 = make_profile("inc4", None, false, false);
+        merge_duplicate_profile(&mut s4, inc4);
+        assert!(!s4.validation_blocked);
+        assert_eq!(s4.validation_url, None);
+        let q4 = s4.quota.as_ref().unwrap();
+        assert!(!q4.is_forbidden);
+        assert_eq!(q4.forbidden_reason, None);
+        assert_eq!(q4.subscription_tier.as_deref(), Some("Google AI Pro"));
+
+        // Case 5: healthy fresh survivor (`quota: None`) merged with banned + forbidden quota duplicate
+        let mut s5 = make_profile("s5", None, false, false);
+        let inc5 = make_profile(
+            "inc5",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Google AI Ultra".to_string()),
+                last_updated: 350,
+                is_forbidden: true,
+                forbidden_reason: Some("account suspended".to_string()),
+            }),
+            true,
+            false,
+        );
+        merge_duplicate_profile(&mut s5, inc5);
+        assert!(!s5.banned);
+        assert_eq!(s5.appeal_url, None);
+        let q5 = s5.quota.as_ref().unwrap();
+        assert!(!q5.is_forbidden);
+        assert_eq!(q5.forbidden_reason, None);
+        assert_eq!(q5.subscription_tier.as_deref(), Some("Google AI Ultra"));
+    }
+
+    #[test]
+    fn parse_v2_account_rejects_unsafe_or_mismatched_id() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::open_at(dir.path().to_path_buf()).unwrap();
+
+        let (acc, _) = vault
+            .upsert_grant(
+                Some("idcheck@example.com"),
+                None,
+                None,
+                GrantTrack::Unified,
+                sample_grant("1//0g_idcheck_rt"),
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+
+        let valid_raw =
+            fs::read_to_string(dir.path().join("accounts").join(format!("{}.json", acc.id)))
+                .unwrap();
+
+        // 1. Safe but mismatched embedded id vs filename
+        let mismatched_path = dir.path().join("accounts").join("spoofed-filename.json");
+        fs::write(&mismatched_path, &valid_raw).unwrap();
+        let mismatch_err = vault.load_account("spoofed-filename").unwrap_err();
+        assert!(mismatch_err.contains("ID mismatch"));
+
+        // 2. Path-traversal embedded id inside a safe filename
+        let traversal_raw = valid_raw.replace(&acc.id, "../escape");
+        let traversal_path = dir.path().join("accounts").join("safe-name.json");
+        fs::write(&traversal_path, &traversal_raw).unwrap();
+        let traversal_err = vault.load_account("safe-name").unwrap_err();
+        assert!(traversal_err.contains("Invalid account_id"));
+    }
+
+    #[test]
+    fn email_trimming_and_import_normalization_across_reconcile_upsert_and_import() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::open_at(dir.path().to_path_buf()).unwrap();
+
+        // 1. Create a profile with whitespace-padded email directly on disk + another trimmed duplicate
+        let mut grants_a = BTreeMap::new();
+        grants_a.insert(GrantTrack::Standard, sample_grant("1//0g_trim_std"));
+        let padded = AccountProfile {
+            id: "trim-a".to_string(),
+            email: "  TrimUser@Example.com  ".to_string(),
+            display_name: None,
+            project_id: None,
+            preferred_track: GrantTrack::Standard,
+            grants: grants_a,
+            telemetry: None,
+            quota: None,
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
+            created_at: 1_800_000_000,
+            last_used: 1_800_000_000,
+        };
+        vault.save_account(&padded).unwrap();
+
+        // `upsert_grant` with clean email must match the whitespace-padded stored profile
+        let (merged_upsert, created) = vault
+            .upsert_grant(
+                Some("trimuser@example.com"),
+                None,
+                None,
+                GrantTrack::Unified,
+                sample_grant("1//0g_trim_uni"),
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!created);
+        assert_eq!(merged_upsert.id, "trim-a");
+        assert_eq!(merged_upsert.email, "TrimUser@Example.com");
+
+        // 2. Import archive with:
+        // (a) existing account with whitespace email + telemetry to adopt onto a telemetry-less account
+        // (b) brand-new account with whitespace email, mismatched preferred_track, missing telemetry, and stale URLs/forbidden_reason
+        let mut existing_no_tel = vault.load_account("trim-a").unwrap();
+        existing_no_tel.telemetry = None;
+        vault.save_account(&existing_no_tel).unwrap();
+
+        let archive_path = dir.path().join("norm-archive.json");
+        let archive = serde_json::json!({
+            "magic": ARCHIVE_MAGIC,
+            "exported_at": 1_900_000_000,
+            "profiles": [
+                {
+                    "id": "import-existing",
+                    "email": "  trimuser@example.com \n",
+                    "preferred_track": "unified",
+                    "grants": {
+                        "unified": {
+                            "access_token": "ya29.imp_uni",
+                            "refresh_token": "1//0g_trim_uni_v2",
+                            "expires_in": 3600,
+                            "expires_at": 1_950_000_000,
+                            "token_type": "Bearer"
+                        }
+                    },
+                    "telemetry": {
+                        "machine_id": "m-adopted",
+                        "mac_machine_id": "mac-adopted",
+                        "dev_device_id": "dev-adopted",
+                        "sqm_id": "{SQM-ADOPTED}"
+                    },
+                    "created_at": 1_800_000_000,
+                    "last_used": 1_900_000_000
+                },
+                {
+                    "id": "import-new-dirty",
+                    "email": "  fresh@example.com  ",
+                    "preferred_track": "unified",
+                    "grants": {
+                        "standard": {
+                            "access_token": "ya29.fresh_std",
+                            "refresh_token": "1//0g_fresh_std_only",
+                            "expires_in": 3600,
+                            "expires_at": 1_950_000_000,
+                            "token_type": "Bearer"
+                        }
+                    },
+                    "telemetry": null,
+                    "quota": {
+                        "groups": [],
+                        "models": [],
+                        "last_updated": 1_900_000_000,
+                        "is_forbidden": false,
+                        "forbidden_reason": "stale error text"
+                    },
+                    "disabled": false,
+                    "banned": false,
+                    "validation_blocked": false,
+                    "validation_url": "https://accounts.google.com/stale-verify",
+                    "appeal_url": "https://support.google.com/stale-appeal",
+                    "created_at": 1_800_000_000,
+                    "last_used": 1_900_000_000
+                }
+            ]
+        });
+        fs::write(&archive_path, serde_json::to_vec_pretty(&archive).unwrap()).unwrap();
+
+        let summary = vault.import_archive(&archive_path).unwrap();
+        assert_eq!(summary.merged, 1);
+        assert_eq!(summary.imported, 1);
+
+        let updated_existing = vault.load_account("trim-a").unwrap();
+        assert_eq!(
+            updated_existing
+                .telemetry
+                .as_ref()
+                .map(|t| t.machine_id.as_str()),
+            Some("m-adopted"),
+            "Merge import must adopt incoming telemetry when existing telemetry is None"
+        );
+
+        let imported_new = vault
+            .list_accounts()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.email == "fresh@example.com")
+            .expect("trimmed imported account present");
+        assert_eq!(imported_new.preferred_track, GrantTrack::Standard);
+        assert!(imported_new.telemetry.is_some());
+        assert_eq!(imported_new.validation_url, None);
+        assert_eq!(imported_new.appeal_url, None);
+        assert_eq!(
+            imported_new
+                .quota
+                .as_ref()
+                .and_then(|q| q.forbidden_reason.as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    fn advisory_lock_drop_never_unlinks_replacement_owners_lock() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::open_at(dir.path().to_path_buf()).unwrap();
+        let lock_path = dir.path().join(ADVISORY_LOCK_FILENAME);
+
+        let guard_a = vault.acquire_advisory_lock().unwrap();
+        let token_a = fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(token_a, guard_a.owner_token);
+
+        // Simulate Guard A stalling past stale_age so Guard B legitimately takes over
+        std::thread::sleep(Duration::from_millis(25));
+        let guard_b = vault
+            .acquire_advisory_lock_with_budget(
+                Duration::from_millis(100),
+                Duration::from_millis(10),
+            )
+            .unwrap();
+        let token_b = fs::read_to_string(&lock_path).unwrap();
+        assert_ne!(token_a, token_b);
+        assert_eq!(token_b, guard_b.owner_token);
+
+        // Dropping stale Guard A MUST NOT unlink Guard B's live lock file!
+        drop(guard_a);
+        assert!(lock_path.is_file());
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), token_b);
+
+        // Dropping Guard B unlinks its own lock cleanly
+        drop(guard_b);
+        assert!(!lock_path.is_file());
+    }
+
+    #[test]
+    fn corrupt_manifest_preserves_one_time_backup_and_mutating_save_retains_existing_disk_profiles()
+    {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::open_at(dir.path().to_path_buf()).unwrap();
+
+        let (acc_a, _) = vault
+            .upsert_grant(
+                Some("a@example.com"),
+                None,
+                None,
+                GrantTrack::Standard,
+                sample_grant("1//0g_a_rt"),
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let (acc_b, _) = vault
+            .upsert_grant(
+                Some("b@example.com"),
+                None,
+                None,
+                GrantTrack::Standard,
+                sample_grant("1//0g_b_rt"),
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+
+        let manifest_path = dir.path().join("index.json");
+        let corrupt_backup_path = dir.path().join("index.json.corrupt");
+        fs::write(&manifest_path, b"{corrupt-v1").unwrap();
+
+        // Directly mutate via `save_account` (without calling `list_accounts` first)
+        let mut grants_c = BTreeMap::new();
+        grants_c.insert(GrantTrack::Unified, sample_grant("1//0g_c_rt"));
+        let acc_c = AccountProfile {
+            id: "acc-c".to_string(),
+            email: "c@example.com".to_string(),
+            display_name: None,
+            project_id: None,
+            preferred_track: GrantTrack::Unified,
+            grants: grants_c,
+            telemetry: None,
+            quota: None,
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
+            created_at: 1_900_000_000,
+            last_used: 1_900_000_000,
+        };
+        vault.save_account(&acc_c).unwrap();
+
+        // 1. One-time corrupt backup preserved exact original bytes
+        assert_eq!(fs::read(&corrupt_backup_path).unwrap(), b"{corrupt-v1");
+
+        // 2. Recovered manifest retained existing disk profiles A & B alongside new profile C
+        let manifest = vault.load_manifest().unwrap();
+        assert!(manifest.profile_ids.contains(&acc_a.id));
+        assert!(manifest.profile_ids.contains(&acc_b.id));
+        assert!(manifest.profile_ids.contains(&acc_c.id));
+
+        // 3. A second corruption event MUST NOT overwrite the original `index.json.corrupt`
+        fs::write(&manifest_path, b"{corrupt-v2").unwrap();
+        let _ = vault.list_accounts().unwrap();
+        assert_eq!(fs::read(&corrupt_backup_path).unwrap(), b"{corrupt-v1");
     }
 }
