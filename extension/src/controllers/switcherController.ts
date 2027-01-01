@@ -49,6 +49,7 @@ export class SwitcherController implements vscode.Disposable {
   private refreshInFlight: Promise<ListResponse | null> | null = null;
   private activityInFlight: Promise<void> | null = null;
   private autoCheckInFlight = false;
+  private autoCheckPending = false;
   private readonly verifyInFlight = new Set<string>();
   private isBusy = false;
   private vaultMutationEpoch = 0;
@@ -818,11 +819,16 @@ export class SwitcherController implements vscode.Disposable {
   }
 
   private async checkAutoSwitchAndAlert(state: ListResponse): Promise<void> {
-    if (this.disposed || this.isBusy || this.autoCheckInFlight) return;
+    if (this.disposed || this.isBusy) return;
+    if (this.autoCheckInFlight) {
+      this.autoCheckPending = true;
+      return;
+    }
     const active = pickPrimaryActiveAccount(state, this.preferredDisplayTarget, this.lastLocalData);
     if (!active) return;
 
     this.autoCheckInFlight = true;
+    this.autoCheckPending = false;
     try {
       const cfg = this.config.getAutoSwitchConfig();
       const liveActivePct = resolveLiveActivePoolPct(
@@ -869,7 +875,8 @@ export class SwitcherController implements vscode.Disposable {
       const bestAlternative = state.accounts.find((a) => a.id === rec.candidate_id);
       if (!bestAlternative) return;
 
-      if (cfg.enabled) {
+      const latestCfg = this.config.getAutoSwitchConfig();
+      if (latestCfg.enabled) {
         if (Date.now() - this.lastAutoSwitchAt < AUTO_SWITCH_COOLDOWN_MS) return;
         this.lastAutoSwitchAt = Date.now();
         appendSafeLog(this.output, `[AutoSwitch] ${rec.reason}`);
@@ -903,6 +910,10 @@ export class SwitcherController implements vscode.Disposable {
       });
     } finally {
       this.autoCheckInFlight = false;
+      if (this.autoCheckPending && !this.disposed && !this.isBusy && this.lastList) {
+        this.autoCheckPending = false;
+        void this.checkAutoSwitchAndAlert(this.lastList);
+      }
     }
   }
 

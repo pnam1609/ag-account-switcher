@@ -146,7 +146,9 @@ e2e.describe('07 — Multi-Thread (3 Concurrent Cascades) & Multi-Window / Multi
         slot: 'win-proj-b-active',
         workspaceName: 'project-beta-streaming',
       });
-      await peerB.getSidebarFrame();
+      const sidebarB = await peerB.getSidebarFrame();
+      await peerB.wb.executeCommand('antigravitySwitcher.refreshAll');
+      await expect(sidebarB.locator('.hero-card .hero-email')).toHaveText(alpha.email);
 
       // Initiator Project A is Idle (Case 2); Peer Project B is actively running 2 threads (Case 1)
       await wb.startFakeHub({
@@ -285,8 +287,12 @@ e2e.describe('07 — Multi-Thread (3 Concurrent Cascades) & Multi-Window / Multi
         slot: 'win-tri-c',
         workspaceName: 'project-tri-gamma-idle',
       });
-      await peerB.getSidebarFrame();
-      await peerC.getSidebarFrame();
+      const sidebarB = await peerB.getSidebarFrame();
+      const sidebarC = await peerC.getSidebarFrame();
+      await peerB.wb.executeCommand('antigravitySwitcher.refreshAll');
+      await peerC.wb.executeCommand('antigravitySwitcher.refreshAll');
+      await expect(sidebarB.locator('.hero-card .hero-email')).toHaveText(alpha.email);
+      await expect(sidebarC.locator('.hero-card .hero-email')).toHaveText(alpha.email);
 
       await wb.startFakeHub({
         activeEmail: alpha.email,

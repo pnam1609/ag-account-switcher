@@ -13,13 +13,16 @@ export interface MockGoogleAccountSeed {
   claude7d: number;
   validationBlocked?: boolean;
   validationUrl?: string;
+  validationUrlMode?: 'metadata' | 'help_links' | 'learn_more' | 'omit';
   suspended?: boolean;
   appealUrl?: string;
+  appealUrlMode?: 'metadata' | 'omit';
   genericForbidden?: boolean;
   revokedGrant?: boolean;
   summaryStatus503?: boolean;
   totalOutage?: boolean;
   omitUserInfoEmail?: boolean;
+  quotaDelayMs?: number;
 }
 
 export const DEFAULT_MOCK_ACCOUNTS: readonly MockGoogleAccountSeed[] = [
@@ -119,13 +122,16 @@ export class MockGoogleCloudServer {
         | 'claude7d'
         | 'validationBlocked'
         | 'validationUrl'
+        | 'validationUrlMode'
         | 'suspended'
         | 'appealUrl'
+        | 'appealUrlMode'
         | 'genericForbidden'
         | 'revokedGrant'
         | 'summaryStatus503'
         | 'totalOutage'
         | 'omitUserInfoEmail'
+        | 'quotaDelayMs'
       >
     >,
   ): void {
@@ -314,6 +320,9 @@ export class MockGoogleCloudServer {
         res.end(JSON.stringify({ error: 'unauthorized' }));
         return;
       }
+      if (authedAcc.quotaDelayMs && authedAcc.quotaDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, authedAcc.quotaDelayMs));
+      }
       if (authedAcc.totalOutage || authedAcc.summaryStatus503) {
         res.writeHead(503, { 'Content-Type': 'application/json' });
         res.end(
@@ -331,6 +340,60 @@ export class MockGoogleCloudServer {
         const validationUrl =
           authedAcc.validationUrl ??
           `https://accounts.google.com/signin/v2/challenge/selection?flowName=GlifWebSignIn&email=${encodeURIComponent(authedAcc.email)}`;
+        const mode = authedAcc.validationUrlMode ?? 'metadata';
+        let details: unknown[];
+        if (mode === 'omit') {
+          details = [
+            {
+              '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+              reason: 'VALIDATION_REQUIRED',
+              domain: 'cloudcode-pa.googleapis.com',
+            },
+          ];
+        } else if (mode === 'help_links') {
+          details = [
+            {
+              '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+              reason: 'VALIDATION_REQUIRED',
+              domain: 'cloudcode-pa.googleapis.com',
+            },
+            {
+              '@type': 'type.googleapis.com/google.rpc.Help',
+              links: [
+                {
+                  description: 'General policy overview',
+                  url: 'https://support.google.com/cloud/answer/general-policy',
+                },
+                {
+                  description: 'Verify your account',
+                  url: validationUrl,
+                },
+              ],
+            },
+          ];
+        } else if (mode === 'learn_more') {
+          details = [
+            {
+              '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+              reason: 'VALIDATION_REQUIRED',
+              domain: 'cloudcode-pa.googleapis.com',
+              metadata: {
+                validation_learn_more_url: validationUrl,
+              },
+            },
+          ];
+        } else {
+          details = [
+            {
+              '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+              reason: 'VALIDATION_REQUIRED',
+              domain: 'cloudcode-pa.googleapis.com',
+              metadata: {
+                validation_url: validationUrl,
+              },
+            },
+          ];
+        }
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -338,16 +401,7 @@ export class MockGoogleCloudServer {
               code: 403,
               message: 'Verify your account to continue using Gemini Code Assist.',
               status: 'PERMISSION_DENIED',
-              details: [
-                {
-                  '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
-                  reason: 'VALIDATION_REQUIRED',
-                  domain: 'cloudcode-pa.googleapis.com',
-                  metadata: {
-                    validation_url: validationUrl,
-                  },
-                },
-              ],
+              details,
             },
           }),
         );
@@ -357,6 +411,15 @@ export class MockGoogleCloudServer {
         const appealUrl =
           authedAcc.appealUrl ??
           `https://support.google.com/accounts/contact/disabled2?email=${encodeURIComponent(authedAcc.email)}`;
+        const mode = authedAcc.appealUrlMode ?? 'metadata';
+        const errorInfo: Record<string, unknown> = {
+          '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+          reason: 'TOS_VIOLATION',
+          domain: 'cloudcode-pa.googleapis.com',
+        };
+        if (mode !== 'omit') {
+          errorInfo.metadata = { appeal_url: appealUrl };
+        }
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -364,16 +427,7 @@ export class MockGoogleCloudServer {
               code: 403,
               message: 'Account has been disabled due to Terms of Service violation.',
               status: 'PERMISSION_DENIED',
-              details: [
-                {
-                  '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
-                  reason: 'TOS_VIOLATION',
-                  domain: 'cloudcode-pa.googleapis.com',
-                  metadata: {
-                    appeal_url: appealUrl,
-                  },
-                },
-              ],
+              details: [errorInfo],
             },
           }),
         );
