@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use uuid::Uuid;
 
 const SUMMARIES_PROTO_FILE: &str = "agyhub_summaries_proto.pb";
+pub const CLI_SUMMARIES_PROTO_FILE: &str = "jetbox_summaries_proto.pb";
 const SUMMARIES_SQLITE_FILE: &str = "conversation_summaries.db";
 const CONVERSATIONS_DIR: &str = "conversations";
 const DAEMON_DIR: &str = "daemon";
@@ -25,7 +26,11 @@ const EXECUTOR_TERMINATION_REASON_USER_CANCELED: u64 = 2;
 const EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL: u64 = 4;
 
 fn default_antigravity_data_dir() -> Option<PathBuf> {
-    crate::sandbox::resolve_home_dir().map(|h| h.join(".gemini").join("antigravity"))
+    crate::targets::keyring_store::resolve_gemini_root_dir().map(|g| g.join("antigravity"))
+}
+
+fn default_antigravity_cli_data_dir() -> Option<PathBuf> {
+    crate::targets::keyring_store::resolve_gemini_root_dir().map(|g| g.join("antigravity-cli"))
 }
 
 /// Strictly accept canonical UUID-like or safe ASCII cascade identifiers (`[a-zA-Z0-9_-]{1,128}`)
@@ -464,6 +469,38 @@ pub fn preserve_interrupted_cascades_in_dir(
     apply_staggered_cascade_checkpoint_in_dir(ag_dir, cascade_ids, &[])
 }
 
+/// Preserve active `RUNNING` conversations in `~/.gemini/antigravity-cli/` (`conversation_summaries.db`
+/// and `jetbox_summaries_proto.pb`, plus `agyhub_summaries_proto.pb` if present) right before the
+/// shared local CLI server (`agy server`) restarts so `collectInterruptedConversationsLocked`
+/// resumes in-flight CLI turns automatically on the new account.
+pub fn preserve_cli_interrupted_cascades(cascade_ids: &[String]) -> Result<usize, String> {
+    let Some(cli_dir) = default_antigravity_cli_data_dir() else {
+        return Ok(0);
+    };
+    preserve_cli_interrupted_cascades_in_dir(&cli_dir, cascade_ids)
+}
+
+pub fn preserve_cli_interrupted_cascades_in_dir(
+    cli_dir: &Path,
+    cascade_ids: &[String],
+) -> Result<usize, String> {
+    let count = apply_staggered_cascade_checkpoint_in_dir_with_proto(
+        cli_dir,
+        CLI_SUMMARIES_PROTO_FILE,
+        cascade_ids,
+        &[],
+    )?;
+    if cli_dir.join(SUMMARIES_PROTO_FILE).exists() {
+        let _ = apply_staggered_cascade_checkpoint_in_dir_with_proto(
+            cli_dir,
+            SUMMARIES_PROTO_FILE,
+            cascade_ids,
+            &[],
+        );
+    }
+    Ok(count)
+}
+
 /// Atomically stamp `active_ids` as `CASCADE_RUN_STATUS_RUNNING` (`not_fully_idle = true`) while
 /// temporarily holding `demoted_idle_ids` at `CASCADE_RUN_STATUS_IDLE` (`not_fully_idle = false`)
 /// across both `conversation_summaries.db` and `agyhub_summaries_proto.pb`.
@@ -484,6 +521,20 @@ pub fn apply_staggered_cascade_checkpoint(
 
 pub fn apply_staggered_cascade_checkpoint_in_dir(
     ag_dir: &Path,
+    active_ids: &[String],
+    demoted_idle_ids: &[String],
+) -> Result<usize, String> {
+    apply_staggered_cascade_checkpoint_in_dir_with_proto(
+        ag_dir,
+        SUMMARIES_PROTO_FILE,
+        active_ids,
+        demoted_idle_ids,
+    )
+}
+
+pub fn apply_staggered_cascade_checkpoint_in_dir_with_proto(
+    ag_dir: &Path,
+    proto_file_name: &str,
     active_ids: &[String],
     demoted_idle_ids: &[String],
 ) -> Result<usize, String> {
@@ -589,11 +640,12 @@ pub fn apply_staggered_cascade_checkpoint_in_dir(
         }
     }
 
-    // 2. Patch (or create if SQLite had the summary) `agyhub_summaries_proto.pb`, which
-    //    `jetbox_summaries_store.collectInterruptedConversationsLocked` reads on `--hub` startup.
-    let pb_path = ag_dir.join(SUMMARIES_PROTO_FILE);
+    // 2. Patch (or create if SQLite had the summary) the target summaries protobuf file
+    //    (`agyhub_summaries_proto.pb` or `jetbox_summaries_proto.pb`), which
+    //    `jetbox_summaries_store.collectInterruptedConversationsLocked` reads on startup.
+    let pb_path = ag_dir.join(proto_file_name);
     let existing_pb = if pb_path.exists() {
-        fs::read(&pb_path).map_err(|e| format!("Failed reading {}: {}", SUMMARIES_PROTO_FILE, e))?
+        fs::read(&pb_path).map_err(|e| format!("Failed reading {}: {}", proto_file_name, e))?
     } else {
         Vec::new()
     };
@@ -769,7 +821,15 @@ fn summary_proto_has_active_running_flags(raw: &[u8]) -> bool {
 /// carries `status = RUNNING (2)` and `not_fully_idle = true` (i.e. was NOT overwritten back to
 /// `IDLE` by a sibling open IDE's `agy --hub` periodic flush while the restarted IDE is booting).
 pub fn all_cascades_marked_running_in_pb(ag_dir: &Path, cascade_ids: &[String]) -> bool {
-    let pb_path = ag_dir.join(SUMMARIES_PROTO_FILE);
+    all_cascades_marked_running_in_proto_file(ag_dir, SUMMARIES_PROTO_FILE, cascade_ids)
+}
+
+pub fn all_cascades_marked_running_in_proto_file(
+    ag_dir: &Path,
+    proto_file_name: &str,
+    cascade_ids: &[String],
+) -> bool {
+    let pb_path = ag_dir.join(proto_file_name);
     let Ok(pb) = fs::read(pb_path) else {
         return false;
     };
@@ -1598,6 +1658,64 @@ mod tests {
         assert!(all_cascades_marked_running_in_pb(
             ag_dir,
             &[peer_cid.to_string()]
+        ));
+    }
+
+    #[test]
+    fn preserve_cli_interrupted_cascades_in_dir_patches_jetbox_summaries_proto_and_sqlite() {
+        let tmp = TempDir::new().unwrap();
+        let cli_dir = tmp.path();
+        let conv_dir = cli_dir.join(CONVERSATIONS_DIR);
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let cli_cid = "c11c11c1-2222-4444-8888-99990000aaaa";
+        fs::write(conv_dir.join(format!("{}.db", cli_cid)), b"cli-conv-db").unwrap();
+
+        let sql_path = cli_dir.join(SUMMARIES_SQLITE_FILE);
+        let conn = Connection::open(&sql_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                killed NUMERIC NOT NULL DEFAULT 0,
+                raw_summary BLOB
+            );",
+        )
+        .unwrap();
+
+        let mut idle_blob = codec::encode_string_tag(1, "Active agy CLI Turn");
+        idle_blob.extend_from_slice(&codec::encode_varint_tag(2, 14));
+        idle_blob.extend_from_slice(&codec::encode_string_tag(4, cli_cid));
+        idle_blob.extend_from_slice(&codec::encode_varint_tag(5, CASCADE_RUN_STATUS_IDLE));
+        idle_blob.extend_from_slice(&codec::encode_varint_tag(
+            28,
+            EXECUTOR_TERMINATION_REASON_USER_CANCELED,
+        ));
+
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Active agy CLI Turn', 14, 'CASCADE_RUN_STATUS_IDLE', 0, 0, ?2)",
+            params![cli_cid, &idle_blob],
+        )
+        .unwrap();
+        drop(conn);
+
+        let initial_jb = encode_summaries_map_entry(cli_cid, &idle_blob);
+        fs::write(cli_dir.join(CLI_SUMMARIES_PROTO_FILE), &initial_jb).unwrap();
+
+        let count =
+            preserve_cli_interrupted_cascades_in_dir(cli_dir, &[cli_cid.to_string()]).unwrap();
+        assert_eq!(count, 1);
+        assert!(all_cascades_marked_running_in_proto_file(
+            cli_dir,
+            CLI_SUMMARIES_PROTO_FILE,
+            &[cli_cid.to_string()]
+        ));
+        assert!(all_cascades_marked_running_in_sqlite(
+            cli_dir,
+            &[cli_cid.to_string()]
         ));
     }
 }

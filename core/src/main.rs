@@ -68,7 +68,7 @@ async fn async_main(raw_args: &[String], json_mode: bool) -> ExitCode {
             println!("ag-switcher-core {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        "ping" => handle_ping(json_mode),
+        "ping" => handle_ping(cmd_args, json_mode),
         "status" => handle_status(cmd_args, json_mode),
         "hub-status" => handle_hub_status(cmd_args, json_mode).await,
         "recommend-fallback" => handle_recommend_fallback(cmd_args, json_mode),
@@ -101,7 +101,10 @@ fn init_logging() {
         .try_init();
 }
 
-fn handle_ping(json_mode: bool) -> ExitCode {
+fn handle_ping(args: &[&str], json_mode: bool) -> ExitCode {
+    if args.contains(&"--ensure-cli-shared-server") {
+        let _ = targets::keyring_store::ensure_cli_shared_server_auto_start();
+    }
     match Vault::open_default() {
         Ok(vault) => {
             let payload = PingResponse {
@@ -539,6 +542,7 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
     let targets_arg = find_flag_value(args, "--targets").unwrap_or("all");
     let sync_wsl = args.contains(&"--sync-wsl");
     let is_auto = args.contains(&"--auto");
+    let cli_auto_shared_server = !args.contains(&"--no-cli-auto-shared-server");
     let initiator_host_pid = match find_flag_value(args, "--host-pid") {
         Some(raw) => match raw.parse::<u32>() {
             Ok(pid) if pid > 0 => Some(pid),
@@ -558,13 +562,14 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
     };
 
-    match targets::execute_account_switch(
+    match targets::execute_account_switch_with_options(
         &vault,
         id,
         targets_arg,
         sync_wsl,
         is_auto,
         initiator_host_pid,
+        cli_auto_shared_server,
     )
     .await
     {

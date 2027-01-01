@@ -24,10 +24,11 @@
 
 - **Minimalist 2-Tab UI (`Accounts` & `Activity`)**: Designed around *Quiet Operate Minimalism* (`92%` architectural neutrals paired with eye-friendly **v2.3 Soft Semantic Colors** — sky blue for Gemini, warm orange for Claude, pastel tier pills, and color-by-exception signals) with 100% `var(--vscode-*)` token parity across all 4 VS Code themes (**Dark Modern**, **Light Modern**, **High Contrast Dark**, **High Contrast Light**) and a verified `240px` narrow sidebar layout.
 - **Glanceable Status Bar & Streamlined Hover Tooltip**: Single right-aligned Status Bar item using the custom app logo (`$(ag-switcher-logo)`) and compact email-free Gemini quota format (`5h: 94% · 7d: 88%`). Hovering opens a read-only, 4-theme tooltip with active account identity, tier badge, vector `5h`/`7d` progress bars for **Gemini** and **Claude / 3P** with reset timers, and a compact status summary (`Auto-Switch · Clients`).
-- **Zero-Interrupt In-Place Hub Reconnect & Active-Chat Auto-Resume**:
-  1. **Per-Window Adaptive Switch (Zero Window Closes):** Switches accounts across open VS Code, VS Code forks, and Antigravity IDE windows **without closing your editor or interrupting integrated terminals, tasks, or debug sessions**. Idle windows (**Case 2**) switch in-place via `GetAuthStatus` (`0` hub kills, `0` Antigravity extension restarts), while active-thread windows (**Case 1**) update OS Keyring (`Unified 2.40+` & `Standard` slots) + `~/.gemini/*`, recycle only that window's child `agy --hub` daemon, stamp active conversation resume checkpoints (`cascade_resume.rs`, staggered per window across multiple concurrent editors), and trigger `antigravity.reconnect` at `0ms` backoff so open chat threads (`/c/<id>`) and in-progress AI tasks continue automatically on the new account.
-  2. **Non-Closing Desktop Hot-Switch & Stopped Apps Stay Closed:** Running standalone `Antigravity Desktop` (`AG App`) hot-reloads its child `language_server` processes in-place without closing the window, while stopped desktop/IDE targets receive silent `credentials_only` updates without launching unwanted windows.
-- **Auto-Switch on Low Quota**: Automatically rotates to the healthiest standby account when remaining quota drops to or below your threshold (`0–50%`, monitoring `any`, `gemini`, or `claude`), protected by a fail-closed host/WSL `agy` CLI guard and 60-second cooldown.
+- **Zero-Interrupt In-Place Hub Reconnect & Active-Chat Auto-Resume (IDE, `AG App` & `agy` CLI)**:
+  1. **Per-Window Adaptive IDE Switch (Zero Window Closes):** Switches accounts across open VS Code, VS Code forks, and Antigravity IDE windows **without closing your editor or interrupting integrated terminals, tasks, or debug sessions**. Idle windows (**Case 2**) switch in-place via `GetAuthStatus` (`0` hub kills, `0` Antigravity extension restarts), while active-thread windows (**Case 1**) update OS Keyring (`Unified 2.40+` & `Standard` slots) + `~/.gemini/*`, recycle only that window's child `agy --hub` daemon, stamp active conversation resume checkpoints (`cascade_resume.rs`, staggered per window across multiple concurrent editors), and trigger `antigravity.reconnect` at `0ms` backoff so open chat threads (`/c/<id>`) and in-progress AI tasks continue automatically on the new account.
+  2. **Zero-Interrupt `Antigravity Desktop` (`AG App`) Auto-Resume & Stopped Apps Stay Closed:** Open `Antigravity Desktop` (`v2.42+`) windows participate in the same adaptive pipeline — switching idle Desktop hubs silently in-place via `GetAuthStatus` (`0` restarts) and hot-restarting active-thread Desktop `language_server` instances with self-restart exit code `42` (`0ms` respawn, `0` crash-counter increments) + staggered `cascade_resume` checkpoints so `AG App` reloads directly inside `/c/<id>` and resumes running chat turns without closing the window, while stopped desktop/IDE apps receive silent `credentials_only` updates without launching.
+  3. **Zero-Interrupt `agy` CLI Shared Server Auto-Resume:** Automatically provisions `"sharedServer": "auto-start"` in `~/.gemini/antigravity-cli/settings.json` (when unset, configurable via `antigravitySwitcher.cliAutoEnableSharedServer`) and hot-switches running `agy server` daemons (`cli-server.json`) — switching idle CLI servers via `GetAuthStatus` and preserving active CLI turns across `jetbox_summaries_proto.pb` & `conversation_summaries.db` so open terminal TUIs reconnect automatically and continue streaming.
+- **Auto-Switch on Low Quota**: Automatically rotates to the healthiest standby account when remaining quota drops to or below your threshold (`0–50%`, monitoring `any`, `gemini`, or `claude`), seamlessly resuming shared-server `agy` CLI and `AG App` sessions while failing closed on unmanaged standalone `agy --no-server` sessions + 60-second cooldown.
 - **Activity & Cost Explorer**: Inspect token volume, estimated cost, cache hit ratio, daily rhythm charts, and model-family distribution (`24h` / `7d` / `30d` / `All`) inside the `Activity` tab or full-width Editor Explorer.
 - **Cross-Platform Native Rust Core (6 Targets)**: Prebuilt zero-dependency sidecars (with bundled `rusqlite` and `rustls-tls`) for `win32-x64`, `win32-arm64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, and `linux-arm64`, plus a Universal `.vsix` package.
 
@@ -55,6 +56,24 @@ flowchart LR
 
 - **Zero native `.node` addons & zero background daemons:** Extension Host stays slim (`esbuild` bundle) and spawns short-lived `ag-switcher-core --json` invocations (`0 MB` idle sidecar RAM).
 - **Zero raw secrets in IPC or UI:** OAuth tokens remain encrypted at rest in `~/.antigravity-switcher/` and never appear in `protocol.rs`, `stdout`, `OutputChannel`, tooltips, or Webview DOM.
+
+---
+
+## Zero-Interrupt `agy` CLI Setup (`Shared Server` Mode)
+
+`agy` CLI (`v1.6.7+`) supports two runtime modes: **Standalone Embedded** (`sharedServer: "off"` / `--no-server`, where the terminal UI and OAuth token cache share a single process) and **Shared Local CLI Server** (`sharedServer: "auto-start"`, where terminal sessions attach as thin clients to a background `agy server` daemon that auto-reconnects on restart).
+
+- **Enabled Out of the Box:** When `antigravitySwitcher.cliAutoEnableSharedServer` is `true` (the default), **AG Account Switcher** non-destructively sets `"sharedServer": "auto-start"` in `~/.gemini/antigravity-cli/settings.json` (on Host and running WSL2 distros whenever `sharedServer` has not been configured yet, never overwriting an explicit `"off"` / `"attach"` user preference). Any `agy` terminal session opened afterward automatically preserves its screen and resumes in-progress turns during account switches. *(If an `agy` terminal was already open in standalone mode before installing the extension, open a new `agy` session once for `auto-start` to take effect.)*
+- **Manual `agy` CLI Configuration (Optional):**
+  - **Inside `agy` TUI:** Launch `agy` -> run `/config` -> set **`Shared Server`** to **`auto-start`**.
+  - **One-line CLI command (macOS / Linux / WSL2):**
+    ```bash
+    python3 -c 'import json,os; p=os.path.expanduser("~/.gemini/antigravity-cli/settings.json"); os.makedirs(os.path.dirname(p),exist_ok=True); d=json.load(open(p)) if os.path.exists(p) else {}; d["sharedServer"]="auto-start"; json.dump(d,open(p,"w"),indent=2)'
+    ```
+  - **One-line CLI command (Windows PowerShell):**
+    ```powershell
+    $p="$HOME\.gemini\antigravity-cli\settings.json"; New-Item -ItemType Directory -Force (Split-Path $p) | Out-Null; $d=if(Test-Path $p){Get-Content $p -Raw|ConvertFrom-Json -AsHashtable}else{@{}}; $d['sharedServer']='auto-start'; $d|ConvertTo-Json -Depth 10|Set-Content $p -Encoding UTF8
+    ```
 
 ---
 
