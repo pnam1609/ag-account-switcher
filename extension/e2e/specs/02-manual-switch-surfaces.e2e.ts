@@ -138,13 +138,16 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
       });
     expect(prevented).toBe(true);
 
-    // 2. Open Standby `[⋯]` overflow menu -> click `Add OAuth Channel…` -> verify 3-channel QuickPick opens
+    // 2. Open Standby `[⋯]` overflow menu -> verify `Add OAuth Channel` + `Unified 2.40+ · Enterprise` sublabel -> click -> verify 3-channel QuickPick opens
     await sidebar
       .locator('.standby-card[data-account-id="acc-beta"] [data-action="toggle-card-menu"]')
       .click();
-    await sidebar
-      .locator('.standby-card[data-account-id="acc-beta"] [data-action="add-account-channel"]')
-      .click();
+    const channelMenuItem = sidebar.locator(
+      '.standby-card[data-account-id="acc-beta"] [data-action="add-account-channel"]',
+    );
+    await expect(channelMenuItem.locator('.card-menu-title')).toHaveText('Add OAuth Channel');
+    await expect(channelMenuItem.locator('.card-menu-sub')).toHaveText('Unified 2.40+ · Enterprise');
+    await channelMenuItem.click();
 
     const qpWidget = page.locator('.quick-input-widget');
     await expect(qpWidget).toBeVisible();

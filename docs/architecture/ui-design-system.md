@@ -79,13 +79,13 @@ Zero hardcoded UI chrome hex colors are allowed in extension CSS or TypeScript. 
 2. **Automation Pod (1-row hairline card):**
    - **`Auto-Switch` Row:** Toggle switch + 2 separated hairline micro-chips (`[≤ 5% ▾]` `[Any ▾]`, centered horizontally & vertically; both chips remain visible and operable down to `240px`).
 3. **Active Account Hero Card:**
-   - **Identity Row:** `6px` green active dot + flex-expanding truncated email (`min-width: 0; ellipsis`) + right-aligned pastel `TierPill` (`Ultra`) + **`[⋯]` Overflow Menu** button (`Add OAuth Channel…`, `Copy Refresh Token`, and `Delete Account` with verb-named modal confirmation naming the fallback account).
+   - **Identity Row:** `6px` green active dot + flex-expanding truncated email (`min-width: 0; ellipsis`) + right-aligned pastel `TierPill` (`Ultra`) + **`[⋯]` Overflow Menu** button (`Add OAuth Channel` with `Unified 2.40+ · Enterprise` sublabel, `Copy Refresh Token`, and `Delete Account` with verb-named modal confirmation naming the fallback account).
    - **Gemini Pool (always expanded, top):** 4-column window rows (`[🕐 5h]` / `[🕐 7d]` | track | `%` | individual reset countdown or `—`).
    - **Claude Pool (below Gemini):**
      - At `>= 261px`: Full `5h` + `7d` rows aligned identically to Gemini (with clock icons and individual reset countdowns).
      - At `<= 260px` (`@container (max-width: 260px)`): Automatically collapses into a native `<details>` disclosure (`▸ Claude   5h 85% · 7d 62%`) so the sidebar stays scannable without vertical bloat or horizontal overflow.
 4. **Standby List (`STANDBY · N`):**
-   - Each standby card displays a collapsible toggle button (`▸`/`▾` + `email` ellipsis) + right-aligned monochrome `TierPill` + **`[⇄]` Switch** (`v2 / GhostIconButton`) + **`[⋯]` Overflow Menu** (`Add OAuth Channel…`, `Copy Refresh Token`, and `Delete Account`) on row 1.
+   - Each standby card displays a collapsible toggle button (`▸`/`▾` + `email` ellipsis) + right-aligned monochrome `TierPill` + **`[⇄]` Switch** (`v2 / GhostIconButton`) + **`[⋯]` Overflow Menu** (`Add OAuth Channel` with `Unified 2.40+ · Enterprise` sublabel, `Copy Refresh Token`, and `Delete Account`) on row 1.
    - Collapsed by default: displays **Gemini `5h` + `7d`** rows (with clock icons and individual reset timers) so users can compare manual switch targets at a glance.
    - Expanded on click (`▾`): reveals **`Gemini`** and **`Claude`** labeled sections with full `5h` + `7d` rows and reset timers, persisting expanded state across auto-refreshes.
    - Validation-blocked / expired accounts display a coral alert icon, `[Verify]` button, and single-line copy (`Session expired · Re-authentication required`).

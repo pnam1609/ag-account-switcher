@@ -686,6 +686,34 @@ body.ag-theme-recalc {
   color: var(--ag-error);
 }
 
+.card-menu-opt.has-sub {
+  align-items: flex-start;
+}
+
+.card-menu-opt.has-sub .ico {
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+
+.card-menu-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.card-menu-title {
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.card-menu-sub {
+  font-size: 9.5px;
+  font-weight: 400;
+  color: var(--ag-fg-muted);
+}
+
 .card-divider {
   height: 1px;
   background: var(--ag-border-subtle);
