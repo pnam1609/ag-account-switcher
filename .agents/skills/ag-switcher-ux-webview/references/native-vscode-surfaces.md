@@ -42,7 +42,7 @@ Tailored to **AG Account Switcher (`ag-account-switcher`)** from official `micro
   - Multi-step flows (e.g., Channel Picker -> Remote/SSH manual callback `InputBox`): include step progress (`1/2`, `2/2`) in `title` and keep `<= 3` steps (never build a complex wizard in QuickPick).
 - **Command Palette (`contributes.commands`):**
   - Use the `"category": "Antigravity"` field on every user-facing command instead of manually prepending `"Antigravity: "` to `title`.
-  - Hide item-context-only commands (`switchAccountTarget`, `addAccountChannel`, `removeAccount`, `copyAccountToken`) from `commandPalette` using `"when": "false"` unless they gracefully prompt for an account when invoked without context.
+  - Hide item-context-only commands (`switchAccountTarget`, `addAccountChannel`) from `commandPalette` using `"when": "false"`; keep `removeAccount` and `copyAccountToken` visible in Command Palette so invoking them without context opens an interactive account picker.
   - Never use emojis in command titles; never overwrite built-in VS Code keybindings.
 
 ---
@@ -54,8 +54,8 @@ Tailored to **AG Account Switcher (`ag-account-switcher`)** from official `micro
   2. `2_manage` — object management (`@0` Copy Account Refresh Token, `@1` Add Unified 2.40+ / Enterprise OAuth Channel…, `@2` Add Account by Token…).
   3. `3_danger` — destructive actions ALWAYS last (`@1` Remove Account).
 - **Parity Rules:**
-  - Every inline card action (`[⇄]` Switch, `[🔑]` Copy Refresh Token) MUST also appear in the card's native context menu.
-  - Use `when` (`webviewSection == accountCard`) to scope card actions cleanly.
+  - Card actions (`[⇄]` Switch plus `[⋯]` overflow menu containing `Copy Refresh Token` & `Delete Account`) MUST also appear in the card's native context menu.
+  - Use `when` (`webviewId == antigravitySwitcher.accountsView && webviewSection == accountCard`) on `menus["webview/context"]` — NEVER `view ==` (VS Code workbench only injects `webviewId` into the `webview/context` overlay).
   - Use **Title Case** for labels, and end with `…` whenever the command opens a picker, dialog, or confirmation.
   - Keep menus concise (`<= 5` groups, `<= 15` items).
 

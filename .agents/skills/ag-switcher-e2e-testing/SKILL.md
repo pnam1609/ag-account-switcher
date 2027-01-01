@@ -41,8 +41,8 @@ Distilled from `cline/cline` (`_electron.launch` + `@vscode/test-electron`), `mi
 
 | Spec File | Fixture | CI / Local | Covered End-to-End Scenarios |
 | :--- | :---: | :---: | :--- |
-| `01-onboarding-and-vault.e2e.ts` | `e2e` | 3-OS CI + Local | Empty state, QuickInput `addAccountByToken` (`ya29.` reject + exchange), `captureCurrent`, 32-account/150-char stress, `[🔑]` clipboard, VS Code native modal remove + tombstone vs restore |
-| `02-manual-switch-surfaces.e2e.ts` | `e2e` | 3-OS CI + Local | Sidebar `[⇄]`, Status Bar -> QuickPick sort & switch, `data-vscode-context` menu dispatch, target picker + WSL sync, offline-only `state.vscdb` + `.vscdb.backup` byte-identity |
+| `01-onboarding-and-vault.e2e.ts` | `e2e` | 3-OS CI + Local | Empty state, QuickInput `addAccountByToken` (`ya29.` reject + exchange), `captureCurrent`, 32-account/150-char stress, Hero `[⋯]` menu clipboard, Standby `[⋯]` modal `'Delete'` + tombstone vs restore |
+| `02-manual-switch-surfaces.e2e.ts` | `e2e` | 3-OS CI + Local | Sidebar `[⇄]`, Status Bar -> QuickPick sort & switch + inline `[🔑]`/`[🗑]` buttons, argumentless Command Palette pickers, `data-vscode-context` menu dispatch, target picker + WSL sync, offline-only `state.vscdb` + `.vscdb.backup` byte-identity |
 | `03-autoswitch-and-alerts.e2e.ts` | `e2e` | 3-OS CI + Local | Low-quota toast + `Mute` + recovery unmute, Control Pod `0s` failover, native Settings UI `0s` failover, `1.5s` cooldown chaining (`Acc 1->2->3`), fail-closed `agy` CLI guard |
 | `04-active-thread-hot-reconnect.e2e.ts` | `e2e` | 3-OS CI + Local | `Case 2` idle `GetAuthStatus` (`0` kills), `Case 1` active cascade `RUNNING` `.pb` + `antigravity.reconnect` resume, `Case 2->1` stall promotion, `.reconnect-peers.json` PID scoping |
 | `05-activity-explorer-and-themes.e2e.ts` | `e2e` | 3-OS CI + Local | `Activity` tab ranges & `<= 4` model / `<= 3` thread caps, `Activity & Cost Explorer` + live `modelPricing`, 4-theme parity (`Dark`/`Light`/`HC`), strict CSP & XSS defense |

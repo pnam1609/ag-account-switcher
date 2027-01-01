@@ -26,7 +26,7 @@ Covers `extension/src/extension.ts`, `extension/src/commands/registerCommands.ts
 ## `TC-EXT-003` — All 14 Command Handlers, Input Validation & Modal Cancel Safety
 - **Tier:** `[AI-AUTO]` · **OS:** Windows, Linux, macOS
 - **Automated In:** `extension/test/run-qa.mjs` (`ConfigStore CON-005 Cliffs, Logger Secret Redaction, All 14 Commands...`)
-- **Trigger:** Invoke `addAccountByToken` (testing `validateInput` on empty/`ya29.*`/`1//*` + 2-step `EMAIL_REQUIRED` retry), `removeAccount` (modal Cancel `undefined` vs `'Remove'`), `switchAccount`, `switchAccountTarget`, `copyAccountToken`, `addAccountChannel`, `captureCurrent`, `refreshAll`, `exportBackup`, `importBackup`, `openActivityExplorer`, and `openSettings`.
+- **Trigger:** Invoke `addAccountByToken` (testing `validateInput` on empty/`ya29.*`/`1//*` + 2-step `EMAIL_REQUIRED` retry), `removeAccount` (modal Cancel `undefined` vs `'Delete'`, active-account fallback auto-switch, and argumentless Command Palette QuickPick picker), `switchAccount`, `switchAccountTarget`, `copyAccountToken` (explicit & argumentless picker), `addAccountChannel`, `captureCurrent`, `refreshAll`, `exportBackup`, `importBackup`, `openActivityExplorer`, and `openSettings`.
 - **Expected Invariants:**
   1. `addAccountByToken` rejects `ya29.` short-lived access tokens upfront and prompts for `@` email when `CoreError('EMAIL_REQUIRED')` is returned.
   2. Dismissing/canceling `removeAccount`, target/channel QuickPicks, or file dialogs executes `0` destructive sidecar mutations.
