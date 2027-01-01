@@ -755,3 +755,115 @@ fn google_action_url_extraction_and_sanitization_reject_phishing_and_fall_back_s
         Some("https://accounts.google.com/v3/signin/continue?plt=SAFE")
     );
 }
+
+#[tokio::test]
+async fn suspended_preserves_tier_redacts_secrets_and_upsert_grant_clears_forbidden_quota() {
+    let tmp = tempdir().expect("tempdir");
+    let vault = Vault::open_at(tmp.path().to_path_buf()).expect("open vault");
+
+    let (mut acc, _) = vault
+        .upsert_grant(
+            Some("tier.preserve@example.com"),
+            None,
+            Some("proj-ultra".to_string()),
+            GrantTrack::Unified,
+            fresh_grant("preserve_tok"),
+            None,
+            false,
+        )
+        .expect("upsert")
+        .expect("profile");
+    acc.quota = Some(QuotaSnapshot {
+        groups: Vec::new(),
+        models: Vec::new(),
+        subscription_tier: Some("Google AI Ultra".to_string()),
+        last_updated: 1_800_000_000,
+        is_forbidden: false,
+        forbidden_reason: None,
+    });
+    vault.save_account(&acc).expect("seed ultra tier");
+
+    let base = spawn_cloudcode_mock(|req| {
+        if req.contains("/loadCodeAssist") {
+            (403, r#"{"error":{"code":403,"message":"denied"}}"#.to_string())
+        } else if req.contains("/retrieveUserQuotaSummary") {
+            (
+                403,
+                r#"{"error":{"message":"TOS_VIOLATION: Account has been disabled bearer ya29.LEAKED_ACCESS_TOKEN_99999"}}"#
+                    .to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+
+    let load_url = format!("{}/loadCodeAssist", base);
+    let sum_url = format!("{}/retrieveUserQuotaSummary", base);
+    let mod_url = format!("{}/fetchAvailableModels", base);
+    let load_arr = [load_url.as_str()];
+    let sum_arr = [sum_url.as_str()];
+    let mod_arr = [mod_url.as_str()];
+    let endpoints = CloudCodeEndpoints {
+        load: &load_arr,
+        quota_summary: &sum_arr,
+        available_models: &mod_arr,
+    };
+
+    let report = refresh_vault_quotas_with_endpoints(&vault, Some(&acc.id), &endpoints)
+        .await
+        .expect("refresh");
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(
+        report.results[0].subscription_tier.as_deref(),
+        Some("Google AI Ultra"),
+        "Suspended account must preserve prior subscription_tier when loadCodeAssist returns 403"
+    );
+    assert!(
+        !report.results[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("ya29.LEAKED_ACCESS_TOKEN_99999"),
+        "QuotaRefreshReport.error must redact secrets"
+    );
+
+    let suspended = vault.load_account(&acc.id).expect("reload suspended");
+    assert!(suspended.banned);
+    assert_eq!(
+        suspended
+            .quota
+            .as_ref()
+            .and_then(|q| q.subscription_tier.as_deref()),
+        Some("Google AI Ultra")
+    );
+    assert!(
+        !suspended
+            .quota
+            .as_ref()
+            .and_then(|q| q.forbidden_reason.as_deref())
+            .unwrap_or_default()
+            .contains("ya29.LEAKED_ACCESS_TOKEN_99999"),
+        "Persisted forbidden_reason must redact secrets"
+    );
+
+    // Re-authenticating via upsert_grant must clear quota.is_forbidden & forbidden_reason too
+    let (reauthed, created) = vault
+        .upsert_grant(
+            Some("tier.preserve@example.com"),
+            None,
+            None,
+            GrantTrack::Unified,
+            fresh_grant("reauthed_tok"),
+            Some(&acc.id),
+            false,
+        )
+        .expect("reauth upsert")
+        .expect("reauth profile");
+    assert!(!created);
+    assert!(!reauthed.banned && !reauthed.validation_blocked);
+    assert!(reauthed
+        .quota
+        .as_ref()
+        .is_some_and(|q| !q.is_forbidden && q.forbidden_reason.is_none()));
+}

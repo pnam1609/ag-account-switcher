@@ -152,20 +152,24 @@ async fn refresh_single_profile(
     endpoints: &CloudCodeEndpoints<'_>,
 ) -> AccountQuotaRefreshResult {
     if let Err(refresh_err) = ensure_fresh_grants(profile, false).await {
-        let lower_err = refresh_err.to_ascii_lowercase();
+        let safe_err = crate::utils::redact::redact_secrets(&refresh_err);
+        let lower_err = safe_err.to_ascii_lowercase();
         if lower_err.contains("invalid_grant")
             || lower_err.contains("token has been expired or revoked")
+            || lower_err.contains("unauthorized_client")
+            || lower_err.contains("invalid_client")
+            || lower_err.contains("token endpoint rejected grant (400)")
+            || lower_err.contains("token endpoint rejected grant (401)")
         {
             let now = chrono::Utc::now().timestamp();
             profile.validation_blocked = false;
             profile.banned = false;
             profile.validation_url = None;
             profile.appeal_url = None;
-            let safe_reason = crate::utils::redact::redact_secrets(&refresh_err);
             match profile.quota {
                 Some(ref mut q) => {
                     q.is_forbidden = true;
-                    q.forbidden_reason = Some(safe_reason);
+                    q.forbidden_reason = Some(safe_err.clone());
                     q.last_updated = now;
                 }
                 None => {
@@ -175,7 +179,7 @@ async fn refresh_single_profile(
                         subscription_tier: None,
                         last_updated: now,
                         is_forbidden: true,
-                        forbidden_reason: Some(safe_reason),
+                        forbidden_reason: Some(safe_err.clone()),
                     });
                 }
             }
@@ -191,7 +195,7 @@ async fn refresh_single_profile(
                 .quota
                 .as_ref()
                 .and_then(|q| q.subscription_tier.clone()),
-            error: Some(refresh_err),
+            error: Some(safe_err),
             validation_url: None,
             appeal_url: None,
         };
@@ -284,6 +288,7 @@ async fn refresh_single_profile(
             reason,
             validation_url,
         }) => {
+            let safe_reason = crate::utils::redact::redact_secrets(&reason);
             profile.validation_blocked = true;
             profile.banned = false;
             profile.validation_url = validation_url.clone();
@@ -291,7 +296,7 @@ async fn refresh_single_profile(
             match profile.quota {
                 Some(ref mut q) => {
                     q.is_forbidden = true;
-                    q.forbidden_reason = Some(reason.clone());
+                    q.forbidden_reason = Some(safe_reason.clone());
                     q.last_updated = now;
                     if q.subscription_tier.is_none() {
                         q.subscription_tier = tier.clone();
@@ -304,7 +309,7 @@ async fn refresh_single_profile(
                         subscription_tier: tier.clone(),
                         last_updated: now,
                         is_forbidden: true,
-                        forbidden_reason: Some(reason.clone()),
+                        forbidden_reason: Some(safe_reason.clone()),
                     });
                 }
             }
@@ -315,13 +320,24 @@ async fn refresh_single_profile(
                 ok: false,
                 claude_pct: None,
                 gemini_pct: None,
-                subscription_tier: tier,
-                error: Some(reason),
+                subscription_tier: profile
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.subscription_tier.clone())
+                    .or(tier),
+                error: Some(safe_reason),
                 validation_url,
                 appeal_url: None,
             }
         }
         Err(QuotaQueryError::Suspended { reason, appeal_url }) => {
+            let safe_reason = crate::utils::redact::redact_secrets(&reason);
+            let preserved_tier = tier.clone().or_else(|| {
+                profile
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.subscription_tier.clone())
+            });
             profile.banned = true;
             profile.validation_blocked = false;
             profile.validation_url = None;
@@ -329,10 +345,10 @@ async fn refresh_single_profile(
             profile.quota = Some(QuotaSnapshot {
                 groups: Vec::new(),
                 models: Vec::new(),
-                subscription_tier: tier.clone(),
+                subscription_tier: preserved_tier.clone(),
                 last_updated: now,
                 is_forbidden: true,
-                forbidden_reason: Some(reason.clone()),
+                forbidden_reason: Some(safe_reason.clone()),
             });
             let _ = vault.save_account_if_exists(profile);
             AccountQuotaRefreshResult {
@@ -341,8 +357,8 @@ async fn refresh_single_profile(
                 ok: false,
                 claude_pct: None,
                 gemini_pct: None,
-                subscription_tier: tier,
-                error: Some(reason),
+                subscription_tier: preserved_tier,
+                error: Some(safe_reason),
                 validation_url: None,
                 appeal_url,
             }
@@ -356,7 +372,7 @@ async fn refresh_single_profile(
             match profile.quota {
                 Some(ref mut q) => {
                     q.is_forbidden = true;
-                    q.forbidden_reason = Some(safe_reason);
+                    q.forbidden_reason = Some(safe_reason.clone());
                     q.last_updated = now;
                     if q.subscription_tier.is_none() {
                         q.subscription_tier = tier.clone();
@@ -369,7 +385,7 @@ async fn refresh_single_profile(
                         subscription_tier: tier.clone(),
                         last_updated: now,
                         is_forbidden: true,
-                        forbidden_reason: Some(safe_reason),
+                        forbidden_reason: Some(safe_reason.clone()),
                     });
                 }
             }
@@ -380,8 +396,12 @@ async fn refresh_single_profile(
                 ok: false,
                 claude_pct: None,
                 gemini_pct: None,
-                subscription_tier: tier,
-                error: Some(reason),
+                subscription_tier: profile
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.subscription_tier.clone())
+                    .or(tier),
+                error: Some(safe_reason),
                 validation_url: None,
                 appeal_url: None,
             }

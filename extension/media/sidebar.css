@@ -547,6 +547,10 @@ body.ag-theme-recalc {
   flex-shrink: 0;
 }
 
+.active-dot.is-error {
+  background: var(--ag-error);
+}
+
 .acct-email {
   min-width: 0;
   overflow: hidden;

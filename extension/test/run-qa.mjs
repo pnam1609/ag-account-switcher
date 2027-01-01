@@ -3102,6 +3102,10 @@ async function runSuiteA() {
     assert.equal(resolvePreferredOAuthChannel({ channels: ['gcp'] }), 'gcp');
     assert.equal(resolvePreferredOAuthChannel({ channels: ['unified', 'standard'] }), 'standard');
     assert.equal(looksLikeOAuthTokenRefreshFailure('HTTP 400: {"error":"invalid_grant"}'), true);
+    assert.equal(
+      looksLikeOAuthTokenRefreshFailure('Token endpoint rejected grant (400): {"error":"invalid_client"}'),
+      true,
+    );
     assert.equal(looksLikeOAuthTokenRefreshFailure('VALIDATION_REQUIRED'), false);
 
     // 2. AccountCardBuilder, QuickPick & StatusBar distinguish validation_blocked vs banned vs is_forbidden

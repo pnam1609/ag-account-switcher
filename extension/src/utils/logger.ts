@@ -5,6 +5,7 @@
 import type * as vscode from 'vscode';
 import { isDiagEnabled } from '../constants';
 import { redactSecrets } from './redact';
+import { appendSandboxOutputLog } from './sandboxEnv';
 
 type OutputSink = vscode.OutputChannel;
 
@@ -77,7 +78,9 @@ export function attachOutputChannel(
 
 export function appendSafeLog(channel: OutputSink | null, line: string): void {
   if (!channel) return;
-  channel.appendLine(redactSecrets(line));
+  const redacted = redactSecrets(line);
+  channel.appendLine(redacted);
+  appendSandboxOutputLog(redacted);
 }
 
 export function createLogger(module: string): ScopedLogger {

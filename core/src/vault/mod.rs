@@ -524,6 +524,10 @@ impl Vault {
             updated.banned = false;
             updated.validation_url = None;
             updated.appeal_url = None;
+            if let Some(ref mut q) = updated.quota {
+                q.is_forbidden = false;
+                q.forbidden_reason = None;
+            }
             updated.last_used = now;
 
             self.save_account_under_lock(&updated)?;
@@ -679,6 +683,10 @@ impl Vault {
                 merged.banned = false;
                 merged.validation_url = None;
                 merged.appeal_url = None;
+                if let Some(ref mut q) = merged.quota {
+                    q.is_forbidden = false;
+                    q.forbidden_reason = None;
+                }
                 self.save_account_under_lock(&merged)?;
                 current[existing_idx] = merged;
                 summary.merged += 1;

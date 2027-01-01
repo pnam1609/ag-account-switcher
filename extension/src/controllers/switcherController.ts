@@ -465,11 +465,14 @@ export class SwitcherController implements vscode.Disposable {
           cancellable: false,
         },
         async () => {
+          this.externalWatcher.suppressVaultEvents(2_000);
           try {
             const report = await this.core.refreshQuotas(account.id);
             refreshItem = report.results.find((r) => r.account_id === account.id);
           } catch (err) {
             this.logError(`Account status check failed for ${account.email}`, err);
+          } finally {
+            this.externalWatcher.suppressVaultEvents(1_500);
           }
           if (!this.disposed) {
             await this.refreshState(false);
@@ -883,12 +886,15 @@ export class SwitcherController implements vscode.Disposable {
 
       const actionLabel = `Switch to ${bestAlternative.email}`;
       const muteLabel = 'Mute';
+      const promptMessage = activeUnhealthy
+        ? active.banned
+          ? `Antigravity account ${active.email} is suspended by Google. Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`
+          : active.validation_blocked
+            ? `Antigravity account ${active.email} requires Google verification. Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`
+            : `Antigravity account ${active.email} requires re-authentication. Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`
+        : `Antigravity quota for ${active.email} is low (${rec.active_pct ?? 0}%). Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`;
       void Promise.resolve(
-        vscode.window.showWarningMessage(
-          `Antigravity quota for ${active.email} is low (${rec.active_pct ?? 0}%). Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`,
-          actionLabel,
-          muteLabel,
-        ),
+        vscode.window.showWarningMessage(promptMessage, actionLabel, muteLabel),
       ).then(async (picked) => {
         if (this.disposed || this.isBusy) return;
         if (picked === actionLabel) {
@@ -1023,8 +1029,12 @@ export function looksLikeOAuthTokenRefreshFailure(errorText?: string | null): bo
   const lower = errorText.toLowerCase();
   return (
     lower.includes('invalid_grant') ||
+    lower.includes('token has been expired or revoked') ||
     lower.includes('token refresh failed') ||
     lower.includes('unauthorized_client') ||
+    lower.includes('invalid_client') ||
+    lower.includes('token endpoint rejected grant (400)') ||
+    lower.includes('token endpoint rejected grant (401)') ||
     lower.includes('http 400') ||
     lower.includes('http 401')
   );
