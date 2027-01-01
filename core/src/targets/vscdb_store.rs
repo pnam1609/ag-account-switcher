@@ -26,6 +26,9 @@ pub enum StorageClientKind {
 }
 
 fn platform_roaming_config_base() -> Option<PathBuf> {
+    if let Some(sb) = crate::sandbox::resolve_roaming_config_base() {
+        return Some(sb);
+    }
     #[cfg(target_os = "windows")]
     {
         std::env::var("APPDATA").ok().map(PathBuf::from)
@@ -119,7 +122,7 @@ fn collect_offline_editor_vscdb_paths(
     }
 
     if !any_editor_running {
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = crate::sandbox::resolve_home_dir() {
             let shared_db = home
                 .join(".vscode-shared")
                 .join("sharedStorage")
@@ -164,8 +167,24 @@ fn create_backup_copy(db_path: &Path) -> Result<(), String> {
     })
 }
 
+fn has_item_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ItemTable' LIMIT 1",
+        [],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
 fn decode_blob_or_text(conn: &Connection, key: &str) -> Result<Option<String>, String> {
     use rusqlite::types::ValueRef;
+
+    if !has_item_table(conn) {
+        return Ok(None);
+    }
 
     conn.query_row(
         "SELECT value FROM ItemTable WHERE key = ?1",
@@ -227,6 +246,39 @@ pub fn populate_onboarding_fields(map: &mut Map<String, Value>, email: &str, is_
         .or_insert_with(|| Value::String("engineering".to_string()));
 }
 
+fn compute_extension_onboarding_update(
+    existing_raw: Option<&str>,
+    email: &str,
+    is_gcp_tos: bool,
+    only_if_present: bool,
+) -> Result<Option<String>, String> {
+    if only_if_present && existing_raw.is_none() {
+        return Ok(None);
+    }
+
+    let mut outer: Map<String, Value> = existing_raw
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    let mut bucket: Map<String, Value> = match outer.remove(VSCDB_BUCKET_AG_STORAGE) {
+        Some(Value::Object(m)) => m,
+        Some(Value::String(inner_json)) => serde_json::from_str(&inner_json).unwrap_or_default(),
+        _ => Map::new(),
+    };
+
+    populate_onboarding_fields(&mut bucket, email, is_gcp_tos);
+    outer.insert(VSCDB_BUCKET_AG_STORAGE.to_string(), Value::Object(bucket));
+
+    let serialized = serde_json::to_string(&Value::Object(outer))
+        .map_err(|e| format!("Failed serializing extension onboarding bucket: {}", e))?;
+
+    if existing_raw == Some(serialized.as_str()) {
+        return Ok(None);
+    }
+
+    Ok(Some(serialized))
+}
+
 fn update_extension_onboarding_in_tx(
     tx: &rusqlite::Transaction<'_>,
     email: &str,
@@ -246,26 +298,15 @@ fn update_extension_onboarding_in_tx(
         return Ok(false);
     }
 
-    let mut outer: Map<String, Value> = existing_raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
-
-    let mut bucket: Map<String, Value> = match outer.remove(VSCDB_BUCKET_AG_STORAGE) {
-        Some(Value::Object(m)) => m,
-        Some(Value::String(inner_json)) => serde_json::from_str(&inner_json).unwrap_or_default(),
-        _ => Map::new(),
-    };
-
-    populate_onboarding_fields(&mut bucket, email, is_gcp_tos);
-    outer.insert(VSCDB_BUCKET_AG_STORAGE.to_string(), Value::Object(bucket));
-
-    let serialized = serde_json::to_string(&Value::Object(outer))
-        .map_err(|e| format!("Failed serializing extension onboarding bucket: {}", e))?;
-
-    if existing_raw.as_deref() == Some(serialized.as_str()) {
+    let Some(serialized) = compute_extension_onboarding_update(
+        existing_raw.as_deref(),
+        email,
+        is_gcp_tos,
+        only_if_present,
+    )?
+    else {
         return Ok(true);
-    }
+    };
 
     tx.execute(
         "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
@@ -540,18 +581,32 @@ pub fn sync_offline_onboarding_stores(email: &str, is_gcp_tos: bool) -> usize {
         let Ok(ro_conn) = open_vscdb_readonly(&db_path) else {
             continue;
         };
-        let has_ag_row = ro_conn
+        if !has_item_table(&ro_conn) {
+            continue;
+        }
+        let existing_ag_row: Option<String> = ro_conn
             .query_row(
-                "SELECT 1 FROM ItemTable WHERE key = ?1",
+                "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?1",
                 params![VSCDB_KEY_GOOGLE_EXTENSION],
-                |_| Ok(()),
+                |r| r.get(0),
             )
             .optional()
             .ok()
-            .flatten()
-            .is_some();
+            .flatten();
         drop(ro_conn);
-        if !has_ag_row {
+
+        // Skip without copying `.vscdb.backup` if missing or already synchronized (preserving any
+        // pre-switch `.vscdb.backup` created moments earlier by `stage_profile_in_vscdb`).
+        let needs_write = compute_extension_onboarding_update(
+            existing_ag_row.as_deref(),
+            email,
+            is_gcp_tos,
+            true,
+        )
+        .ok()
+        .flatten()
+        .is_some();
+        if !needs_write {
             continue;
         }
 
@@ -656,5 +711,85 @@ mod tests {
         let read_back = read_grant_from_vscdb_path(&db_path).unwrap().unwrap();
         assert_eq!(read_back.refresh_token, "1//0g_db_refresh");
         assert_eq!(read_back.email.as_deref(), Some("dbuser@gmail.com"));
+    }
+
+    #[test]
+    fn empty_vscdb_initializes_cleanly_and_unchanged_onboarding_preserves_backup() {
+        use crate::domain::OAuthGrant;
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.vscdb");
+        fs::write(&db_path, b"").unwrap();
+
+        let make_profile = |id: &str, email: &str, rt: &str| {
+            let mut grants = BTreeMap::new();
+            grants.insert(
+                GrantTrack::Unified,
+                OAuthGrant {
+                    access_token: format!("ya29.{}", id),
+                    refresh_token: rt.to_string(),
+                    expires_in: 3600,
+                    expires_at: 1_950_000_000,
+                    token_type: "Bearer".to_string(),
+                    id_token: None,
+                },
+            );
+            AccountProfile {
+                id: id.to_string(),
+                email: email.to_string(),
+                display_name: None,
+                project_id: None,
+                preferred_track: GrantTrack::Unified,
+                grants,
+                telemetry: None,
+                quota: None,
+                disabled: false,
+                banned: false,
+                validation_blocked: false,
+                created_at: 1_900_000_000,
+                last_used: 1_900_000_000,
+            }
+        };
+
+        let alpha = make_profile("a1", "alpha.first@gmail.com", "1//0gAlphaFirst");
+        let beta = make_profile("b2", "beta.second@gmail.com", "1//0gBetaSecond");
+
+        // 1. Brand-new 0-byte state.vscdb (no ItemTable yet) initializes cleanly without error
+        assert!(
+            stage_profile_in_vscdb_path(&db_path, StorageClientKind::DesktopApp, &alpha).unwrap()
+        );
+        let first_read = read_grant_from_vscdb_path(&db_path).unwrap().unwrap();
+        assert_eq!(first_read.email.as_deref(), Some("alpha.first@gmail.com"));
+
+        // 2. Switching to Beta creates `.vscdb.backup` holding Alpha, and compute_extension_onboarding_update
+        //    returns None once Beta's onboarding JSON is already current (so `.vscdb.backup` isn't clobbered).
+        assert!(
+            stage_profile_in_vscdb_path(&db_path, StorageClientKind::DesktopApp, &beta).unwrap()
+        );
+        let backup_read = read_grant_from_vscdb_path(&db_path.with_extension("vscdb.backup"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(backup_read.email.as_deref(), Some("alpha.first@gmail.com"));
+
+        let ro = open_vscdb_readonly(&db_path).unwrap();
+        let raw_ext: Option<String> = ro
+            .query_row(
+                "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?1",
+                params![VSCDB_KEY_GOOGLE_EXTENSION],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            compute_extension_onboarding_update(
+                raw_ext.as_deref(),
+                "beta.second@gmail.com",
+                false,
+                true
+            )
+            .unwrap(),
+            None
+        );
     }
 }

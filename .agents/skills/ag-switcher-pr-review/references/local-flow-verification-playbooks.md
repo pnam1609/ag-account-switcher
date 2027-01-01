@@ -101,12 +101,12 @@ Distilled from `trailofbits/post-patch-validation` Evidence Contract (comparing 
 1. Exercise multi-window `running_cascade_ids` partitioning + staggered resume checkpointing across 2+ simulated `window_host_pid` trees (including mixed `Case 1` active + `Case 2` idle windows sharing one Electron `root_pid`) and verify `.reconnect-peers.json` includes only `Case 1` peer PIDs, contains zero secrets, enforces short TTL + nonce deduplication, and triggers `antigravity.reconnect` via `ExternalSyncWatcher`.
 2. For OAuth or WSL changes: verify `oauth-login` binds strictly to `127.0.0.1:0` with PKCE `S256` + `state` verification (accepting manual callbacks over `stdin`), and verify `--auto` switches fail closed when WSL `/proc` probing detects standalone `agy` or returns `Unverifiable`.
 
-### 2.4 Mandatory Cross-Branch UT Audit (`TST-001..005`) & Full Regression Suite (`suite` Check Inside `$wtDir`)
+### 2.4 Mandatory Cross-Branch UT & Playwright E2E Audit (`TST-001..007`) & Full Regression Suite (`suite` Check Inside `$wtDir`)
 
-1. **Multi-OS CI & Local UT Execution Check:** Inspect `gh pr checks <PR_NUMBER>` across `windows-latest`, `ubuntu-latest`, and `macos-15`, then run the full local suite inside `$wtDir`:
+1. **Multi-OS CI, 3-OS E2E Evidence & Local Execution Check:** Inspect `gh pr checks <PR_NUMBER>` (including `e2e-evidence-*` step summaries across `windows-latest`, `ubuntu-latest`, and `macos-15`), then run the full local suite inside `$wtDir`:
    ```bash
    cd core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
-   cd ../extension && npm run typecheck && npm run compile -- --production && npm test
+   cd ../extension && npm run typecheck && npm run typecheck:e2e && npm run compile -- --production && npm test && npm run test:e2e
    ```
 2. **Cross-Branch Anti-Fake-UT Check (`TST-002` & `TST-003`):**
    - Audit every `-` line in touched test files to confirm zero silent assertion deletions, `#[ignore]`, or weakened checks (`TST-002`).
@@ -119,7 +119,7 @@ Distilled from `trailofbits/post-patch-validation` Evidence Contract (comparing 
 | Scoring Category | Max | Deduction Formula (Floored at `0` per Category) |
 | :--- | :-: | :--- |
 | **1. Security, Secrets & Supply-Chain** (`SUP-*`, `SEC-*`) | **25** | `-25` per 🔴 Critical, `-10` per 🟠 High, `-4` per 🟡 Medium, `-1` per 🔵 Low |
-| **2. Spec Compliance, UT Adequacy & Post-Patch Proof** (`CLM-*` + `TST-*` + `PPV_REACHED` + Suite) | **25** | `-25` per failing UT suite or `🔴 Critical` `TST-002`/`TST-003`, `-15` per `contradicted`/`absent` primary claim, `-8` per `🟠 High` `TST-001`/`TST-004`/`TST-006` or `partial` claim / failed `variant`, `-4` per `🟡 Medium` `TST-005` |
+| **2. Spec Compliance, UT/E2E Adequacy & Post-Patch Proof** (`CLM-*` + `TST-*` + `PPV_REACHED` + Suite) | **25** | `-25` per failing UT/E2E suite or `🔴 Critical` `TST-002`/`TST-003`, `-15` per `contradicted`/`absent` primary claim, `-8` per `🟠 High` `TST-001`/`TST-004`/`TST-006`/`TST-007` or `partial` claim / failed `variant`, `-4` per `🟡 Medium` `TST-005` |
 | **3. Core Switcher, Concurrency & Vault Invariants** (`CON-*`, `SWT-*`, `VLT-*`) | **20** | `-15` per 🔴 Critical, `-8` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
 | **4. Extension Lifecycle, Performance & Disposables** (`EXT-*`) | **10** | `-5` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
 | **5. 2-Tab UI/UX, `240px` Layout, 4-Theme & A11y** (`UIX-*`) *(full `10` if N/A)* | **10** | `-5` per 🟠 High, `-3` per 🟡 Medium, `-1` per 🔵 Low |
@@ -212,7 +212,7 @@ Distilled from `trailofbits/post-patch-validation` Evidence Contract (comparing 
 | `CHK-015` | Reverse spec check clean (zero undocumented behavior changes or non-tautological test gaps)? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-016` | Post-patch `control` + `exploit` (`PPV_REACHED` vs `origin/<baseRefName>`) + `variant` + suite green? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-017` | Target-branch & Dual-Changelog hygiene (no `"version"` bump on `develop`; `CHANGELOG.md` === `extension/CHANGELOG.md` under `## [Unreleased]` matching Two-Signal diff)? | ✅/⚠️/❌/N/A | {notes} |
-| `CHK-018` | Unit-test adequacy & anti-fake-UT audit (`TST-001..005`: error/boundary branches covered, zero weakened assertions, new UT fails `RED` without production fix, sandbox-isolated)? | ✅/⚠️/❌/N/A | {notes} |
+| `CHK-018` | Unit & Playwright E2E adequacy (`TST-001..007`: error/boundary/seam branches & real-VS-Code E2E flows covered, zero weakened assertions, new UT fails `RED` without fix, `AG_SWITCHER_SANDBOX_ROOT`-isolated)? | ✅/⚠️/❌/N/A | {notes} |
 
 ---
 

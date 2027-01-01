@@ -90,6 +90,20 @@ pub async fn refresh_vault_quotas(
     vault: &Vault,
     only_account_id: Option<&str>,
 ) -> Result<QuotaRefreshReport, String> {
+    if crate::sandbox::loopback_test_google_base_url().is_some() {
+        let load_owned = crate::sandbox::cloudcode_load_endpoints();
+        let sum_owned = crate::sandbox::cloudcode_quota_summary_endpoints();
+        let mod_owned = crate::sandbox::cloudcode_models_endpoints();
+        let load_refs: Vec<&str> = load_owned.iter().map(String::as_str).collect();
+        let sum_refs: Vec<&str> = sum_owned.iter().map(String::as_str).collect();
+        let mod_refs: Vec<&str> = mod_owned.iter().map(String::as_str).collect();
+        let overrides = CloudCodeEndpoints {
+            load: &load_refs,
+            quota_summary: &sum_refs,
+            available_models: &mod_refs,
+        };
+        return refresh_vault_quotas_with_endpoints(vault, only_account_id, &overrides).await;
+    }
     refresh_vault_quotas_with_endpoints(vault, only_account_id, &CloudCodeEndpoints::default())
         .await
 }

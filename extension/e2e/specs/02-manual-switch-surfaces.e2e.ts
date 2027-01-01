@@ -1,0 +1,237 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { DEFAULT_MOCK_ACCOUNTS } from '../fixtures/mock-google-server';
+import { e2e, expect } from '../fixtures/vscode-harness';
+
+function seedThreeStandardAccounts() {
+  const [alpha, beta, gamma] = DEFAULT_MOCK_ACCOUNTS;
+  return [
+    {
+      id: 'acc-alpha',
+      email: alpha.email,
+      refreshToken: alpha.refreshToken,
+      tier: alpha.tier,
+      gemini5h: alpha.gemini5h,
+      gemini7d: alpha.gemini7d,
+      claude5h: alpha.claude5h,
+      claude7d: alpha.claude7d,
+    },
+    {
+      id: 'acc-beta',
+      email: beta.email,
+      refreshToken: beta.refreshToken,
+      tier: beta.tier,
+      gemini5h: beta.gemini5h,
+      gemini7d: beta.gemini7d,
+      claude5h: beta.claude5h,
+      claude7d: beta.claude7d,
+    },
+    {
+      id: 'acc-gamma',
+      email: gamma.email,
+      refreshToken: gamma.refreshToken,
+      tier: gamma.tier,
+      gemini5h: gamma.gemini5h,
+      gemini7d: gamma.gemini7d,
+      claude5h: gamma.claude5h,
+      claude7d: gamma.claude7d,
+    },
+  ];
+}
+
+e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Context Menu & SQLite Safety', () => {
+  e2e('switches active account when clicking Standby [⇄] swap button in Sidebar HTML', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
+
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(alpha.email);
+
+    const betaStandbySwap = sidebar.locator(
+      '.standby-card[data-account-id="acc-beta"] [data-action="switch-account"]',
+    );
+    await expect(betaStandbySwap).toBeVisible();
+    await betaStandbySwap.click();
+
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+    await expect(
+      page.locator('.statusbar-item').filter({ hasText: '5h: 86% · 7d: 91%' }).first(),
+    ).toBeVisible();
+
+    const diskAccounts = JSON.parse(
+      fs.readFileSync(
+        path.join(wb.sandboxRoot, 'home', '.gemini', 'google_accounts.json'),
+        'utf8',
+      ),
+    ) as { active?: string };
+    expect(diskAccounts.active).toBe(beta.email);
+
+    const keyringFiles = fs.readdirSync(path.join(wb.sandboxRoot, 'keyring'));
+    expect(keyringFiles.length).toBeGreaterThanOrEqual(2);
+    await wb.saveEvidenceScreenshot('02-sidebar-swap-completed');
+  });
+
+  e2e('opens native QuickPick on Status Bar click, pins Active first, sorts Standby by quota, and switches', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha, beta, gamma] = DEFAULT_MOCK_ACCOUNTS;
+    // Seed with Gamma (44%) active so Standby has Alpha (92%) sorted above Beta (86%)
+    await wb.seedAccounts(seedThreeStandardAccounts(), gamma.email);
+
+    const statusBar = page.locator('.statusbar-item').filter({ hasText: '5h: 44% · 7d: 76%' }).first();
+    await expect(statusBar).toBeVisible();
+    await statusBar.click();
+
+    const qpWidget = page.locator('.quick-input-widget');
+    await expect(qpWidget).toBeVisible();
+
+    const rowTexts = await qpWidget.locator('.quick-input-list .monaco-list-row').allTextContents();
+    const gammaIdx = rowTexts.findIndex((t) => t.includes(gamma.email));
+    const alphaIdx = rowTexts.findIndex((t) => t.includes(alpha.email));
+    const betaIdx = rowTexts.findIndex((t) => t.includes(beta.email));
+
+    expect(gammaIdx).toBeGreaterThanOrEqual(0);
+    expect(alphaIdx).toBeGreaterThan(gammaIdx);
+    expect(betaIdx).toBeGreaterThan(alphaIdx);
+
+    await qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: beta.email })
+      .first()
+      .click();
+
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+    await expect(
+      page.locator('.statusbar-item').filter({ hasText: '5h: 86% · 7d: 91%' }).first(),
+    ).toBeVisible();
+  });
+
+  e2e('executes webview/context right-click command payload from card data-vscode-context attribute', async ({
+    wb,
+    sidebar,
+  }) => {
+    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
+
+    const rawCtx = await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"]')
+      .getAttribute('data-vscode-context');
+    expect(rawCtx).toBeTruthy();
+    const parsedCtx = JSON.parse(rawCtx!) as {
+      webviewSection: string;
+      accountId: string;
+      preventDefaultContextMenuItems: boolean;
+    };
+    expect(parsedCtx.webviewSection).toBe('accountCard');
+    expect(parsedCtx.accountId).toBe('acc-beta');
+    expect(parsedCtx.preventDefaultContextMenuItems).toBe(true);
+
+    // Invoke exact commands contributed to `webview/context` with the parsed context object
+    await wb.executeCommand('antigravitySwitcher.copyAccountToken', parsedCtx);
+    await expect.poll(() => wb.readSandboxClipboard()).toBe(beta.refreshToken);
+
+    await wb.executeCommand('antigravitySwitcher.switchAccount', parsedCtx);
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+  });
+
+  e2e('runs Specific Client target picker and synchronizes sandboxed WSL credentials when active', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
+    wb.writeRuntimeState({
+      ide_running: false,
+      classic_running: false,
+      agy_cli_active: false,
+      wsl_active_distro: 'Ubuntu-24.04',
+    });
+
+    // Trigger `switchAccountTarget` non-blocking so we can pick a target in the native QuickPick
+    const targetSwitchPromise = wb.executeCommand('antigravitySwitcher.switchAccountTarget', {
+      accountId: 'acc-beta',
+    });
+
+    const qpRow = page
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: 'All Clients (Sync All)' })
+      .first();
+    await expect(qpRow).toBeVisible();
+    await qpRow.click();
+    await targetSwitchPromise;
+
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+
+    const wslAccountsPath = path.join(
+      wb.sandboxRoot,
+      'wsl-home',
+      '.gemini',
+      'google_accounts.json',
+    );
+    expect(fs.existsSync(wslAccountsPath)).toBe(true);
+    const wslDoc = JSON.parse(fs.readFileSync(wslAccountsPath, 'utf8')) as { active?: string };
+    expect(wslDoc.active).toBe(beta.email);
+  });
+
+  e2e('enforces offline-only state.vscdb invariant: mutates stopped Desktop DB + backup while leaving running IDE DB untouched', async ({
+    wb,
+    sidebar,
+  }) => {
+    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(seedThreeStandardAccounts().slice(0, 2), alpha.email);
+
+    const desktopDbPath = path.join(
+      wb.sandboxRoot,
+      'appdata',
+      'Antigravity',
+      'User',
+      'globalStorage',
+      'state.vscdb',
+    );
+    const ideDbPath = path.join(
+      wb.sandboxRoot,
+      'appdata',
+      'Antigravity IDE',
+      'User',
+      'globalStorage',
+      'state.vscdb',
+    );
+    fs.mkdirSync(path.dirname(desktopDbPath), { recursive: true });
+    fs.mkdirSync(path.dirname(ideDbPath), { recursive: true });
+    fs.writeFileSync(desktopDbPath, '');
+    fs.writeFileSync(ideDbPath, '');
+
+    // Step 1: Both clients stopped -> initialize authentic SQLite ItemTable rows for Alpha via bundled rusqlite
+    wb.writeRuntimeState({ ide_running: false, classic_running: false, agy_cli_active: false });
+    wb.invokeCoreCliJson(['switch', '--id', 'acc-alpha', '--targets', 'all']);
+    fs.rmSync(`${desktopDbPath}.backup`, { force: true });
+    fs.rmSync(`${ideDbPath}.backup`, { force: true });
+
+    const ideBytesBefore = fs.readFileSync(ideDbPath);
+    expect(ideBytesBefore.subarray(0, 15).toString('utf8')).toBe('SQLite format 3');
+    expect(ideBytesBefore.toString('latin1')).toContain(alpha.email);
+
+    // Step 2: Mark IDE running & Desktop stopped -> click Standby [⇄] in Sidebar to switch to Beta
+    wb.writeRuntimeState({ ide_running: true, classic_running: false, agy_cli_active: false });
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="switch-account"]')
+      .click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+
+    // Running IDE state.vscdb MUST remain byte-for-byte identical (zero live SQLite corruption)
+    const ideBytesAfter = fs.readFileSync(ideDbPath);
+    expect(Buffer.compare(ideBytesBefore, ideBytesAfter)).toBe(0);
+    expect(fs.existsSync(`${ideDbPath}.backup`)).toBe(false);
+
+    // Stopped Desktop state.vscdb MUST be transactionally updated to Beta with a pre-mutation .vscdb.backup
+    expect(fs.existsSync(`${desktopDbPath}.backup`)).toBe(true);
+    expect(fs.readFileSync(`${desktopDbPath}.backup`).toString('latin1')).toContain(alpha.email);
+    expect(fs.readFileSync(desktopDbPath).toString('latin1')).toContain(beta.email);
+  });
+});

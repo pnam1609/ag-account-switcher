@@ -4,17 +4,18 @@ This guide defines the multi-layer verification pyramid, local pre-push enforcem
 
 ---
 
-## 1. Five-Layer Verification Pyramid (93% Automated · 7% Doctor-Assisted Manual)
+## 1. Six-Layer Verification Pyramid (98%+ Automated · <= 2% Doctor-Assisted Manual)
 
 ```mermaid
 flowchart TD
-    L1["Layer 1 — Rust Deep Unit Tests & Property-Based Fuzzing (proptest)\n72+ deterministic tests + configurable PROPTEST_CASES randomized fuzz cases across core/src/** & core/tests/*.rs"]
-    L2["Layer 2 — Sidecar Binary CLI Contract & Loopback Fault Injection\ncore/tests/{cli_contract,telemetry_and_policy,vscdb_and_keyring_targets,domain_spec_codec_and_targets}.rs"]
+    L1["Layer 1 — Rust Deep Unit Tests & Property-Based Fuzzing (proptest)\n73+ deterministic tests + configurable PROPTEST_CASES randomized fuzz cases across core/src/** & core/tests/*.rs"]
+    L2["Layer 2 — Sidecar Binary CLI Contract & Hermetic Sandbox Isolation\ncore/tests/{cli_contract,telemetry_and_policy,vscdb_and_keyring_targets,domain_spec_codec_and_targets}.rs"]
     L3["Layer 3 — Extension Host, All 14 Commands & Real CoreClient <-> Sidecar IPC E2E\nextension/test/run-qa.mjs (Suite A — isolated Unicode temp vaults)"]
     L4["Layer 4 — Real Headless Chromium CDP Dirty Stress Matrix\nextension/test/run-qa.mjs (Suite B — 240px..960px · 4 VS Code Themes · 30+ Dupes · XSS)"]
-    L5["Layer 5 — Cross-OS GitHub Actions CI + Pre-Release Manual Smoke Doctor\n.github/workflows/ci.yml (Win · Ubuntu Headless 0600 · macOS Ephemeral Keychain) + qa-manual-doctor.mjs"]
+    L5["Layer 5 — Hermetic Real-VS-Code Electron Playwright E2E & Optional Live Google Free-Account E2E\nextension/e2e/specs/01..06-*.e2e.ts (_electron.launch + AG_SWITCHER_SANDBOX_ROOT + FakeAgyHub Case 1/2)"]
+    L6["Layer 6 — 3-OS GitHub Actions CI Evidence + Pre-Release Manual Smoke Doctor\n.github/workflows/{ci,e2e-live-google}.yml (Win · Ubuntu Xvfb · macOS-15) + qa-manual-doctor.mjs"]
 
-    L1 --> L2 --> L3 --> L4 --> L5
+    L1 --> L2 --> L3 --> L4 --> L5 --> L6
 ```
 
 | Layer | Command | Verification Scope |
@@ -22,8 +23,9 @@ flowchart TD
 | **Unified Pre-Push Gate** | `node scripts/verify-pre-push.mjs [--full]` | Blocks accidental direct pushes to `main`/`develop`, runs Rust `fmt` + `clippy -D warnings` + `cargo test`, stages `ag-switcher-core`, and runs Extension `typecheck` + production `esbuild` + `npm test`. |
 | **Rust Core, `proptest` & CLI** | `cd core && cargo test` | `agsv3:` HKDF-AEAD AAD tampering, secret redaction fuzzing, `prost` consumer-ToS guards, IEEE-754 `NaN`/`Inf` safety, CloudCode `200/403/503` fallback mocks, offline SQLite `SQLITE_BUSY` & `.vscdb.backup`, `Case 1`/`Case 2` Per-Window Adaptive Switch, staggered `cascade_resume`, and real `ag-switcher-core --json` CLI / PKCE loopback contracts. |
 | **Extension Host & Chromium CDP** | `cd extension && npm test` | **Suite A:** Pure services, `ConfigStore` `CON-005` clamping, `Logger` redaction, all `14` commands, `extension.ts` `activate`/`deactivate` zero-leak lifecycle, `lsClient`/`litellmPricing`/`activityService`, real `CoreClient` IPC E2E, and static manifest/workflow/skill/doc-link audits.<br>**Suite B:** Headless Chromium CDP across `240px..960px`, 4 VS Code themes, 30+ duplicate accounts, 150-char strings, XSS payloads, and 10× snapshot re-renders. |
-| **Cross-OS GitHub Actions CI** | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | Exercises `windows-latest`, `ubuntu-latest` (including headless no-D-Bus `0600` file-fallback verification), and `macos-15` (including ephemeral Keychain + real Mach-O `CoreClient` IPC Suite A). |
-| **Manual Smoke Doctor (`~7%`)** | `node scripts/qa-manual-doctor.mjs [--before\|--after]` | Read-only pre/post invariant verifier around physical boundaries (real Google OAuth sign-in and live `Antigravity IDE` / `Antigravity Desktop` active-chat turn continuation). |
+| **Real-VS-Code Playwright E2E** | `cd extension && npm run test:e2e` | Launches real VS Code Electron (`_electron.launch`, off-screen locally via `--window-position=-32000,-32000`) isolated strictly inside `AG_SWITCHER_SANDBOX_ROOT`: drives real Workbench DOM (`.statusbar-item`, `.quick-input-widget`, `.notification-list-item`, `.monaco-dialog-box`, `.settings-editor`) + nested `vscode-webview://` `<iframe>`s + `FakeAgyHub` (`Case 2` idle `GetAuthStatus` vs `Case 1` active cascade `agyhub_summaries_proto.pb` `RUNNING` preservation & `antigravity.reconnect`) + optional Live Free-Google-Account rotation (`06-live-google-free-accounts.e2e.ts`). |
+| **3-OS GitHub Actions CI & Evidence** | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | Runs full Rust, Extension QA, and Real-VS-Code Playwright E2E across `windows-latest`, `ubuntu-latest` (`xvfb-run -a` + headless no-D-Bus `0600`), and `macos-15` (ephemeral Keychain + Mach-O Suite A + Electron E2E), publishing `$GITHUB_STEP_SUMMARY` Markdown tables and `e2e-evidence-*` screenshot/trace artifacts on every code PR. |
+| **Manual Smoke Doctor (`<= 2%`)** | `node scripts/qa-manual-doctor.mjs [--before\|--after]` | Read-only pre/post invariant verifier around physical release boundaries (interactive Google browser consent with anti-bot protection and proprietary live `Antigravity IDE` / `Antigravity Desktop` binaries). |
 
 ---
 
@@ -40,10 +42,11 @@ node scripts/setup-hooks.mjs
 node scripts/verify-pre-push.mjs --full
 ```
 
-### 2.2 AI QA & Unit-Testing Skills (`.agents/skills/`)
+### 2.2 AI QA, Unit-Testing & Playwright E2E Skills (`.agents/skills/`)
 - **Test-Case & Ad-Hoc Architect:** `.agents/skills/ag-switcher-test-cases/SKILL.md` (SFDPOT + Boundary Value Analysis + 7 Ad-hoc Chaos Tours incl. Hybrid Seam & Entry-Point Parity + 3-Tier Triage).
 - **Post-Code Deep UT & Safe Migration:** `.agents/skills/ag-switcher-unit-testing/SKILL.md` (100% diff-branch coverage + Full-Loop Trigger -> Sidecar seam tests + `proptest` + `RED -> GREEN` anti-tautology proof).
-- **PR Unit-Test Adequacy Gate:** `.agents/skills/ag-switcher-pr-review/SKILL.md` (Knowledge Rules `TST-001..006` & `CHK-018`).
+- **Real-VS-Code Sandbox Playwright E2E:** `.agents/skills/ag-switcher-e2e-testing/SKILL.md` (6 modular feature E2E suites `01..06-*.e2e.ts`, `AG_SWITCHER_SANDBOX_ROOT` isolation, `FakeAgyHub` `Case 1`/`Case 2`, and `.env.e2e.local` Live Free-Account E2E).
+- **PR UT & Playwright E2E Adequacy Gate:** `.agents/skills/ag-switcher-pr-review/SKILL.md` (Knowledge Rules `TST-001..007` & `CHK-018`).
 
 ---
 

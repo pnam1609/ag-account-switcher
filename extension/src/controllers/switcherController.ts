@@ -673,21 +673,24 @@ export class SwitcherController implements vscode.Disposable {
 
       const actionLabel = `Switch to ${bestAlternative.email}`;
       const muteLabel = 'Mute';
-      const picked = await vscode.window.showWarningMessage(
-        `Antigravity quota for ${active.email} is low (${rec.active_pct ?? 0}%). Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`,
-        actionLabel,
-        muteLabel,
-      );
-      if (this.disposed || this.isBusy) return;
-      if (picked === actionLabel) {
-        await this.runSwitch(bestAlternative, 'all', false);
-      } else if (picked === muteLabel) {
-        await this.config.saveMuteMap(withMutedAccount(this.config.getMuteMap(), active));
-        appendSafeLog(
-          this.output,
-          `[QuotaAlert] Muted low-quota prompt for ${active.email} until the next reset window.`,
-        );
-      }
+      void Promise.resolve(
+        vscode.window.showWarningMessage(
+          `Antigravity quota for ${active.email} is low (${rec.active_pct ?? 0}%). Switch to ${bestAlternative.email} (${rec.candidate_pct ?? 0}%)?`,
+          actionLabel,
+          muteLabel,
+        ),
+      ).then(async (picked) => {
+        if (this.disposed || this.isBusy) return;
+        if (picked === actionLabel) {
+          await this.runSwitch(bestAlternative, 'all', false);
+        } else if (picked === muteLabel) {
+          await this.config.saveMuteMap(withMutedAccount(this.config.getMuteMap(), active));
+          appendSafeLog(
+            this.output,
+            `[QuotaAlert] Muted low-quota prompt for ${active.email} until the next reset window.`,
+          );
+        }
+      });
     } finally {
       this.autoCheckInFlight = false;
     }

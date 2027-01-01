@@ -40,10 +40,16 @@ pub struct NativeOsSecretStore;
 
 impl SecretStoreBackend for NativeOsSecretStore {
     fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        if crate::sandbox::use_sandbox_keyring() {
+            return crate::sandbox::sandbox_get_secret(service, account);
+        }
         os_driver::fetch_secret(service, account)
     }
 
     fn put_secret(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+        if crate::sandbox::use_sandbox_keyring() {
+            return crate::sandbox::sandbox_put_secret(service, account, value);
+        }
         os_driver::store_secret(service, account, value)
     }
 }
@@ -235,11 +241,15 @@ fn unix_to_rfc3339(ts_raw: i64) -> String {
 }
 
 pub fn unified_session_marker_file() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity-unified-session"))
+    crate::sandbox::resolve_home_dir()
+        .map(|h| h.join(".gemini").join("antigravity-unified-session"))
 }
 
 pub fn has_unified_environment_markers() -> bool {
     let marker = unified_session_marker_file().is_some_and(|p| p.is_file());
+    if crate::sandbox::is_sandboxed() {
+        return marker;
+    }
     let scope_file = dirs::data_dir()
         .is_some_and(|d| d.join("Antigravity").join("credential-user-scope").exists());
     marker || scope_file
@@ -460,7 +470,7 @@ pub fn parse_stored_grant_wire(
 }
 
 fn read_existing_gemini_unified_wire() -> Option<String> {
-    let home = dirs::home_dir()?;
+    let home = crate::sandbox::resolve_home_dir()?;
     let gemini_root = home.join(".gemini");
     [
         gemini_root.join("jetski-standalone-oauth-token-unified"),
@@ -477,7 +487,7 @@ fn read_existing_gemini_unified_wire() -> Option<String> {
 }
 
 fn read_existing_gemini_standard_wire() -> Option<String> {
-    let home = dirs::home_dir()?;
+    let home = crate::sandbox::resolve_home_dir()?;
     let gemini_root = home.join(".gemini");
     [
         gemini_root.join("jetski-standalone-oauth-token"),
@@ -645,7 +655,8 @@ pub fn write_gemini_fallback_files(
     profile: &AccountProfile,
     scope: GeminiFileScope,
 ) -> Result<(), String> {
-    let home = dirs::home_dir().ok_or_else(|| "Unable to locate home directory".to_string())?;
+    let home = crate::sandbox::resolve_home_dir()
+        .ok_or_else(|| "Unable to locate home directory".to_string())?;
     let gemini_root = home.join(".gemini");
     write_gemini_fallback_files_in_dir(&gemini_root, profile, scope)
 }
@@ -759,7 +770,7 @@ pub fn write_gemini_fallback_files_in_dir(
 }
 
 pub fn read_gemini_unified_file_grant() -> Result<Option<DiscoveredExternalGrant>, String> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = crate::sandbox::resolve_home_dir() else {
         return Ok(None);
     };
     read_gemini_unified_file_grant_in_dir(&home.join(".gemini"))
@@ -787,7 +798,7 @@ pub fn read_gemini_unified_file_grant_in_dir(
 }
 
 pub fn read_gemini_file_grant() -> Result<Option<DiscoveredExternalGrant>, String> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = crate::sandbox::resolve_home_dir() else {
         return Ok(None);
     };
     read_gemini_file_grant_in_dir(&home.join(".gemini"))

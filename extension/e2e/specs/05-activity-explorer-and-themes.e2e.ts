@@ -1,0 +1,242 @@
+import { DEFAULT_MOCK_ACCOUNTS } from '../fixtures/mock-google-server';
+import { e2e, expect } from '../fixtures/vscode-harness';
+
+e2e.describe('05 — Activity Tab, Cost Explorer Panel, 4-Theme Parity & Real Webview CSP/XSS Defense', () => {
+  e2e('aggregates live FakeAgyHub token metrics in Sidebar Activity tab with <= 4 model cap and range chips', async ({
+    wb,
+    sidebar,
+  }) => {
+    const [alpha] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(
+      [
+        {
+          id: 'acc-alpha',
+          email: alpha.email,
+          refreshToken: alpha.refreshToken,
+          tier: alpha.tier,
+          gemini5h: alpha.gemini5h,
+          gemini7d: alpha.gemini7d,
+        },
+      ],
+      alpha.email,
+    );
+    await wb.startFakeHub({ activeEmail: alpha.email });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+
+    await sidebar.locator('#tab-btn-activity').click();
+    await expect(sidebar.locator('#panel-activity')).toBeVisible();
+
+    // Default `24h` window has 2 models from FakeAgyHub (Gemini 3.1 Pro + Claude Sonnet 4.6)
+    await expect(sidebar.locator('.kpi-card')).toHaveCount(4);
+    await expect(sidebar.locator('.models-card .model-row')).toHaveCount(2);
+
+    // Switch to `30d` window -> all 5 distinct models fall in range, capped strictly to <= 4 in narrow Sidebar!
+    await sidebar.locator('[data-action="set-activity-range"][data-range="30d"]').click();
+    await expect(sidebar.locator('.models-card .model-row')).toHaveCount(4);
+    await expect(
+      sidebar.locator('.models-card [data-action="open-activity-explorer"]'),
+    ).toContainText('+1 more in Explorer');
+
+    // Recent threads capped strictly to <= 3 in narrow Sidebar (+1 more threads)
+    await expect(sidebar.locator('.threads-card .thread-row')).toHaveCount(3);
+    await expect(
+      sidebar.locator('.threads-card [data-action="open-activity-explorer"]'),
+    ).toContainText('+1 more threads');
+
+    const overflowPx = await sidebar.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflowPx).toBeLessThanOrEqual(1);
+  });
+
+  e2e('mounts full-width Activity & Cost Explorer editor tab and updates Est. Cost live on modelPricing change', async ({
+    wb,
+    sidebar,
+  }) => {
+    const [alpha] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(
+      [
+        {
+          id: 'acc-alpha',
+          email: alpha.email,
+          refreshToken: alpha.refreshToken,
+          tier: alpha.tier,
+          gemini5h: alpha.gemini5h,
+          gemini7d: alpha.gemini7d,
+        },
+      ],
+      alpha.email,
+    );
+    await wb.startFakeHub({ activeEmail: alpha.email });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+
+    await sidebar.locator('#tab-btn-activity').click();
+    await sidebar.locator('[data-action="set-activity-range"][data-range="all"]').click();
+    await expect(sidebar.locator('.models-card .model-row')).toHaveCount(4);
+
+    // Click CTA button inside Sidebar HTML to open full Activity & Cost Explorer panel
+    await sidebar.locator('.explorer-cta[data-action="open-activity-explorer"]').click();
+    const explorer = await wb.getExplorerFrame();
+
+    await expect(explorer.locator('h1.explorer-title')).toHaveText('Activity & Cost Explorer');
+    await expect(explorer.locator('.models-card .model-row')).toHaveCount(5);
+    await expect(explorer.locator('.threads-card .thread-row')).toHaveCount(4);
+
+    const estCostCard = explorer.locator('.kpi-card').nth(1).locator('.kpi-val');
+    const costBefore = (await estCostCard.textContent())?.trim() || '';
+    expect(costBefore.startsWith('$')).toBe(true);
+
+    // Override modelPricing 10x higher -> Est. Cost KPI in Explorer updates live without reload!
+    await wb.companionRpc('setSetting', {
+      key: 'modelPricing',
+      value: {
+        'gemini-3-pro': { input: 200, output: 1200, cache: 20 },
+        sonnet: { input: 300, output: 1500, cache: 30 },
+        opus: { input: 500, output: 2500, cache: 50 },
+        'gemini-3-flash': { input: 50, output: 300, cache: 5 },
+        haiku: { input: 80, output: 400, cache: 8 },
+      },
+    });
+
+    await expect
+      .poll(async () => (await estCostCard.textContent())?.trim() || '')
+      .not.toBe(costBefore);
+
+    await wb.saveEvidenceScreenshot('05-activity-cost-explorer-panel');
+  });
+
+  e2e('maintains 100% VS Code theme parity across Dark, Light, High Contrast Dark, and High Contrast Light', async ({
+    wb,
+    sidebar,
+  }) => {
+    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(
+      [
+        {
+          id: 'acc-alpha',
+          email: alpha.email,
+          refreshToken: alpha.refreshToken,
+          tier: alpha.tier,
+          gemini5h: alpha.gemini5h,
+          gemini7d: alpha.gemini7d,
+        },
+        {
+          id: 'acc-beta',
+          email: beta.email,
+          refreshToken: beta.refreshToken,
+          tier: beta.tier,
+          gemini5h: beta.gemini5h,
+          gemini7d: beta.gemini7d,
+        },
+      ],
+      alpha.email,
+    );
+
+    const themes: ReadonlyArray<{
+      name: string;
+      expectedClass: string;
+      highContrast: boolean;
+      slug: string;
+    }> = [
+      {
+        name: 'Default Dark Modern',
+        expectedClass: 'vscode-dark',
+        highContrast: false,
+        slug: '05-theme-dark-modern',
+      },
+      {
+        name: 'Default Light Modern',
+        expectedClass: 'vscode-light',
+        highContrast: false,
+        slug: '05-theme-light-modern',
+      },
+      {
+        name: 'Default High Contrast',
+        expectedClass: 'vscode-high-contrast',
+        highContrast: true,
+        slug: '05-theme-high-contrast-dark',
+      },
+      {
+        name: 'Default High Contrast Light',
+        expectedClass: 'vscode-high-contrast-light',
+        highContrast: true,
+        slug: '05-theme-high-contrast-light',
+      },
+    ];
+
+    for (const theme of themes) {
+      await wb.companionRpc('setSetting', {
+        section: 'workbench',
+        key: 'colorTheme',
+        value: theme.name,
+      });
+
+      await expect
+        .poll(
+          () =>
+            sidebar.evaluate((cls) => {
+              const app = document.getElementById('app');
+              return (
+                document.body.classList.contains(cls) && Boolean(app?.classList.contains(cls))
+              );
+            }, theme.expectedClass),
+          { timeout: 10_000 },
+        )
+        .toBe(true);
+
+      if (theme.highContrast) {
+        const heroBoxShadow = await sidebar
+          .locator('.hero-card')
+          .evaluate((el) => window.getComputedStyle(el).boxShadow);
+        expect(heroBoxShadow).toBe('none');
+      }
+
+      await wb.saveEvidenceScreenshot(theme.slug);
+    }
+  });
+
+  e2e('enforces strict Webview nonce CSP and neutralizes hostile <img onerror> XSS in thread titles', async ({
+    wb,
+    sidebar,
+  }) => {
+    const [alpha] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(
+      [
+        {
+          id: 'acc-alpha',
+          email: alpha.email,
+          refreshToken: alpha.refreshToken,
+          tier: alpha.tier,
+          gemini5h: alpha.gemini5h,
+          gemini7d: alpha.gemini7d,
+        },
+      ],
+      alpha.email,
+    );
+    await wb.startFakeHub({ activeEmail: alpha.email });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+
+    await sidebar.locator('#tab-btn-activity').click();
+    await expect(sidebar.locator('.threads-card .thread-title').first()).toContainText(
+      '<img src=x onerror="window.__e2e_xss=1">',
+    );
+
+    const securityAudit = await sidebar.evaluate(() => {
+      const cspMeta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+      const csp = cspMeta?.getAttribute('content') || '';
+      // VS Code injects `--vscode-*` theme custom properties onto `<html style="...">` itself;
+      // verify zero inline `style=` attributes exist anywhere inside `<body>` or `#app`!
+      const anyInlineStyle = document.querySelectorAll('body[style], body [style]').length;
+      const anyImgTag = document.querySelectorAll('img').length;
+      const xssFired = (window as unknown as { __e2e_xss?: unknown }).__e2e_xss;
+      return { csp, anyInlineStyle, anyImgTag, xssFired };
+    });
+
+    expect(securityAudit.csp).toContain("default-src 'none'");
+    expect(securityAudit.csp).toContain("script-src 'nonce-");
+    expect(securityAudit.csp).not.toContain('unsafe-inline');
+    expect(securityAudit.anyInlineStyle).toBe(0);
+    expect(securityAudit.anyImgTag).toBe(0);
+    expect(securityAudit.xssFired).toBeUndefined();
+  });
+});

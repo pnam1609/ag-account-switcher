@@ -363,12 +363,17 @@
     "compile": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit",
+    "typecheck:e2e": "tsc -p e2e/tsconfig.json --noEmit",
     "test": "node test/run-qa.mjs",
+    "test:e2e": "npx playwright test",
+    "test:e2e:headed": "AG_E2E_HEADED=1 npx playwright test",
     "package": "vsce package --no-dependencies"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.90.0",
+    "@vscode/test-electron": "^2.5.2",
     "esbuild": "^0.24.2",
     "typescript": "^5.7.2"
   }

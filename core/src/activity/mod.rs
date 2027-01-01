@@ -40,7 +40,7 @@ const GENERIC_TITLES: &[&str] = &[
 ];
 
 fn ag_root_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".gemini").join("antigravity"))
+    crate::sandbox::resolve_home_dir().map(|h| h.join(".gemini").join("antigravity"))
 }
 
 fn system_time_to_ms(t: SystemTime) -> i64 {

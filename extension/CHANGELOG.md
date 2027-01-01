@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Non-Blocking Low-Quota Notification Toast & Auto-Switch Enablement:**
+  - Released the Auto-Switch evaluation guard immediately after displaying a non-modal low-quota warning toast so enabling Auto-Switch while an unread low-quota notification remains open in the VS Code Notification Center triggers failover immediately instead of waiting for toast dismissal.
+- **Offline `state.vscdb` Empty-Database Initialization & Pre-Switch `.vscdb.backup` Preservation:**
+  - Checked `sqlite_master` before reading `ItemTable` so staging credentials into a freshly created offline `state.vscdb` initializes `ItemTable` cleanly without failing on missing-table queries, and skipped redundant onboarding writes on already-synchronized databases so pre-switch `.vscdb.backup` snapshots retain the prior account state.
+
 ## [1.0.1] - 2027-01-01
 
 ### Changed
