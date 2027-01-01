@@ -46,7 +46,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (account) await controller.runSwitch(account, 'all', false);
       },
       onReauthAccount: async (accountId) => {
-        await controller.runInteractiveOAuth('standard', accountId);
+        await controller.verifyOrReauthAccount(accountId);
       },
       onAttachToken: async (accountId) => {
         await vscode.commands.executeCommand('antigravitySwitcher.addAccountByToken', { accountId });

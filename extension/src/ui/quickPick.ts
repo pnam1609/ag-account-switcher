@@ -143,7 +143,15 @@ function buildAccountItem(
 
   const detailParts: string[] = [];
   if (isBlocked) {
-    detailParts.push('Select to re-authenticate via Google OAuth');
+    if (acc.banned) {
+      detailParts.push(
+        acc.appeal_url
+          ? 'Account suspended by Google · Select to open appeal page'
+          : 'Account suspended by Google · Select to check status',
+      );
+    } else {
+      detailParts.push('Google requires verification · Select to verify in browser');
+    }
   } else {
     const resetSegments: string[] = [];
     if (g5Reset) resetSegments.push(`5h: ${g5Reset}`);

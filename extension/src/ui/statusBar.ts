@@ -131,7 +131,7 @@ export class SwitcherStatusBar implements vscode.Disposable {
     const isBlocked = Boolean(active.banned || active.validation_blocked);
 
     if (isBlocked) {
-      this.item.text = `${LOGO_ICON} Verify`;
+      this.item.text = active.banned ? `${LOGO_ICON} Suspended` : `${LOGO_ICON} Verify`;
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
       this.item.tooltip = buildStreamlinedTooltip(
         active,
