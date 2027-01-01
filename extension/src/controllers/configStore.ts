@@ -75,6 +75,11 @@ export class ConfigStore {
     return this.getSyncWsl();
   }
 
+  public getCliAutoEnableSharedServer(): boolean {
+    const raw = this.cfg().get<unknown>('cliAutoEnableSharedServer', true);
+    return typeof raw === 'boolean' ? raw : true;
+  }
+
   public isAutoCaptureOnStartupEnabled(): boolean {
     return this.cfg().get<boolean>('autoCaptureOnStartup', true);
   }

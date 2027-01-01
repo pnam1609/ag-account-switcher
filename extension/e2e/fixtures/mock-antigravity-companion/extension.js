@@ -160,6 +160,7 @@ async function resetExtensionSettings(overrides = {}) {
     autoSwitchPool: 'any',
     pollIntervalSeconds: 60,
     syncWsl: true,
+    cliAutoEnableSharedServer: true,
     autoCaptureOnStartup: false,
     liveExternalSync: true,
     modelPricing: undefined,

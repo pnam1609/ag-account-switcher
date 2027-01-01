@@ -45,6 +45,12 @@ const __dirname = path.dirname(__filename);
 const extDir = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(extDir, '..');
 
+// Isolate `~/.gemini` (`AG_SWITCHER_GEMINI_DIR`) across all Suite A/B sidecar invocations so
+// running `npm test` never reads or mutates the developer's host `~/.gemini/*` files (`TST-004`).
+const initialGeminiEnv = process.env.AG_SWITCHER_GEMINI_DIR;
+const globalQaGeminiDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-gemini-'));
+process.env.AG_SWITCHER_GEMINI_DIR = globalQaGeminiDir;
+
 let passed = 0;
 let failed = 0;
 
@@ -1882,6 +1888,9 @@ async function runSuiteA() {
     };
     await probeClient.switchAccount('acc-1', 'ide', true, false, 4242);
     await probeClient.switchAccount('acc-2', 'all', false, true, 9001);
+    await probeClient.switchAccount('acc-3', 'agy', false, false, 7777, false);
+    await probeClient.ping();
+    await probeClient.ping(true);
     await probeClient.status();
     await probeClient.status(true);
     assert.deepEqual(capturedExecArgs, [
@@ -1892,6 +1901,27 @@ async function runSuiteA() {
       {
         args: ['switch', '--id', 'acc-2', '--targets', 'all', '--host-pid', '9001', '--auto'],
         timeoutMs: 45_000,
+      },
+      {
+        args: [
+          'switch',
+          '--id',
+          'acc-3',
+          '--targets',
+          'agy',
+          '--host-pid',
+          '7777',
+          '--no-cli-auto-shared-server',
+        ],
+        timeoutMs: 45_000,
+      },
+      {
+        args: ['ping'],
+        timeoutMs: 5_000,
+      },
+      {
+        args: ['ping', '--ensure-cli-shared-server'],
+        timeoutMs: 5_000,
       },
       {
         args: ['status'],
@@ -3464,6 +3494,23 @@ async function runSuiteA() {
     assert.equal(cfgStore.getQuotaAlertThreshold(), 0, 'Negative quotaAlertThreshold must clamp to 0');
     ctx.configMap.set('autoSwitchPool', 'corrupt-pool-name');
     assert.equal(cfgStore.getAutoSwitchConfig().pool, 'any', 'Invalid autoSwitchPool must fall back to any');
+    assert.equal(
+      cfgStore.getCliAutoEnableSharedServer(),
+      true,
+      'cliAutoEnableSharedServer must default to true',
+    );
+    ctx.configMap.set('cliAutoEnableSharedServer', false);
+    assert.equal(
+      cfgStore.getCliAutoEnableSharedServer(),
+      false,
+      'cliAutoEnableSharedServer must honor explicit false',
+    );
+    ctx.configMap.set('cliAutoEnableSharedServer', 'corrupt-non-bool');
+    assert.equal(
+      cfgStore.getCliAutoEnableSharedServer(),
+      true,
+      'Non-boolean cliAutoEnableSharedServer must fall back to true',
+    );
     ctx.configMap.clear();
 
     // 3. All 14 Command Handlers (`registerCommands.ts`): validation, modal cancel vs confirm, EMAIL_REQUIRED retry
@@ -3641,10 +3688,12 @@ async function runSuiteA() {
     }
     assert.equal(ctx.registeredCommands.size, 0, 'Disposing command registrations must clear all command handlers');
 
-    // 4. Full `extension.ts` `activate()` & `deactivate()` lifecycle smoke test on isolated temp vault
+    // 4. Full `extension.ts` `activate()` & `deactivate()` lifecycle smoke test on isolated temp vault & gemini dir
     const prevVault = process.env.AG_SWITCHER_VAULT_DIR;
+    const prevGemini = process.env.AG_SWITCHER_GEMINI_DIR;
     const actTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-qa-activate-'));
     process.env.AG_SWITCHER_VAULT_DIR = path.join(actTemp, 'vault');
+    process.env.AG_SWITCHER_GEMINI_DIR = path.join(actTemp, 'gemini');
     const origFetch = globalThis.fetch;
     globalThis.fetch = async () => ({ ok: false, status: 503, json: async () => ({}) });
     ctx.configMap.set('autoCaptureOnStartup', false);
@@ -3687,6 +3736,11 @@ async function runSuiteA() {
         delete process.env.AG_SWITCHER_VAULT_DIR;
       } else {
         process.env.AG_SWITCHER_VAULT_DIR = prevVault;
+      }
+      if (prevGemini === undefined) {
+        delete process.env.AG_SWITCHER_GEMINI_DIR;
+      } else {
+        process.env.AG_SWITCHER_GEMINI_DIR = prevGemini;
       }
       fs.rmSync(actTemp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
@@ -5935,11 +5989,24 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
   }
 }
 
-const { cardBuilder, statusBarTooltip } = await runSuiteA();
-if (!process.argv.includes('--suite-a-only')) {
-  await runSuiteB(cardBuilder, statusBarTooltip);
-} else {
-  console.log('\n=== Suite B skipped (--suite-a-only) ===');
+try {
+  const { cardBuilder, statusBarTooltip } = await runSuiteA();
+  if (!process.argv.includes('--suite-a-only')) {
+    await runSuiteB(cardBuilder, statusBarTooltip);
+  } else {
+    console.log('\n=== Suite B skipped (--suite-a-only) ===');
+  }
+} finally {
+  if (initialGeminiEnv === undefined) {
+    delete process.env.AG_SWITCHER_GEMINI_DIR;
+  } else {
+    process.env.AG_SWITCHER_GEMINI_DIR = initialGeminiEnv;
+  }
+  try {
+    fs.rmSync(globalQaGeminiDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    // Best-effort temp cleanup on Windows
+  }
 }
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed.`);

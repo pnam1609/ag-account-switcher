@@ -131,7 +131,14 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
 
     await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(resolvedEmail);
 
-    // 2. Seed a Standard-only account and switch between Standard-only <-> Unified-only to verify VLT-004 `.wire` slot nulling!
+    // 2. Seed a Standard-only account and switch Unified -> Standard -> Unified to verify VLT-004 `.wire` slot nulling
+    //    AND all 4 `*-unified-session` markers across BOTH Host (`home/.gemini`) and WSL (`wsl-home/.gemini`)!
+    const UNIFIED_MARKERS = [
+      'antigravity-unified-session',
+      'jetski-standalone-oauth-token-unified-session',
+      path.join('antigravity', 'antigravity-oauth-token-unified-session'),
+      path.join('antigravity-cli', 'antigravity-oauth-token-unified-session'),
+    ];
     await wb.seedAccounts(
       [
         {
@@ -143,15 +150,24 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
           gemini7d: 0.81,
         },
       ],
-      stdEmail,
+      resolvedEmail,
     );
+
+    // Switch via Sidebar UI to Unified account so Host + WSL receive all 4 `*-unified-session` markers
+    const listedBeforeMarkers = wb.invokeCoreCliJson<{
+      accounts: Array<{ id: string; email: string }>;
+    }>(['list']);
+    const unifiedAccId = listedBeforeMarkers.accounts.find((a) => a.email === resolvedEmail)!.id;
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-std-only"] [data-action="switch-account"]')
+      .click();
     await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(stdEmail);
 
+    // Standard-only active: Unified wire slot is nulled AND all 4 `*-unified-session` markers are deleted on Host + WSL
     const unifiedWireWhenStdActive = wb.readKeyringWire(
       'gemini:antigravity-unified',
       'antigravity-unified',
     );
-    // Also inspect `~/.gemini/jetski-standalone-oauth-token-unified` fallback wire JSON
     const unifiedFallbackFile = fs.readFileSync(
       path.join(wb.sandboxRoot, 'home', '.gemini', 'jetski-standalone-oauth-token-unified'),
       'utf8',
@@ -159,6 +175,30 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     expect(JSON.parse(unifiedFallbackFile).token).toBeNull();
     if (unifiedWireWhenStdActive) {
       expect(unifiedWireWhenStdActive).toContain('"token":null');
+    }
+    for (const rel of UNIFIED_MARKERS) {
+      expect(fs.existsSync(path.join(wb.sandboxRoot, 'home', '.gemini', rel))).toBe(false);
+      expect(fs.existsSync(path.join(wb.sandboxRoot, 'wsl-home', '.gemini', rel))).toBe(false);
+    }
+
+    // Switch to Unified-only account -> all 4 `*-unified-session` markers MUST be created on BOTH Host and WSL!
+    await sidebar
+      .locator(`.standby-card[data-account-id="${unifiedAccId}"] [data-action="switch-account"]`)
+      .click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(resolvedEmail);
+    for (const rel of UNIFIED_MARKERS) {
+      expect(fs.existsSync(path.join(wb.sandboxRoot, 'home', '.gemini', rel))).toBe(true);
+      expect(fs.existsSync(path.join(wb.sandboxRoot, 'wsl-home', '.gemini', rel))).toBe(true);
+    }
+
+    // Switch back to Standard-only -> all 4 markers deleted again on Host + WSL!
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-std-only"] [data-action="switch-account"]')
+      .click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(stdEmail);
+    for (const rel of UNIFIED_MARKERS) {
+      expect(fs.existsSync(path.join(wb.sandboxRoot, 'home', '.gemini', rel))).toBe(false);
+      expect(fs.existsSync(path.join(wb.sandboxRoot, 'wsl-home', '.gemini', rel))).toBe(false);
     }
 
     // 3. Attach secondary Enterprise/GCP channel onto `acc-std-only` via real `addAccountChannel` command
@@ -371,10 +411,13 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     for (const staleRel of [
       'jetski-standalone-oauth-token-unified',
       'antigravity-unified-session',
+      'jetski-standalone-oauth-token-unified-session',
       'oauth_creds.json',
       path.join('antigravity-cli', 'antigravity-oauth-token-unified'),
+      path.join('antigravity-cli', 'antigravity-oauth-token-unified-session'),
       path.join('antigravity-cli', 'antigravity-oauth-token'),
       path.join('antigravity', 'antigravity-oauth-token-unified'),
+      path.join('antigravity', 'antigravity-oauth-token-unified-session'),
       path.join('antigravity', 'antigravity-oauth-token'),
     ]) {
       fs.rmSync(path.join(geminiDir, staleRel), { force: true });
@@ -400,5 +443,148 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     wb.updateHubControl({ activeEmail: gamma.email });
 
     await expect(reopenedSidebar.locator('#app')).toContainText(gamma.email, { timeout: 25_000 });
+  });
+
+  e2e('controls 10th setting cliAutoEnableSharedServer via native Settings UI and provisions Host + WSL settings.json without clobbering user opt-outs or malformed JSON', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
+    const hostSettingsPath = path.join(
+      wb.sandboxRoot,
+      'home',
+      '.gemini',
+      'antigravity-cli',
+      'settings.json',
+    );
+    const wslSettingsPath = path.join(
+      wb.sandboxRoot,
+      'wsl-home',
+      '.gemini',
+      'antigravity-cli',
+      'settings.json',
+    );
+
+    await wb.seedAccounts(
+      [
+        {
+          id: 'acc-alpha',
+          email: alpha.email,
+          refreshToken: alpha.refreshToken,
+          tier: alpha.tier,
+        },
+        {
+          id: 'acc-beta',
+          email: beta.email,
+          refreshToken: beta.refreshToken,
+          tier: beta.tier,
+        },
+      ],
+      alpha.email,
+    );
+
+    // 1. Open native VS Code Settings UI and uncheck `cliAutoEnableSharedServer`
+    const openSharedServerCheckbox = async () => {
+      await wb.executeCommand('antigravitySwitcher.openSettings');
+      const settingsEditor = page.locator('.settings-editor');
+      await expect(settingsEditor).toBeVisible();
+      const sharedServerRow = settingsEditor
+        .locator('.setting-item-bool')
+        .filter({ hasText: 'Cli Auto Enable Shared Server' })
+        .first();
+      await expect(sharedServerRow).toBeVisible();
+      return sharedServerRow.locator('[role="checkbox"]').first();
+    };
+    const closeSettingsOverlay = async () => {
+      await wb.executeCommand('workbench.action.closeActiveEditor').catch(() => undefined);
+      if ((await page.locator('.monaco-modal-editor-block').count()) > 0) {
+        await page.keyboard.press('Escape');
+      }
+      await expect(page.locator('.monaco-modal-editor-block')).toHaveCount(0);
+    };
+
+    const sharedServerCheckbox = await openSharedServerCheckbox();
+    await expect(sharedServerCheckbox).toHaveAttribute('aria-checked', 'true');
+    await sharedServerCheckbox.click();
+    await expect(sharedServerCheckbox).toHaveAttribute('aria-checked', 'false');
+    await expect
+      .poll(() => wb.companionRpc<{ value: boolean }>('getSetting', { key: 'cliAutoEnableSharedServer' }))
+      .toEqual({ value: false });
+    await closeSettingsOverlay();
+
+    // 2. Delete Host & WSL settings.json -> switch to Beta with `cliAutoEnableSharedServer: false`
+    //    MUST pass `--no-cli-auto-shared-server` and create NEITHER Host nor WSL settings.json!
+    fs.rmSync(hostSettingsPath, { force: true });
+    fs.rmSync(wslSettingsPath, { force: true });
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="switch-account"]')
+      .click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+    expect(fs.existsSync(hostSettingsPath)).toBe(false);
+    expect(fs.existsSync(wslSettingsPath)).toBe(false);
+
+    // 3. Re-check `Cli Auto Enable Shared Server` in native Settings UI -> triggers `ping --ensure-cli-shared-server`
+    //    immediately provisioning Host `antigravity-cli/settings.json` with `"sharedServer": "auto-start"`!
+    const sharedServerCheckboxAgain = await openSharedServerCheckbox();
+    await expect(sharedServerCheckboxAgain).toHaveAttribute('aria-checked', 'false');
+    await sharedServerCheckboxAgain.click();
+    await expect(sharedServerCheckboxAgain).toHaveAttribute('aria-checked', 'true');
+    await expect
+      .poll(() => {
+        if (!fs.existsSync(hostSettingsPath)) return null;
+        try {
+          return (JSON.parse(fs.readFileSync(hostSettingsPath, 'utf8')) as { sharedServer?: string })
+            .sharedServer;
+        } catch {
+          return null;
+        }
+      })
+      .toBe('auto-start');
+    await closeSettingsOverlay();
+
+    // 4. Switch to Alpha -> also provisions WSL `settings.json` when unset
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-alpha"] [data-action="switch-account"]')
+      .click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(alpha.email);
+    expect(fs.existsSync(wslSettingsPath)).toBe(true);
+    expect(
+      (JSON.parse(fs.readFileSync(wslSettingsPath, 'utf8')) as { sharedServer?: string })
+        .sharedServer,
+    ).toBe('auto-start');
+
+    // 5. Explicit user choices (`"off"` on Host, `"attach"` on WSL) + sibling keys MUST NEVER be clobbered!
+    fs.writeFileSync(
+      hostSettingsPath,
+      JSON.stringify({ sharedServer: 'off', colorScheme: 'dark' }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      wslSettingsPath,
+      JSON.stringify({ shared_server: 'attach', customFlag: true }),
+      'utf8',
+    );
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="switch-account"]')
+      .click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+    expect(JSON.parse(fs.readFileSync(hostSettingsPath, 'utf8'))).toEqual({
+      sharedServer: 'off',
+      colorScheme: 'dark',
+    });
+    expect(JSON.parse(fs.readFileSync(wslSettingsPath, 'utf8'))).toEqual({
+      shared_server: 'attach',
+      customFlag: true,
+    });
+
+    // 6. Malformed JSON in Host settings.json MUST be preserved verbatim without breaking switch
+    const corruptRaw = '{not-valid-json-do-not-clobber';
+    fs.writeFileSync(hostSettingsPath, corruptRaw, 'utf8');
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-alpha"] [data-action="switch-account"]')
+      .click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(alpha.email);
+    expect(fs.readFileSync(hostSettingsPath, 'utf8')).toBe(corruptRaw);
   });
 });
