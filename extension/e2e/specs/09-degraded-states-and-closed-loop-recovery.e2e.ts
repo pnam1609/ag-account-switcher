@@ -1173,4 +1173,128 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     await expect(expiredBetaCard.locator('.pool-gemini .meter-pct').first()).toHaveText('86%');
     await expect(standbyBeta).toBeVisible();
   });
+
+  e2e('New Standby Account Verification: detects loadCodeAssist ineligibleTiers VALIDATION_REQUIRED, preserves percent-encoded validationUrl, auto-heals on window focus return, and shows Standby toast with Switch to Account CTA', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha, , gamma] = DEFAULT_MOCK_ACCOUNTS;
+    const encodedValidationUrl =
+      'https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt%2Bqr%2Fverify%3D';
+
+    await wb.seedAccounts(
+      [
+        {
+          id: 'acc-alpha',
+          email: alpha.email,
+          preferredTrack: 'standard',
+          refreshToken: alpha.refreshToken,
+          tier: alpha.tier,
+          gemini5h: 0.92,
+          gemini7d: 0.88,
+        },
+      ],
+      alpha.email,
+    );
+
+    // Register a brand-new Google AI Pro account that passes OAuth & returns 200 on quotaSummary,
+    // but hits `loadCodeAssist` HTTP 200 `ineligibleTiers` (`VALIDATION_REQUIRED`) before QR verification
+    wb.mockGoogle.registerAccount({
+      ...gamma,
+      tier: 'Google AI Pro',
+      tierId: 'g1-pro-tier',
+      gemini5h: 1.0,
+      gemini7d: 1.0,
+      claude5h: 1.0,
+      claude7d: 1.0,
+      validationBlocked: false,
+      loadCodeAssistIneligibleValidation: true,
+      validationUrl: encodedValidationUrl,
+    });
+    wb.mockGoogle.setNextOAuthLoginAccount(gamma.refreshToken);
+
+    // 1. Add the new account via interactive OAuth -> lands in Standby as Pro + Validation required
+    wb.clearOpenedUrls();
+    const oauthPromise = wb.executeCommand('antigravitySwitcher.addAccountOAuth');
+    await expect
+      .poll(() => wb.readOpenedUrls().find((u) => u.url.includes('/o/oauth2/v2/auth'))?.url ?? '', {
+        timeout: 10_000,
+      })
+      .not.toBe('');
+    const oauthUrl = wb.readOpenedUrls().find((u) => u.url.includes('/o/oauth2/v2/auth'))!.url;
+    await wb.mockGoogle.completeLoopbackOAuthFromAuthUrl(oauthUrl);
+    await oauthPromise;
+
+    const hero = sidebar.locator('.hero-card');
+    await expect(hero.locator('.hero-email')).toHaveText(alpha.email);
+
+    const standbyGamma = sidebar
+      .locator('.standby-card')
+      .filter({ hasText: gamma.email })
+      .first();
+    await expect(standbyGamma).toHaveClass(/is-blocked/);
+    await expect(standbyGamma.locator('.tier-pill')).toHaveText('Pro');
+    await expect(standbyGamma.locator('.err-full')).toHaveText(
+      'Validation required · Verify Google account',
+    );
+    await expect(standbyGamma.locator('[data-action="reauth-account"]')).toHaveText('Verify');
+
+    // 2. Click [Verify] on Standby card -> preserves percent-encoded `continue=` and `plt=` verbatim
+    await wb.executeCommand('notifications.clearAll').catch(() => undefined);
+    wb.clearOpenedUrls();
+    await standbyGamma.locator('[data-action="reauth-account"]').click();
+    await expect
+      .poll(() => wb.readOpenedUrls().map((u) => u.url), { timeout: 10_000 })
+      .toEqual([encodedValidationUrl]);
+
+    // 3. Simulate switching to Chrome (window blur), completing QR verification, and returning focus to IDE
+    //    WITHOUT clicking [Verify] again -> Standby card auto-heals and shows accurate Standby toast!
+    await wb.executeCommand('notifications.clearAll').catch(() => undefined);
+    await page.evaluate(() => {
+      window.dispatchEvent(new FocusEvent('blur'));
+    });
+    await wb.app.evaluate(({ BrowserWindow }) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        win.webContents.send('vscode:onWindowBlur');
+      }
+    });
+    await new Promise((r) => setTimeout(r, 220));
+    wb.mockGoogle.updateQuotaByEmail(gamma.email, {
+      loadCodeAssistIneligibleValidation: false,
+      validationUrl: undefined,
+    });
+    wb.clearOpenedUrls();
+    await page.evaluate(() => {
+      window.dispatchEvent(new FocusEvent('focus'));
+    });
+    await wb.app.evaluate(({ BrowserWindow }) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        win.webContents.send('vscode:onWindowFocus');
+      }
+    });
+
+    await expect(standbyGamma).not.toHaveClass(/is-blocked/, { timeout: 12_000 });
+    await expect(standbyGamma.locator('.pool-gemini .meter-pct').first()).toHaveText('100%');
+    await expect(hero.locator('.hero-email')).toHaveText(alpha.email);
+    expect(wb.readOpenedUrls()).toEqual([]);
+
+    // 4. Standby verification toast says "is ready on Standby." (NEVER "is now active.") and [Switch to Account] works!
+    await wb.executeCommand('notifications.showList').catch(() => undefined);
+    const standbyVerifiedToast = page
+      .locator('.notification-list-item')
+      .filter({ hasText: `Account verified: ${gamma.email} is ready on Standby.` })
+      .first();
+    await expect(standbyVerifiedToast).toBeVisible({ timeout: 8_000 });
+    await expect(
+      page
+        .locator('.notification-list-item')
+        .filter({ hasText: `Account verified: ${gamma.email} is now active.` }),
+    ).toHaveCount(0);
+
+    await standbyVerifiedToast.locator('a.monaco-button', { hasText: 'Switch to Account' }).click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(gamma.email, {
+      timeout: 12_000,
+    });
+  });
 });

@@ -119,6 +119,11 @@ export function activate(context: vscode.ExtensionContext): void {
       ? ((context.extension.packageJSON as { version: string }).version)
       : 'unknown';
 
+  const windowFocusSub =
+    typeof vscode.window.onDidChangeWindowState === 'function'
+      ? vscode.window.onDidChangeWindowState((e) => controller.handleWindowStateChange(e))
+      : { dispose: () => undefined };
+
   context.subscriptions.push(
     loggerAttachment,
     output,
@@ -127,6 +132,7 @@ export function activate(context: vscode.ExtensionContext): void {
     explorer,
     controller,
     webviewRegistration,
+    windowFocusSub,
     vscode.workspace.onDidChangeConfiguration((e) => controller.handleConfigurationChange(e)),
     ...registerCommands(controller, context.extension.id, extensionVersion),
   );

@@ -3273,3 +3273,722 @@ async fn legacy_backfill_persists_discovered_tier_id_even_when_summary_hits_429_
         "Downgraded tier_id from loadCodeAssist must persist on disk even when summary returns 503"
     );
 }
+
+#[tokio::test]
+async fn telemetry_load_code_assist_detects_ineligible_tiers_and_403_validation_without_false_positives(
+) {
+    let dir = tempdir().expect("tempdir");
+    let vault = Vault::open_at(dir.path().to_path_buf()).expect("open vault");
+
+    // 1. Newly added paid Pro account blocked in `loadCodeAssist` HTTP 200 `ineligibleTiers`
+    //    even while `retrieveUserQuotaSummary` returns 200 default 100% consumer buckets
+    let (acc_ineligible, _) = vault
+        .upsert_grant(
+            Some("new.pro.verify@gmail.com"),
+            None,
+            None,
+            GrantTrack::Standard,
+            fresh_grant("ineligible_pro_tok"),
+            None,
+            false,
+        )
+        .expect("upsert 1")
+        .expect("profile 1");
+
+    // 2. Account blocked in `loadCodeAssist` HTTP 403 VALIDATION_REQUIRED without URL while
+    //    `retrieveUserQuotaSummary` returns 200 default buckets -> block must still win
+    let (acc_load_403, _) = vault
+        .upsert_grant(
+            Some("load403.verify@gmail.com"),
+            None,
+            None,
+            GrantTrack::Standard,
+            fresh_grant("load403_val_tok"),
+            None,
+            false,
+        )
+        .expect("upsert 2")
+        .expect("profile 2");
+
+    // 3. Active paid Pro subscriber that HAS a valid `currentTier` alongside a secondary
+    //    `ineligibleTiers` entry -> must NEVER trigger a false-positive validation block
+    let (acc_active_paid, _) = vault
+        .upsert_grant(
+            Some("active.pro.ok@gmail.com"),
+            None,
+            None,
+            GrantTrack::Standard,
+            fresh_grant("active_paid_tok"),
+            None,
+            false,
+        )
+        .expect("upsert 3")
+        .expect("profile 3");
+
+    // 4. Summary returns 503 Unavailable -> `fetchAvailableModels` returns 403 VALIDATION_REQUIRED
+    let (acc_models_403, _) = vault
+        .upsert_grant(
+            Some("models403.verify@gmail.com"),
+            None,
+            Some("aicode-consumers".to_string()),
+            GrantTrack::Standard,
+            fresh_grant("models403_val_tok"),
+            None,
+            false,
+        )
+        .expect("upsert 4")
+        .expect("profile 4");
+
+    let encoded_validation_url = "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt%2B1%2F2%3D";
+    let models_validation_url =
+        "https://accounts.google.com/signin/continue?sarp=1&plt=MODELS_FALLBACK_PLT";
+    let ineligible_summary_hits = Arc::new(AtomicUsize::new(0));
+    let ineligible_summary_hits_srv = Arc::clone(&ineligible_summary_hits);
+
+    let base = spawn_cloudcode_mock(move |req| {
+        if req.contains("/loadCodeAssist") {
+            if req.contains("ineligible_pro_tok") {
+                return (
+                    200,
+                    format!(
+                        r#"{{
+                          "paidTier": {{ "id": "g1-pro-tier", "name": "Google AI Pro" }},
+                          "currentTier": null,
+                          "ineligibleTiers": [
+                            {{
+                              "tierId": "free-tier",
+                              "reasonCode": "VALIDATION_REQUIRED",
+                              "reasonMessage": "Verify your account to continue.",
+                              "validationUrl": "{}"
+                            }}
+                          ]
+                        }}"#,
+                        encoded_validation_url
+                    ),
+                );
+            }
+            if req.contains("load403_val_tok") {
+                return (
+                    403,
+                    r#"{"error":{"code":403,"message":"VALIDATION_REQUIRED: Verify your account"}}"#
+                        .to_string(),
+                );
+            }
+            if req.contains("active_paid_tok") {
+                return (
+                    200,
+                    format!(
+                        r#"{{
+                          "cloudaicompanionProject": "aicode-consumers",
+                          "paidTier": {{ "id": "g1-pro-tier", "name": "Google AI Pro" }},
+                          "currentTier": {{ "id": "free-tier", "name": "Free" }},
+                          "ineligibleTiers": [
+                            {{
+                              "tierId": "enterprise-tier",
+                              "reasonCode": "VALIDATION_REQUIRED",
+                              "reasonMessage": "Enterprise requires workspace",
+                              "validationUrl": "{}"
+                            }}
+                          ]
+                        }}"#,
+                        encoded_validation_url
+                    ),
+                );
+            }
+            return (
+                200,
+                r#"{"cloudaicompanionProject":"aicode-consumers","currentTier":{"id":"free-tier","name":"Free"}}"#
+                    .to_string(),
+            );
+        }
+
+        if req.contains("/retrieveUserQuotaSummary") {
+            if req.contains("ineligible_pro_tok") {
+                ineligible_summary_hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            if req.contains("models403_val_tok") {
+                return (503, r#"{"error":"temporary outage"}"#.to_string());
+            }
+            return (
+                200,
+                r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}]}"#
+                    .to_string(),
+            );
+        }
+
+        if req.contains("/fetchAvailableModels") && req.contains("models403_val_tok") {
+            return (
+                403,
+                format!(
+                    r#"{{"error":{{"code":403,"message":"Verify your account","details":[{{"reason":"VALIDATION_REQUIRED","metadata":{{"validation_url":"{}"}}}}]}}}}"#,
+                    models_validation_url
+                ),
+            );
+        }
+
+        (404, "{}".to_string())
+    })
+    .await;
+
+    let load_url = format!("{}/loadCodeAssist", base);
+    let sum_url = format!("{}/retrieveUserQuotaSummary", base);
+    let mod_url = format!("{}/fetchAvailableModels", base);
+    let load_arr = [load_url.as_str()];
+    let sum_arr = [sum_url.as_str()];
+    let mod_arr = [mod_url.as_str()];
+    let endpoints = CloudCodeEndpoints {
+        load: &load_arr,
+        quota_summary: &sum_arr,
+        available_models: &mod_arr,
+    };
+
+    let rep = refresh_vault_quotas_with_endpoints(&vault, None, &endpoints)
+        .await
+        .expect("batch refresh");
+
+    // Case 1: `ineligibleTiers` VALIDATION_REQUIRED blocks account, preserves Pro tier & percent-encoded URL, and skips summary
+    let r1 = rep
+        .results
+        .iter()
+        .find(|r| r.account_id == acc_ineligible.id)
+        .unwrap();
+    assert!(!r1.ok);
+    assert_eq!(r1.validation_url.as_deref(), Some(encoded_validation_url));
+    assert_eq!(r1.subscription_tier.as_deref(), Some("Google AI Pro"));
+    assert_eq!(r1.subscription_tier_id.as_deref(), Some("g1-pro-tier"));
+    assert_eq!(
+        ineligible_summary_hits.load(Ordering::SeqCst),
+        0,
+        "Actionable validationUrl from loadCodeAssist must short-circuit without firing redundant summary query"
+    );
+    let d1 = vault.load_account(&acc_ineligible.id).unwrap();
+    assert!(d1.validation_blocked);
+    assert_eq!(
+        d1.tier_checked_at, None,
+        "Blocked loadCodeAssist must not cache tier for 24h"
+    );
+    assert_eq!(d1.validation_url.as_deref(), Some(encoded_validation_url));
+
+    // Case 2: `loadCodeAssist` 403 VALIDATION_REQUIRED without URL still overrides 200 default quota buckets
+    let r2 = rep
+        .results
+        .iter()
+        .find(|r| r.account_id == acc_load_403.id)
+        .unwrap();
+    assert!(!r2.ok);
+    let d2 = vault.load_account(&acc_load_403.id).unwrap();
+    assert!(d2.validation_blocked);
+    assert!(d2.quota.as_ref().is_some_and(|q| q.is_forbidden));
+
+    // Case 3: Valid `currentTier` ignores unrelated `ineligibleTiers` entries
+    let r3 = rep
+        .results
+        .iter()
+        .find(|r| r.account_id == acc_active_paid.id)
+        .unwrap();
+    assert!(r3.ok);
+    assert_eq!(r3.gemini_pct, Some(100));
+    assert_eq!(r3.subscription_tier_id.as_deref(), Some("g1-pro-tier"));
+    let d3 = vault.load_account(&acc_active_paid.id).unwrap();
+    assert!(!d3.validation_blocked);
+
+    // Case 4: `fetchAvailableModels` 403 VALIDATION_REQUIRED propagates block + validation_url
+    let r4 = rep
+        .results
+        .iter()
+        .find(|r| r.account_id == acc_models_403.id)
+        .unwrap();
+    assert!(!r4.ok);
+    assert_eq!(r4.validation_url.as_deref(), Some(models_validation_url));
+    let d4 = vault.load_account(&acc_models_403.id).unwrap();
+    assert!(d4.validation_blocked);
+    assert_eq!(d4.validation_url.as_deref(), Some(models_validation_url));
+}
+
+#[tokio::test]
+async fn telemetry_multi_endpoint_fallback_skips_generic_403_sandbox_and_reaches_prod_cloudcode() {
+    use ag_switcher_core::spec::CLOUDCODE_LOAD_ENDPOINTS;
+
+    // 1. Spec ordering invariant: public `cloudcode-pa.googleapis.com` precedes internal `.sandbox.googleapis.com`
+    for endpoints in [
+        &CLOUDCODE_LOAD_ENDPOINTS[..],
+        &CLOUDCODE_QUOTA_SUMMARY_ENDPOINTS[..],
+        &CLOUDCODE_MODELS_ENDPOINTS[..],
+    ] {
+        let prod_idx = endpoints
+            .iter()
+            .position(|u| u.starts_with("https://cloudcode-pa.googleapis.com/"))
+            .expect("prod endpoint");
+        let sandbox_idx = endpoints
+            .iter()
+            .position(|u| u.starts_with("https://daily-cloudcode-pa.sandbox.googleapis.com/"))
+            .expect("sandbox endpoint");
+        assert!(
+            prod_idx < sandbox_idx,
+            "Production cloudcode-pa must precede Googler-only .sandbox endpoint: {:?}",
+            endpoints
+        );
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let vault = Vault::open_at(dir.path().to_path_buf()).expect("open vault");
+    let (acc_ok, _) = vault
+        .upsert_grant(
+            Some("multi.ep.ok@gmail.com"),
+            None,
+            Some("aicode-consumers".to_string()),
+            GrantTrack::Standard,
+            fresh_grant("multi_ok_tok"),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let (acc_val, _) = vault
+        .upsert_grant(
+            Some("multi.ep.val@gmail.com"),
+            None,
+            Some("aicode-consumers".to_string()),
+            GrantTrack::Standard,
+            fresh_grant("multi_val_tok"),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let (acc_forb, _) = vault
+        .upsert_grant(
+            Some("multi.ep.forb@gmail.com"),
+            None,
+            Some("aicode-consumers".to_string()),
+            GrantTrack::Standard,
+            fresh_grant("multi_forb_tok"),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+
+    // Endpoint 1 (`daily`): transient 503
+    let ep1 = spawn_cloudcode_mock(|_| (503, r#"{"error":"daily 503"}"#.to_string())).await;
+    // Endpoint 2 (`.sandbox`): generic 403 for external accounts, EXCEPT explicit VALIDATION_REQUIRED for `multi_val_tok`
+    let ep2 = spawn_cloudcode_mock(|req| {
+        if req.contains("multi_val_tok") {
+            (
+                403,
+                r#"{"error":{"message":"VALIDATION_REQUIRED","details":[{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/signin/continue?plt=EP2"}}]}}"#
+                    .to_string(),
+            )
+        } else {
+            (
+                403,
+                r#"{"error":{"code":403,"message":"Caller does not have permission on sandbox"}}"#
+                    .to_string(),
+            )
+        }
+    })
+    .await;
+    // Endpoint 3 (`prod`): healthy 200 for `multi_ok_tok`, 503 for `multi_forb_tok`
+    let ep3_val_hits = Arc::new(AtomicUsize::new(0));
+    let ep3_val_hits_srv = Arc::clone(&ep3_val_hits);
+    let ep3 = spawn_cloudcode_mock(move |req| {
+        if req.contains("multi_val_tok") {
+            ep3_val_hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
+        if req.contains("multi_forb_tok") {
+            return (503, r#"{"error":"prod unavailable"}"#.to_string());
+        }
+        (
+            200,
+            r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.93}]}]}"#
+                .to_string(),
+        )
+    })
+    .await;
+
+    let load_urls = [
+        format!("{}/loadCodeAssist", ep1),
+        format!("{}/loadCodeAssist", ep2),
+        format!("{}/loadCodeAssist", ep3),
+    ];
+    let sum_urls = [
+        format!("{}/retrieveUserQuotaSummary", ep1),
+        format!("{}/retrieveUserQuotaSummary", ep2),
+        format!("{}/retrieveUserQuotaSummary", ep3),
+    ];
+    let mod_urls = [format!("{}/fetchAvailableModels", ep1)];
+    let load_refs = [
+        load_urls[0].as_str(),
+        load_urls[1].as_str(),
+        load_urls[2].as_str(),
+    ];
+    let sum_refs = [
+        sum_urls[0].as_str(),
+        sum_urls[1].as_str(),
+        sum_urls[2].as_str(),
+    ];
+    let mod_refs = [mod_urls[0].as_str()];
+    let endpoints = CloudCodeEndpoints {
+        load: &load_refs,
+        quota_summary: &sum_refs,
+        available_models: &mod_refs,
+    };
+
+    let rep = refresh_vault_quotas_with_endpoints(&vault, None, &endpoints)
+        .await
+        .expect("multi-endpoint refresh");
+
+    // 1. `multi_ok_tok` survives ep1 (503) + ep2 (generic 403) and succeeds on ep3 (200)
+    let r_ok = rep
+        .results
+        .iter()
+        .find(|r| r.account_id == acc_ok.id)
+        .unwrap();
+    assert!(
+        r_ok.ok,
+        "Generic 403 on intermediate endpoint must not block fallback to healthy endpoint"
+    );
+    assert_eq!(r_ok.gemini_pct, Some(93));
+
+    // 2. `multi_val_tok` short-circuits immediately on ep2's definitive `VALIDATION_REQUIRED` (zero ep3 calls)
+    let r_val = rep
+        .results
+        .iter()
+        .find(|r| r.account_id == acc_val.id)
+        .unwrap();
+    assert!(!r_val.ok);
+    assert_eq!(
+        r_val.validation_url.as_deref(),
+        Some("https://accounts.google.com/signin/continue?plt=EP2")
+    );
+    assert_eq!(ep3_val_hits.load(Ordering::SeqCst), 0);
+
+    // 3. `multi_forb_tok` fails across all public endpoints -> preserves generic 403 Forbidden outcome
+    let r_forb = rep
+        .results
+        .iter()
+        .find(|r| r.account_id == acc_forb.id)
+        .unwrap();
+    assert!(!r_forb.ok);
+    let d_forb = vault.load_account(&acc_forb.id).unwrap();
+    assert!(d_forb.quota.as_ref().is_some_and(|q| q.is_forbidden));
+    assert!(!d_forb.validation_blocked && !d_forb.banned);
+
+    // 4. Production ordering `[daily=503, prod=503, internal_sandbox=generic 403]`:
+    //    Googler-only `.sandbox` generic 403 must NOT poison `Unavailable -> fetchAvailableModels` fallback
+    //    or falsely persist `quota.is_forbidden = true` on external accounts during a public 503 outage,
+    //    whereas a genuine public `prod` generic 403 MUST still persist `is_forbidden = true`.
+    let (acc_models_rescue, _) = vault
+        .upsert_grant(
+            Some("sandbox.models.rescue@gmail.com"),
+            None,
+            Some("aicode-consumers".to_string()),
+            GrantTrack::Standard,
+            fresh_grant("sandbox_rescue_tok"),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let (acc_full_outage, _) = vault
+        .upsert_grant(
+            Some("sandbox.full.outage@gmail.com"),
+            None,
+            Some("aicode-consumers".to_string()),
+            GrantTrack::Standard,
+            fresh_grant("sandbox_outage_tok"),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let (acc_public_403, _) = vault
+        .upsert_grant(
+            Some("public.prod.403@gmail.com"),
+            None,
+            Some("aicode-consumers".to_string()),
+            GrantTrack::Standard,
+            fresh_grant("public_prod_403_tok"),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+
+    let daily_outage =
+        spawn_cloudcode_mock(|_| (503, r#"{"error":"daily 503"}"#.to_string())).await;
+    let prod_mixed = spawn_cloudcode_mock(|req| {
+        if req.contains("/retrieveUserQuotaSummary") {
+            if req.contains("public_prod_403_tok") {
+                return (
+                    403,
+                    r#"{"error":{"code":403,"message":"Public cloudcode-pa IAM permission denied"}}"#
+                        .to_string(),
+                );
+            }
+            return (503, r#"{"error":"prod summary 503"}"#.to_string());
+        }
+        if req.contains("/fetchAvailableModels") && req.contains("sandbox_rescue_tok") {
+            return (
+                200,
+                r#"{"models":{"gemini-2.5-pro":{"displayName":"Gemini 2.5 Pro","quotaInfo":{"remainingFraction":0.88}}}}"#
+                    .to_string(),
+            );
+        }
+        (503, r#"{"error":"models 503"}"#.to_string())
+    })
+    .await;
+    let internal_sandbox = spawn_cloudcode_mock(|_| {
+        (
+            403,
+            r#"{"error":{"code":403,"message":"Caller does not have permission on internal sandbox"}}"#
+                .to_string(),
+        )
+    })
+    .await;
+
+    let prod_order_load = [
+        format!("{}/loadCodeAssist", daily_outage),
+        format!("{}/loadCodeAssist", prod_mixed),
+        format!("{}/__internal_sandbox__/loadCodeAssist", internal_sandbox),
+    ];
+    let prod_order_sum = [
+        format!("{}/retrieveUserQuotaSummary", daily_outage),
+        format!("{}/retrieveUserQuotaSummary", prod_mixed),
+        format!(
+            "{}/__internal_sandbox__/retrieveUserQuotaSummary",
+            internal_sandbox
+        ),
+    ];
+    let prod_order_mod = [
+        format!("{}/fetchAvailableModels", daily_outage),
+        format!("{}/fetchAvailableModels", prod_mixed),
+        format!(
+            "{}/__internal_sandbox__/fetchAvailableModels",
+            internal_sandbox
+        ),
+    ];
+    let po_load_refs = [
+        prod_order_load[0].as_str(),
+        prod_order_load[1].as_str(),
+        prod_order_load[2].as_str(),
+    ];
+    let po_sum_refs = [
+        prod_order_sum[0].as_str(),
+        prod_order_sum[1].as_str(),
+        prod_order_sum[2].as_str(),
+    ];
+    let po_mod_refs = [
+        prod_order_mod[0].as_str(),
+        prod_order_mod[1].as_str(),
+        prod_order_mod[2].as_str(),
+    ];
+    let prod_order_endpoints = CloudCodeEndpoints {
+        load: &po_load_refs,
+        quota_summary: &po_sum_refs,
+        available_models: &po_mod_refs,
+    };
+
+    let r_rescue = refresh_vault_quotas_with_endpoints(
+        &vault,
+        Some(&acc_models_rescue.id),
+        &prod_order_endpoints,
+    )
+    .await
+    .unwrap();
+    assert!(
+        r_rescue.results[0].ok,
+        "Internal .sandbox generic 403 must fall through to Unavailable -> fetchAvailableModels rescue"
+    );
+    assert_eq!(r_rescue.results[0].gemini_pct, Some(88));
+    let d_rescue = vault.load_account(&acc_models_rescue.id).unwrap();
+    assert!(d_rescue.quota.as_ref().is_some_and(|q| !q.is_forbidden));
+
+    let r_outage = refresh_vault_quotas_with_endpoints(
+        &vault,
+        Some(&acc_full_outage.id),
+        &prod_order_endpoints,
+    )
+    .await
+    .unwrap();
+    assert!(!r_outage.results[0].ok);
+    let d_outage = vault.load_account(&acc_full_outage.id).unwrap();
+    assert!(
+        d_outage.quota.as_ref().map_or(true, |q| !q.is_forbidden),
+        "Public 503 outage + internal .sandbox 403 must never mark healthy account as is_forbidden"
+    );
+
+    let r_pub403 = refresh_vault_quotas_with_endpoints(
+        &vault,
+        Some(&acc_public_403.id),
+        &prod_order_endpoints,
+    )
+    .await
+    .unwrap();
+    assert!(!r_pub403.results[0].ok);
+    let d_pub403 = vault.load_account(&acc_public_403.id).unwrap();
+    assert!(
+        d_pub403.quota.as_ref().is_some_and(|q| q.is_forbidden),
+        "Genuine generic 403 on public cloudcode-pa must still persist is_forbidden = true"
+    );
+}
+
+#[tokio::test]
+async fn telemetry_active_account_with_warm_tier_cache_preserves_load_code_assist_block_on_passive_poll(
+) {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempdir().expect("tempdir");
+    let vault = Vault::open_at(dir.path().to_path_buf()).expect("open vault");
+    let (acc, _) = vault
+        .upsert_grant(
+            Some("active.warm.tier@gmail.com"),
+            None,
+            Some("aicode-consumers".to_string()),
+            GrantTrack::Standard,
+            fresh_grant("warm_tier_active_tok"),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+
+    let is_blocked = Arc::new(AtomicBool::new(false));
+    let is_blocked_srv = Arc::clone(&is_blocked);
+    let expected_url =
+        "https://accounts.google.com/signin/continue?sarp=1&plt=WARM_TIER_PASSIVE_PLT";
+
+    let base = spawn_cloudcode_mock(move |req| {
+        if req.contains("/loadCodeAssist") {
+            if is_blocked_srv.load(Ordering::SeqCst) {
+                return (
+                    200,
+                    format!(
+                        r#"{{
+                          "paidTier": {{ "id": "g1-pro-tier", "name": "Google AI Pro" }},
+                          "currentTier": null,
+                          "ineligibleTiers": [
+                            {{
+                              "tierId": "free-tier",
+                              "reasonCode": "VALIDATION_REQUIRED",
+                              "reasonMessage": "Verify your account to continue.",
+                              "validationUrl": "{}"
+                            }}
+                          ]
+                        }}"#,
+                        expected_url
+                    ),
+                );
+            }
+            return (
+                200,
+                r#"{
+                  "cloudaicompanionProject": "aicode-consumers",
+                  "paidTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+                  "currentTier": { "id": "free-tier", "name": "Free" }
+                }"#
+                .to_string(),
+            );
+        }
+        if req.contains("/retrieveUserQuotaSummary") {
+            // Even while blocked on `loadCodeAssist`, `retrieveUserQuotaSummary` returns 200 default consumer buckets!
+            return (
+                200,
+                r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}]}"#
+                    .to_string(),
+            );
+        }
+        (404, "{}".to_string())
+    })
+    .await;
+
+    let load_url = format!("{}/loadCodeAssist", base);
+    let sum_url = format!("{}/retrieveUserQuotaSummary", base);
+    let mod_url = format!("{}/fetchAvailableModels", base);
+    let load_arr = [load_url.as_str()];
+    let sum_arr = [sum_url.as_str()];
+    let mod_arr = [mod_url.as_str()];
+    let endpoints = CloudCodeEndpoints {
+        load: &load_arr,
+        quota_summary: &sum_arr,
+        available_models: &mod_arr,
+    };
+
+    // 1. Healthy refresh warms the 24h `tier_checked_at` cache
+    let rep_healthy = refresh_vault_quotas_with_endpoints(&vault, Some(&acc.id), &endpoints)
+        .await
+        .unwrap();
+    assert!(rep_healthy.results[0].ok);
+    let d_healthy = vault.load_account(&acc.id).unwrap();
+    assert!(d_healthy.tier_checked_at.is_some());
+    assert!(!should_probe_code_assist_tier(
+        &d_healthy,
+        true,
+        chrono::Utc::now().timestamp()
+    ));
+
+    // 2. Account becomes VALIDATION_REQUIRED on `loadCodeAssist` -> manual refresh records block AND clears `tier_checked_at`
+    is_blocked.store(true, Ordering::SeqCst);
+    let rep_blocked = refresh_vault_quotas_with_endpoints(&vault, Some(&acc.id), &endpoints)
+        .await
+        .unwrap();
+    assert!(!rep_blocked.results[0].ok);
+    let d_blocked = vault.load_account(&acc.id).unwrap();
+    assert!(d_blocked.validation_blocked);
+    assert_eq!(d_blocked.validation_url.as_deref(), Some(expected_url));
+    assert_eq!(
+        d_blocked.tier_checked_at, None,
+        "Validation block must invalidate cached tier_checked_at"
+    );
+    assert!(should_probe_code_assist_tier(
+        &d_blocked,
+        true,
+        chrono::Utc::now().timestamp()
+    ));
+
+    // 3. Subsequent `quota --passive` poll for the active account MUST NOT wipe `validation_blocked` via 200 default quota buckets
+    let passive_opts = QuotaRefreshOptions {
+        passive: true,
+        poll_interval_secs: 60,
+        active_account_id: Some(acc.id.clone()),
+        failover_threshold_pct: 20,
+    };
+    let rep_passive =
+        refresh_vault_quotas_with_endpoints_and_options(&vault, None, &endpoints, &passive_opts)
+            .await
+            .unwrap();
+    assert!(!rep_passive.skipped_by_lease);
+    let r_passive = rep_passive
+        .results
+        .iter()
+        .find(|r| r.account_id == acc.id)
+        .unwrap();
+    assert!(
+        !r_passive.ok,
+        "Passive poll must re-probe loadCodeAssist on blocked active account instead of trusting 200 default quota summary"
+    );
+    let d_after_passive = vault.load_account(&acc.id).unwrap();
+    assert!(d_after_passive.validation_blocked);
+    assert_eq!(
+        d_after_passive.validation_url.as_deref(),
+        Some(expected_url)
+    );
+
+    // 4. Once user completes verification upstream, the next passive poll auto-heals and re-caches tier
+    is_blocked.store(false, Ordering::SeqCst);
+    let _ = std::fs::remove_file(dir.path().join(".quota-poll-lease.json"));
+    let rep_healed =
+        refresh_vault_quotas_with_endpoints_and_options(&vault, None, &endpoints, &passive_opts)
+            .await
+            .unwrap();
+    let r_healed = rep_healed
+        .results
+        .iter()
+        .find(|r| r.account_id == acc.id)
+        .unwrap();
+    assert!(r_healed.ok);
+    let d_healed = vault.load_account(&acc.id).unwrap();
+    assert!(!d_healed.validation_blocked);
+    assert_eq!(d_healed.validation_url, None);
+    assert!(d_healed.tier_checked_at.is_some());
+}
