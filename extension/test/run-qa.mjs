@@ -4585,6 +4585,52 @@ async function runSuiteA() {
       'addAccountChannel must remain visible in Command Palette',
     );
 
+    const configProps = pkg.contributes?.configuration?.properties || {};
+    const configKeys = Object.keys(configProps);
+    assert.equal(
+      configKeys.length,
+      10,
+      `Expected 10 contributed antigravitySwitcher.* settings, got ${configKeys.length}`,
+    );
+    const nonApplicationScopes = configKeys.filter(
+      (k) => !k.startsWith('antigravitySwitcher.') || configProps[k]?.scope !== 'application',
+    );
+    assert.deepEqual(
+      nonApplicationScopes,
+      [],
+      `Every contributed antigravitySwitcher.* setting must declare "scope": "application" (violations: ${nonApplicationScopes.join(', ')})`,
+    );
+
+    const vscodeignoreLines = fs
+      .readFileSync(path.join(extDir, '.vscodeignore'), 'utf8')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith('#'));
+    const distIncludeIdx = vscodeignoreLines.indexOf('!dist/**');
+    const mapExcludeIndices = vscodeignoreLines
+      .map((line, idx) => (line === '**/*.map' || line === 'dist/**/*.map' ? idx : -1))
+      .filter((idx) => idx >= 0);
+    assert.ok(distIncludeIdx >= 0, '.vscodeignore must re-include !dist/**');
+    assert.ok(
+      mapExcludeIndices.some((idx) => idx > distIncludeIdx),
+      '.vscodeignore must exclude sourcemaps after !dist/** so dist/**/*.map never ships in VSIX',
+    );
+
+    assert.equal(
+      pkg.scripts?.['test:e2e:headed'],
+      'node ../scripts/run-e2e-hidden.mjs --headed',
+      'package.json test:e2e:headed must invoke scripts/run-e2e-hidden.mjs --headed',
+    );
+    const e2eLauncherSrc = fs.readFileSync(path.join(repoRoot, 'scripts', 'run-e2e-hidden.mjs'), 'utf8');
+    assert.ok(
+      !/shell\s*:\s*(?:true|process\.platform)/.test(e2eLauncherSrc),
+      'scripts/run-e2e-hidden.mjs must not spawn Playwright with shell: true',
+    );
+    assert.ok(
+      e2eLauncherSrc.includes("'--headed'") && e2eLauncherSrc.includes('process.execPath'),
+      'scripts/run-e2e-hidden.mjs must parse --headed and spawn Playwright via process.execPath',
+    );
+
     assert.ok(!pkgRaw.includes('openContextDetail'), 'Zero openContextDetail leftovers in package.json');
     assert.ok(!pkgRaw.includes('openUsageStats'), 'Zero openUsageStats leftovers in package.json');
     assert.ok(!pkgRaw.includes('toggleProxy'), 'Zero toggleProxy leftovers in package.json');
@@ -4888,8 +4934,16 @@ async function runSuiteA() {
       'release-vsix.yml validate-tag must verify OVSX_PAT via env before build',
     );
     assert.ok(
-      !/verify-pat[^\n]*(?:--pat|\s-p\b)/.test(validateTagSection),
-      'release-vsix.yml verify-pat must pass tokens via env vars, never CLI argv',
+      !/\b(?:verify-pat|publish)\b[^\r\n]*(?:--pat\b|\s-p\b)/.test(releaseWfRaw),
+      'release-vsix.yml verify-pat and publish must pass tokens via env vars, never CLI argv',
+    );
+    assert.ok(
+      releaseWfRaw.includes('npx --yes "${VSCE_CLI}" publish --packagePath "$vsix"'),
+      'release-vsix.yml must invoke vsce publish using VSCE_PAT from env',
+    );
+    assert.ok(
+      releaseWfRaw.includes('npx --yes "${OVSX_CLI}" publish "$vsix"'),
+      'release-vsix.yml must invoke ovsx publish using OVSX_PAT from env',
     );
     const buildPlatformSection = releaseWfRaw.slice(
       releaseWfRaw.indexOf('  build-platform-vsix:'),

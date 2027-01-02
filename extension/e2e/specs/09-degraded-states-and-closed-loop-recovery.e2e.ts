@@ -146,6 +146,7 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     await expect(standbyBeta.locator('.err-full')).toHaveText(
       'Access forbidden · Re-authentication required',
     );
+    await expect(standbyBeta.locator('[data-action="reauth-account"]')).toHaveText('Re-auth');
     await expect(
       page.locator('.statusbar-item').filter({ hasText: 'Suspended' }).first(),
     ).toBeVisible();
@@ -233,6 +234,7 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     await expect(hero.locator('.err-full')).toHaveText(
       'Session expired · Re-authentication required',
     );
+    await expect(hero.locator('[data-action="reauth-account"]')).toHaveText('Re-auth');
     await expect(
       page.locator('.statusbar-item').filter({ hasText: 'Re-auth' }).first(),
     ).toBeVisible();
@@ -245,8 +247,9 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     await expect(standbyAlpha.locator('.err-full')).toHaveText(
       'Session expired · Re-authentication required',
     );
+    await expect(standbyAlpha.locator('[data-action="reauth-account"]')).toHaveText('Re-auth');
 
-    // Closed-loop recovery: clicking [Verify] on revoked Alpha launches OAuth PKCE -> complete loopback callback -> heals!
+    // Closed-loop recovery: clicking [Re-auth] on revoked Alpha launches OAuth PKCE -> complete loopback callback -> heals!
     wb.clearOpenedUrls();
     wb.mockGoogle.setNextOAuthLoginAccount(alpha.refreshToken);
     await standbyAlpha.locator('[data-action="reauth-account"]').click();
@@ -1030,7 +1033,7 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     const standbyBeta = sidebar.locator('.standby-card[data-account-id="acc-beta"]');
 
     // 1. Generic 403 as active Hero Card -> `Forbidden` Status Bar + Hover SVG + `.active-dot.is-error`
-    //    -> clicking `[Verify]` triggers interactive OAuth PKCE & clears `quota.is_forbidden` on upsert_grant!
+    //    -> clicking `[Re-auth]` triggers interactive OAuth PKCE & clears `quota.is_forbidden` on upsert_grant!
     wb.mockGoogle.updateQuotaByEmail(alpha.email, { genericForbidden: true });
     await wb.executeCommand('antigravitySwitcher.refreshAll');
 
@@ -1039,6 +1042,7 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     await expect(hero.locator('.err-full')).toHaveText(
       'Access forbidden · Re-authentication required',
     );
+    await expect(hero.locator('[data-action="reauth-account"]')).toHaveText('Re-auth');
     const forbiddenBar = page.locator('.statusbar-item').filter({ hasText: 'Forbidden' }).first();
     await expect(forbiddenBar).toBeVisible();
     const forbiddenSvg = await wb.readStatusBarHoverSvg(forbiddenBar);

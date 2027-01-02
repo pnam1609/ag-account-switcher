@@ -229,6 +229,42 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     ]);
     const merged = listed.accounts.find((a) => a.id === 'acc-std-only');
     expect(merged?.channels).toEqual(expect.arrayContaining(['standard', 'gcp']));
+
+    // 4. Argumentless Command Palette `addAccountChannel` flow: picks account via QuickPick, then channel,
+    //    attaching `standard` onto `unifiedAccId` without duplicating profiles.
+    wb.clearOpenedUrls();
+    wb.mockGoogle.setNextOAuthLoginAccount(noEmailToken);
+    const cpAddChannelPromise = wb.executeCommand('antigravitySwitcher.addAccountChannel');
+    const qpWidget = page.locator('.quick-input-widget');
+    await expect(qpWidget).toBeVisible();
+    await qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: resolvedEmail })
+      .first()
+      .click();
+
+    const stdChannelRow = qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: 'Antigravity Standard (IDE / CLI)' })
+      .first();
+    await expect(stdChannelRow).toBeVisible();
+    await stdChannelRow.click();
+
+    await expect
+      .poll(() => wb.readOpenedUrls().find((u) => u.url.includes('/o/oauth2/v2/auth'))?.url ?? '', {
+        timeout: 10_000,
+      })
+      .not.toBe('');
+    const stdAuthUrl = wb.readOpenedUrls().find((u) => u.url.includes('/o/oauth2/v2/auth'))!.url;
+    await wb.mockGoogle.completeLoopbackOAuthFromAuthUrl(stdAuthUrl);
+    await cpAddChannelPromise;
+
+    const listedAfterCp = wb.invokeCoreCliJson<{
+      accounts: Array<{ id: string; channels: string[] }>;
+    }>(['list']);
+    expect(listedAfterCp.accounts).toHaveLength(2);
+    const mergedUnified = listedAfterCp.accounts.find((a) => a.id === unifiedAccId);
+    expect(mergedUnified?.channels).toEqual(expect.arrayContaining(['unified', 'standard']));
   });
 
   e2e('drives exportBackup & importBackup through VS Code simpleDialog QuickInput, tests modal Remove Cancel vs Remove on active account, and rejects corrupt archives', async ({
