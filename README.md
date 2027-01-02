@@ -41,7 +41,7 @@ Most account switchers handle credential swapping by forcing a window reload or 
 | **Switching while IDE is idle** | Restarts the extension or language server | **Instant in-place switch (`< 300ms`, 0 restarts)** |
 | **Desktop (`AG App`), `agy` CLI & WSL2** | IDE-only or requires manual restarts | **Zero-interrupt sync + auto-resume** across IDE, Desktop, CLI & WSL2 |
 | **Stopped apps** | May unexpectedly launch closed apps | **Silent credential update** — stopped apps stay closed |
-| **Token storage & footprint** | Plaintext JSON or background daemon | **HKDF + AES-256-GCM local vault + OS Keyring**, `0 MB` idle Rust core |
+| **Token storage & backups** | Plaintext JSON or background daemon | **HKDF + AES-256-GCM local vault, Argon2id encrypted portable backups & OS Keyring**, `0 MB` idle Rust core |
 
 ---
 
@@ -106,7 +106,7 @@ flowchart LR
 ```
 
 - **Zero native `.node` addons & zero background daemons:** Extension Host stays slim (`esbuild` bundle) and spawns short-lived `ag-switcher-core --json` invocations (`0 MB` idle sidecar RAM).
-- **Zero raw secrets in IPC or UI:** OAuth tokens remain encrypted at rest in `~/.antigravity-switcher/` and never appear in `protocol.rs`, `stdout`, `OutputChannel`, tooltips, or Webview DOM.
+- **Zero raw secrets in IPC, backups, or UI:** OAuth tokens remain encrypted at rest in `~/.antigravity-switcher/` (with passphrase-protected **Argon2id + AES-256-GCM** cross-machine backups) and never appear in `protocol.rs`, `stdout`, `OutputChannel`, tooltips, or Webview DOM.
 
 ---
 

@@ -231,15 +231,33 @@ e2e.describe('01 — Onboarding, HKDF Vault, Dirty Stress Layout & Tombstone Hyg
       .poll(() => wb.readSandboxClipboard(), { timeout: 8_000 })
       .toBe(alpha.refreshToken);
 
-    // 2. Export portable backup via real VS Code command (`files.simpleDialog.enable` QuickInput)
+    // 2. Export Argon2id + AES-256-GCM encrypted portable backup via real VS Code command (`files.simpleDialog.enable` + password InputBoxes)
     const backupPath = path.join(wb.sandboxRoot, 'portable-backup.json');
+    const backupPass = 'E2E-Vault-Backup-Pass!2027';
     const exportPromise = wb.executeCommand('antigravitySwitcher.exportBackup');
     const dialogInput = page.locator('.quick-input-widget input.input');
+    const dialogTitle = page.locator('.quick-input-title');
     await expect(dialogInput).toBeVisible();
     await dialogInput.fill(backupPath);
     await dialogInput.press('Enter');
+
+    await expect(dialogTitle).toContainText('Encrypt Account Backup');
+    await dialogInput.fill(backupPass);
+    await dialogInput.press('Enter');
+
+    await expect(dialogTitle).toContainText('Confirm Backup Passphrase');
+    await dialogInput.fill(backupPass);
+    await dialogInput.press('Enter');
     await exportPromise;
+
     expect(fs.existsSync(backupPath)).toBe(true);
+    const exportedRaw = fs.readFileSync(backupPath, 'utf8');
+    expect(exportedRaw).toContain('ag-account-switcher-archive-v3-encrypted');
+    expect(exportedRaw).toContain('agsv3p:');
+    expect(exportedRaw).not.toContain(alpha.refreshToken);
+    expect(exportedRaw).not.toContain(beta.refreshToken);
+    expect(exportedRaw).not.toContain('1//');
+    expect(exportedRaw).not.toContain('ya29.');
 
     // 3. Open Standby [⋯] menu -> click Delete Account -> confirm modal 'Delete'
     await sidebar
@@ -263,10 +281,14 @@ e2e.describe('01 — Onboarding, HKDF Vault, Dirty Stress Layout & Tombstone Hyg
     ) as { tombstone_digests?: string[] };
     expect((vaultIndex.tombstone_digests || []).length).toBeGreaterThan(0);
 
-    // Explicit portable backup import via real VS Code command clears tombstone and restores Beta cleanly
+    // Explicit encrypted backup import via real VS Code command prompts passphrase, clears tombstone, and restores Beta cleanly
     const importPromise = wb.executeCommand('antigravitySwitcher.importBackup');
     await expect(dialogInput).toBeVisible();
     await dialogInput.fill(backupPath);
+    await dialogInput.press('Enter');
+
+    await expect(dialogTitle).toContainText('Decrypt Account Backup');
+    await dialogInput.fill(backupPass);
     await dialogInput.press('Enter');
     await importPromise;
     await expect(sidebar.locator('.standby-card')).toHaveCount(1);

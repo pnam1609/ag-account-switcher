@@ -117,6 +117,7 @@ const SECRET_KV_KEYS: &[&[u8]] = &[
     b"idtoken",
     b"api_key",
     b"apikey",
+    b"passphrase",
 ];
 
 /// Scans the delimiter (`=` or `:`) and value span following a matched key name.
@@ -333,7 +334,7 @@ pub fn redact_secrets(input: &str) -> String {
         // 1. Secret query, header, or JSON key-value pair (and OAuth `code=4/...` / `code=4%2F...`)
         if matches!(
             bytes[i],
-            b'c' | b'C' | b'x' | b'X' | b'r' | b'R' | b'a' | b'A' | b'i' | b'I'
+            b'c' | b'C' | b'x' | b'X' | b'r' | b'R' | b'a' | b'A' | b'i' | b'I' | b'p' | b'P'
         ) {
             if let Some((val_start, val_end)) = try_match_secret_kv(bytes, i) {
                 out.push_str(&input[i..val_start]);
@@ -559,5 +560,16 @@ mod tests {
             "err [refresh_token=[REDACTED]] api_key=[REDACTED]&next=1"
         );
         assert_eq!(redact_secrets(&once), once);
+
+        // 6. Backup passphrase JSON/query KV redaction without mangling human prose
+        let pass_json = r#"{"passphrase":"Correct Horse Battery Staple!"} passphrase=raw_pass_99"#;
+        let pass_out = redact_secrets(pass_json);
+        assert_eq!(
+            pass_out,
+            r#"{"passphrase":"[REDACTED]"} passphrase=[REDACTED]"#
+        );
+        assert_eq!(redact_secrets(&pass_out), pass_out);
+        let pass_prose = "Backup passphrase must be at least 8 characters long.";
+        assert_eq!(redact_secrets(pass_prose), pass_prose);
     }
 }

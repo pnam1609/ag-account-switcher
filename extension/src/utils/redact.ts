@@ -5,7 +5,7 @@
  */
 
 const SECRET_KEY_GROUP =
-  '(?:client_?secret|csrf[_-]?token|x-codeium-csrf-token|x-ag-admin-token|refresh_?token|access_?token|id_?token|api_?key|admin_?token)';
+  '(?:client_?secret|csrf[_-]?token|x-codeium-csrf-token|x-ag-admin-token|refresh_?token|access_?token|id_?token|api_?key|admin_?token|passphrase)';
 
 // Matches backslash-escaped JSON values (`\"...\"`, `\'...\'`), standard quoted values (`"..."`, `'...'`),
 // or unquoted query/header/form values (stopping cleanly at delimiters, escaped quotes/newlines, or

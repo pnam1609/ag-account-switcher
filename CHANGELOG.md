@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Passphrase-Encrypted Cross-Machine Portable Backups (`Argon2id` + `AES-256-GCM`):**
+  - Upgraded `Antigravity: Export Account Backup…` (`export-backup`) to encrypt the entire backup archive (`ag-account-switcher-archive-v3-encrypted` / `agsv3p:`) using **Argon2id** (`64 MiB`, `t=3`, `p=1`, fresh 16-byte `OsRng` salt) + **AES-256-GCM** (fresh 12-byte nonce and canonical KDF-header AAD) with atomic `0600` file permissions — eliminating plaintext OAuth tokens in backup files while enabling safe cross-machine restore.
+  - Added native VS Code password InputBox prompts (passphrase + confirmation on export, minimum `8` characters; passphrase prompt with **Try Again** retry on encrypted import) delivering passphrases strictly over `stdin` (`{"passphrase":"..."}`, zero secrets in CLI `argv`, zeroized in Rust memory), while preserving seamless zero-prompt restore for legacy `ag-account-switcher-archive-v2` backups.
+
+### Security
+
+- **Per-Vault Container/VM Seed Fallback & Backup Passphrase Hygiene:**
+  - Replaced the shared static fallback seed when `machine_uid` is empty or unavailable in containers/VMs with an atomically created per-vault 32-byte random `.machine-seed` (`0600` on Unix) under `.vault.lock`, with transparent read-and-re-seal migration for existing container profiles.
+  - Explicitly rejected `--passphrase` flags on CLI `argv`, enforced safe Argon2id parameter bounds (`19 MiB–256 MiB`) and transactional pre-lock decryption validation on import, and extended Rust + TypeScript secret redaction parity to cover `passphrase` key-value pairs.
+
 ### Fixed
 
 - **Wave 2 Extension Host, Refresh Concurrency, Pool Parity & UI/Webview Hardening:**

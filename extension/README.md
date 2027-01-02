@@ -20,7 +20,7 @@ Works across **VS Code, Antigravity IDE, Antigravity Desktop (`AG App`), and `ag
 | **Switching while IDE is idle** | Restarts the extension or language server | **Instant in-place switch (`< 300ms`, 0 restarts)** |
 | **Desktop (`AG App`), `agy` CLI & WSL2** | IDE-only or requires manual restarts | **Zero-interrupt sync + auto-resume** across IDE, Desktop, CLI & WSL2 |
 | **Stopped apps** | May unexpectedly launch closed apps | **Silent credential update** — stopped apps stay closed |
-| **Token storage & footprint** | Plaintext JSON or background daemon | **HKDF + AES-256-GCM local vault + OS Keyring**, `0 MB` idle Rust core |
+| **Token storage & backups** | Plaintext JSON or background daemon | **HKDF + AES-256-GCM local vault, Argon2id encrypted portable backups & OS Keyring**, `0 MB` idle Rust core |
 
 ---
 
@@ -98,8 +98,8 @@ All commands are available from the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift
 | `antigravitySwitcher.refreshAll` | Antigravity: Refresh Quotas & Status | Refreshes `5h`/`7d` quota windows and active client status |
 | `antigravitySwitcher.removeAccount` | Antigravity: Remove Account | Deletes an account from the encrypted vault and suppresses auto-resurrection |
 | `antigravitySwitcher.openActivityExplorer` | Antigravity: Open Activity & Cost Explorer | Opens the full-width Activity & Cost Explorer editor tab |
-| `antigravitySwitcher.exportBackup` | Antigravity: Export Account Backup… | Exports vault accounts to a backup file |
-| `antigravitySwitcher.importBackup` | Antigravity: Import Account Backup… | Restores accounts from a previously exported backup |
+| `antigravitySwitcher.exportBackup` | Antigravity: Export Account Backup… | Exports vault accounts to an Argon2id + AES-256-GCM passphrase-encrypted portable backup file |
+| `antigravitySwitcher.importBackup` | Antigravity: Import Account Backup… | Restores accounts from an encrypted (`v3`) or legacy (`v2`) backup file |
 | `antigravitySwitcher.openSettings` | Antigravity: Open Switcher Settings | Opens VS Code Settings filtered to `antigravitySwitcher` |
 
 ---
@@ -125,7 +125,7 @@ Configure behavior natively in VS Code Settings (`Settings` → search `antigrav
 
 ## Security & Privacy
 
-- **Encrypted Local Vault:** All OAuth tokens are encrypted at rest using **HKDF-SHA256 + AES-256-GCM (with profile-bound AAD)** inside `~/.antigravity-switcher/` (`0600` atomic writes on Unix + cross-process advisory locking).
+- **Encrypted Local Vault & Portable Backups:** All OAuth tokens are encrypted at rest using **HKDF-SHA256 + AES-256-GCM (with profile-bound AAD)** inside `~/.antigravity-switcher/` (`0600` atomic writes on Unix + cross-process advisory locking + unique per-vault `.machine-seed` in containers/VMs), and `Export Account Backup…` protects cross-machine backup files with **Argon2id + AES-256-GCM** passphrase encryption (zero plaintext tokens on disk).
 - **OS Keyring Integration:** Local client credentials use native OS keyrings (Windows Credential Manager, macOS Keychain, Linux `secret-tool`).
 - **Zero Secret Leakage:** Raw OAuth tokens are never passed in process `argv`, never emitted in JSON IPC responses, never logged, and never sent to Webviews.
 - **Strict Webview Isolation:** Webviews enforce a strict cryptographic `nonce` CSP with zero `'unsafe-inline'`.

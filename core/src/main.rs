@@ -10,12 +10,14 @@ use ag_switcher_core::targets;
 use ag_switcher_core::telemetry;
 use ag_switcher_core::utils::clipboard::{copy_account_token_with_sink, copy_text_to_clipboard};
 use ag_switcher_core::utils::redact::redact_secrets;
-use ag_switcher_core::vault::Vault;
-use serde::Serialize;
-use std::io::{Read, Write};
-use std::path::Path;
+use ag_switcher_core::vault::cipher::BackupPassphrase;
+use ag_switcher_core::vault::{ArchiveError, Vault};
+use serde::{Deserialize, Serialize};
+use std::io::{IsTerminal, Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 fn main() -> ExitCode {
     init_logging();
@@ -81,8 +83,8 @@ async fn async_main(raw_args: &[String], json_mode: bool) -> ExitCode {
         "capture" => handle_capture(cmd_args, json_mode).await,
         "switch" => handle_switch(cmd_args, json_mode).await,
         "quota" => handle_quota(cmd_args, json_mode).await,
-        "export-backup" => handle_export_backup(cmd_args, json_mode),
-        "import-backup" => handle_import_backup(cmd_args, json_mode),
+        "export-backup" => handle_export_backup(cmd_args, json_mode).await,
+        "import-backup" => handle_import_backup(cmd_args, json_mode).await,
         other => emit_error(
             json_mode,
             "UNKNOWN_COMMAND",
@@ -783,25 +785,90 @@ fn handle_copy_token(args: &[&str], json_mode: bool) -> ExitCode {
     }
 }
 
-fn handle_export_backup(args: &[&str], json_mode: bool) -> ExitCode {
+#[derive(Deserialize)]
+struct StdinPassphrasePayload {
+    passphrase: Option<String>,
+}
+
+fn read_passphrase_from_stdin() -> Result<Option<BackupPassphrase>, String> {
+    if std::io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    const MAX_STDIN_PASSPHRASE_BYTES: u64 = 64 * 1024;
+    let mut raw_bytes = Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .take(MAX_STDIN_PASSPHRASE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("Failed reading passphrase from stdin: {}", e))?;
+    if raw_bytes.len() as u64 > MAX_STDIN_PASSPHRASE_BYTES {
+        return Err("Passphrase payload on stdin exceeds maximum allowed size (64 KiB).".into());
+    }
+    let text = Zeroizing::new(
+        String::from_utf8(std::mem::take(&mut *raw_bytes))
+            .map_err(|_| "Passphrase payload on stdin is not valid UTF-8.".to_string())?,
+    );
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let parsed: StdinPassphrasePayload = serde_json::from_str(text.trim()).map_err(|_| {
+        "Invalid JSON passphrase payload on stdin (expected {\"passphrase\":\"...\"}).".to_string()
+    })?;
+    Ok(parsed.passphrase.map(BackupPassphrase::new))
+}
+
+async fn handle_export_backup(args: &[&str], json_mode: bool) -> ExitCode {
+    if args
+        .iter()
+        .any(|&a| a == "--passphrase" || a.starts_with("--passphrase="))
+    {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "Passing --passphrase via CLI arguments is disallowed for security; pass {\"passphrase\":\"...\"} via stdin instead.",
+        );
+    }
     let out_path = match required_flag_or_positional(args, "--out", "<path>") {
-        Ok(p) => p,
+        Ok(p) => PathBuf::from(p),
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
+    let passphrase = match read_passphrase_from_stdin() {
+        Ok(Some(pass)) => pass,
+        Ok(None) => BackupPassphrase::new(String::new()),
         Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
     let vault = match Vault::open_default() {
         Ok(v) => v,
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
     };
-    match vault.export_archive(Path::new(out_path)) {
+    let result = tokio::task::spawn_blocking(move || vault.export_archive(&out_path, &passphrase))
+        .await
+        .map_err(|e| ArchiveError::IoOrFormat(format!("Export task failed: {}", e)))
+        .and_then(|inner| inner);
+    match result {
         Ok(summary) => emit_ok(json_mode, &summary, |s| {
-            format!("Exported {} account(s) to {}", s.count, s.path)
+            format!("Exported {} encrypted account(s) to {}", s.count, s.path)
         }),
-        Err(e) => emit_error(json_mode, "EXPORT_FAILED", &e),
+        Err(ArchiveError::WeakPassphrase(msg)) => emit_error(json_mode, "WEAK_PASSPHRASE", &msg),
+        Err(e) => emit_error(json_mode, "EXPORT_FAILED", e.message()),
     }
 }
 
-fn handle_import_backup(args: &[&str], json_mode: bool) -> ExitCode {
+async fn handle_import_backup(args: &[&str], json_mode: bool) -> ExitCode {
+    if args
+        .iter()
+        .any(|&a| a == "--passphrase" || a.starts_with("--passphrase="))
+    {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "Passing --passphrase via CLI arguments is disallowed for security; pass {\"passphrase\":\"...\"} via stdin instead.",
+        );
+    }
     let in_path = match required_flag_or_positional(args, "--in", "<path>") {
+        Ok(p) => PathBuf::from(p),
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
+    let passphrase_opt = match read_passphrase_from_stdin() {
         Ok(p) => p,
         Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
@@ -809,14 +876,27 @@ fn handle_import_backup(args: &[&str], json_mode: bool) -> ExitCode {
         Ok(v) => v,
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
     };
-    match vault.import_archive(Path::new(in_path)) {
+    let result = tokio::task::spawn_blocking(move || {
+        vault.import_archive(&in_path, passphrase_opt.as_ref())
+    })
+    .await
+    .map_err(|e| ArchiveError::IoOrFormat(format!("Import task failed: {}", e)))
+    .and_then(|inner| inner);
+    match result {
         Ok(summary) => emit_ok(json_mode, &summary, |s| {
             format!(
                 "Restored {} new, merged {} existing, skipped {} from backup",
                 s.imported, s.merged, s.skipped
             )
         }),
-        Err(e) => emit_error(json_mode, "IMPORT_FAILED", &e),
+        Err(ArchiveError::PassphraseRequired(msg)) => {
+            emit_error(json_mode, "PASSPHRASE_REQUIRED", &msg)
+        }
+        Err(ArchiveError::InvalidPassphrase(msg)) => {
+            emit_error(json_mode, "INVALID_PASSPHRASE", &msg)
+        }
+        Err(ArchiveError::WeakPassphrase(msg)) => emit_error(json_mode, "WEAK_PASSPHRASE", &msg),
+        Err(e) => emit_error(json_mode, "IMPORT_FAILED", e.message()),
     }
 }
 
@@ -924,8 +1004,8 @@ fn print_help() {
            conv-catalog       List local conversations and resolved titles from SQLite / brain artifacts\n\
            copy-token         Copy an account's refresh token directly to the OS clipboard (--id <id>)\n\
            remove             Remove an account from the vault (--id <id>)\n\
-           export-backup      Export backup archive\n\
-           import-backup      Import backup archive",
+           export-backup      Export Argon2id + AES-256-GCM encrypted backup (--out <path>, passphrase via stdin)\n\
+           import-backup      Import encrypted v3 or legacy v2 backup (--in <path>, passphrase via stdin)",
         env!("CARGO_PKG_VERSION")
     );
 }

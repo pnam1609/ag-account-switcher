@@ -248,9 +248,60 @@ export function registerCommands(
         filters: { JSON: ['json'] },
       });
       if (!target) return;
+
+      const passphrase = await vscode.window.showInputBox({
+        password: true,
+        title: 'Encrypt Account Backup (Argon2id + AES-256-GCM)',
+        prompt:
+          'Enter a backup passphrase (at least 8 characters) to encrypt OAuth tokens for safe cross-machine restore',
+        placeHolder: 'Minimum 8 characters',
+        ignoreFocusOut: true,
+        validateInput: (val) => {
+          if (!val || Array.from(val).length < 8) {
+            return 'Passphrase must be at least 8 characters.';
+          }
+          return undefined;
+        },
+      });
+      if (passphrase === undefined) return;
+      if (Array.from(passphrase).length < 8) {
+        void vscode.window.showErrorMessage(
+          'Export backup failed: Passphrase must be at least 8 characters.',
+        );
+        return;
+      }
+
+      const confirmPassphrase = await vscode.window.showInputBox({
+        password: true,
+        title: 'Confirm Backup Passphrase',
+        prompt: 'Confirm backup passphrase',
+        placeHolder: 'Re-enter passphrase to confirm',
+        ignoreFocusOut: true,
+        validateInput: (val) => {
+          if (val !== passphrase) {
+            return 'Passphrases do not match.';
+          }
+          return undefined;
+        },
+      });
+      if (confirmPassphrase === undefined) return;
+      if (confirmPassphrase !== passphrase) {
+        void vscode.window.showErrorMessage('Export backup failed: Passphrases do not match.');
+        return;
+      }
+
       try {
-        const res = await ctrl.core.exportBackup(target.fsPath);
-        void vscode.window.showInformationMessage(`Exported ${res.count} account(s) to ${res.path}.`);
+        const res = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: 'Encrypting account backup…',
+            cancellable: false,
+          },
+          () => ctrl.core.exportBackup(target.fsPath, passphrase),
+        );
+        void vscode.window.showInformationMessage(
+          `Exported ${res.count} encrypted account(s) to ${res.path}.`,
+        );
       } catch (err) {
         ctrl.handleCommandError('Export backup failed', err);
       }
@@ -262,13 +313,67 @@ export function registerCommands(
         filters: { JSON: ['json'] },
       });
       if (!picked?.[0]) return;
+      const filePath = picked[0].fsPath;
+
+      const runEncryptedImportPrompt = async (): Promise<void> => {
+        const passphrase = await vscode.window.showInputBox({
+          password: true,
+          title: 'Decrypt Account Backup',
+          prompt: 'Enter the passphrase used when exporting this backup',
+          placeHolder: 'Backup passphrase',
+          ignoreFocusOut: true,
+          validateInput: (val) => (val.length > 0 ? undefined : 'Passphrase cannot be empty.'),
+        });
+        if (passphrase === undefined || passphrase.length === 0) return;
+
+        try {
+          const summary = await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: 'Decrypting & importing account backup…',
+              cancellable: false,
+            },
+            () => runVaultMutation(() => ctrl.core.importBackup(filePath, passphrase)),
+          );
+          void vscode.window.showInformationMessage(
+            `Restored ${summary.imported} new, merged ${summary.merged} existing account(s) from backup.`,
+          );
+          await ctrl.refreshState(true);
+        } catch (err) {
+          if (err instanceof CoreError && err.code === 'INVALID_PASSPHRASE') {
+            if (typeof ctrl.logError === 'function') {
+              ctrl.logError('Import backup failed', err);
+            }
+            void vscode.window
+              .showErrorMessage(
+                'Import backup failed: Incorrect backup passphrase or corrupted archive.',
+                'Try Again',
+                'Show Output',
+              )
+              .then((choice) => {
+                if (choice === 'Try Again') {
+                  void runEncryptedImportPrompt();
+                } else if (choice === 'Show Output') {
+                  ctrl.output?.show(true);
+                }
+              });
+            return;
+          }
+          ctrl.handleCommandError('Import backup failed', err);
+        }
+      };
+
       try {
-        const summary = await runVaultMutation(() => ctrl.core.importBackup(picked[0].fsPath));
+        const summary = await runVaultMutation(() => ctrl.core.importBackup(filePath));
         void vscode.window.showInformationMessage(
           `Restored ${summary.imported} new, merged ${summary.merged} existing account(s) from backup.`,
         );
         await ctrl.refreshState(true);
       } catch (err) {
+        if (err instanceof CoreError && err.code === 'PASSPHRASE_REQUIRED') {
+          await runEncryptedImportPrompt();
+          return;
+        }
         ctrl.handleCommandError('Import backup failed', err);
       }
     }),
