@@ -12,6 +12,7 @@ import {
   convertRustGroupsToSummary,
   GEMINI_FAMILY_RE,
   INTERNAL_MODEL_RE,
+  resolveEffectiveTierIdentity,
   THIRD_PARTY_RE,
 } from '../services/accountCardBuilder';
 import {
@@ -22,7 +23,6 @@ import {
   type TierBadgeInfo,
   type TierVariant,
 } from '../shared/helpers';
-import { parseUserTier } from '../utils/lsTypes';
 
 export interface StatusBarTooltipContext {
   autoSwitch?: AutoSwitchConfigView | null;
@@ -393,15 +393,8 @@ export function resolveEffectiveTierBadge(
   account: AccountView,
   localData?: LocalQuotaData | null,
 ): TierBadgeInfo | null {
-  if (isMatchingHubAccount(account, localData)) {
-    const liveTier = parseUserTier(localData?.userStatus?.userTier);
-    const merged = formatTierBadge(
-      liveTier.name || account.quota?.subscription_tier,
-      liveTier.id,
-    );
-    if (merged) return merged;
-  }
-  return formatTierBadge(account.quota?.subscription_tier);
+  const { tierName, tierId } = resolveEffectiveTierIdentity(account, localData);
+  return formatTierBadge(tierName, tierId);
 }
 
 function extractPoolMeters(

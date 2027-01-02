@@ -13,7 +13,9 @@ export interface SafeUserTier {
 
 function readNullableStr(record: Record<string, unknown>, field: string): NullableString {
   const val = record[field];
-  return typeof val === 'string' ? val : null;
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 export function parseUserTier(input: unknown): SafeUserTier {

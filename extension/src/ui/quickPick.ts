@@ -1,6 +1,14 @@
 import * as vscode from 'vscode';
-import type { AccountView, AutoSwitchPoolMode, ListResponse } from '../core/types';
-import { convertRustGroupsToSummary } from '../services/accountCardBuilder';
+import type {
+  AccountView,
+  AutoSwitchPoolMode,
+  ListResponse,
+  LocalQuotaData,
+} from '../core/types';
+import {
+  convertRustGroupsToSummary,
+  resolveEffectiveTierIdentity,
+} from '../services/accountCardBuilder';
 import {
   dedupeAndCapStrings,
   formatTierBadge,
@@ -11,6 +19,7 @@ import {
 export interface AccountQuickPickOptions {
   pool?: AutoSwitchPoolMode;
   accountLabels?: Record<string, string>;
+  localData?: LocalQuotaData | null;
 }
 
 export type QuickPickAction =
@@ -77,6 +86,7 @@ function createButton(
 function parseAccountEntry(
   acc: AccountView,
   accountLabels?: Record<string, string>,
+  localData?: LocalQuotaData | null,
 ): ParsedAccountEntry {
   const groups = convertRustGroupsToSummary(acc.quota?.groups);
   const gemini = pickGeminiQuotaGroup(groups);
@@ -90,13 +100,14 @@ function parseAccountEntry(
   const c5Reset = timeLeft(claude?.fiveHour?.resetTime);
   const c7Reset = timeLeft(claude?.weekly?.resetTime);
   const alias = accountLabels?.[acc.email.trim().toLowerCase()]?.trim() || undefined;
+  const effectiveTier = resolveEffectiveTierIdentity(acc, localData);
 
   return {
     account: acc,
     alias,
     isActive: acc.active_on.length > 0,
     isBlocked: Boolean(acc.banned || acc.validation_blocked || acc.quota?.is_forbidden),
-    tierLabel: formatTierBadge(acc.quota?.subscription_tier)?.label || 'Free',
+    tierLabel: formatTierBadge(effectiveTier.tierName, effectiveTier.tierId)?.label || 'Free',
     g5,
     g7,
     c5,
@@ -277,7 +288,9 @@ export function buildAccountQuickPickItems(
   const pool: AutoSwitchPoolMode = options?.pool ?? 'any';
 
   if (state && state.accounts.length > 0) {
-    const parsed = state.accounts.map((acc) => parseAccountEntry(acc, options?.accountLabels));
+    const parsed = state.accounts.map((acc) =>
+      parseAccountEntry(acc, options?.accountLabels, options?.localData),
+    );
     const activeEntries = parsed.filter((e) => e.isActive);
     const standbyEntries = parsed
       .filter((e) => !e.isActive)

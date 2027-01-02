@@ -155,6 +155,8 @@ export interface PortableProfileSeed {
   accessToken?: string;
   expiresAtOffsetSec?: number;
   tier?: string;
+  tierId?: string;
+  emptyPaidTier?: boolean;
   gemini5h?: number;
   gemini7d?: number;
   claude5h?: number;
@@ -540,6 +542,8 @@ export class WorkbenchTestController {
         email: p.email,
         name: p.displayName || p.email.split('@')[0],
         tier: p.tier ?? 'Google AI Pro',
+        tierId: p.tierId,
+        emptyPaidTier: p.emptyPaidTier,
         projectId: `e2e-proj-${idx + 1}`,
         gemini5h: p.gemini5h ?? 0.85,
         gemini7d: p.gemini7d ?? 0.9,

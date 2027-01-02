@@ -478,4 +478,114 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
     expect(report).not.toMatch(/ya29\.[A-Za-z0-9._-]{6,}/);
     expect(report).not.toMatch(/1\/\/[A-Za-z0-9._-]{6,}/);
   });
+
+  e2e('persists subscription_tier_id from empty paidTier loadCodeAssist payload with Plus parity across Standby, QuickPick, Command Palette, Hero & Hover (and clears stale ID on downgrade)', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha] = DEFAULT_MOCK_ACCOUNTS;
+    const plusEmail = 'plus.starter@gmail.com';
+    const plusRefresh = '1//0gE2EPlusRefreshTokenGoogleAIPlus44444444444';
+
+    // Seed Alpha (Ultra, active) + Plus (standby, authentic Google AI Plus payload:
+    // `paidTier: {}` + `currentTier: { id: "g1-plus-tier", name: "Antigravity Starter Quota" }`).
+    // Archive omits subscription_tier_id; `seedAccounts` runs `refreshAll` -> compiled Rust sidecar
+    // queries `MockGoogleCloudServer /v1internal:loadCodeAssist` and persists `g1-plus-tier`.
+    await wb.seedAccounts(
+      [
+        {
+          id: 'acc-alpha',
+          email: alpha.email,
+          refreshToken: alpha.refreshToken,
+          tier: alpha.tier,
+          tierId: 'g1-ultra-tier',
+          gemini5h: alpha.gemini5h,
+          gemini7d: alpha.gemini7d,
+          claude5h: alpha.claude5h,
+          claude7d: alpha.claude7d,
+        },
+        {
+          id: 'acc-plus',
+          email: plusEmail,
+          refreshToken: plusRefresh,
+          tier: 'Antigravity Starter Quota',
+          tierId: 'g1-plus-tier',
+          emptyPaidTier: true,
+          gemini5h: 0.94,
+          gemini7d: 0.96,
+          claude5h: 0.88,
+          claude7d: 0.92,
+        },
+      ],
+      alpha.email,
+    );
+
+    // 1. Standby Card in real Sidebar Webview renders `Plus` badge (NOT `Free`)
+    const standbyPlusBadge = sidebar.locator(
+      '.standby-card[data-account-id="acc-plus"] .tier-pill.tier-plus',
+    );
+    await expect(standbyPlusBadge).toBeVisible();
+    await expect(standbyPlusBadge).toHaveText('Plus');
+
+    // 2. Native Status Bar QuickPick displays `Plus` on standby row
+    void wb.executeCommand('antigravitySwitcher.openQuickPick');
+    const qpWidget = page.locator('.quick-input-widget');
+    await expect(qpWidget).toBeVisible();
+    const plusQpRow = qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: plusEmail })
+      .first();
+    await expect(plusQpRow).toBeVisible();
+    await expect(plusQpRow).toContainText('Plus · G 94% / 96%');
+    await page.keyboard.press('Escape');
+    await expect(qpWidget).toBeHidden();
+
+    // 3. Argumentless Command Palette picker (`copyAccountToken`) displays `Plus · Standby`
+    const cpPickPromise = wb.executeCommand('antigravitySwitcher.copyAccountToken');
+    await expect(qpWidget).toBeVisible();
+    const plusCpRow = qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: plusEmail })
+      .first();
+    await expect(plusCpRow).toContainText('Plus · Standby');
+    await page.keyboard.press('Escape');
+    await cpPickPromise;
+    await expect(qpWidget).toBeHidden();
+
+    // 4. Switch to Plus account -> Hero Card AND Status Bar Hover SVG both display `Plus`
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-plus"] [data-action="switch-account"]')
+      .click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(plusEmail);
+    await expect(sidebar.locator('.hero-card .tier-pill.tier-plus')).toHaveText('Plus');
+
+    const plusStatusBar = page
+      .locator('.statusbar-item')
+      .filter({ hasText: '5h: 94% · 7d: 96%' })
+      .first();
+    await expect(plusStatusBar).toBeVisible();
+    const plusHover = await wb.readStatusBarHoverSvg(plusStatusBar);
+    expect(plusHover.svg).toContain('>Plus<');
+
+    // 5. Downgrade upstream payload to `free-tier` + Refresh Quotas -> stale `g1-plus-tier` clears
+    //    atomically so Hero Card and QuickPick both switch cleanly to `Free`
+    wb.mockGoogle.updateQuotaByEmail(plusEmail, {
+      tier: 'Antigravity Starter Quota',
+      tierId: 'free-tier',
+      emptyPaidTier: true,
+    });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+    await expect(sidebar.locator('.hero-card .tier-pill.tier-free')).toHaveText('Free');
+
+    void wb.executeCommand('antigravitySwitcher.openQuickPick');
+    await expect(qpWidget).toBeVisible();
+    const downgradedQpRow = qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: plusEmail })
+      .first();
+    await expect(downgradedQpRow).toContainText('Free · G 94% / 96%');
+    await page.keyboard.press('Escape');
+    await expect(qpWidget).toBeHidden();
+  });
 });

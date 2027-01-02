@@ -297,6 +297,7 @@ export interface QuotaView {
   is_forbidden: boolean;
   last_updated: number;
   subscription_tier?: string | null;
+  subscription_tier_id?: string | null;
   gemini_pct?: number | null;
   claude_pct?: number | null;
 }
@@ -403,6 +404,7 @@ export interface QuotaRefreshItem {
   validation_url?: string;
   error?: string;
   subscription_tier?: string | null;
+  subscription_tier_id?: string | null;
   gemini_pct?: number | null;
   claude_pct?: number | null;
   ok: boolean;

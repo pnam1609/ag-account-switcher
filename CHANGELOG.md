@@ -59,6 +59,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Google AI Plus (`g1-plus-tier`) Tier Badge Consistency Across Standby, Reload, QuickPick & Hover:**
+  - Persisted `subscription_tier_id` alongside `subscription_tier` from `v1internal:loadCodeAssist` (and fixed empty/null `paidTier: {}` fallback to `currentTier`) in `QuotaSnapshot`, `QuotaView`, and duplicate profile merges so accounts sharing the generic `"Antigravity Starter Quota"` display name (such as Google AI Plus `g1-plus-tier`) consistently display **`Plus`** across Standby cards, Reload, QuickPick, Command Palette pickers, and Status Bar Hover tooltips instead of falling back to **`Free`**.
+  - Cleared stale `subscription_tier_id` whenever a fresh `loadCodeAssist` or live Hub response reports a new tier, and included `subscription_tier_id` in failover tie-breaking priority.
 - **Disk-First `0600` Credential Sync & Fault-Tolerant Linux Keyring Fallback:**
   - Reordered shared credential synchronization to commit atomic `0600` `~/.gemini/*` token and per-slot `*-unified-session` marker files *before* updating OS Keyring slots, and made Linux `secret-tool store` degrade gracefully with a redacted warning on any non-zero exit (including KWallet, Wayland portals, locked collections, and non-English localized stderr) instead of aborting the switch.
 - **Cloud Code `HTTP 429` Rate-Limit Shield, Production Endpoint Fallback, `NamedModel` Preservation & LiteLLM Alias Stability:**

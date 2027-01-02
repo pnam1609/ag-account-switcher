@@ -5,6 +5,7 @@ import { CoreError } from '../core/coreClient';
 import { hasActiveTokenButNotInVault } from '../core/externalSyncWatcher';
 import type { SwitcherController } from '../controllers/switcherController';
 import type { AccountView } from '../core/types';
+import { resolveEffectiveTierIdentity } from '../services/accountCardBuilder';
 import { formatTierBadge } from '../shared/helpers';
 import { showAccountQuickPick } from '../ui/quickPick';
 import { resolveAccountIdFromCommandArg } from '../ui/sidebarProvider';
@@ -43,8 +44,10 @@ export function registerCommands(
     }
     const labels =
       typeof ctrl.config.getAccountLabels === 'function' ? ctrl.config.getAccountLabels() : {};
+    const localData = typeof ctrl.getLastLocalData === 'function' ? ctrl.getLastLocalData() : null;
     const items = state.accounts.map((account) => {
-      const tier = formatTierBadge(account.quota?.subscription_tier)?.label || 'Free';
+      const effectiveTier = resolveEffectiveTierIdentity(account, localData);
+      const tier = formatTierBadge(effectiveTier.tierName, effectiveTier.tierId)?.label || 'Free';
       const status = ctrl.isAccountActive(account) ? 'Active' : 'Standby';
       const alias = labels[account.email.trim().toLowerCase()];
       return {
@@ -66,6 +69,7 @@ export function registerCommands(
           typeof ctrl.config.getAccountLabels === 'function'
             ? ctrl.config.getAccountLabels()
             : undefined,
+        localData: typeof ctrl.getLastLocalData === 'function' ? ctrl.getLastLocalData() : null,
       });
       if (!choice) return;
       if (choice.action === 'switch') await ctrl.runSwitch(choice.account, false);
