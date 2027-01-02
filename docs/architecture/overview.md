@@ -103,9 +103,11 @@ While VS Code or Antigravity IDE is running, Electron's Main Process (`BaseStora
 
 ---
 
-## 5. Bundled `rusqlite` Conversation Catalog (`activity/mod.rs`)
+## 5. Bundled `rusqlite` Conversation Catalog, Offline Pricing Cache & Explorer Export (`activity/mod.rs`)
 
-Compiles `rusqlite` with `features = ["bundled"]` (zero system `sqlite3` or native `.node` addons) to index local conversation titles and timestamps read-only for the `Activity` tab and `Activity & Cost Explorer`.
+- Compiles `rusqlite` with `features = ["bundled"]` (zero system `sqlite3` or native `.node` addons) to index local conversation titles and timestamps read-only for the `Activity` tab and full-width **Activity & Cost Explorer**.
+- Maps Antigravity Elemental models (`Neon`, `Carbon`, `Argon`, `Orchestrator`, `Helium`, `Hydrogen`) and `cacheCreationTokens` (`cacheWrite`) accurately alongside a persistent offline LiteLLM rate snapshot (`globalStorageUri/litellm-pricing-cache.json`) for instant cold/offline startup.
+- Exposes **Export CSV** and **Export JSON** actions in the Activity & Cost Explorer header via native `vscode.window.showSaveDialog` with secret-redacted conversation titles and CSV formula-injection neutralization.
 
 ---
 

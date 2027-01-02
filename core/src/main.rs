@@ -708,11 +708,87 @@ async fn handle_quota(args: &[&str], json_mode: bool) -> ExitCode {
         Ok(v) => v,
         Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
+    let passive = args.contains(&"--passive");
+    let poll_interval_secs: u64 = match lookup_flag_value(args, "--poll-interval") {
+        FlagValue::Absent => 60,
+        FlagValue::Present(raw) => match raw.parse::<u64>() {
+            Ok(val) => val.clamp(30, 3600),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --poll-interval (expected integer 30..3600)",
+                );
+            }
+        },
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --poll-interval (expected integer 30..3600)",
+            );
+        }
+    };
+    let failover_threshold_pct: i32 = match lookup_flag_value(args, "--threshold") {
+        FlagValue::Absent => 5,
+        FlagValue::Present(raw) => match raw.parse::<i32>() {
+            Ok(val) => val.clamp(0, 50),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --threshold (expected integer 0..50)",
+                );
+            }
+        },
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --threshold (expected integer 0..50)",
+            );
+        }
+    };
+
+    // Reject unknown flags on `quota`
+    let mut skip_next = false;
+    for &arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(arg, "--id" | "--poll-interval" | "--threshold") {
+            skip_next = true;
+            continue;
+        }
+        if arg == "--passive"
+            || arg.starts_with("--id=")
+            || arg.starts_with("--poll-interval=")
+            || arg.starts_with("--threshold=")
+        {
+            continue;
+        }
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            &format!(
+                "Unknown quota option '{}'. Supported: --id <id> --passive --poll-interval <secs> --threshold <pct>",
+                arg
+            ),
+        );
+    }
+
     let vault = match Vault::open_default() {
         Ok(v) => v,
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
     };
-    match telemetry::refresh_vault_quotas(&vault, target_id).await {
+    let options = telemetry::QuotaRefreshOptions {
+        passive,
+        poll_interval_secs,
+        active_account_id: None,
+        failover_threshold_pct,
+    };
+    match telemetry::refresh_vault_quotas_with_options(&vault, target_id, &options).await {
         Ok(report) => emit_ok(json_mode, &report, |r| {
             if r.results.is_empty() {
                 "No accounts to refresh.".to_string()
@@ -720,9 +796,10 @@ async fn handle_quota(args: &[&str], json_mode: bool) -> ExitCode {
                 r.results
                     .iter()
                     .map(|item| {
+                        let cached_suffix = if item.cached { " [cached]" } else { "" };
                         if item.ok {
                             format!(
-                                "- {}: Claude {}% | Gemini {}%{}",
+                                "- {}: Claude {}% | Gemini {}%{}{}",
                                 item.email,
                                 item.claude_pct
                                     .map(|v| v.to_string())
@@ -733,13 +810,15 @@ async fn handle_quota(args: &[&str], json_mode: bool) -> ExitCode {
                                 item.subscription_tier
                                     .as_deref()
                                     .map(|t| format!(" ({})", t))
-                                    .unwrap_or_default()
+                                    .unwrap_or_default(),
+                                cached_suffix
                             )
                         } else {
                             format!(
-                                "- {}: ERROR ({})",
+                                "- {}: ERROR ({}){}",
                                 item.email,
-                                item.error.as_deref().unwrap_or("unknown")
+                                item.error.as_deref().unwrap_or("unknown"),
+                                cached_suffix
                             )
                         }
                     })
@@ -920,7 +999,7 @@ fn print_help() {
            oauth-login        Authenticate via Google OAuth PKCE (Standard / Unified / GCP)\n\
            add-token          Add or merge an account using a refresh_token or JSON payload (stdin)\n\
            switch             1-Click Sync All (in-place Hub Hot-Reconnect, sibling sync & WSL)\n\
-           quota              Fetch fresh Claude & Gemini quota percentages\n\
+           quota              Fetch fresh Claude & Gemini quota percentages (--passive for tiered background polling)\n\
            conv-catalog       List local conversations and resolved titles from SQLite / brain artifacts\n\
            copy-token         Copy an account's refresh token directly to the OS clipboard (--id <id>)\n\
            remove             Remove an account from the vault (--id <id>)\n\

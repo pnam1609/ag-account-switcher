@@ -974,6 +974,37 @@ fn cli_flag_parsing_prevents_flag_swallowing_validates_bounds_and_creates_sandbo
         parse_single_json_envelope(&rem_out)["data"]["removed"],
         true
     );
+
+    // 4. `quota --passive` flag validation & empty-vault success
+    let q_passive = run_cli(
+        &vault_dir,
+        &[
+            "--json",
+            "quota",
+            "--passive",
+            "--poll-interval",
+            "60",
+            "--threshold",
+            "10",
+        ],
+        None,
+    );
+    assert!(q_passive.status.success());
+    let q_env = parse_single_json_envelope(&q_passive);
+    assert_eq!(q_env["ok"], true);
+    assert_eq!(q_env["data"]["results"].as_array().map(Vec::len), Some(0));
+
+    for bad_quota_args in [
+        vec!["--json", "quota", "--unknown-flag"],
+        vec!["--json", "quota", "--poll-interval", "not-a-num"],
+        vec!["--json", "quota", "--threshold", "bad"],
+    ] {
+        let bad_q = run_cli(&vault_dir, &bad_quota_args, None);
+        assert!(!bad_q.status.success());
+        let bad_env = parse_single_json_envelope(&bad_q);
+        assert_eq!(bad_env["ok"], false);
+        assert_eq!(bad_env["error"]["code"], "INVALID_ARGS");
+    }
 }
 
 #[test]
