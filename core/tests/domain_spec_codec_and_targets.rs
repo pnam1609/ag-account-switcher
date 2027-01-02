@@ -143,6 +143,7 @@ fn domain_grant_tracks_digests_telemetry_ids_and_quota_fallbacks() {
             reset_time: None,
         }],
         subscription_tier: None,
+        subscription_tier_id: None,
         last_updated: 0,
         is_forbidden: false,
         forbidden_reason: None,

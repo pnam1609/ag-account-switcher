@@ -239,6 +239,8 @@ pub struct QuotaSnapshot {
     pub models: Vec<ModelQuotaEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_tier_id: Option<String>,
     pub last_updated: i64,
     #[serde(default)]
     pub is_forbidden: bool,
@@ -642,6 +644,7 @@ mod tests {
                 },
             ],
             subscription_tier: None,
+            subscription_tier_id: None,
             last_updated: 1_900_000_000,
             is_forbidden: false,
             forbidden_reason: None,
@@ -675,6 +678,7 @@ mod tests {
                 },
             ],
             subscription_tier: None,
+            subscription_tier_id: None,
             last_updated: 1_900_000_000,
             is_forbidden: false,
             forbidden_reason: None,
@@ -715,6 +719,7 @@ mod tests {
             groups: vec![gpt_group.clone()],
             models: Vec::new(),
             subscription_tier: None,
+            subscription_tier_id: None,
             last_updated: 1_900_000_000,
             is_forbidden: false,
             forbidden_reason: None,
@@ -725,6 +730,7 @@ mod tests {
             groups: vec![haiku_group.clone()],
             models: Vec::new(),
             subscription_tier: None,
+            subscription_tier_id: None,
             last_updated: 1_900_000_000,
             is_forbidden: false,
             forbidden_reason: None,
@@ -735,6 +741,7 @@ mod tests {
             groups: vec![gpt_group, haiku_group],
             models: Vec::new(),
             subscription_tier: None,
+            subscription_tier_id: None,
             last_updated: 1_900_000_000,
             is_forbidden: false,
             forbidden_reason: None,

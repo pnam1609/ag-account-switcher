@@ -39,6 +39,8 @@ pub struct AccountQuotaRefreshResult {
     pub claude_pct: Option<i32>,
     pub gemini_pct: Option<i32>,
     pub subscription_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_tier_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -726,6 +728,10 @@ fn cached_result_for_profile(
         .quota
         .as_ref()
         .and_then(|q| q.subscription_tier.clone());
+    let subscription_tier_id = profile
+        .quota
+        .as_ref()
+        .and_then(|q| q.subscription_tier_id.clone());
     let is_blocked = profile.disabled
         || profile.banned
         || profile.validation_blocked
@@ -755,6 +761,7 @@ fn cached_result_for_profile(
         claude_pct,
         gemini_pct,
         subscription_tier,
+        subscription_tier_id,
         error,
         validation_url: if profile.validation_blocked {
             profile.validation_url.clone()
@@ -912,6 +919,7 @@ async fn handle_refresh_grant_error(
                     groups: Vec::new(),
                     models: Vec::new(),
                     subscription_tier: None,
+                    subscription_tier_id: None,
                     last_updated: now,
                     is_forbidden: true,
                     forbidden_reason: Some(safe_err.clone()),
@@ -933,6 +941,10 @@ async fn handle_refresh_grant_error(
                 .quota
                 .as_ref()
                 .and_then(|q| q.subscription_tier.clone()),
+            subscription_tier_id: profile
+                .quota
+                .as_ref()
+                .and_then(|q| q.subscription_tier_id.clone()),
             error: Some(safe_err),
             validation_url: None,
             appeal_url: None,
@@ -951,6 +963,7 @@ async fn handle_rate_limited_outcome(
     retry_after_secs: u64,
     profile_dirty: bool,
     preserved_tier: Option<String>,
+    preserved_tier_id: Option<String>,
 ) -> SingleRefreshOutcome {
     if profile_dirty {
         persist_profile_if_exists(vault_root, profile).await;
@@ -975,6 +988,7 @@ async fn handle_rate_limited_outcome(
             claude_pct: cached_claude,
             gemini_pct: cached_gemini,
             subscription_tier: preserved_tier,
+            subscription_tier_id: preserved_tier_id,
             error: Some(format!(
                 "Cloud Code quota endpoint rate-limited (HTTP 429); backing off for {}s",
                 retry_after_secs
@@ -1020,6 +1034,10 @@ async fn refresh_single_profile(
                     .quota
                     .as_ref()
                     .and_then(|q| q.subscription_tier.clone()),
+                subscription_tier_id: profile
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.subscription_tier_id.clone()),
                 error: Some("No active OAuth grant available".to_string()),
                 validation_url: None,
                 appeal_url: None,
@@ -1039,18 +1057,20 @@ async fn refresh_single_profile(
 
     let mut discovered_proj: Option<String> = None;
     let mut tier: Option<String> = None;
+    let mut tier_id: Option<String> = None;
     let mut tier_probed = false;
 
     if should_probe_code_assist_tier(profile, passive, now) {
         tier_probed = true;
         match probe_code_assist_tier(http, &grant.access_token, &ua, &load_refs).await {
-            Ok((p, t)) => {
+            Ok((p, t, tid)) => {
                 discovered_proj = p;
                 tier = t;
+                tier_id = tid;
                 if let Some(ref pid) = discovered_proj {
                     profile.project_id = Some(pid.clone());
                 }
-                if discovered_proj.is_some() || tier.is_some() {
+                if discovered_proj.is_some() || tier.is_some() || tier_id.is_some() {
                     profile.tier_checked_at = Some(now);
                 }
             }
@@ -1059,12 +1079,17 @@ async fn refresh_single_profile(
                     .quota
                     .as_ref()
                     .and_then(|q| q.subscription_tier.clone());
+                let preserved_tier_id = profile
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.subscription_tier_id.clone());
                 return handle_rate_limited_outcome(
                     vault_root,
                     profile,
                     retry_after_secs,
                     grants_mutated,
                     preserved_tier,
+                    preserved_tier_id,
                 )
                 .await;
             }
@@ -1109,6 +1134,14 @@ async fn refresh_single_profile(
                                     .as_ref()
                                     .and_then(|q| q.subscription_tier.clone())
                             }),
+                            subscription_tier_id: if tier.is_some() || tier_id.is_some() {
+                                tier_id.clone()
+                            } else {
+                                profile
+                                    .quota
+                                    .as_ref()
+                                    .and_then(|q| q.subscription_tier_id.clone())
+                            },
                             error: Some("No active OAuth grant available".to_string()),
                             validation_url: None,
                             appeal_url: None,
@@ -1121,29 +1154,38 @@ async fn refresh_single_profile(
                     };
                 };
                 grant = refreshed_grant;
-                if tier_probed && discovered_proj.is_none() && tier.is_none() {
+                if tier_probed && discovered_proj.is_none() && tier.is_none() && tier_id.is_none() {
                     match probe_code_assist_tier(http, &grant.access_token, &ua, &load_refs).await {
-                        Ok((retry_proj, retry_tier)) => {
+                        Ok((retry_proj, retry_tier, retry_tier_id)) => {
                             if let Some(ref pid) = retry_proj {
                                 profile.project_id = Some(pid.clone());
                             }
-                            if retry_proj.is_some() || retry_tier.is_some() {
+                            if retry_proj.is_some()
+                                || retry_tier.is_some()
+                                || retry_tier_id.is_some()
+                            {
                                 profile.tier_checked_at = Some(retry_now);
                             }
                             discovered_proj = retry_proj;
                             tier = retry_tier;
+                            tier_id = retry_tier_id;
                         }
                         Err(retry_after_secs) => {
                             let preserved_tier = profile
                                 .quota
                                 .as_ref()
                                 .and_then(|q| q.subscription_tier.clone());
+                            let preserved_tier_id = profile
+                                .quota
+                                .as_ref()
+                                .and_then(|q| q.subscription_tier_id.clone());
                             return handle_rate_limited_outcome(
                                 vault_root,
                                 profile,
                                 retry_after_secs,
                                 grants_mutated,
                                 preserved_tier,
+                                preserved_tier_id,
                             )
                             .await;
                         }
@@ -1177,12 +1219,20 @@ async fn refresh_single_profile(
 
     let now = chrono::Utc::now().timestamp();
     let profile_dirty = grants_mutated || discovered_proj.is_some();
-    let preserved_tier = tier.clone().or_else(|| {
-        profile
-            .quota
-            .as_ref()
-            .and_then(|q| q.subscription_tier.clone())
-    });
+    let (preserved_tier, preserved_tier_id) = if tier.is_some() || tier_id.is_some() {
+        (tier.clone(), tier_id.clone())
+    } else {
+        (
+            profile
+                .quota
+                .as_ref()
+                .and_then(|q| q.subscription_tier.clone()),
+            profile
+                .quota
+                .as_ref()
+                .and_then(|q| q.subscription_tier_id.clone()),
+        )
+    };
 
     match summary_res {
         Ok((groups, wire_models)) => {
@@ -1204,6 +1254,7 @@ async fn refresh_single_profile(
                             retry_after_secs,
                             profile_dirty,
                             preserved_tier,
+                            preserved_tier_id,
                         )
                         .await;
                     }
@@ -1221,6 +1272,7 @@ async fn refresh_single_profile(
                             claude_pct: None,
                             gemini_pct: None,
                             subscription_tier: preserved_tier,
+                            subscription_tier_id: preserved_tier_id,
                             error: Some(
                                 "Cloud Code quota service returned no quota buckets".to_string(),
                             ),
@@ -1248,12 +1300,14 @@ async fn refresh_single_profile(
                 groups: effective_groups,
                 models,
                 subscription_tier: preserved_tier,
+                subscription_tier_id: preserved_tier_id,
                 last_updated: now,
                 is_forbidden: false,
                 forbidden_reason: None,
             };
             let (claude_pct, gemini_pct) = snapshot.summary_percentages();
             let sub_tier = snapshot.subscription_tier.clone();
+            let sub_tier_id = snapshot.subscription_tier_id.clone();
             profile.validation_blocked = false;
             profile.banned = false;
             profile.validation_url = None;
@@ -1269,6 +1323,7 @@ async fn refresh_single_profile(
                     claude_pct,
                     gemini_pct,
                     subscription_tier: sub_tier,
+                    subscription_tier_id: sub_tier_id,
                     error: None,
                     validation_url: None,
                     appeal_url: None,
@@ -1287,6 +1342,7 @@ async fn refresh_single_profile(
                 retry_after_secs,
                 profile_dirty,
                 preserved_tier,
+                preserved_tier_id,
             )
             .await
         }
@@ -1304,8 +1360,9 @@ async fn refresh_single_profile(
                     q.is_forbidden = true;
                     q.forbidden_reason = Some(safe_reason.clone());
                     q.last_updated = now;
-                    if q.subscription_tier.is_none() {
+                    if q.subscription_tier.is_none() && q.subscription_tier_id.is_none() {
                         q.subscription_tier = tier.clone();
+                        q.subscription_tier_id = tier_id.clone();
                     }
                 }
                 None => {
@@ -1313,6 +1370,7 @@ async fn refresh_single_profile(
                         groups: Vec::new(),
                         models: Vec::new(),
                         subscription_tier: tier.clone(),
+                        subscription_tier_id: tier_id.clone(),
                         last_updated: now,
                         is_forbidden: true,
                         forbidden_reason: Some(safe_reason.clone()),
@@ -1332,6 +1390,11 @@ async fn refresh_single_profile(
                         .as_ref()
                         .and_then(|q| q.subscription_tier.clone())
                         .or(tier),
+                    subscription_tier_id: profile
+                        .quota
+                        .as_ref()
+                        .and_then(|q| q.subscription_tier_id.clone())
+                        .or(tier_id),
                     error: Some(safe_reason),
                     validation_url,
                     appeal_url: None,
@@ -1353,6 +1416,7 @@ async fn refresh_single_profile(
                 groups: Vec::new(),
                 models: Vec::new(),
                 subscription_tier: preserved_tier.clone(),
+                subscription_tier_id: preserved_tier_id.clone(),
                 last_updated: now,
                 is_forbidden: true,
                 forbidden_reason: Some(safe_reason.clone()),
@@ -1366,6 +1430,7 @@ async fn refresh_single_profile(
                     claude_pct: None,
                     gemini_pct: None,
                     subscription_tier: preserved_tier,
+                    subscription_tier_id: preserved_tier_id,
                     error: Some(safe_reason),
                     validation_url: None,
                     appeal_url,
@@ -1388,8 +1453,9 @@ async fn refresh_single_profile(
                     q.is_forbidden = true;
                     q.forbidden_reason = Some(safe_reason.clone());
                     q.last_updated = now;
-                    if q.subscription_tier.is_none() {
+                    if q.subscription_tier.is_none() && q.subscription_tier_id.is_none() {
                         q.subscription_tier = tier.clone();
+                        q.subscription_tier_id = tier_id.clone();
                     }
                 }
                 None => {
@@ -1397,6 +1463,7 @@ async fn refresh_single_profile(
                         groups: Vec::new(),
                         models: Vec::new(),
                         subscription_tier: tier.clone(),
+                        subscription_tier_id: tier_id.clone(),
                         last_updated: now,
                         is_forbidden: true,
                         forbidden_reason: Some(safe_reason.clone()),
@@ -1416,6 +1483,11 @@ async fn refresh_single_profile(
                         .as_ref()
                         .and_then(|q| q.subscription_tier.clone())
                         .or(tier),
+                    subscription_tier_id: profile
+                        .quota
+                        .as_ref()
+                        .and_then(|q| q.subscription_tier_id.clone())
+                        .or(tier_id),
                     error: Some(safe_reason),
                     validation_url: None,
                     appeal_url: None,
@@ -1439,6 +1511,7 @@ async fn refresh_single_profile(
                     claude_pct: None,
                     gemini_pct: None,
                     subscription_tier: preserved_tier,
+                    subscription_tier_id: preserved_tier_id,
                     error: Some(
                         "Cloud Code quota endpoint rejected access token (HTTP 401 Unauthorized)"
                             .to_string(),
@@ -1471,6 +1544,7 @@ async fn refresh_single_profile(
                         retry_after_secs,
                         profile_dirty,
                         preserved_tier,
+                        preserved_tier_id,
                     )
                     .await;
                 }
@@ -1488,6 +1562,7 @@ async fn refresh_single_profile(
                         claude_pct: None,
                         gemini_pct: None,
                         subscription_tier: preserved_tier,
+                        subscription_tier_id: preserved_tier_id,
                         error: Some(
                             "Cloud Code quota service returned no quota buckets".to_string(),
                         ),
@@ -1506,12 +1581,14 @@ async fn refresh_single_profile(
                 groups: synthesized_groups,
                 models,
                 subscription_tier: preserved_tier,
+                subscription_tier_id: preserved_tier_id,
                 last_updated: now,
                 is_forbidden: false,
                 forbidden_reason: None,
             };
             let (claude_pct, gemini_pct) = snapshot.summary_percentages();
             let sub_tier = snapshot.subscription_tier.clone();
+            let sub_tier_id = snapshot.subscription_tier_id.clone();
             profile.validation_blocked = false;
             profile.banned = false;
             profile.validation_url = None;
@@ -1526,6 +1603,7 @@ async fn refresh_single_profile(
                     claude_pct,
                     gemini_pct,
                     subscription_tier: sub_tier,
+                    subscription_tier_id: sub_tier_id,
                     error: None,
                     validation_url: None,
                     appeal_url: None,
@@ -1545,7 +1623,7 @@ async fn probe_code_assist_tier(
     token: &str,
     ua: &str,
     load_endpoints: &[&str],
-) -> Result<(Option<String>, Option<String>), u64> {
+) -> Result<(Option<String>, Option<String>, Option<String>), u64> {
     let req_body = json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
     for &url in load_endpoints {
         let Ok(resp) = http
@@ -1574,17 +1652,27 @@ async fn probe_code_assist_tier(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let tier = doc
-            .get("paidTier")
-            .or_else(|| doc.get("currentTier"))
-            .and_then(|node| node.get("name").or_else(|| node.get("id")))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        return Ok((proj, tier));
+        let extract_tier = |node: &Value| -> (Option<String>, Option<String>) {
+            let clean = |key: &str| {
+                node.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let name = clean("name");
+            let id = clean("id");
+            (name.or_else(|| id.clone()), id)
+        };
+        let (tier_name, tier_id) = ["paidTier", "currentTier"]
+            .iter()
+            .filter_map(|k| doc.get(*k))
+            .map(extract_tier)
+            .find(|(name, id)| name.is_some() || id.is_some())
+            .unwrap_or((None, None));
+        return Ok((proj, tier_name, tier_id));
     }
-    Ok((None, None))
+    Ok((None, None, None))
 }
 
 async fn query_grouped_summary(
@@ -1770,6 +1858,7 @@ fn merge_summary_models(
         groups: groups.to_vec(),
         models: Vec::new(),
         subscription_tier: None,
+        subscription_tier_id: None,
         last_updated: 0,
         is_forbidden: false,
         forbidden_reason: None,

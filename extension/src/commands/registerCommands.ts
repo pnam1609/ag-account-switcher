@@ -44,7 +44,9 @@ export function registerCommands(
     const labels =
       typeof ctrl.config.getAccountLabels === 'function' ? ctrl.config.getAccountLabels() : {};
     const items = state.accounts.map((account) => {
-      const tier = formatTierBadge(account.quota?.subscription_tier)?.label || 'Free';
+      const tier =
+        formatTierBadge(account.quota?.subscription_tier, account.quota?.subscription_tier_id)
+          ?.label || 'Free';
       const status = ctrl.isAccountActive(account) ? 'Active' : 'Standby';
       const alias = labels[account.email.trim().toLowerCase()];
       return {

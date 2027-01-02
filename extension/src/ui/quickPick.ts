@@ -96,7 +96,9 @@ function parseAccountEntry(
     alias,
     isActive: acc.active_on.length > 0,
     isBlocked: Boolean(acc.banned || acc.validation_blocked || acc.quota?.is_forbidden),
-    tierLabel: formatTierBadge(acc.quota?.subscription_tier)?.label || 'Free',
+    tierLabel:
+      formatTierBadge(acc.quota?.subscription_tier, acc.quota?.subscription_tier_id)?.label ||
+      'Free',
     g5,
     g7,
     c5,

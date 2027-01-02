@@ -52,6 +52,8 @@ pub struct QuotaView {
     pub claude_pct: Option<i32>,
     pub gemini_pct: Option<i32>,
     pub subscription_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_tier_id: Option<String>,
     pub last_updated: i64,
     pub is_forbidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +118,7 @@ impl AccountView {
                 claude_pct,
                 gemini_pct,
                 subscription_tier: q.subscription_tier.clone(),
+                subscription_tier_id: q.subscription_tier_id.clone(),
                 last_updated: q.last_updated,
                 is_forbidden: q.is_forbidden,
                 forbidden_reason: if q.is_forbidden {

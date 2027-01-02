@@ -395,13 +395,19 @@ export function resolveEffectiveTierBadge(
 ): TierBadgeInfo | null {
   if (isMatchingHubAccount(account, localData)) {
     const liveTier = parseUserTier(localData?.userStatus?.userTier);
-    const merged = formatTierBadge(
-      liveTier.name || account.quota?.subscription_tier,
-      liveTier.id,
-    );
+    const hasLive = Boolean(liveTier.name || liveTier.id);
+    const merged = hasLive
+      ? formatTierBadge(
+          liveTier.name || account.quota?.subscription_tier,
+          liveTier.id ||
+            (liveTier.name && liveTier.name === account.quota?.subscription_tier
+              ? account.quota?.subscription_tier_id
+              : null),
+        )
+      : formatTierBadge(account.quota?.subscription_tier, account.quota?.subscription_tier_id);
     if (merged) return merged;
   }
-  return formatTierBadge(account.quota?.subscription_tier);
+  return formatTierBadge(account.quota?.subscription_tier, account.quota?.subscription_tier_id);
 }
 
 function extractPoolMeters(

@@ -48,11 +48,6 @@ interface LiveTierIdentity {
   tierId: string | null;
 }
 
-const EMPTY_TIER_IDENTITY: LiveTierIdentity = {
-  tierName: null,
-  tierId: null,
-};
-
 interface AccountAlertState {
   isError: boolean;
   errorMessage?: string;
@@ -387,11 +382,20 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
       account.id === input.switchingAccountId ||
       (!isActive && pendingEmail.length > 0 && emailNorm === pendingEmail);
 
-    const tierIdentity = isHubMatch ? liveTier : EMPTY_TIER_IDENTITY;
+    const hasLiveTier = isHubMatch && Boolean(liveTier.tierName || liveTier.tierId);
+    const tierId = hasLiveTier
+      ? liveTier.tierId ||
+        (liveTier.tierName && liveTier.tierName === account.quota?.subscription_tier
+          ? account.quota?.subscription_tier_id ?? null
+          : null)
+      : account.quota?.subscription_tier_id ?? null;
+    const tierName = hasLiveTier
+      ? liveTier.tierName || account.quota?.subscription_tier || null
+      : account.quota?.subscription_tier || null;
 
     builtCards.push({
-      tierId: tierIdentity.tierId,
-      tierName: tierIdentity.tierName || account.quota?.subscription_tier || null,
+      tierId,
+      tierName,
       id: account.id,
       email: account.email,
       label: input.accountLabels?.[emailNorm] || undefined,

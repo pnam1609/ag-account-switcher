@@ -68,8 +68,13 @@ fn extract_pool_windows(
     (short_win, long_win)
 }
 
-fn plan_tier_priority(tier: Option<&str>) -> i32 {
-    let lower = tier.unwrap_or_default().to_ascii_lowercase();
+fn plan_tier_priority(tier: Option<&str>, tier_id: Option<&str>) -> i32 {
+    let lower = format!(
+        "{} {}",
+        tier_id.unwrap_or_default(),
+        tier.unwrap_or_default()
+    )
+    .to_ascii_lowercase();
     if lower.contains("ultra") {
         40
     } else if lower.contains("enterprise") || lower.contains("team") {
@@ -97,7 +102,10 @@ fn score_profile_for_pool(
 
     let (gem_5h, gem_7d) = extract_pool_windows(snap, false);
     let (cla_5h, cla_7d) = extract_pool_windows(snap, true);
-    let plan_rank = plan_tier_priority(snap.subscription_tier.as_deref());
+    let plan_rank = plan_tier_priority(
+        snap.subscription_tier.as_deref(),
+        snap.subscription_tier_id.as_deref(),
+    );
 
     match pool {
         MonitoredQuotaPool::GeminiPool => Some(CandidateRank {
@@ -310,6 +318,7 @@ mod tests {
                 }],
                 models: vec![],
                 subscription_tier: Some("Pro".into()),
+                subscription_tier_id: None,
                 last_updated: 1_700_000_000,
                 is_forbidden: false,
                 forbidden_reason: None,

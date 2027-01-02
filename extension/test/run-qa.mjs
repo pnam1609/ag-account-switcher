@@ -1254,6 +1254,105 @@ async function runSuiteA() {
     assert.equal(unsaved[0].quotaGroups.length, 2);
     assert.equal(unsaved[0].quotaGroups[0].fiveHour?.percentage, 94);
     assert.equal(unsaved[0].quotaGroups[1].fiveHour?.percentage, 4);
+
+    // Standby Google AI Plus account with generic "Antigravity Starter Quota" display name + "g1-plus-tier" id must resolve to Plus
+    const plusStandbyCards = cardBuilder.buildAccountCardsFromRust({
+      activeEmailRaw: 'active@gmail.com',
+      localData: {
+        userStatus: {
+          email: 'active@gmail.com',
+          userTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+        },
+      },
+      localDataAt: 1_700_000_000_000,
+      list: {
+        clients: { ide: { running: true }, classic: { running: false }, agy: { running: false } },
+        accounts: [
+          {
+            id: 'acc-active',
+            email: 'active@gmail.com',
+            channels: ['standard'],
+            has_device_profile: false,
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            active_on: ['ide'],
+            last_used: 100,
+            quota: {
+              subscription_tier: 'Google AI Ultra',
+              subscription_tier_id: 'g1-ultra-tier',
+              last_updated: 1_700_000_000,
+              is_forbidden: false,
+              groups: [],
+            },
+          },
+          {
+            id: 'acc-plus-standby',
+            email: 'plus.standby@gmail.com',
+            channels: ['standard'],
+            has_device_profile: false,
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            active_on: [],
+            last_used: 90,
+            quota: {
+              subscription_tier: 'Antigravity Starter Quota',
+              subscription_tier_id: 'g1-plus-tier',
+              last_updated: 1_700_000_000,
+              is_forbidden: false,
+              groups: [],
+            },
+          },
+        ],
+      },
+    });
+    const plusCard = plusStandbyCards.find((c) => c.id === 'acc-plus-standby');
+    assert.ok(plusCard);
+    assert.equal(plusCard.tierId, 'g1-plus-tier');
+    assert.equal(plusCard.tierName, 'Antigravity Starter Quota');
+    assert.deepEqual(helpers.formatTierBadge(plusCard.tierName, plusCard.tierId), {
+      label: 'Plus',
+      variant: 'plus',
+      tooltip: 'Antigravity Starter Quota',
+    });
+
+    // Live Hub downgrade on active account must not inherit stale vault subscription_tier_id
+    const downgradedCards = cardBuilder.buildAccountCardsFromRust({
+      activeEmailRaw: 'downgraded@gmail.com',
+      localData: {
+        userStatus: {
+          email: 'downgraded@gmail.com',
+          userTier: { id: 'free-tier', name: 'Antigravity Starter Quota' },
+        },
+      },
+      localDataAt: 1_700_000_000_000,
+      list: {
+        clients: { ide: { running: true }, classic: { running: false }, agy: { running: false } },
+        accounts: [
+          {
+            id: 'acc-down',
+            email: 'downgraded@gmail.com',
+            channels: ['standard'],
+            has_device_profile: false,
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            active_on: ['ide'],
+            last_used: 100,
+            quota: {
+              subscription_tier: 'Antigravity Starter Quota',
+              subscription_tier_id: 'g1-plus-tier',
+              last_updated: 1_700_000_000,
+              is_forbidden: false,
+              groups: [],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(downgradedCards[0].tierId, 'free-tier');
+    assert.equal(helpers.formatTierBadge(downgradedCards[0].tierName, downgradedCards[0].tierId)?.label, 'Free');
   });
 
   await test('Pure Services (activityAggregator.ts): 24h/7d/30d/all ranges, exact cost & cache-savings math, model dedupe & 20-thread cap', () => {

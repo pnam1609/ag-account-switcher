@@ -1362,10 +1362,24 @@ fn merge_duplicate_profile(survivor: &mut AccountProfile, incoming: AccountProfi
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let survivor_tier_id = survivor
+        .quota
+        .as_ref()
+        .and_then(|q| q.subscription_tier_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let incoming_tier = incoming
         .quota
         .as_ref()
         .and_then(|q| q.subscription_tier.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let incoming_tier_id = incoming
+        .quota
+        .as_ref()
+        .and_then(|q| q.subscription_tier_id.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
@@ -1374,28 +1388,64 @@ fn merge_duplicate_profile(survivor: &mut AccountProfile, incoming: AccountProfi
         (None, Some(q)) => survivor.quota = Some(q),
         (Some(cur), Some(mut inc_q)) => {
             if inc_q.last_updated > cur.last_updated {
-                if inc_q
+                let inc_tier_empty = inc_q
                     .subscription_tier
                     .as_deref()
                     .map(str::trim)
                     .unwrap_or_default()
-                    .is_empty()
-                {
+                    .is_empty();
+                let inc_tier_id_empty = inc_q
+                    .subscription_tier_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .is_empty();
+                if inc_tier_empty {
                     inc_q.subscription_tier = survivor_tier;
+                    if inc_tier_id_empty {
+                        inc_q.subscription_tier_id = survivor_tier_id;
+                    }
+                } else if inc_tier_id_empty
+                    && survivor_tier_id.is_some()
+                    && inc_q
+                        .subscription_tier
+                        .as_deref()
+                        .zip(survivor_tier.as_deref())
+                        .is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b))
+                {
+                    inc_q.subscription_tier_id = survivor_tier_id;
                 }
                 if inc_q.is_forbidden && inc_q.forbidden_reason.is_none() {
                     inc_q.forbidden_reason = cur.forbidden_reason.clone();
                 }
                 *cur = inc_q;
             } else {
-                if cur
+                let cur_tier_empty = cur
                     .subscription_tier
                     .as_deref()
                     .map(str::trim)
                     .unwrap_or_default()
-                    .is_empty()
-                {
+                    .is_empty();
+                let cur_tier_id_empty = cur
+                    .subscription_tier_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .is_empty();
+                if cur_tier_empty {
                     cur.subscription_tier = incoming_tier;
+                    if cur_tier_id_empty {
+                        cur.subscription_tier_id = incoming_tier_id;
+                    }
+                } else if cur_tier_id_empty
+                    && incoming_tier_id.is_some()
+                    && cur
+                        .subscription_tier
+                        .as_deref()
+                        .zip(incoming_tier.as_deref())
+                        .is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b))
+                {
+                    cur.subscription_tier_id = incoming_tier_id;
                 }
                 if cur.is_forbidden && cur.forbidden_reason.is_none() {
                     cur.forbidden_reason = inc_q.forbidden_reason;
@@ -2268,6 +2318,7 @@ mod tests {
                 groups: Vec::new(),
                 models: Vec::new(),
                 subscription_tier: Some("Google AI Ultra".to_string()),
+                subscription_tier_id: None,
                 last_updated: 200,
                 is_forbidden: true,
                 forbidden_reason: Some("old 403".to_string()),
@@ -2281,6 +2332,7 @@ mod tests {
                 groups: Vec::new(),
                 models: Vec::new(),
                 subscription_tier: None,
+                subscription_tier_id: None,
                 last_updated: 250,
                 is_forbidden: false,
                 forbidden_reason: None,
@@ -2303,6 +2355,7 @@ mod tests {
                 groups: Vec::new(),
                 models: Vec::new(),
                 subscription_tier: None,
+                subscription_tier_id: None,
                 last_updated: 300,
                 is_forbidden: true,
                 forbidden_reason: Some("stale 403".to_string()),
@@ -2316,6 +2369,7 @@ mod tests {
                 groups: Vec::new(),
                 models: Vec::new(),
                 subscription_tier: Some("Google AI Pro".to_string()),
+                subscription_tier_id: None,
                 last_updated: 100,
                 is_forbidden: false,
                 forbidden_reason: None,
@@ -2338,6 +2392,7 @@ mod tests {
                 groups: Vec::new(),
                 models: Vec::new(),
                 subscription_tier: None,
+                subscription_tier_id: None,
                 last_updated: 300,
                 is_forbidden: true,
                 forbidden_reason: Some("403 forbidden".to_string()),
@@ -2351,6 +2406,7 @@ mod tests {
                 groups: Vec::new(),
                 models: Vec::new(),
                 subscription_tier: None,
+                subscription_tier_id: None,
                 last_updated: 200,
                 is_forbidden: true,
                 forbidden_reason: Some("403 forbidden".to_string()),
@@ -2368,6 +2424,7 @@ mod tests {
                 groups: Vec::new(),
                 models: Vec::new(),
                 subscription_tier: Some("Google AI Pro".to_string()),
+                subscription_tier_id: None,
                 last_updated: 300,
                 is_forbidden: true,
                 forbidden_reason: Some("validation required".to_string()),
@@ -2392,6 +2449,7 @@ mod tests {
                 groups: Vec::new(),
                 models: Vec::new(),
                 subscription_tier: Some("Google AI Ultra".to_string()),
+                subscription_tier_id: None,
                 last_updated: 350,
                 is_forbidden: true,
                 forbidden_reason: Some("account suspended".to_string()),
@@ -2406,6 +2464,39 @@ mod tests {
         assert!(!q5.is_forbidden);
         assert_eq!(q5.forbidden_reason, None);
         assert_eq!(q5.subscription_tier.as_deref(), Some("Google AI Ultra"));
+
+        // Case 6: matching tier name inherits missing subscription_tier_id (e.g. g1-plus-tier)
+        let mut s6 = make_profile(
+            "s6",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Antigravity Starter Quota".to_string()),
+                subscription_tier_id: Some("g1-plus-tier".to_string()),
+                last_updated: 100,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        let inc6 = make_profile(
+            "inc6",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Antigravity Starter Quota".to_string()),
+                subscription_tier_id: None,
+                last_updated: 200,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        merge_duplicate_profile(&mut s6, inc6);
+        let q6 = s6.quota.as_ref().unwrap();
+        assert_eq!(q6.subscription_tier_id.as_deref(), Some("g1-plus-tier"));
     }
 
     #[test]
