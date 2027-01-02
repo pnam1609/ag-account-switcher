@@ -95,6 +95,20 @@ e2e.describe('01 — Onboarding, HKDF Vault, Dirty Stress Layout & Tombstone Hyg
     await expect(sidebar.locator('.empty-state')).toHaveCount(0);
     await expect(sidebar.locator('section.control-pod')).toHaveAttribute('data-single-account', 'true');
     await expect(sidebar.locator('[data-account-id="acc-empty-import-01"]')).toBeVisible();
+
+    // Smoke-check native VS Code Walkthrough renders cleanly without error
+    await wb.executeCommand(
+      'workbench.action.openWalkthrough',
+      'pnam1609.ag-account-switcher#agSwitcher.welcome',
+      false,
+    );
+    const walkthroughView = page.locator('.gettingStartedContainer');
+    await expect(walkthroughView).toBeVisible({ timeout: 10_000 });
+    await expect(walkthroughView).toContainText('Get Started with AG Account Switcher');
+    await expect(walkthroughView).toContainText('Connect Your Accounts');
+    await expect(walkthroughView).toContainText('Enable Proactive Auto-Switch');
+    await expect(walkthroughView).toContainText('Zero-Interrupt IDE, Desktop & agy CLI Resume');
+    await wb.executeCommand('workbench.action.closeActiveEditor');
   });
 
   e2e('adds account via real VS Code QuickInput, rejecting ya29 access_token and hydrating Hero + Status Bar', async ({

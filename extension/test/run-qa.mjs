@@ -4682,6 +4682,12 @@ async function runSuiteA() {
             contributedCmdSet.has(cid),
             `Walkthrough step ${step.id} completionEvent references unknown command: ${cid}`,
           );
+        } else if (ce.startsWith('onSettingChanged:')) {
+          const settingKey = ce.slice('onSettingChanged:'.length);
+          assert.ok(
+            Object.prototype.hasOwnProperty.call(pkg.contributes?.configuration?.properties || {}, settingKey),
+            `Walkthrough step ${step.id} completionEvent references unknown setting: ${settingKey}`,
+          );
         }
       }
       assert.ok(step.media?.svg, `Walkthrough step ${step.id} must declare SVG media`);
@@ -8436,22 +8442,40 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         { type: 'importBackup' },
       ]);
 
-      // Verify Empty State zero-overflow & High Contrast parity across all 4 VS Code themes at 240px
-      for (const themeCls of ['vscode-dark', 'vscode-light', 'vscode-high-contrast', 'vscode-high-contrast-light']) {
-        await applyThemeInPage(themeCls);
+      // Verify Empty State zero-overflow & High Contrast parity (card + primary CTA border) across all 4 VS Code themes at 240px
+      const emptyThemeExpectations = [
+        { cls: 'vscode-dark', hcBorder: null },
+        { cls: 'vscode-light', hcBorder: null },
+        { cls: 'vscode-high-contrast', hcBorder: 'rgb(111, 195, 223)' },
+        { cls: 'vscode-high-contrast-light', hcBorder: 'rgb(15, 74, 133)' },
+      ];
+      for (const t of emptyThemeExpectations) {
+        await applyThemeInPage(t.cls);
         const emptyTheme = await cdp.evalJson(`(() => {
           const card = document.querySelector('.empty-state');
+          const primaryBtn = document.querySelector('.empty-state .btn-primary');
           const cs = card ? getComputedStyle(card) : null;
+          const btnCs = primaryBtn ? getComputedStyle(primaryBtn) : null;
           return {
             overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
             shadow: cs?.boxShadow,
             borderW: cs?.borderTopWidth,
+            primaryBtnShadow: btnCs?.boxShadow,
+            primaryBtnBorderW: btnCs?.borderTopWidth,
+            primaryBtnBorderColor: btnCs?.borderTopColor,
           };
         })()`);
-        assert.equal(emptyTheme.overflow, false, `Empty State at 240px (${themeCls}) must have 0 horizontal overflow`);
-        if (themeCls.includes('high-contrast')) {
-          assert.equal(emptyTheme.shadow, 'none', `Empty State (${themeCls}) must have no boxShadow`);
-          assert.equal(emptyTheme.borderW, '1px', `Empty State (${themeCls}) must render 1px contrastBorder`);
+        assert.equal(emptyTheme.overflow, false, `Empty State at 240px (${t.cls}) must have 0 horizontal overflow`);
+        if (t.hcBorder) {
+          assert.equal(emptyTheme.shadow, 'none', `Empty State (${t.cls}) must have no boxShadow`);
+          assert.equal(emptyTheme.borderW, '1px', `Empty State (${t.cls}) must render 1px contrastBorder`);
+          assert.equal(emptyTheme.primaryBtnShadow, 'none', `Empty State .btn-primary (${t.cls}) must have no boxShadow`);
+          assert.equal(emptyTheme.primaryBtnBorderW, '1px', `Empty State .btn-primary (${t.cls}) must render 1px contrastBorder`);
+          assert.equal(
+            emptyTheme.primaryBtnBorderColor,
+            t.hcBorder,
+            `Empty State .btn-primary (${t.cls}) border must use --vscode-contrastBorder (${t.hcBorder}), got ${emptyTheme.primaryBtnBorderColor}`,
+          );
         }
       }
       await applyThemeInPage('vscode-dark');

@@ -232,7 +232,8 @@
               "altText": "%walkthrough.step.enableAutoSwitch.altText%"
             },
             "completionEvents": [
-              "onCommand:antigravitySwitcher.openSettings"
+              "onCommand:antigravitySwitcher.openSettings",
+              "onSettingChanged:antigravitySwitcher.autoSwitchEnabled"
             ]
           },
           {

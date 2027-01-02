@@ -1882,6 +1882,7 @@ body.vscode-high-contrast
     .card-icon-btn,
     .swap-btn,
     .pill-btn,
+    .btn-primary,
     .btn-quiet
   ),
 body.vscode-high-contrast-light
@@ -1907,6 +1908,7 @@ body.vscode-high-contrast-light
     .card-icon-btn,
     .swap-btn,
     .pill-btn,
+    .btn-primary,
     .btn-quiet
   ) {
   box-shadow: none;
