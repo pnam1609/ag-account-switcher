@@ -1,3 +1,6 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
   AUTO_SWITCH_COOLDOWN_MS,
@@ -27,6 +30,10 @@ import {
   isTerminalOAuthRefreshReason,
   resolveLiveActivePoolPct,
 } from '../services/accountCardBuilder';
+import {
+  buildActivityExportCsv,
+  buildActivityExportJson,
+} from '../services/activityAggregator';
 import { ActivityService } from '../services/activityService';
 import { errorMessage, pickGeminiQuotaGroup } from '../shared/helpers';
 import {
@@ -97,10 +104,28 @@ export function pickFallbackAccountAfterDelete(
 }
 
 const VAULT_SUPPRESS_GRACE_MS = 1_500;
+const POLL_JITTER_FRACTION = 0.15;
+let exportWriteSeq = 0;
+
+/**
+ * Applies `±15%` random jitter to a background polling interval so multiple open IDE windows
+ * desynchronize upstream polling timers instead of thundering-herding `cloudcode-pa`.
+ */
+export function computeJitteredPollDelayMs(
+  baseMs: number,
+  randomFn: () => number = Math.random,
+): number {
+  const safeBase = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 60_000;
+  const raw = randomFn();
+  const clampedRand = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.5;
+  const factor = 1 - POLL_JITTER_FRACTION + clampedRand * (POLL_JITTER_FRACTION * 2);
+  return Math.max(1_000, Math.round(safeBase * factor));
+}
 
 interface RefreshStateOptions {
   allowClearLocalDataWhileBusy?: boolean;
   deferAutoCheck?: boolean;
+  passive?: boolean;
 }
 
 export class SwitcherController implements vscode.Disposable {
@@ -112,8 +137,9 @@ export class SwitcherController implements vscode.Disposable {
   private refreshInFlightEpoch = -1;
   private quotaRefreshInFlight: Promise<ListResponse | null> | null = null;
   private quotaRefreshInFlightTarget: string | null = null;
+  private quotaRefreshInFlightPassive = false;
   private quotaRefreshInFlightEpoch = -1;
-  private pendingQuotaRefresh: { accountId: string | null } | null = null;
+  private pendingQuotaRefresh: { accountId: string | null; passive: boolean } | null = null;
   private nextRefreshSeq = 0;
   private lastAppliedRefreshSeq = 0;
   private activityInFlight: Promise<void> | null = null;
@@ -262,8 +288,9 @@ export class SwitcherController implements vscode.Disposable {
   public async refreshState(
     fetchFreshQuota = false,
     quotaAccountId?: string,
+    passive = false,
   ): Promise<ListResponse | null> {
-    return this.refreshStateInternal(fetchFreshQuota, quotaAccountId);
+    return this.refreshStateInternal(fetchFreshQuota, quotaAccountId, passive ? { passive: true } : undefined);
   }
 
   private async refreshStateInternal(
@@ -299,34 +326,49 @@ export class SwitcherController implements vscode.Disposable {
     }
 
     const reqTarget = quotaAccountId ?? null;
+    const reqPassive = Boolean(options?.passive);
     if (this.quotaRefreshInFlight) {
       const sameEpoch = this.quotaRefreshInFlightEpoch === this.vaultMutationEpoch;
+      const modeCovered = reqPassive || !this.quotaRefreshInFlightPassive;
       const coveredByInFlight =
         sameEpoch &&
+        modeCovered &&
         (this.quotaRefreshInFlightTarget === null ||
           this.quotaRefreshInFlightTarget === reqTarget);
       if (!coveredByInFlight) {
         if (!this.pendingQuotaRefresh) {
-          this.pendingQuotaRefresh = { accountId: reqTarget };
-        } else if (this.pendingQuotaRefresh.accountId !== reqTarget) {
-          this.pendingQuotaRefresh.accountId = null;
+          this.pendingQuotaRefresh = { accountId: reqTarget, passive: reqPassive };
+        } else {
+          if (this.pendingQuotaRefresh.accountId !== reqTarget) {
+            this.pendingQuotaRefresh.accountId = null;
+          }
+          // Explicit manual refresh always upgrades any queued passive refresh
+          this.pendingQuotaRefresh.passive = this.pendingQuotaRefresh.passive && reqPassive;
         }
       }
       return this.quotaRefreshInFlight;
     }
 
     const runQuotaLoop = async (): Promise<ListResponse | null> => {
-      let currentTarget: string | null | undefined = reqTarget;
+      let currentReq: { accountId: string | null; passive: boolean } | undefined = {
+        accountId: reqTarget,
+        passive: reqPassive,
+      };
       let latestResult: ListResponse | null = this.lastList;
-      while (currentTarget !== undefined && !this.disposed) {
-        this.quotaRefreshInFlightTarget = currentTarget;
+      while (currentReq !== undefined && !this.disposed) {
+        this.quotaRefreshInFlightTarget = currentReq.accountId;
+        this.quotaRefreshInFlightPassive = currentReq.passive;
         this.quotaRefreshInFlightEpoch = this.vaultMutationEpoch;
-        latestResult = await this.executeRefreshState(true, currentTarget ?? undefined, options);
+        latestResult = await this.executeRefreshState(
+          true,
+          currentReq.accountId ?? undefined,
+          { ...options, passive: currentReq.passive },
+        );
         if (this.pendingQuotaRefresh && !this.disposed) {
-          currentTarget = this.pendingQuotaRefresh.accountId;
+          currentReq = this.pendingQuotaRefresh;
           this.pendingQuotaRefresh = null;
         } else {
-          currentTarget = undefined;
+          currentReq = undefined;
         }
       }
       return latestResult;
@@ -336,6 +378,7 @@ export class SwitcherController implements vscode.Disposable {
       if (this.quotaRefreshInFlight === job) {
         this.quotaRefreshInFlight = null;
         this.quotaRefreshInFlightTarget = null;
+        this.quotaRefreshInFlightPassive = false;
         this.quotaRefreshInFlightEpoch = -1;
         this.pendingQuotaRefresh = null;
       }
@@ -353,13 +396,34 @@ export class SwitcherController implements vscode.Disposable {
     const threshold = this.config.getQuotaAlertThreshold();
 
     if (fetchFreshQuota) {
+      const passive = Boolean(options?.passive);
+      const pollIntervalSecs = Math.round(this.config.getPollIntervalMs() / 1_000);
       try {
         const report = await this.runVaultMutation(
-          () => this.core.refreshQuotas(quotaAccountId),
+          () =>
+            passive
+              ? this.core.refreshQuotas(quotaAccountId, {
+                  passive: true,
+                  pollIntervalSecs,
+                  threshold,
+                })
+              : this.core.refreshQuotas(quotaAccountId),
           { bumpEpoch: false },
         );
-        const okCount = report.results.filter((r) => r.ok).length;
-        appendSafeLog(this.output, `[Quota] Refreshed ${okCount}/${report.results.length} account(s).`);
+        if (report.skipped_by_lease) {
+          appendSafeLog(
+            this.output,
+            '[Quota] Passive poll skipped (covered by active sibling window lease).',
+          );
+        } else {
+          const okCount = report.results.filter((r) => r.ok).length;
+          const cachedCount = report.results.filter((r) => r.cached).length;
+          const cachedNote = cachedCount > 0 ? ` (${cachedCount} cached)` : '';
+          appendSafeLog(
+            this.output,
+            `[Quota] Refreshed ${okCount}/${report.results.length} account(s)${cachedNote}.`,
+          );
+        }
       } catch (quotaErr) {
         this.logError('Quota refresh failed; displaying cached vault state', quotaErr);
       }
@@ -953,6 +1017,46 @@ export class SwitcherController implements vscode.Disposable {
     }
   }
 
+  public async exportActivity(format: 'csv' | 'json'): Promise<void> {
+    if (this.disposed) return;
+    const activity =
+      this.lastActivity ?? this.activityService.getCachedSummary(this.currentActivityRange, false);
+    if (!activity || (activity.totalTokens === 0 && activity.apiTurns === 0)) {
+      void vscode.window.showInformationMessage(
+        'No activity data available to export for the selected time range.',
+      );
+      return;
+    }
+
+    const defaultDir = this.config.getWorkspaceDir() || os.homedir();
+    const defaultName = `antigravity-activity-${activity.range}.${format}`;
+    const target = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.file(path.join(defaultDir, defaultName)),
+      filters: format === 'csv' ? { CSV: ['csv'] } : { JSON: ['json'] },
+    });
+    if (!target || this.disposed) return;
+
+    const content =
+      format === 'csv' ? buildActivityExportCsv(activity) : buildActivityExportJson(activity);
+    const outPath = target.fsPath;
+    const tmpPath = `${outPath}.tmp.${process.pid}.${Date.now()}.${++exportWriteSeq}`;
+    try {
+      await fs.mkdir(path.dirname(outPath), { recursive: true });
+      await fs.writeFile(tmpPath, content, 'utf8');
+      await fs.rename(tmpPath, outPath);
+      appendSafeLog(
+        this.output,
+        `[Activity] Exported ${format.toUpperCase()} (${activity.range}) to ${outPath}`,
+      );
+      void vscode.window.showInformationMessage(
+        `Exported Activity & Cost report (${format.toUpperCase()}) to ${outPath}.`,
+      );
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => undefined);
+      this.handleCommandError(`Export activity (${format.toUpperCase()}) failed`, err);
+    }
+  }
+
   public maybePromptWindowReloadAfterUpgrade(list: ListResponse | null): void {
     if (this.reloadPromptShown || this.sidebar.hasResolved || !list || list.accounts.length === 0) {
       return;
@@ -1045,7 +1149,7 @@ export class SwitcherController implements vscode.Disposable {
       }
 
       if (this.disposed) return;
-      await this.refreshState(true);
+      await this.refreshState(true, undefined, true);
       if (this.disposed) return;
       void this.refreshActivity(this.currentActivityRange, false);
     } catch (err) {
@@ -1070,15 +1174,25 @@ export class SwitcherController implements vscode.Disposable {
 
   private schedulePolling(): void {
     if (this.pollTimer) {
-      clearInterval(this.pollTimer);
+      clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
     }
     if (this.disposed) return;
-    this.pollTimer = setInterval(() => {
-      if (!this.isBusy && !this.disposed) {
-        void this.refreshState(true);
-      }
-    }, this.config.getPollIntervalMs());
+    const delayMs = computeJitteredPollDelayMs(this.config.getPollIntervalMs());
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = undefined;
+      if (this.disposed) return;
+      const runTick = async () => {
+        if (!this.isBusy && !this.disposed) {
+          await this.refreshState(true, undefined, true);
+        }
+      };
+      void runTick().finally(() => {
+        if (!this.disposed) {
+          this.schedulePolling();
+        }
+      });
+    }, delayMs);
   }
 
   private async evaluateImmediateAutoSwitchPolicy(): Promise<void> {
@@ -1279,7 +1393,7 @@ export class SwitcherController implements vscode.Disposable {
     this.disposed = true;
     this.verifyInFlight.clear();
     if (this.pollTimer) {
-      clearInterval(this.pollTimer);
+      clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
     }
     if (this.reconnectVerifyTimer) {

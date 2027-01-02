@@ -1,3 +1,5 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { DEFAULT_MOCK_ACCOUNTS } from '../fixtures/mock-google-server';
 import { e2e, expect } from '../fixtures/vscode-harness';
 
@@ -74,8 +76,9 @@ e2e.describe('05 — Activity Tab, Cost Explorer Panel, 4-Theme Parity & Real We
     }
   });
 
-  e2e('mounts full-width Activity & Cost Explorer editor tab and updates Est. Cost live on modelPricing change', async ({
+  e2e('mounts full-width Activity & Cost Explorer editor tab, exports CSV/JSON via native Save Dialog, and updates Est. Cost live on modelPricing change', async ({
     wb,
+    page,
     sidebar,
   }) => {
     const [alpha] = DEFAULT_MOCK_ACCOUNTS;
@@ -106,6 +109,59 @@ e2e.describe('05 — Activity Tab, Cost Explorer Panel, 4-Theme Parity & Real We
     await expect(explorer.locator('h1.explorer-title')).toHaveText('Activity & Cost Explorer');
     await expect(explorer.locator('.models-card .model-row')).toHaveCount(5);
     await expect(explorer.locator('.threads-card .thread-row')).toHaveCount(4);
+
+    const submitSimpleSaveDialog = async (targetPath: string) => {
+      const widget = page.locator('.quick-input-widget');
+      const input = widget.locator('input.input');
+      await expect(input).toBeVisible({ timeout: 10_000 });
+      await expect
+        .poll(async () => (await input.inputValue()).trim().length, { timeout: 5_000 })
+        .toBeGreaterThan(0);
+      await input.fill(targetPath);
+      await expect(input).toHaveValue(targetPath);
+      const okBtn = widget
+        .locator('.quick-input-action .monaco-button')
+        .filter({ hasText: /^OK$/ })
+        .first();
+      if (await okBtn.isVisible().catch(() => false)) {
+        await okBtn.click();
+      } else {
+        await input.press('Enter');
+      }
+      const closedFirstTry = await widget
+        .waitFor({ state: 'hidden', timeout: 2_500 })
+        .then(() => true)
+        .catch(() => false);
+      if (!closedFirstTry && (await input.isVisible().catch(() => false))) {
+        await input.fill(targetPath);
+        await input.press('Enter');
+      }
+      await expect(widget).toBeHidden({ timeout: 8_000 });
+    };
+
+    // Click Export CSV & Export JSON in real Activity & Cost Explorer header -> verify written files
+    const csvExportPath = path.join(wb.sandboxRoot, 'explorer-export.csv');
+    await explorer.locator('.explorer-export-btn[data-format="csv"]').click();
+    await submitSimpleSaveDialog(csvExportPath);
+    await expect.poll(() => fs.existsSync(csvExportPath), { timeout: 8_000 }).toBe(true);
+    const csvText = fs.readFileSync(csvExportPath, 'utf8');
+    expect(csvText).toContain('section,label,family_or_model,turns,tokens');
+    expect(csvText).toContain('Gemini 3.1 Pro');
+    expect(csvText).not.toContain('1//');
+    expect(csvText).not.toContain('ya29.');
+
+    const jsonExportPath = path.join(wb.sandboxRoot, 'explorer-export.json');
+    await explorer.locator('.explorer-export-btn[data-format="json"]').click();
+    await submitSimpleSaveDialog(jsonExportPath);
+    await expect.poll(() => fs.existsSync(jsonExportPath), { timeout: 8_000 }).toBe(true);
+    const exportedJson = JSON.parse(fs.readFileSync(jsonExportPath, 'utf8')) as {
+      schema: string;
+      models: Array<{ displayName: string }>;
+      summary: { totalTokens: number };
+    };
+    expect(exportedJson.schema).toBe('ag-account-switcher-activity-v1');
+    expect(exportedJson.summary.totalTokens).toBeGreaterThan(0);
+    expect(exportedJson.models.length).toBeGreaterThanOrEqual(5);
 
     const estCostCard = explorer.locator('.kpi-card').nth(1).locator('.kpi-val');
     const costBefore = (await estCostCard.textContent())?.trim() || '';

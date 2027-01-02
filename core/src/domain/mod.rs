@@ -150,17 +150,74 @@ pub struct QuotaGroup {
     pub buckets: Vec<QuotaBucket>,
 }
 
+fn contains_standalone_token(lower: &str, token: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let tok_len = token.len();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + tok_len;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Returns `true` when a model or quota group signature belongs to the Claude / 3P / GPT pool.
+pub fn is_claude_pool_signature(sig: &str) -> bool {
+    let lower = sig.to_ascii_lowercase();
+    lower.contains("claude")
+        || lower.contains("anthropic")
+        || contains_standalone_token(&lower, "3p")
+        || lower.contains("third")
+        || lower.contains("sonnet")
+        || lower.contains("opus")
+        || lower.contains("haiku")
+        || lower.contains("gpt")
+}
+
+/// Returns `true` when a model or quota group signature belongs to the Gemini / Elemental pool
+/// (`gemini`, `orchestrator`, `neon`, `carbon`, `helium`, `hydrogen`, `argon`).
+pub fn is_gemini_pool_signature(sig: &str) -> bool {
+    let lower = sig.to_ascii_lowercase();
+    if is_claude_pool_signature(&lower) {
+        return false;
+    }
+    lower.contains("gemini")
+        || lower.contains("orchestrator")
+        || lower.contains("neon")
+        || lower.contains("carbon")
+        || lower.contains("helium")
+        || lower.contains("hydrogen")
+        || lower.contains("argon")
+}
+
 impl QuotaGroup {
     pub fn belongs_to_claude_pool(&self) -> bool {
-        let lower = self.display_name.to_ascii_lowercase();
-        lower.contains("claude")
-            || lower.contains("anthropic")
-            || lower.contains("3p")
-            || lower.contains("third")
-            || lower.contains("sonnet")
-            || lower.contains("opus")
-            || lower.contains("haiku")
-            || lower.contains("gpt")
+        is_claude_pool_signature(&self.display_name)
+            || self.buckets.iter().any(|b| {
+                is_claude_pool_signature(&b.bucket_id)
+                    || b.display_name
+                        .as_deref()
+                        .is_some_and(is_claude_pool_signature)
+            })
+    }
+
+    pub fn belongs_to_gemini_pool(&self) -> bool {
+        if self.belongs_to_claude_pool() {
+            return false;
+        }
+        is_gemini_pool_signature(&self.display_name)
+            || self.buckets.iter().any(|b| {
+                is_gemini_pool_signature(&b.bucket_id)
+                    || b.display_name
+                        .as_deref()
+                        .is_some_and(is_gemini_pool_signature)
+            })
     }
 }
 
@@ -233,14 +290,9 @@ impl QuotaSnapshot {
                 )
                 .to_ascii_lowercase();
                 let pct = m.remaining_pct.clamp(0, 100);
-                if sig.contains("claude")
-                    || sig.contains("sonnet")
-                    || sig.contains("opus")
-                    || sig.contains("haiku")
-                    || sig.contains("gpt")
-                {
+                if is_claude_pool_signature(&sig) {
                     model_claude_min = Some(model_claude_min.map_or(pct, |cur| cur.min(pct)));
-                } else if sig.contains("gemini") {
+                } else if is_gemini_pool_signature(&sig) {
                     model_gemini_min = Some(model_gemini_min.map_or(pct, |cur| cur.min(pct)));
                 }
             }
@@ -270,6 +322,8 @@ pub struct AccountProfile {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_checked_at: Option<i64>,
     pub preferred_track: GrantTrack,
     pub grants: BTreeMap<GrantTrack, OAuthGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

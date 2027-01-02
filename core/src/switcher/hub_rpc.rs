@@ -1342,12 +1342,13 @@ pub async fn hot_reconnect_hub_list_with_timeout(
     .map_err(|e| format!("Hub recycle worker join error: {}", e))?;
 
     let desktop_outcome = if recycled_desktop_hub_count > 0 {
+        let restart_signal = if cfg!(windows) { "exit 42" } else { "SIGTERM" };
         Some(ClientSwitchOutcome {
             target: "classic".to_string(),
             mode: "hub_reconnected".to_string(),
             detail: format!(
-                "Hot-restarted {} Antigravity Desktop language_server(s) (exit 42, preserved {} active thread(s)) on {} without closing AG App.",
-                recycled_desktop_hub_count, preserved_desktop_cascades, target_email
+                "Hot-restarted {} Antigravity Desktop language_server(s) ({}, preserved {} active thread(s)) on {} without closing AG App.",
+                recycled_desktop_hub_count, restart_signal, preserved_desktop_cascades, target_email
             ),
         })
     } else if in_place_desktop_hubs > 0 {

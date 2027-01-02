@@ -617,6 +617,7 @@ impl Vault {
                 email,
                 display_name: display_name.filter(|s| !s.trim().is_empty()),
                 project_id: project_id.filter(|s| !s.trim().is_empty()),
+                tier_checked_at: None,
                 preferred_track: track,
                 grants,
                 telemetry: Some(TelemetryIds::generate_random()),
@@ -632,6 +633,28 @@ impl Vault {
             self.save_account_under_lock(&created)?;
             Ok(Some((created, true)))
         }
+    }
+
+    pub fn with_locked_aux_file<T, F>(&self, name: &str, f: F) -> Result<T, String>
+    where
+        F: FnOnce(Option<Vec<u8>>) -> Result<(Option<Vec<u8>>, T), String>,
+    {
+        ensure_safe_aux_filename(name)?;
+        let _guard = self.acquire_advisory_lock()?;
+        let target = self.base_dir.join(name);
+        let existing = if target.exists() {
+            Some(
+                fs::read(&target)
+                    .map_err(|e| format!("Failed reading aux file {:?}: {}", target, e))?,
+            )
+        } else {
+            None
+        };
+        let (maybe_next, out) = f(existing)?;
+        if let Some(next_bytes) = maybe_next {
+            write_atomic_private(&target, &next_bytes)?;
+        }
+        Ok(out)
     }
 
     pub fn write_aux_file_locked(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -1008,6 +1031,7 @@ fn parse_and_unseal_account_record(
         email: resolved_email,
         display_name: legacy.name.filter(|s| !s.trim().is_empty()),
         project_id: legacy.token.project_id.filter(|s| !s.trim().is_empty()),
+        tier_checked_at: None,
         preferred_track,
         grants,
         telemetry,
@@ -1093,6 +1117,12 @@ fn merge_duplicate_profile(survivor: &mut AccountProfile, incoming: AccountProfi
     {
         survivor.project_id = incoming.project_id.filter(|s| !s.trim().is_empty());
     }
+    survivor.tier_checked_at = match (survivor.tier_checked_at, incoming.tier_checked_at) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     if survivor.telemetry.is_none() {
         survivor.telemetry = incoming.telemetry;
     }
@@ -1925,6 +1955,7 @@ mod tests {
                 email: "dup@example.com".to_string(),
                 display_name: None,
                 project_id: None,
+                tier_checked_at: None,
                 preferred_track: GrantTrack::Unified,
                 grants,
                 telemetry: None,
@@ -2135,6 +2166,7 @@ mod tests {
             email: "  TrimUser@Example.com  ".to_string(),
             display_name: None,
             project_id: None,
+            tier_checked_at: None,
             preferred_track: GrantTrack::Standard,
             grants: grants_a,
             telemetry: None,
@@ -2341,6 +2373,7 @@ mod tests {
             email: "c@example.com".to_string(),
             display_name: None,
             project_id: None,
+            tier_checked_at: None,
             preferred_track: GrantTrack::Unified,
             grants: grants_c,
             telemetry: None,

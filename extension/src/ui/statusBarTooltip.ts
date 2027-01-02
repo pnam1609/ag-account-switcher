@@ -8,7 +8,12 @@ import type {
   QuotaSummaryGroup,
   QuotaWindowBucket,
 } from '../core/types';
-import { convertRustGroupsToSummary } from '../services/accountCardBuilder';
+import {
+  convertRustGroupsToSummary,
+  GEMINI_FAMILY_RE,
+  INTERNAL_MODEL_RE,
+  THIRD_PARTY_RE,
+} from '../services/accountCardBuilder';
 import {
   escHtml,
   formatTierBadge,
@@ -222,9 +227,6 @@ function formatTooltipCountdown(resetTime: string | null | undefined): string {
   return sanitizeSvgCountdown(raw);
 }
 
-const HUB_GEMINI_FAMILY_RE = /gemini|orchestrator|neon|carbon|helium|hydrogen/i;
-const HUB_INTERNAL_MODEL_RE = /tab_|chat_\d+/i;
-
 function isMatchingHubAccount(account: AccountView, localData?: LocalQuotaData | null): boolean {
   const hubEmail = localData?.userStatus?.email?.trim().toLowerCase();
   if (!hubEmail) return false;
@@ -248,22 +250,22 @@ function extractLiveHubFallbackGroups(localData?: LocalQuotaData | null): QuotaS
 
   for (const cfg of modelConfigs) {
     const fraction = cfg.quotaInfo?.remainingFraction;
-    if (fraction === undefined) continue;
+    if (typeof fraction !== 'number' || !Number.isFinite(fraction)) continue;
 
     const signature = [cfg.label, cfg.modelId, cfg.modelOrAlias?.model].filter(Boolean).join(' ');
-    if (HUB_INTERNAL_MODEL_RE.test(signature)) continue;
+    if (INTERNAL_MODEL_RE.test(signature)) continue;
 
     const percentage = Math.floor(Math.min(100, Math.max(0, fraction * 100 + 1e-6)));
     const resetTime = cfg.quotaInfo?.resetTime ?? '';
 
-    if (/claude|gpt/i.test(signature)) {
+    if (THIRD_PARTY_RE.test(signature)) {
       thirdPartyFiveHour = retainLowestHubBucket(thirdPartyFiveHour, {
         bucketId: '3p-5h',
         window: '5h',
         percentage,
         resetTime,
       });
-    } else if (HUB_GEMINI_FAMILY_RE.test(signature)) {
+    } else if (GEMINI_FAMILY_RE.test(signature)) {
       geminiFiveHour = retainLowestHubBucket(geminiFiveHour, {
         bucketId: 'gemini-5h',
         window: '5h',

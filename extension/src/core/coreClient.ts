@@ -245,8 +245,29 @@ export class CoreClient {
     return this.execJson<SwitchResponse>(args, 45_000);
   }
 
-  public refreshQuotas(accountId?: string): Promise<QuotaRefreshReport> {
-    const args = accountId ? ['quota', '--id', accountId] : ['quota'];
+  public refreshQuotas(
+    accountId?: string,
+    options?: {
+      passive?: boolean;
+      pollIntervalSecs?: number;
+      threshold?: number;
+    },
+  ): Promise<QuotaRefreshReport> {
+    const args = ['quota'];
+    if (accountId) {
+      args.push('--id', accountId);
+    }
+    if (options?.passive) {
+      args.push('--passive');
+      if (options.pollIntervalSecs !== undefined && Number.isFinite(options.pollIntervalSecs)) {
+        const clampedInterval = Math.max(30, Math.min(3600, Math.round(options.pollIntervalSecs)));
+        args.push('--poll-interval', String(clampedInterval));
+      }
+      if (options.threshold !== undefined && Number.isFinite(options.threshold)) {
+        const clampedThreshold = Math.max(0, Math.min(50, Math.round(options.threshold)));
+        args.push('--threshold', String(clampedThreshold));
+      }
+    }
     return this.execJson<QuotaRefreshReport>(args, 60_000);
   }
 

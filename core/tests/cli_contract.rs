@@ -974,6 +974,37 @@ fn cli_flag_parsing_prevents_flag_swallowing_validates_bounds_and_creates_sandbo
         parse_single_json_envelope(&rem_out)["data"]["removed"],
         true
     );
+
+    // 4. `quota --passive` flag validation & empty-vault success
+    let q_passive = run_cli(
+        &vault_dir,
+        &[
+            "--json",
+            "quota",
+            "--passive",
+            "--poll-interval",
+            "60",
+            "--threshold",
+            "10",
+        ],
+        None,
+    );
+    assert!(q_passive.status.success());
+    let q_env = parse_single_json_envelope(&q_passive);
+    assert_eq!(q_env["ok"], true);
+    assert_eq!(q_env["data"]["results"].as_array().map(Vec::len), Some(0));
+
+    for bad_quota_args in [
+        vec!["--json", "quota", "--unknown-flag"],
+        vec!["--json", "quota", "--poll-interval", "not-a-num"],
+        vec!["--json", "quota", "--threshold", "bad"],
+    ] {
+        let bad_q = run_cli(&vault_dir, &bad_quota_args, None);
+        assert!(!bad_q.status.success());
+        let bad_env = parse_single_json_envelope(&bad_q);
+        assert_eq!(bad_env["ok"], false);
+        assert_eq!(bad_env["error"]["code"], "INVALID_ARGS");
+    }
 }
 
 #[test]
@@ -1160,4 +1191,42 @@ fn cli_switch_supports_positional_or_flag_email_resolution_and_auto_without_id()
         .as_str()
         .unwrap_or_default()
         .contains("Auto-switch aborted"));
+
+    // 8. Standalone `switch --auto` (WITHOUT `--id`) ALSO fails closed when `agy_cli_active: true`!
+    //    Switch back to `acc-low` manually (manual switches never abort on CLI guard), then verify
+    //    `switch --auto` selects `acc-high` and aborts fail-closed under `agy_cli_active: true`.
+    let sw_back_manual = run_ergo(&["--json", "switch", "acc-low"]);
+    assert!(sw_back_manual.status.success());
+    let sw_auto_blocked = run_ergo(&["--json", "switch", "--auto"]);
+    assert!(!sw_auto_blocked.status.success());
+    let auto_blocked_env = parse_single_json_envelope(&sw_auto_blocked);
+    assert_eq!(auto_blocked_env["ok"], false);
+    assert_eq!(auto_blocked_env["error"]["code"], "SWITCH_FAILED");
+    assert!(auto_blocked_env["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Auto-switch aborted"));
+
+    // 9. Malformed or missing values for `--threshold`, `--min-gain`, and `--pool` on `switch --auto` -> INVALID_ARGS
+    for bad_args in [
+        vec!["--json", "switch", "--auto", "--threshold", "not_a_number"],
+        vec!["--json", "switch", "--auto", "--threshold"],
+        vec!["--json", "switch", "--auto", "--min-gain", "bad"],
+        vec!["--json", "switch", "--auto", "--min-gain"],
+        vec!["--json", "switch", "--auto", "--pool"],
+    ] {
+        let out = run_ergo(&bad_args);
+        assert!(
+            !out.status.success(),
+            "Expected INVALID_ARGS failure for {:?}",
+            bad_args
+        );
+        let env = parse_single_json_envelope(&out);
+        assert_eq!(env["ok"], false);
+        assert_eq!(
+            env["error"]["code"], "INVALID_ARGS",
+            "Expected INVALID_ARGS for {:?}, got {:?}",
+            bad_args, env
+        );
+    }
 }

@@ -73,17 +73,24 @@ export function activate(context: vscode.ExtensionContext): void {
     (line) => appendSafeLog(output, line),
   );
 
-  const explorer = new ActivityExplorerPanel(context.extensionUri, {
-    onReady: async () => {
-      controller.pushSnapshots(true);
+  const explorer = new ActivityExplorerPanel(
+    context.extensionUri,
+    {
+      onReady: async () => {
+        controller.pushSnapshots(true);
+      },
+      onRefresh: async () => {
+        await controller.refreshActivity(undefined, true);
+      },
+      onSetActivityRange: async (range) => {
+        await controller.refreshActivity(range, false);
+      },
+      onExportActivity: async (format) => {
+        await controller.exportActivity(format);
+      },
     },
-    onRefresh: async () => {
-      await controller.refreshActivity(undefined, true);
-    },
-    onSetActivityRange: async (range) => {
-      await controller.refreshActivity(range, false);
-    },
-  });
+    (line) => appendSafeLog(output, line),
+  );
 
   controller = new SwitcherController(
     core,
@@ -113,7 +120,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ...registerCommands(controller, context.extension.id),
   );
 
-  void initPricingCatalog().catch(() => undefined);
+  void initPricingCatalog(context.globalStorageUri).catch(() => undefined);
   void controller.initializeRuntime();
 }
 

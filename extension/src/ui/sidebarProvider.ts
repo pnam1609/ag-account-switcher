@@ -54,6 +54,8 @@ export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMe
       );
     case 'setActivityRange':
       return typeof raw.range === 'string' && VALID_RANGES.has(raw.range as ActivityRange);
+    case 'exportActivity':
+      return raw.format === 'csv' || raw.format === 'json';
     case 'setPollInterval':
       return (
         typeof raw.ms === 'number' &&

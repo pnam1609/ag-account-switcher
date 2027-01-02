@@ -1243,59 +1243,69 @@ pub fn force_terminate_pid_with_exit_code(pid: u32, exit_code: u32) -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = exit_code;
-        let is_unix_pid_exited = |check_sys: &mut System| -> bool {
-            let sys_pid = Pid::from_u32(pid);
-            check_sys.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&[sys_pid]),
-                ProcessRefreshKind::new(),
-            );
-            match check_sys.process(sys_pid) {
-                None => true,
-                Some(p) => matches!(
-                    p.status(),
-                    sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
-                ),
-            }
-        };
+        terminate_unix_pid_graceful_then_kill(pid)
+    }
+}
 
-        let pid_str = pid.to_string();
-        let term_ok = Command::new("kill")
-            .args(["-TERM", &pid_str])
-            .output()
-            .is_ok_and(|o| o.status.success());
+/// Unix (`macOS` / `Linux`) graceful-then-forced termination helper: sends `SIGTERM` first with a
+/// bounded `400ms` exit poll (treating `None`, `Zombie`, and `Dead` as exited) so signal traps
+/// and sockets/SQLite flush cleanly before escalating to `SIGKILL` (`kill -9`).
+/// Callers in production MUST invoke this exclusively through `force_terminate_pid_with_exit_code`
+/// after passing its ancestor & positive hub-binary allowlist checks.
+#[cfg(not(target_os = "windows"))]
+fn terminate_unix_pid_graceful_then_kill(pid: u32) -> bool {
+    let is_unix_pid_exited = |check_sys: &mut System| -> bool {
+        let sys_pid = Pid::from_u32(pid);
+        check_sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[sys_pid]),
+            ProcessRefreshKind::new(),
+        );
+        match check_sys.process(sys_pid) {
+            None => true,
+            Some(p) => matches!(
+                p.status(),
+                sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+            ),
+        }
+    };
 
-        let mut check_sys = System::new();
-        if term_ok {
-            let term_deadline = Instant::now() + Duration::from_millis(400);
-            while Instant::now() < term_deadline {
-                if is_unix_pid_exited(&mut check_sys) {
-                    return true;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+    let pid_str = pid.to_string();
+    let term_ok = Command::new("kill")
+        .args(["-TERM", &pid_str])
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let mut check_sys = System::new();
+    if term_ok {
+        let term_deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < term_deadline {
             if is_unix_pid_exited(&mut check_sys) {
                 return true;
             }
-        }
-
-        // Process ignored SIGTERM or exceeded the 400ms graceful window -> escalate to SIGKILL.
-        let kill_ok = Command::new("kill")
-            .args(["-9", &pid_str])
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if !kill_ok {
-            return is_unix_pid_exited(&mut check_sys);
-        }
-
-        let kill_deadline = Instant::now() + Duration::from_millis(1_100);
-        while Instant::now() < kill_deadline {
-            if is_unix_pid_exited(&mut check_sys) {
-                break;
-            }
             thread::sleep(Duration::from_millis(20));
         }
-        true
+        if is_unix_pid_exited(&mut check_sys) {
+            return true;
+        }
     }
+
+    // Process ignored SIGTERM or exceeded the 400ms graceful window -> escalate to SIGKILL.
+    let kill_ok = Command::new("kill")
+        .args(["-9", &pid_str])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !kill_ok {
+        return is_unix_pid_exited(&mut check_sys);
+    }
+
+    let kill_deadline = Instant::now() + Duration::from_millis(1_100);
+    while Instant::now() < kill_deadline {
+        if is_unix_pid_exited(&mut check_sys) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 fn is_stripped_relaunch_env_key(key: &std::ffi::OsStr) -> bool {
@@ -3368,37 +3378,47 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn unix_force_terminate_delivers_sigterm_first_and_escalates_to_sigkill_within_budget() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::process::Stdio;
+        use std::process::{Child, Stdio};
+
+        // RAII guard ensures spawned test children are always killed & reaped even on panic.
+        struct ChildCleanupGuard(Option<Child>);
+        impl Drop for ChildCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
 
         let tmp = tempfile::TempDir::new().unwrap();
         let marker = tmp.path().join("sigterm_seen.txt");
 
-        // 1. Cooperative process named `language_server_test` that traps SIGTERM and exits cleanly
-        let coop_bin = tmp.path().join("language_server_coop");
-        std::fs::write(
-            &coop_bin,
-            format!(
-                "#!/bin/sh\ntrap 'echo SIGTERM_CAUGHT > \"{}\"; exit 0' TERM\nwhile true; do sleep 0.05; done\n",
-                marker.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&coop_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let mut coop_child = Command::new(&coop_bin)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        thread::sleep(Duration::from_millis(80));
-        let started = Instant::now();
-        assert!(force_terminate_pid_with_exit_code(
-            coop_child.id(),
-            LS_SELF_RESTART_EXIT_CODE
+        // 1. Cooperative child trapping SIGTERM -> exits cleanly well inside the 400ms window
+        //    (invoking `terminate_unix_pid_graceful_then_kill` directly avoids BSD/macOS shebang
+        //    `proc_pidpath` resolving `#!/bin/sh` scripts to `/bin/sh`, while allowlist tests
+        //    separately verify `force_terminate_pid_with_exit_code`'s positive hub gate).
+        let coop_script = format!(
+            "trap 'echo SIGTERM_CAUGHT > \"{}\"; exit 0' TERM; while true; do sleep 0.05; done",
+            marker.display()
+        );
+        let mut coop_guard = ChildCleanupGuard(Some(
+            Command::new("/bin/sh")
+                .args(["-c", &coop_script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
         ));
-        let _ = coop_child.wait();
+        let coop_pid = coop_guard.0.as_ref().unwrap().id();
+        thread::sleep(Duration::from_millis(80));
+
+        let started = Instant::now();
+        assert!(terminate_unix_pid_graceful_then_kill(coop_pid));
+        if let Some(mut child) = coop_guard.0.take() {
+            let _ = child.wait();
+        }
         assert!(
             started.elapsed() < Duration::from_millis(500),
             "Cooperative SIGTERM shutdown took {:?}",
@@ -3407,31 +3427,27 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&marker).unwrap().trim(),
             "SIGTERM_CAUGHT",
-            "Unix force_terminate_pid_with_exit_code must send SIGTERM before SIGKILL"
+            "Unix terminate_unix_pid_graceful_then_kill must send SIGTERM before SIGKILL"
         );
 
-        // 2. Stubborn process ignoring SIGTERM -> must escalate to SIGKILL after ~400ms grace
-        let stubborn_bin = tmp.path().join("language_server_stubborn");
-        std::fs::write(
-            &stubborn_bin,
-            "#!/bin/sh\ntrap '' TERM\nwhile true; do sleep 0.05; done\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&stubborn_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let mut stubborn_child = Command::new(&stubborn_bin)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        thread::sleep(Duration::from_millis(80));
-        let started_stub = Instant::now();
-        assert!(force_terminate_pid_with_exit_code(
-            stubborn_child.id(),
-            LS_SELF_RESTART_EXIT_CODE
+        // 2. Stubborn child ignoring SIGTERM -> must escalate to SIGKILL after ~400ms grace
+        let mut stubborn_guard = ChildCleanupGuard(Some(
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; while true; do sleep 0.05; done"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
         ));
-        let _ = stubborn_child.wait();
+        let stubborn_pid = stubborn_guard.0.as_ref().unwrap().id();
+        thread::sleep(Duration::from_millis(80));
+
+        let started_stub = Instant::now();
+        assert!(terminate_unix_pid_graceful_then_kill(stubborn_pid));
+        if let Some(mut child) = stubborn_guard.0.take() {
+            let _ = child.wait();
+        }
         assert!(
             started_stub.elapsed() >= Duration::from_millis(350)
                 && started_stub.elapsed() < Duration::from_secs(2),
