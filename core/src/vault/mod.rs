@@ -475,6 +475,10 @@ impl Vault {
         Ok(true)
     }
 
+    pub fn last_active_account_id(&self) -> Option<String> {
+        self.load_manifest().ok().and_then(|m| m.last_active_id)
+    }
+
     pub fn set_last_active_account(&self, profile_id: &str) -> Result<(), String> {
         let _guard = self.acquire_advisory_lock()?;
         let (mut manifest, _) = self.load_manifest_for_mutation_under_lock()?;

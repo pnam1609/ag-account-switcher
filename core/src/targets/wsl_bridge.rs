@@ -3,13 +3,15 @@
 use crate::domain::AccountProfile;
 use crate::targets::keyring_store::{build_standard_slot_wire, build_unified_slot_wire};
 use std::collections::HashSet;
+use std::future::Future;
+use std::sync::Arc;
 #[cfg(any(target_os = "windows", test))]
 use std::time::Duration;
 
 #[cfg(target_os = "windows")]
 const NO_CONSOLE_WINDOW_FLAG: u32 = 0x0800_0000;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 const PROC_SCAN_SH: &str = r#"
 cli_srv_alive=0
 cli_srv_json="$HOME/.gemini/antigravity-cli/daemon/cli-server.json"
@@ -79,7 +81,7 @@ classify_agy_cmdline() {
           explicit_srv=1
           continue
           ;;
-        -p|--prompt|-m|--model|--config|--workspace|--cwd|--dir|--profile|--file|-f)
+        -p|--prompt|-m|--model|--config|--workspace|--cwd|--dir|--profile|--file|-f|--port|--host)
           skip_next=1
           continue
           ;;
@@ -112,6 +114,11 @@ classify_agy_cmdline() {
   if [ "$first_pos" = "server" ]; then
     case "$second_pos" in
       ""|run|start|stop|status|restart) return 0 ;;
+    esac
+  fi
+  if [ "$first_pos" = "remote-control" ]; then
+    case "$second_pos" in
+      ""|start|run|serve|stop|status|restart) return 0 ;;
     esac
   fi
   if [ "$has_cli_log" = "1" ] || [ "$is_mgmt_first" = "1" ]; then
@@ -416,7 +423,110 @@ pub async fn list_active_distros_async() -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }
 
+/// Fan out per-distro standalone `agy` CLI safety probes concurrently using `tokio::task::JoinSet`,
+/// preserving strict fail-closed aggregation (`ActiveSession` or `Unverifiable` from ANY distro
+/// aborts `--auto`) while bounding multi-distro wall-clock latency to `O(max_distro)`.
+pub async fn probe_wsl_distros_concurrently<F, Fut>(
+    distros: Vec<String>,
+    probe_fn: F,
+) -> WslCliSafety
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = WslCliSafety> + Send + 'static,
+{
+    if distros.is_empty() {
+        return WslCliSafety::Idle;
+    }
+
+    let probe_fn = Arc::new(probe_fn);
+    let mut join_set = tokio::task::JoinSet::new();
+    for distro in distros {
+        let f = Arc::clone(&probe_fn);
+        join_set.spawn(async move { f(distro).await });
+    }
+
+    let mut first_active: Option<String> = None;
+    let mut first_unverifiable: Option<String> = None;
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(WslCliSafety::Idle) => {}
+            Ok(WslCliSafety::ActiveSession(distro)) => {
+                if first_active.is_none() {
+                    first_active = Some(distro);
+                }
+            }
+            Ok(WslCliSafety::Unverifiable(reason)) => {
+                if first_unverifiable.is_none() {
+                    first_unverifiable = Some(reason);
+                }
+            }
+            Err(err) => {
+                if first_unverifiable.is_none() {
+                    first_unverifiable = Some(format!("WSL probe worker join error: {}", err));
+                }
+            }
+        }
+    }
+
+    if let Some(distro) = first_active {
+        return WslCliSafety::ActiveSession(distro);
+    }
+    if let Some(reason) = first_unverifiable {
+        return WslCliSafety::Unverifiable(reason);
+    }
+    WslCliSafety::Idle
+}
+
+/// Fan out per-distro credential sync calls concurrently via `tokio::task::JoinSet` and count
+/// how many running WSL distros synced cleanly.
+pub async fn sync_wsl_distros_concurrently<F, Fut>(distros: Vec<String>, sync_fn: F) -> usize
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
+{
+    if distros.is_empty() {
+        return 0;
+    }
+
+    let sync_fn = Arc::new(sync_fn);
+    let mut join_set = tokio::task::JoinSet::new();
+    for distro in distros {
+        let f = Arc::clone(&sync_fn);
+        join_set.spawn(async move { f(distro).await });
+    }
+
+    let mut synced_count = 0usize;
+    while let Some(joined) = join_set.join_next().await {
+        if matches!(joined, Ok(true)) {
+            synced_count += 1;
+        }
+    }
+    synced_count
+}
+
+#[cfg(target_os = "windows")]
+async fn probe_wsl_standalone_agy_async(distro: String) -> WslCliSafety {
+    match exec_wsl_async(
+        &["-d", &distro, "--", "sh", "-s"],
+        Some(PROC_SCAN_SH.as_bytes()),
+        Duration::from_secs(2),
+    )
+    .await
+    {
+        Ok(out) if out.status.code() == Some(10) => WslCliSafety::ActiveSession(distro),
+        Ok(out) if out.status.code() == Some(0) => WslCliSafety::Idle,
+        Ok(out) => WslCliSafety::Unverifiable(format!(
+            "unexpected probe code {:?} in '{}'",
+            out.status.code(),
+            distro
+        )),
+        Err(err) => WslCliSafety::Unverifiable(err),
+    }
+}
+
 /// Fail-closed async `/proc` check across all running WSL distributions before an automatic switch.
+/// Fans out across running distros concurrently (`--running` only; never boots stopped distros).
 #[cfg(target_os = "windows")]
 pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
     if let Some(st) = crate::sandbox::read_runtime_state() {
@@ -433,30 +543,7 @@ pub async fn check_wsl_agy_safety_async() -> WslCliSafety {
         Err(err) => return WslCliSafety::Unverifiable(err),
     };
 
-    for distro in distros {
-        match exec_wsl_async(
-            &["-d", &distro, "--", "sh", "-s"],
-            Some(PROC_SCAN_SH.as_bytes()),
-            Duration::from_secs(2),
-        )
-        .await
-        {
-            Ok(out) if out.status.code() == Some(10) => {
-                return WslCliSafety::ActiveSession(distro);
-            }
-            Ok(out) if out.status.code() == Some(0) => {}
-            Ok(out) => {
-                return WslCliSafety::Unverifiable(format!(
-                    "unexpected probe code {:?} in '{}'",
-                    out.status.code(),
-                    distro
-                ));
-            }
-            Err(err) => return WslCliSafety::Unverifiable(err),
-        }
-    }
-
-    WslCliSafety::Idle
+    probe_wsl_distros_concurrently(distros, probe_wsl_standalone_agy_async).await
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -495,6 +582,17 @@ pub async fn sync_credentials_to_wsl_async(profile: &AccountProfile) -> Result<u
 }
 
 #[cfg(target_os = "windows")]
+async fn sync_wsl_credentials_async(distro: String, payload: Arc<Vec<u8>>) -> bool {
+    exec_wsl_async(
+        &["-d", &distro, "--", "sh", "-c", WSL_ATOMIC_SYNC_SH],
+        Some(payload.as_slice()),
+        Duration::from_secs(4),
+    )
+    .await
+    .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(target_os = "windows")]
 pub async fn sync_credentials_to_wsl_with_options_async(
     profile: &AccountProfile,
     auto_enable_cli_shared_server: bool,
@@ -507,23 +605,16 @@ pub async fn sync_credentials_to_wsl_with_options_async(
         return Ok(0);
     }
 
-    let payload = WslSyncBundle::from_profile_with_options(profile, auto_enable_cli_shared_server)?
-        .to_stdin_payload();
+    let payload = Arc::new(
+        WslSyncBundle::from_profile_with_options(profile, auto_enable_cli_shared_server)?
+            .to_stdin_payload(),
+    );
 
-    let mut synced_count = 0usize;
-    for distro in distros {
-        let ok = exec_wsl_async(
-            &["-d", &distro, "--", "sh", "-c", WSL_ATOMIC_SYNC_SH],
-            Some(&payload),
-            Duration::from_secs(4),
-        )
-        .await
-        .is_ok_and(|o| o.status.success());
-
-        if ok {
-            synced_count += 1;
-        }
-    }
+    let synced_count = sync_wsl_distros_concurrently(distros, move |distro| {
+        let payload_clone = Arc::clone(&payload);
+        sync_wsl_credentials_async(distro, payload_clone)
+    })
+    .await;
     Ok(synced_count)
 }
 
@@ -700,23 +791,163 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
-    fn wsl_proc_scan_script_checks_no_server_before_exemptions_and_avoids_substring_spoofing() {
-        // Verify structural invariants of `PROC_SCAN_SH`:
-        // 1. No bare `*language_server*` or `*" -h"*` substring wildcard bypasses.
+    fn wsl_proc_scan_script_checks_no_server_before_exemptions_and_handles_remote_control_parity() {
+        // 1. Structural invariants (cross-OS):
         assert!(!PROC_SCAN_SH.contains("*language_server*"));
         assert!(!PROC_SCAN_SH.contains("*\" -h\"*"));
-        // 2. Iterates NUL-delimited tokens (`tr '\0' '\n'`) and checks `--no-server` before hub/server exemptions.
         let no_server_pos = PROC_SCAN_SH
             .find("--no-server|--no-server=*)")
             .expect("missing exact --no-server match");
         let hub_pos = PROC_SCAN_SH
             .find("--hub|--hub=*")
             .expect("missing exact --hub match");
+        let rc_pos = PROC_SCAN_SH
+            .find("if [ \"$first_pos\" = \"remote-control\" ]; then")
+            .expect("missing remote-control parity block in PROC_SCAN_SH");
+        assert!(no_server_pos < hub_pos);
+        assert!(no_server_pos < rc_pos);
+
+        // 2. Live POSIX `/bin/sh` execution on Unix proving real shell tokenization parity!
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+
+            // Extract `classify_agy_cmdline()` definition from `PROC_SCAN_SH`
+            let fn_start = PROC_SCAN_SH
+                .find("classify_agy_cmdline()")
+                .expect("classify_agy_cmdline fn");
+            let loop_start = PROC_SCAN_SH
+                .find("for entry in /proc/[0-9]*;")
+                .expect("proc loop");
+            let fn_body = &PROC_SCAN_SH[fn_start..loop_start];
+            let harness = format!(
+                "cli_srv_alive=0\ncli_auto_start=0\n{}\ntr '\\n' ' ' | tr '\\0' '\\n' | classify_agy_cmdline\nexit $?\n",
+                fn_body
+            );
+
+            let eval_cmdline = |argv: &[&str]| -> i32 {
+                let mut child = Command::new("/bin/sh")
+                    .args(["-c", &harness])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn /bin/sh");
+                if let Some(mut stdin) = child.stdin.take() {
+                    let mut payload = Vec::new();
+                    for tok in argv {
+                        payload.extend_from_slice(tok.as_bytes());
+                        payload.push(0);
+                    }
+                    let _ = stdin.write_all(&payload);
+                }
+                child.wait().expect("wait /bin/sh").code().unwrap_or(-1)
+            };
+
+            // Managed `remote-control` daemon & admin commands -> exit 0 (safe)
+            assert_eq!(eval_cmdline(&["agy", "remote-control", "start"]), 0);
+            assert_eq!(eval_cmdline(&["agy", "remote-control", "run"]), 0);
+            assert_eq!(eval_cmdline(&["agy", "remote-control", "serve"]), 0);
+            assert_eq!(eval_cmdline(&["agy", "remote-control", "stop"]), 0);
+            assert_eq!(eval_cmdline(&["agy", "remote-control", "status"]), 0);
+            assert_eq!(
+                eval_cmdline(&["agy", "--port", "9090", "remote-control", "start"]),
+                0
+            );
+
+            // Fail-closed standalone `--no-server` / prompt / `--` trailing args -> exit 10
+            assert_eq!(
+                eval_cmdline(&["agy", "--no-server", "remote-control", "start"]),
+                10
+            );
+            assert_eq!(
+                eval_cmdline(&["agy", "--prompt", "remote-control start"]),
+                10
+            );
+            assert_eq!(
+                eval_cmdline(&["agy", "run", "--", "remote-control", "start"]),
+                10
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_wsl_probe_and_sync_fanout_aggregates_fail_closed_in_parallel() {
+        // 1. 1 Active + 2 Idle -> ActiveSession, executing concurrently (`O(max_distro)`)
+        let started = std::time::Instant::now();
+        let active_res = probe_wsl_distros_concurrently(
+            vec![
+                "Ubuntu-Idle-1".into(),
+                "Ubuntu-Active".into(),
+                "Debian-Idle-2".into(),
+            ],
+            |distro| async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if distro == "Ubuntu-Active" {
+                    WslCliSafety::ActiveSession(distro)
+                } else {
+                    WslCliSafety::Idle
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            active_res,
+            WslCliSafety::ActiveSession("Ubuntu-Active".into())
+        );
         assert!(
-            no_server_pos < hub_pos,
-            "--no-server must be checked before --hub exemptions in PROC_SCAN_SH"
+            started.elapsed() < Duration::from_millis(320),
+            "Concurrent 3-distro probe took {:?}; expected parallel O(max_distro) execution",
+            started.elapsed()
+        );
+
+        // 2. 1 Unverifiable + 2 Idle -> Unverifiable (fail-closed)
+        let unv_res = probe_wsl_distros_concurrently(
+            vec!["Ubuntu-1".into(), "Fedora-Hung".into(), "Alpine-3".into()],
+            |distro| async move {
+                if distro == "Fedora-Hung" {
+                    WslCliSafety::Unverifiable("timed out".into())
+                } else {
+                    WslCliSafety::Idle
+                }
+            },
+        )
+        .await;
+        assert_eq!(unv_res, WslCliSafety::Unverifiable("timed out".into()));
+
+        // 3. All Idle -> Idle; Empty -> Idle
+        assert_eq!(
+            probe_wsl_distros_concurrently(vec!["U1".into(), "U2".into()], |_| async {
+                WslCliSafety::Idle
+            })
+            .await,
+            WslCliSafety::Idle
+        );
+        assert_eq!(
+            probe_wsl_distros_concurrently(Vec::new(), |_| async {
+                WslCliSafety::ActiveSession("never".into())
+            })
+            .await,
+            WslCliSafety::Idle
+        );
+
+        // 4. Concurrent sync counts successes cleanly in parallel
+        let sync_started = std::time::Instant::now();
+        let synced = sync_wsl_distros_concurrently(
+            vec!["U1".into(), "U2-fail".into(), "U3".into()],
+            |distro| async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                distro != "U2-fail"
+            },
+        )
+        .await;
+        assert_eq!(synced, 2);
+        assert!(
+            sync_started.elapsed() < Duration::from_millis(320),
+            "Concurrent 3-distro sync took {:?}",
+            sync_started.elapsed()
         );
     }
 }

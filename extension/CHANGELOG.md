@@ -6,8 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Remote-SSH, Dev Containers & GitHub Codespaces Multi-Window Hot-Reconnect & `agy remote-control` (`v1.6.0+`) Parity:**
+  - Classified headless Linux remote Extension Host `node` processes (`~/.vscode-server`, `~/.antigravity-server`, `~/.cursor-server`, `~/.windsurf-server`, `~/.vscodium-server`, `/vscode/vscode-server` with `--type=extensionHost` or `bootstrap-fork`, excluding `ptyHost` / `fileWatcher` / shared `server-main.js`) as independent per-window `HubHostKind::IdeWindow` hosts (`window_host_pid` scoped strictly to each remote Extension Host PID), enabling isolated `Case 1` / `Case 2` switching and scoped `.reconnect-peers.json` peer hot-reconnect across multiple Remote-SSH / DevContainer windows.
+  - Added full `agy remote-control` (`v1.6.0+`) managed daemon parity across Host and WSL2 `/proc` guards (`start|run|serve` daemons and `stop|status|restart` management commands no longer falsely abort `--auto` switches while `--no-server` and interactive standalone sessions remain fail-closed) and preserved `remote-control start` respawn mode across `Case 1` CLI daemon restarts.
+  - Added ergonomic standalone CLI `switch` shortcuts: `ag-switcher-core [--json] switch <email-or-id>` (resolving exact profile ID first, then exact case-insensitive email match) and `ag-switcher-core [--json] switch --auto` (without `--id`, evaluating failover policy to rotate directly to the healthiest standby account in one command).
+
+### Changed
+
+- **Single-Pass Process Snapshot, Targeted PID Refresh, Concurrent WSL2 Fan-Out & Unix Graceful Restart:**
+  - Eliminated 5–7 redundant full-OS `sysinfo` process scans per account switch and status poll by sharing a single preflight `ProcessEntriesSnapshot` across client-running probes, standalone CLI checks, offline `state.vscdb` editor guards, and hub host-tree classification, and switched `hub_*.json` / `cli-server.json` validation to targeted `ProcessesToUpdate::Some` PID refreshes.
+  - Fanned out per-distro WSL2 `/proc` safety probes and credential sync calls concurrently via `tokio::task::JoinSet` (`--running` distros only), cutting multi-distro latency from `O(N * timeout)` to `O(max_distro)` while preserving strict fail-closed aggregation.
+  - Updated Unix (macOS/Linux) child hub / `AG App` `language_server` termination to send graceful `SIGTERM` first (with a bounded `400ms` exit poll before `SIGKILL` fallback) so signal traps and socket/SQLite state flush cleanly, and added Linux client semver detection from adjacent `<install_dir>/resources/app/package.json`.
+
 ### Fixed
 
+- **Disk-First `0600` Credential Sync & Fault-Tolerant Linux Keyring Fallback:**
+  - Reordered shared credential synchronization to commit atomic `0600` `~/.gemini/*` token and per-slot `*-unified-session` marker files *before* updating OS Keyring slots, and made Linux `secret-tool store` degrade gracefully with a redacted warning on any non-zero exit (including KWallet, Wayland portals, locked collections, and non-English localized stderr) instead of aborting the switch.
 - **Wave 2 Extension Host, Refresh Concurrency, Pool Parity & UI/Webview Hardening:**
   - Hardened sidecar IPC (`coreClient.ts`) with `stdin` `EPIPE` error handling & cleanup on cancel/timeout/overflow, bounded `4 MiB` stdout / `256 KiB` rolling stderr buffers, and accurate `CORE_BUFFER_EXCEEDED` vs `CORE_TIMEOUT` classification; expanded TypeScript secret redaction parity (`redact.ts`), strict boolean config parsing (`readStrictBoolean` failing closed on non-booleans), nullable DTO alignment (`types.ts`), `lsClient.ts` response caps & pre-slice redaction, and `ExternalSyncWatcher` disposal/re-entry/post-await guards.
   - Eliminated stale-refresh races and overlapping quota storms via centralized `runVaultMutation()` epoch fencing, single-flight coalescing with monotonic snapshot ordering, teardown-safe `isBusy` & ref-counted watcher pausing, ref-counted `beginVaultSuppression()` / `endVaultSuppression(1_500)` vault-event suppression (preventing 65s blind windows under 60s polling), and post-`await` Auto-Switch drift re-validation.

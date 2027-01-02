@@ -11,7 +11,10 @@ use crate::spec::{
     VSCDB_KEY_UNIFIED_OAUTH,
 };
 use crate::targets::keyring_store::DiscoveredExternalGrant;
-use crate::targets::runtime_probe::detect_running_editor_storage_folders;
+use crate::targets::runtime_probe::{
+    detect_running_editor_storage_folders, detect_running_editor_storage_folders_in_snapshot,
+    ProcessEntriesSnapshot,
+};
 use crate::vault::write_atomic_private;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Map, Value};
@@ -731,7 +734,18 @@ fn sync_app_storage_json_path(app_storage_path: &Path, email: &str, is_gcp_tos: 
 /// and closed VS Code / fork / Antigravity `state.vscdb` databases (including custom profiles and `.vscode-shared`).
 /// Strictly skips any editor that is currently running so Electron's in-RAM `BaseStorageMain` is never mutated live.
 pub fn sync_offline_onboarding_stores(email: &str, is_gcp_tos: bool) -> usize {
-    let (running_folders, any_editor_running) = detect_running_editor_storage_folders();
+    sync_offline_onboarding_stores_with_snapshot(email, is_gcp_tos, None)
+}
+
+pub fn sync_offline_onboarding_stores_with_snapshot(
+    email: &str,
+    is_gcp_tos: bool,
+    process_snapshot: Option<&ProcessEntriesSnapshot>,
+) -> usize {
+    let (running_folders, any_editor_running) = match process_snapshot {
+        Some(snap) => detect_running_editor_storage_folders_in_snapshot(snap),
+        None => detect_running_editor_storage_folders(),
+    };
     let mut updated = 0usize;
 
     for db_path in collect_offline_editor_vscdb_paths(&running_folders, any_editor_running) {
