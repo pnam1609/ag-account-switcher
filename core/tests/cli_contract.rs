@@ -1238,3 +1238,320 @@ fn cli_encrypted_backup_passphrase_security_contracts_and_aad_tamper_rejection()
         "1//0gCLI_SECRET_REFRESH_888888"
     );
 }
+
+#[test]
+fn cli_switch_supports_positional_or_flag_email_resolution_and_auto_without_id() {
+    let tmp = tempdir().expect("tempdir");
+    let sandbox_root = tmp.path().join("switch-ergo-sandbox");
+    let vault_dir = sandbox_root.join("vault");
+    let gemini_dir = sandbox_root.join("home").join(".gemini");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    std::fs::create_dir_all(&gemini_dir).unwrap();
+    std::fs::write(
+        sandbox_root.join("runtime-state.json"),
+        r#"{"ide_running":false,"classic_running":false,"agy_cli_active":false}"#,
+    )
+    .unwrap();
+
+    let now = chrono::Utc::now().timestamp();
+    let archive_path = tmp.path().join("ergo-seed.json");
+    let archive = serde_json::json!({
+        "magic": "ag-account-switcher-archive-v2",
+        "exported_at": now,
+        "profiles": [
+            {
+                "id": "acc-low",
+                "email": "Low.User@Corp.Example",
+                "preferred_track": "unified",
+                "grants": {
+                    "unified": {
+                        "access_token": "ya29.mock_low",
+                        "refresh_token": "1//0gMockLowRefresh1111111111",
+                        "expires_in": 3600,
+                        "expires_at": now + 3600,
+                        "token_type": "Bearer"
+                    }
+                },
+                "quota": {
+                    "subscription_tier": "Google AI Pro",
+                    "last_updated": now,
+                    "is_forbidden": false,
+                    "models": [],
+                    "groups": [{
+                        "display_name": "Gemini",
+                        "buckets": [
+                            { "bucket_id": "g-5h", "window": "5h", "remaining_fraction": 0.03 },
+                            { "bucket_id": "g-7d", "window": "7d", "remaining_fraction": 0.85 }
+                        ]
+                    }]
+                },
+                "disabled": false,
+                "banned": false,
+                "validation_blocked": false,
+                "created_at": now,
+                "last_used": now
+            },
+            {
+                "id": "acc-high",
+                "email": "High.Standby@Corp.Example",
+                "preferred_track": "unified",
+                "grants": {
+                    "unified": {
+                        "access_token": "ya29.mock_high",
+                        "refresh_token": "1//0gMockHighRefresh222222222",
+                        "expires_in": 3600,
+                        "expires_at": now + 3600,
+                        "token_type": "Bearer"
+                    }
+                },
+                "quota": {
+                    "subscription_tier": "Google AI Ultra",
+                    "last_updated": now,
+                    "is_forbidden": false,
+                    "models": [],
+                    "groups": [{
+                        "display_name": "Gemini",
+                        "buckets": [
+                            { "bucket_id": "g-5h", "window": "5h", "remaining_fraction": 0.92 },
+                            { "bucket_id": "g-7d", "window": "7d", "remaining_fraction": 0.95 }
+                        ]
+                    }]
+                },
+                "disabled": false,
+                "banned": false,
+                "validation_blocked": false,
+                "created_at": now,
+                "last_used": now
+            }
+        ]
+    });
+    std::fs::write(&archive_path, serde_json::to_vec_pretty(&archive).unwrap()).unwrap();
+
+    let run_ergo = |args: &[&str]| -> Output {
+        Command::new(core_bin())
+            .args(args)
+            .env_remove("AG_SWITCHER_VAULT_DIR")
+            .env("AG_SWITCHER_SANDBOX_ROOT", &sandbox_root)
+            .env("AG_SWITCHER_GEMINI_DIR", &gemini_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run ergo cli")
+    };
+
+    let imp = run_ergo(&[
+        "--json",
+        "import-backup",
+        "--in",
+        archive_path.to_str().unwrap(),
+    ]);
+    assert!(imp.status.success());
+
+    // 1. Positional case-insensitive email: `switch high.standby@corp.example`
+    let sw_pos = run_ergo(&["--json", "switch", "high.standby@corp.example"]);
+    assert!(
+        sw_pos.status.success(),
+        "positional email switch failed: {}",
+        String::from_utf8_lossy(&sw_pos.stdout)
+    );
+    let sw_pos_env = parse_single_json_envelope(&sw_pos);
+    assert_eq!(sw_pos_env["ok"], true);
+    assert_eq!(sw_pos_env["data"]["account_id"], "acc-high");
+    assert_eq!(sw_pos_env["data"]["email"], "High.Standby@Corp.Example");
+
+    // 2. `--id <email>` case-insensitive email: `switch --id LOW.USER@CORP.EXAMPLE`
+    let sw_flag = run_ergo(&["--json", "switch", "--id", "LOW.USER@CORP.EXAMPLE"]);
+    assert!(sw_flag.status.success());
+    let sw_flag_env = parse_single_json_envelope(&sw_flag);
+    assert_eq!(sw_flag_env["ok"], true);
+    assert_eq!(sw_flag_env["data"]["account_id"], "acc-low");
+
+    // 3. Unknown email/id -> clear SWITCH_FAILED error
+    let sw_miss = run_ergo(&["--json", "switch", "nobody@corp.example"]);
+    assert!(!sw_miss.status.success());
+    let sw_miss_env = parse_single_json_envelope(&sw_miss);
+    assert_eq!(sw_miss_env["ok"], false);
+    assert_eq!(sw_miss_env["error"]["code"], "SWITCH_FAILED");
+    assert!(sw_miss_env["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("not found by ID or email"));
+
+    // 4. Missing both target and `--auto` -> INVALID_ARGS
+    let sw_empty = run_ergo(&["--json", "switch"]);
+    assert!(!sw_empty.status.success());
+    assert_eq!(
+        parse_single_json_envelope(&sw_empty)["error"]["code"],
+        "INVALID_ARGS"
+    );
+
+    // 5. `switch --auto` WITHOUT `--id` while `acc-low` (3% <= 5%) is active -> switches to `acc-high` (92%)!
+    let sw_auto = run_ergo(&["--json", "switch", "--auto"]);
+    assert!(
+        sw_auto.status.success(),
+        "switch --auto failed: {}",
+        String::from_utf8_lossy(&sw_auto.stdout)
+    );
+    let sw_auto_env = parse_single_json_envelope(&sw_auto);
+    assert_eq!(sw_auto_env["ok"], true);
+    assert_eq!(sw_auto_env["data"]["account_id"], "acc-high");
+    assert_eq!(sw_auto_env["data"]["email"], "High.Standby@Corp.Example");
+
+    // 6. Running `switch --auto` again while `acc-high` (92% > 5%) is active -> NO_FAILOVER_CANDIDATE
+    let sw_auto_noop = run_ergo(&["--json", "switch", "--auto"]);
+    assert!(!sw_auto_noop.status.success());
+    let noop_env = parse_single_json_envelope(&sw_auto_noop);
+    assert_eq!(noop_env["ok"], false);
+    assert_eq!(noop_env["error"]["code"], "NO_FAILOVER_CANDIDATE");
+    assert!(noop_env["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("above 5% threshold"));
+
+    // 7. Extension Host explicit `--id <id> --auto` keeps exact fail-closed behavior when `agy_cli_active: true`
+    std::fs::write(
+        sandbox_root.join("runtime-state.json"),
+        r#"{"ide_running":false,"classic_running":false,"agy_cli_active":true}"#,
+    )
+    .unwrap();
+    let sw_ext_auto = run_ergo(&["--json", "switch", "--id", "acc-low", "--auto"]);
+    assert!(!sw_ext_auto.status.success());
+    let ext_env = parse_single_json_envelope(&sw_ext_auto);
+    assert_eq!(ext_env["error"]["code"], "SWITCH_FAILED");
+    assert!(ext_env["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Auto-switch aborted"));
+
+    // 8. Standalone `switch --auto` (WITHOUT `--id`) ALSO fails closed when `agy_cli_active: true`!
+    //    Switch back to `acc-low` manually (manual switches never abort on CLI guard), then verify
+    //    `switch --auto` selects `acc-high` and aborts fail-closed under `agy_cli_active: true`.
+    let sw_back_manual = run_ergo(&["--json", "switch", "acc-low"]);
+    assert!(sw_back_manual.status.success());
+    let sw_auto_blocked = run_ergo(&["--json", "switch", "--auto"]);
+    assert!(!sw_auto_blocked.status.success());
+    let auto_blocked_env = parse_single_json_envelope(&sw_auto_blocked);
+    assert_eq!(auto_blocked_env["ok"], false);
+    assert_eq!(auto_blocked_env["error"]["code"], "SWITCH_FAILED");
+    assert!(auto_blocked_env["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Auto-switch aborted"));
+
+    // 9. Malformed or missing values for `--threshold`, `--min-gain`, and `--pool` on `switch --auto` -> INVALID_ARGS
+    for bad_args in [
+        vec!["--json", "switch", "--auto", "--threshold", "not_a_number"],
+        vec!["--json", "switch", "--auto", "--threshold"],
+        vec!["--json", "switch", "--auto", "--min-gain", "bad"],
+        vec!["--json", "switch", "--auto", "--min-gain"],
+        vec!["--json", "switch", "--auto", "--pool"],
+    ] {
+        let out = run_ergo(&bad_args);
+        assert!(
+            !out.status.success(),
+            "Expected INVALID_ARGS failure for {:?}",
+            bad_args
+        );
+        let env = parse_single_json_envelope(&out);
+        assert_eq!(env["ok"], false);
+        assert_eq!(
+            env["error"]["code"], "INVALID_ARGS",
+            "Expected INVALID_ARGS for {:?}, got {:?}",
+            bad_args, env
+        );
+    }
+}
+
+#[test]
+fn cli_current_thread_runtime_spawn_blocking_and_sysinfo_system_complete_cleanly() {
+    let tmp = tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("rt_vault");
+    let vault = Vault::open_at(vault_dir.clone()).expect("open vault");
+    let (acc, _) = vault
+        .upsert_grant(
+            Some("rt-user@example.com"),
+            Some("Runtime Check".to_string()),
+            None,
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: "ya29.rt_access_secret".to_string(),
+                refresh_token: "1//0g_rt_refresh_secret".to_string(),
+                expires_in: 3600,
+                expires_at: 1_950_000_000,
+                token_type: "Bearer".to_string(),
+                id_token: None,
+            },
+            None,
+            false,
+        )
+        .expect("seed rt account")
+        .expect("created");
+
+    // 1. `status --passive` exercises `sysinfo` (`features = ["system"]` only) process scanning.
+    let status_out = run_cli(&vault_dir, &["--json", "status", "--passive"], None);
+    assert!(
+        status_out.status.success(),
+        "status --passive failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_env = parse_single_json_envelope(&status_out);
+    assert_eq!(status_env["ok"], true);
+    assert!(status_env["data"]["ide"].is_object());
+
+    // 2. `hub-status` exercises `current_thread` Tokio runtime + `spawn_blocking(discover_live_hubs)`.
+    let hub_out = run_cli(&vault_dir, &["--json", "hub-status"], None);
+    assert!(
+        hub_out.status.success(),
+        "hub-status failed: {}",
+        String::from_utf8_lossy(&hub_out.stderr)
+    );
+    let hub_env = parse_single_json_envelope(&hub_out);
+    assert_eq!(hub_env["ok"], true);
+    assert!(hub_env["data"]["hubs"].is_array());
+
+    // 3. `switch` in isolated sandbox exercises chained `spawn_blocking` tasks + `shutdown_background()`
+    //    even while the parent holds an open `stdin` pipe.
+    let isolated_gemini = vault_dir.join("__isolated_gemini");
+    let isolated_sandbox = vault_dir.join("__sandbox");
+    let mut child = Command::new(core_bin())
+        .args(["--json", "switch", "--id", &acc.id])
+        .env("AG_SWITCHER_VAULT_DIR", &vault_dir)
+        .env("AG_SWITCHER_GEMINI_DIR", &isolated_gemini)
+        .env("AG_SWITCHER_SANDBOX_ROOT", &isolated_sandbox)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn switch");
+    // Keep `_open_stdin` alive until after child exits to prove `shutdown_background()` does not hang.
+    let _open_stdin = child.stdin.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ag-switcher-core switch hung on current_thread runtime while stdin was open"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut s) = child.stdout.take() {
+        let _ = s.read_to_string(&mut stdout);
+    }
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_string(&mut stderr);
+    }
+    assert!(
+        status.success(),
+        "switch failed (stderr: {}, stdout: {})",
+        stderr,
+        stdout
+    );
+    let switch_env: Value = serde_json::from_str(stdout.trim()).expect("valid switch JSON");
+    assert_eq!(switch_env["ok"], true);
+    assert_eq!(switch_env["data"]["email"], "rt-user@example.com");
+}

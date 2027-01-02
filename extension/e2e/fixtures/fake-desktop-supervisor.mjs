@@ -4,7 +4,7 @@
  *
  * Spawns `fake-agy-hub.mjs --ag-fake-hub --ag-fake-desktop-hub` as a child process outside VS Code's
  * Electron tree so `ag-switcher-core` classifies it as `HubHostKind::DesktopApp`.
- * When `ag-switcher-core` terminates the child LS (Windows self-restart exit code `42` or Unix `SIGKILL`),
+ * When `ag-switcher-core` terminates the child LS (Windows self-restart exit code `42` or Unix graceful `SIGTERM`),
  * this supervisor records `{ exitCode, exitSignal, atMs }` into `stateFile`, removes the stale
  * `hub_<port>.json`, increments `bootGeneration`, and immediately respawns Gen-2 (`0ms` on exit 42)
  * so Gen-2 reads `agyhub_summaries_proto.pb` and resumes active Desktop cascades automatically.
@@ -130,8 +130,8 @@ function launchChild() {
       st.currentPort = 0;
       st.currentPid = 0;
     });
-    // Mirror AG App `dist/languageServer.js`: 0ms immediate respawn on exit code 42 (or Unix SIGKILL)
-    const delayMs = code === 42 || signal === 'SIGKILL' ? 0 : 120;
+    // Mirror AG App `dist/languageServer.js`: 0ms immediate respawn on exit code 42 (Win32) or Unix SIGTERM/exit-0/SIGKILL
+    const delayMs = code === 42 || code === 0 || signal === 'SIGTERM' || signal === 'SIGKILL' ? 0 : 120;
     setTimeout(launchChild, delayMs);
   });
 }

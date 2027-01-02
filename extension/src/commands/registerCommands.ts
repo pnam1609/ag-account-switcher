@@ -8,10 +8,15 @@ import type { AccountView } from '../core/types';
 import { formatTierBadge } from '../shared/helpers';
 import { showAccountQuickPick } from '../ui/quickPick';
 import { resolveAccountIdFromCommandArg } from '../ui/sidebarProvider';
+import { openExternalUrl, writeClipboardText } from '../utils/sandboxEnv';
+
+const GITHUB_BUG_REPORT_BASE_URL =
+  'https://github.com/pnam1609/ag-account-switcher/issues/new?template=bug_report.yml';
 
 export function registerCommands(
   ctrl: SwitcherController,
   extensionId?: string,
+  extensionVersion?: string,
 ): vscode.Disposable[] {
   const resolveAccount = (arg: unknown) => ctrl.findAccount(resolveAccountIdFromCommandArg(arg));
   const runVaultMutation = <T>(fn: () => Promise<T>): Promise<T> =>
@@ -36,11 +41,14 @@ export function registerCommands(
       void vscode.window.showInformationMessage('No saved accounts available.');
       return undefined;
     }
+    const labels =
+      typeof ctrl.config.getAccountLabels === 'function' ? ctrl.config.getAccountLabels() : {};
     const items = state.accounts.map((account) => {
       const tier = formatTierBadge(account.quota?.subscription_tier)?.label || 'Free';
       const status = ctrl.isAccountActive(account) ? 'Active' : 'Standby';
+      const alias = labels[account.email.trim().toLowerCase()];
       return {
-        label: account.email,
+        label: alias ? `${alias} · ${account.email}` : account.email,
         description: `${tier} · ${status}`,
         account,
       };
@@ -52,7 +60,13 @@ export function registerCommands(
   return [
     vscode.commands.registerCommand('antigravitySwitcher.openQuickPick', async () => {
       const state = ctrl.getLastList() ?? (await ctrl.refreshState(false));
-      const choice = await showAccountQuickPick(state, ctrl.config.getQuotaAlertThreshold());
+      const choice = await showAccountQuickPick(state, ctrl.config.getQuotaAlertThreshold(), {
+        pool: ctrl.config.getAutoSwitchConfig().pool,
+        accountLabels:
+          typeof ctrl.config.getAccountLabels === 'function'
+            ? ctrl.config.getAccountLabels()
+            : undefined,
+      });
       if (!choice) return;
       if (choice.action === 'switch') await ctrl.runSwitch(choice.account, false);
       else if (choice.action === 'reauth') await ctrl.verifyOrReauthAccount(choice.account.id);
@@ -72,6 +86,86 @@ export function registerCommands(
         return;
       }
       await vscode.commands.executeCommand('antigravitySwitcher.openQuickPick');
+    }),
+
+    vscode.commands.registerCommand('antigravitySwitcher.switchNextHealthy', async () => {
+      const state = ctrl.getLastList() ?? (await ctrl.refreshState(false));
+      if (!state || state.accounts.length === 0) {
+        void vscode.window.showInformationMessage('No saved accounts available.');
+        return;
+      }
+      const active =
+        typeof ctrl.getActiveAccount === 'function' ? ctrl.getActiveAccount() : undefined;
+      const pool = ctrl.config.getAutoSwitchConfig().pool;
+      try {
+        const rec = await ctrl.core.recommendFallback({
+          excludeId: active?.id,
+          pool,
+          threshold: 0,
+          minGain: 1,
+          activePct: 0,
+        });
+        if (!rec.should_switch || !rec.candidate_id) {
+          void vscode.window.showInformationMessage(
+            state.accounts.length <= 1
+              ? 'No standby accounts available. Add another account first.'
+              : 'No healthy standby account with remaining quota is available.',
+          );
+          return;
+        }
+        const target =
+          ctrl.findAccount(rec.candidate_id) ??
+          state.accounts.find((a) => a.id === rec.candidate_id);
+        if (!target) {
+          void vscode.window.showInformationMessage(
+            'No healthy standby account with remaining quota is available.',
+          );
+          return;
+        }
+        await ctrl.runSwitch(target, false);
+      } catch (err) {
+        ctrl.handleCommandError('Switch to next healthy account failed', err);
+      }
+    }),
+
+    vscode.commands.registerCommand('antigravitySwitcher.setAccountLabel', async (arg?: unknown) => {
+      const account = await resolveOrPickAccount(arg, 'Select an account to set a short label');
+      if (!account) return;
+      const current =
+        typeof ctrl.config.getAccountLabel === 'function'
+          ? ctrl.config.getAccountLabel(account.email) ?? ''
+          : '';
+      const raw = await vscode.window.showInputBox({
+        title: `Set Label for ${account.email}`,
+        prompt: 'Enter a short alias (up to 24 characters). Leave empty to clear the label.',
+        placeHolder: 'e.g. Work, Personal, Team Pro',
+        value: current,
+        ignoreFocusOut: true,
+        validateInput: (val) => {
+          const cleaned = val
+            .replace(/[\u0000-\u001f\u007f]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (Array.from(cleaned).length > 24) {
+            return 'Label must be 24 characters or fewer.';
+          }
+          return undefined;
+        },
+      });
+      if (raw === undefined) return;
+      try {
+        const saved = await ctrl.config.setAccountLabel(account.email, raw);
+        if (typeof ctrl.pushSnapshots === 'function') {
+          ctrl.pushSnapshots(true);
+        }
+        void vscode.window.showInformationMessage(
+          saved
+            ? `Updated label for ${account.email} to "${saved}".`
+            : `Cleared label for ${account.email}.`,
+        );
+      } catch (err) {
+        ctrl.handleCommandError('Set account label failed', err);
+      }
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.addAccountOAuth', async () => {
@@ -383,6 +477,39 @@ export function registerCommands(
         'workbench.action.openSettings',
         extensionId ? `@ext:${extensionId}` : 'antigravitySwitcher',
       );
+    }),
+
+    vscode.commands.registerCommand('antigravitySwitcher.copyDiagnostics', async () => {
+      try {
+        const report = await ctrl.buildDiagnosticReport(extensionVersion);
+        await writeClipboardText(report);
+        void vscode.window.showInformationMessage(
+          'Copied redacted diagnostic report to clipboard (emails, paths, and tokens removed).',
+        );
+      } catch (err) {
+        ctrl.handleCommandError('Copy diagnostic report failed', err);
+      }
+    }),
+
+    vscode.commands.registerCommand('antigravitySwitcher.reportIssue', async () => {
+      try {
+        const report = await ctrl.buildDiagnosticReport(extensionVersion);
+        await writeClipboardText(report);
+        const extId = extensionId || 'pnam1609.ag-account-switcher';
+        try {
+          await vscode.commands.executeCommand('workbench.action.openIssueReporter', {
+            extensionId: extId,
+            issueBody: report,
+          });
+        } catch {
+          const prefill = report.slice(0, 4_000);
+          await openExternalUrl(
+            `${GITHUB_BUG_REPORT_BASE_URL}&logs=${encodeURIComponent(prefill)}`,
+          );
+        }
+      } catch (err) {
+        ctrl.handleCommandError('Report issue failed', err);
+      }
     }),
   ];
 }

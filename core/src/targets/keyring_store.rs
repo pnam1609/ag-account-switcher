@@ -160,6 +160,39 @@ pub(crate) fn is_linux_secret_service_unavailable_stderr(stderr: &str) -> bool {
         || (lower.contains("display") && lower.contains("cannot open"))
 }
 
+/// Fault-tolerant handler for Linux `secret-tool store` non-zero exit statuses.
+/// Because `0600` `~/.gemini/*` disk credentials are committed first via `sync_shared_host_credentials`,
+/// any Linux keyring backend failure (D-Bus unavailable, KWallet, KeePassXC, Wayland portal,
+/// locked collection, or non-English localized stderr) degrades gracefully with a redacted warning
+/// instead of aborting the account switch.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn handle_linux_secret_tool_store_exit(
+    service: &str,
+    account: &str,
+    exit_code: Option<i32>,
+    stderr: &str,
+) -> Result<(), String> {
+    let redacted = crate::utils::redact::redact_secrets(stderr.trim());
+    if is_linux_secret_service_unavailable_stderr(stderr) {
+        tracing::warn!(
+            service,
+            account,
+            exit_code = ?exit_code,
+            error = %redacted,
+            "Linux D-Bus secret service unavailable or locked; relying on 0600 ~/.gemini files"
+        );
+    } else {
+        tracing::warn!(
+            service,
+            account,
+            exit_code = ?exit_code,
+            error = %redacted,
+            "Linux secret-tool store exited non-zero (e.g. KWallet/Wayland-portal/localized error); degrading gracefully to 0600 ~/.gemini files"
+        );
+    }
+    Ok(())
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn escape_security_interactive_arg(raw: &str) -> Option<String> {
     if raw.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\0')) {
@@ -532,8 +565,7 @@ pub fn parse_stored_grant_wire(
     }
 }
 
-fn read_existing_gemini_unified_wire() -> Option<String> {
-    let gemini_root = resolve_gemini_root_dir()?;
+fn read_existing_gemini_unified_wire_in_dir(gemini_root: &Path) -> Option<String> {
     [
         gemini_root.join("jetski-standalone-oauth-token-unified"),
         gemini_root
@@ -548,8 +580,12 @@ fn read_existing_gemini_unified_wire() -> Option<String> {
     .filter(|s| !s.trim().is_empty())
 }
 
-fn read_existing_gemini_standard_wire() -> Option<String> {
+fn read_existing_gemini_unified_wire() -> Option<String> {
     let gemini_root = resolve_gemini_root_dir()?;
+    read_existing_gemini_unified_wire_in_dir(&gemini_root)
+}
+
+fn read_existing_gemini_standard_wire_in_dir(gemini_root: &Path) -> Option<String> {
     [
         gemini_root.join("jetski-standalone-oauth-token"),
         gemini_root
@@ -562,6 +598,11 @@ fn read_existing_gemini_standard_wire() -> Option<String> {
     .into_iter()
     .find_map(|p| fs::read_to_string(p).ok())
     .filter(|s| !s.trim().is_empty())
+}
+
+fn read_existing_gemini_standard_wire() -> Option<String> {
+    let gemini_root = resolve_gemini_root_dir()?;
+    read_existing_gemini_standard_wire_in_dir(&gemini_root)
 }
 
 pub fn read_unified_slot_state_with(
@@ -793,6 +834,63 @@ fn write_standard_slot_with_fallback(
     )?;
     backend.put_secret(KEYRING_SERVICE_GEMINI, KEYRING_USER_STANDARD, &payload)?;
     Ok(has_std)
+}
+
+/// Disk-first shared credential commit for all local Antigravity clients (`ide`, `classic`, `agy`):
+/// 1. Atomically commits `0600` `~/.gemini/*` token & per-slot `*-unified-session` marker files FIRST.
+/// 2. Updates OS Keyring (`Unified` + `Standard` with `aicode_scope_sign_out_attempted_at`).
+/// 3. On Linux (`tolerate_keyring_errors = true`), any OS Keyring failure after the `0600` disk commit
+///    degrades gracefully with a redacted warning instead of aborting the account switch.
+pub fn sync_shared_host_credentials(profile: &AccountProfile) -> Result<(), String> {
+    let gemini_root =
+        resolve_gemini_root_dir().ok_or_else(|| "Unable to locate home directory".to_string())?;
+    let tolerate_keyring_errors = cfg!(target_os = "linux");
+    sync_shared_host_credentials_with(
+        &gemini_root,
+        &NativeOsSecretStore,
+        profile,
+        tolerate_keyring_errors,
+    )
+}
+
+pub fn sync_shared_host_credentials_with(
+    gemini_root: &Path,
+    backend: &dyn SecretStoreBackend,
+    profile: &AccountProfile,
+    tolerate_keyring_errors: bool,
+) -> Result<(), String> {
+    // 1. Disk-first commit (`0600` atomic files + all 4 `*-unified-session` markers).
+    write_gemini_fallback_files_in_dir(gemini_root, profile)?;
+
+    // 2. OS Keyring sync (`Unified` + `Standard`).
+    let fallback_uni = read_existing_gemini_unified_wire_in_dir(gemini_root);
+    let fallback_std = read_existing_gemini_standard_wire_in_dir(gemini_root);
+
+    if let Err(err) =
+        write_unified_slot_with_fallback(backend, profile, true, fallback_uni.as_deref())
+    {
+        if tolerate_keyring_errors {
+            tracing::warn!(
+                error = %crate::utils::redact::redact_secrets(&err),
+                "OS Keyring Unified slot write failed after 0600 ~/.gemini disk commit; continuing with disk fallback"
+            );
+        } else {
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = write_standard_slot_with_fallback(backend, profile, fallback_std.as_deref()) {
+        if tolerate_keyring_errors {
+            tracing::warn!(
+                error = %crate::utils::redact::redact_secrets(&err),
+                "OS Keyring Standard slot write failed after 0600 ~/.gemini disk commit; continuing with disk fallback"
+            );
+        } else {
+            return Err(err);
+        }
+    }
+
+    Ok(())
 }
 
 /// Resolve the active `~/.gemini` root directory, honoring `AG_SWITCHER_GEMINI_DIR` and
@@ -1921,39 +2019,53 @@ mod os_driver {
             {
                 Ok(c) => c,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    tracing::warn!("secret-tool binary not installed; relying on ~/.gemini files");
+                    tracing::warn!(
+                        "secret-tool binary not installed; relying on 0600 ~/.gemini files"
+                    );
                     return Ok(());
                 }
-                Err(e) => return Err(format!("secret-tool store spawn error: {}", e)),
+                Err(e) => {
+                    tracing::warn!(
+                        service,
+                        account,
+                        error = %redact_secrets(&e.to_string()),
+                        "secret-tool store spawn failed; relying on 0600 ~/.gemini files"
+                    );
+                    return Ok(());
+                }
             };
 
             if let Some(mut pipe) = child.stdin.take() {
                 let _ = pipe.write_all(value.as_bytes());
             }
 
-            match wait_child_with_timeout(child, SECRET_TOOL_TIMEOUT)? {
-                WaitOutcome::TimedOut => {
+            match wait_child_with_timeout(child, SECRET_TOOL_TIMEOUT) {
+                Ok(WaitOutcome::TimedOut) => {
                     tracing::warn!(
                         service,
                         account,
-                        "secret-tool store timed out after 5s; relying on ~/.gemini files"
+                        "secret-tool store timed out after 5s; relying on 0600 ~/.gemini files"
                     );
                     Ok(())
                 }
-                WaitOutcome::Exited { status, stderr, .. } => {
+                Ok(WaitOutcome::Exited { status, stderr, .. }) => {
                     if !status.success() {
-                        let redacted = redact_secrets(stderr.trim());
-                        if super::super::is_linux_secret_service_unavailable_stderr(&stderr) {
-                            tracing::warn!(
-                                service,
-                                account,
-                                error = %redacted,
-                                "Linux D-Bus secret service unavailable or locked; relying on ~/.gemini files"
-                            );
-                            return Ok(());
-                        }
-                        return Err(format!("secret-tool store failed: {}", redacted));
+                        return super::super::handle_linux_secret_tool_store_exit(
+                            service,
+                            account,
+                            status.code(),
+                            &stderr,
+                        );
                     }
+                    Ok(())
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        service,
+                        account,
+                        error = %redact_secrets(&err),
+                        "secret-tool store wait failed; relying on 0600 ~/.gemini files"
+                    );
                     Ok(())
                 }
             }
@@ -2616,6 +2728,100 @@ mod tests {
         assert!(!is_linux_secret_service_unavailable_stderr(
             "invalid command line option --unknown"
         ));
+    }
+
+    #[test]
+    fn disk_first_sync_commits_gemini_files_before_keyring_and_tolerates_linux_kwallet_or_localized_errors(
+    ) {
+        struct OrderAssertingFailingStore {
+            expected_disk_file: PathBuf,
+            expected_rt: String,
+            saw_disk_committed_before_keyring: RefCell<bool>,
+            put_calls: RefCell<usize>,
+        }
+
+        impl SecretStoreBackend for OrderAssertingFailingStore {
+            fn get_secret(&self, _service: &str, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+
+            fn put_secret(
+                &self,
+                _service: &str,
+                _account: &str,
+                _value: &str,
+            ) -> Result<(), String> {
+                *self.put_calls.borrow_mut() += 1;
+                if let Ok(raw) = fs::read_to_string(&self.expected_disk_file) {
+                    if raw.contains(&self.expected_rt) {
+                        *self.saw_disk_committed_before_keyring.borrow_mut() = true;
+                    }
+                }
+                // Localized non-English / KWallet / Wayland-portal error containing a raw secret
+                Err(
+                    "secret-tool store failed (exit 1): Die Sammlung ist gesperrt (KWallet ya29.SECRET_TOKEN)"
+                        .to_string(),
+                )
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gemini_root = tmp.path().join(".gemini");
+        let prof = make_profile(GrantTrack::Unified, "1//0g_disk_first_linux_rt");
+        let expected_disk_file = gemini_root
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token-unified");
+
+        // 1. Linux fault-tolerant mode (`tolerate_keyring_errors = true`):
+        //    commits 0600 `~/.gemini/*` FIRST, then degrades gracefully on any keyring failure!
+        let backend_linux = OrderAssertingFailingStore {
+            expected_disk_file: expected_disk_file.clone(),
+            expected_rt: "1//0g_disk_first_linux_rt".to_string(),
+            saw_disk_committed_before_keyring: RefCell::new(false),
+            put_calls: RefCell::new(0),
+        };
+        sync_shared_host_credentials_with(&gemini_root, &backend_linux, &prof, true)
+            .expect("Linux mode must degrade gracefully after 0600 disk commit");
+        assert!(
+            *backend_linux.saw_disk_committed_before_keyring.borrow(),
+            "~/.gemini/* disk credentials MUST be committed BEFORE OS Keyring writes!"
+        );
+        assert_eq!(*backend_linux.put_calls.borrow(), 2);
+        assert!(gemini_root.join("antigravity-unified-session").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&expected_disk_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "Disk fallback token file must be 0600");
+        }
+
+        // 2. Strict mode (`tolerate_keyring_errors = false`): propagates keyring failure while
+        //    still having committed disk files first.
+        let backend_strict = OrderAssertingFailingStore {
+            expected_disk_file,
+            expected_rt: "1//0g_disk_first_linux_rt".to_string(),
+            saw_disk_committed_before_keyring: RefCell::new(false),
+            put_calls: RefCell::new(0),
+        };
+        assert!(
+            sync_shared_host_credentials_with(&gemini_root, &backend_strict, &prof, false).is_err()
+        );
+        assert!(*backend_strict.saw_disk_committed_before_keyring.borrow());
+
+        // 3. Linux exit-status helper degrades cleanly across non-English / KWallet / empty stderr
+        for stderr in [
+            "Die Sammlung ist gesperrt",
+            "Không thể mở khóa KWallet: refresh_token=1//0gLEAK_PROBE",
+            "Wayland portal denied secret write",
+            "",
+        ] {
+            handle_linux_secret_tool_store_exit("gemini", "antigravity-unified", Some(1), stderr)
+                .expect("Linux secret-tool non-zero exit must degrade gracefully");
+        }
     }
 
     #[cfg(target_os = "macos")]

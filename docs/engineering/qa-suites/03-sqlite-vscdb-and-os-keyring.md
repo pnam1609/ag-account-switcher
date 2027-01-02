@@ -40,11 +40,11 @@ Covers `core/src/targets/{vscdb_store,keyring_store}.rs`, `core/src/codec/mod.rs
   1. Switching to `Standard`-only writes `{"token": null, "aicode_scope_sign_out_attempted_at": ...}` to `gemini:antigravity-unified` and deletes `~/.gemini/antigravity-unified-session`.
   2. Switching to `Unified`-only nulls `gemini:antigravity` and deletes `~/.gemini/oauth_creds.json`.
 
-## `TC-KEY-002` — Headless Linux SSH Fallback & `0600` File Permissions Without D-Bus (Chaos Tour 5.2)
-- **Tier:** `[AI-SANDBOX]` · **OS:** Linux (`ubuntu-latest`)
-- **Automated In:** `.github/workflows/ci.yml` (`Verify headless Linux file-fallback & 0600 permissions without D-Bus`)
-- **Trigger:** Execute `vscdb_and_keyring_targets` and `cli_contract` with `DBUS_SESSION_BUS_ADDRESS`, `DISPLAY`, and `WAYLAND_DISPLAY` unset.
-- **Expected Invariants:** Zero D-Bus/`secret-tool` crashes; fallback files under `~/.gemini/*` enforce exact `0o600` Unix mode bits.
+## `TC-KEY-002` — Disk-First `0600` Credential Commit & Fault-Tolerant Linux Keyring Fallback Without D-Bus / KWallet / Localized `secret-tool` Errors (Chaos Tour 5.2)
+- **Tier:** `[AI-AUTO]` / `[AI-SANDBOX]` · **OS:** Linux (`ubuntu-latest`) + Cross-OS unit tests
+- **Automated In:** `core/src/targets/keyring_store.rs::tests`, `.github/workflows/ci.yml` (`Verify headless Linux file-fallback & 0600 permissions without D-Bus`)
+- **Trigger:** Execute `sync_shared_host_credentials_with` against a failing `SecretStoreBackend` (simulating KWallet, Wayland portal, or non-English localized `secret-tool` stderr with embedded tokens), plus `vscdb_and_keyring_targets` and `cli_contract` with `DBUS_SESSION_BUS_ADDRESS`, `DISPLAY`, and `WAYLAND_DISPLAY` unset.
+- **Expected Invariants:** Atomic `0600` `~/.gemini/*` token and per-slot `*-unified-session` files are committed *before* OS Keyring writes; on Linux, any non-zero `secret-tool` failure degrades gracefully with a redacted warning instead of aborting the switch; fallback files under `~/.gemini/*` enforce exact `0o600` Unix mode bits.
 
 ## `TC-KEY-003` — macOS Ephemeral Keychain & Mach-O Sidecar IPC Verification (Chaos Tour 5.3)
 - **Tier:** `[AI-SANDBOX]` · **OS:** macOS (`macos-15`)

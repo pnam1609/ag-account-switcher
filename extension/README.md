@@ -40,11 +40,11 @@ Works across **VS Code, Antigravity IDE, Antigravity Desktop (`AG App`), and `ag
   </details>
 
 - **Proactive Auto-Switch on Low Quota**: Rotates automatically to your healthiest standby account when remaining `5h` quota drops to or below your threshold (`0–50%`, monitoring `any`, `gemini`, or `claude`). Seamlessly continues active IDE, `AG App`, and shared-server `agy` CLI turns while failing closed on unmanaged standalone `agy --no-server` sessions (with a 60s cooldown).
-- **Minimalist 2-Tab Sidebar (`Accounts` & `Activity`)**: Distraction-free UI built exclusively with VS Code semantic & chart tokens (`Dark Modern`, `Light Modern`, `High Contrast Dark`, `High Contrast Light` — Gemini sky blue, Claude warm orange, right-aligned pastel tier pills, and compact `[⋯]` card overflow menus for `Add OAuth Channel` (`Unified 2.40+ · Enterprise`), `Copy Refresh Token` & `Delete Account`) and responsive down to `240px`.
+- **Minimalist 2-Tab Sidebar (`Accounts` & `Activity`)**: Distraction-free UI built exclusively with VS Code semantic & chart tokens (`Dark Modern`, `Light Modern`, `High Contrast Dark`, `High Contrast Light` — Gemini sky blue, Claude warm orange, right-aligned pastel tier pills, optional short **Account Labels** + `6+` standby inline filter, and compact `[⋯]` card overflow menus for `Add OAuth Channel` (`Unified 2.40+ · Enterprise`), `Set Label…`, `Copy Refresh Token` & `Delete Account`) and responsive down to `240px`.
 
 ![AG Account Switcher — 2-Tab Minimal Sidebar (Dark & Light Themes)](https://raw.githubusercontent.com/pnam1609/ag-account-switcher/main/docs/images/marketplace-hero-2tab.png)
 
-- **Glanceable Status Bar & Hover Tooltip**: Compact email-free Status Bar showing the custom app logo and Gemini `5h · 7d` quota (`5h: 94% · 7d: 88%`), with a streamlined read-only hover card displaying active email, tier badge, 4-theme `5h`/`7d` progress bars for **Gemini** and **Claude / 3P**, reset countdowns, and live runtime summary.
+- **Pool-Aware Status Bar, Burn-Rate Hover & 1-Keystroke Failover**: Compact email-free Status Bar configurable via `antigravitySwitcher.statusBarPool` (`auto`, `gemini`, `claude`, `both`, or `iconOnly`), automatically surfacing low/depleted Claude when monitoring `"any"`, paired with a 4-theme read-only hover card with **Gemini** & **Claude / 3P** `5h`/`7d` bars, reset timers, and burn-rate exhaustion ETA (`~42m left at current pace`). Rotate instantly with `Ctrl+Alt+Shift+A` (`Cmd+Alt+Shift+A` on macOS) or collect zero-secret bug reports via **`Report Issue (Redacted Diagnostics)…`**.
 - **Activity & Cost Explorer**: Track token consumption, cache hit ratio, daily rhythm charts, model-family breakdown, and estimated spend over `24h`, `7d`, `30d`, or `All`.
 
 ![Activity & Cost Explorer Panel](https://raw.githubusercontent.com/pnam1609/ag-account-switcher/main/docs/images/marketplace-activity-explorer.png)
@@ -88,8 +88,10 @@ All commands are available from the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift
 
 | Command ID | Title | Description |
 | :--- | :--- | :--- |
-| `antigravitySwitcher.openQuickPick` | Antigravity: Switch Account… | Opens the native QuickPick switcher from the Status Bar or Command Palette |
+| `antigravitySwitcher.openQuickPick` | Antigravity: Switch Account… | Opens the pool-aware native QuickPick switcher from the Status Bar or Command Palette |
 | `antigravitySwitcher.switchAccount` | Antigravity: Switch Account (Zero-Interrupt) | Syncs credentials across all clients (`VS Code / Antigravity IDE`, `Antigravity Desktop`, `agy CLI`, and `WSL`) and reconnects running hubs in-place |
+| `antigravitySwitcher.switchNextHealthy` | Antigravity: Switch to Next Healthy Account | Rotates in 1 keystroke (`Ctrl+Alt+Shift+A` / `Cmd+Alt+Shift+A`) to the healthiest standby account for your monitored quota pool |
+| `antigravitySwitcher.setAccountLabel` | Antigravity: Set Account Label… | Assigns or clears a short display alias (`<= 24` chars) for an account across Sidebar cards and QuickPick |
 | `antigravitySwitcher.addAccountOAuth` | Antigravity: Add Account (Google OAuth) | Starts browser OAuth login with Remote/SSH manual callback URL paste support |
 | `antigravitySwitcher.addAccountByToken` | Antigravity: Add Account by Token… | Imports an account from a refresh token or credential JSON (transmitted via `stdin`) |
 | `antigravitySwitcher.copyAccountToken` | Antigravity: Copy Account Refresh Token | Copies an account's OAuth refresh token directly to the OS clipboard via the Rust core (`stdin`) with zero IPC exposure |
@@ -101,6 +103,8 @@ All commands are available from the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift
 | `antigravitySwitcher.exportBackup` | Antigravity: Export Account Backup… | Exports vault accounts to an Argon2id + AES-256-GCM passphrase-encrypted portable backup file |
 | `antigravitySwitcher.importBackup` | Antigravity: Import Account Backup… | Restores accounts from an encrypted (`v3`) or legacy (`v2`) backup file |
 | `antigravitySwitcher.openSettings` | Antigravity: Open Switcher Settings | Opens VS Code Settings filtered to `antigravitySwitcher` |
+| `antigravitySwitcher.copyDiagnostics` | Antigravity: Copy Redacted Diagnostic Report | Copies a zero-secret, PII-redacted Markdown diagnostic report (versions, anonymized counts, settings, last 40 redacted logs) to the clipboard |
+| `antigravitySwitcher.reportIssue` | Antigravity: Report Issue (Redacted Diagnostics)… | Copies redacted diagnostics and opens VS Code's Issue Reporter (or prefilled GitHub Bug Report URL on custom forks) |
 
 ---
 
@@ -113,6 +117,8 @@ Configure behavior natively in VS Code Settings (`Settings` → search `antigrav
 | `antigravitySwitcher.quotaAlertThreshold` | `5` | Low-quota threshold (`0–50%`) for warning badges, toasts, and Auto-Switch triggers |
 | `antigravitySwitcher.autoSwitchEnabled` | `false` | Automatically rotate to the highest-quota healthy account when quota drops to or below threshold |
 | `antigravitySwitcher.autoSwitchPool` | `"any"` | Quota pool monitored by Auto-Switch: `"any"` (lowest of Gemini & Claude `5h`), `"gemini"`, or `"claude"` |
+| `antigravitySwitcher.statusBarPool` | `"auto"` | Status Bar quota display format: `"auto"` (tracks `autoSwitchPool` & surfaces low/depleted Claude under `"any"`), `"gemini"`, `"claude"`, `"both"` (`G xx% · C xx%`), or `"iconOnly"` |
+| `antigravitySwitcher.accountLabels` | `{}` | Optional short account aliases (`<= 24` chars) keyed by lowercase email address for Sidebar cards and QuickPick |
 | `antigravitySwitcher.pollIntervalSeconds` | `60` | Background quota and hub status refresh interval (`30–3600` seconds) |
 | `antigravitySwitcher.syncWsl` | `true` | On Windows, automatically synchronize credentials into running WSL distributions during switch |
 | `antigravitySwitcher.cliAutoEnableSharedServer` | `true` | Automatically configure `"sharedServer": "auto-start"` in `~/.gemini/antigravity-cli/settings.json` (only when unset) so open `agy` CLI terminal sessions switch and auto-resume active turns with zero interruption |

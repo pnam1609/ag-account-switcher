@@ -62,6 +62,61 @@ pub struct ProcessEntrySnapshot {
     pub args: Vec<String>,
 }
 
+/// Reusable single-pass OS process table snapshot shared across client-running probes,
+/// standalone `agy` CLI detection, offline `state.vscdb` editor guards, and hub host-tree
+/// classification so one switch / status pass never triggers redundant `ProcessesToUpdate::All` scans.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessEntriesSnapshot {
+    entries: Vec<ProcessEntrySnapshot>,
+}
+
+impl ProcessEntriesSnapshot {
+    pub fn capture() -> Self {
+        Self {
+            entries: capture_process_entries_snapshot(),
+        }
+    }
+
+    pub fn from_entries(entries: Vec<ProcessEntrySnapshot>) -> Self {
+        Self { entries }
+    }
+
+    pub fn entries(&self) -> &[ProcessEntrySnapshot] {
+        &self.entries
+    }
+
+    pub fn into_entries(self) -> Vec<ProcessEntrySnapshot> {
+        self.entries
+    }
+
+    pub fn find(&self, pid: u32) -> Option<&ProcessEntrySnapshot> {
+        self.entries.iter().find(|e| e.pid == pid)
+    }
+}
+
+/// Capture targeted `sysinfo` metadata (`exe` + `cmd`) strictly for `candidate_pids` using
+/// `ProcessesToUpdate::Some`, avoiding full-OS process scans when validating PIDs read from
+/// `hub_*.json` or `cli-server.json`.
+pub fn refresh_targeted_pids(candidate_pids: &[u32]) -> System {
+    let mut sys = System::new();
+    let pids: Vec<Pid> = candidate_pids
+        .iter()
+        .copied()
+        .filter(|&pid| pid > 0)
+        .map(Pid::from_u32)
+        .collect();
+    if pids.is_empty() {
+        return sys;
+    }
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        ProcessRefreshKind::new()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet),
+    );
+    sys
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedHostProcess {
     pub root_pid: u32,
@@ -210,6 +265,20 @@ fn find_top_level_client_pids(sys: &System, role: DetectedBinaryRole) -> Vec<u32
     find_top_level_client_pids_from_entries(&entries, role)
 }
 
+pub fn is_client_running_in_snapshot(
+    snapshot: &ProcessEntriesSnapshot,
+    role: DetectedBinaryRole,
+) -> bool {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        return match role {
+            DetectedBinaryRole::AntigravityIde => st.ide_running,
+            DetectedBinaryRole::DesktopApp => st.classic_running,
+            _ => false,
+        };
+    }
+    !find_top_level_client_pids_from_entries(snapshot.entries(), role).is_empty()
+}
+
 pub fn is_client_running(role: DetectedBinaryRole) -> bool {
     if let Some(st) = crate::sandbox::read_runtime_state() {
         return match role {
@@ -218,8 +287,8 @@ pub fn is_client_running(role: DetectedBinaryRole) -> bool {
             _ => false,
         };
     }
-    let sys = capture_system_full();
-    !find_top_level_client_pids(&sys, role).is_empty()
+    let snapshot = ProcessEntriesSnapshot::capture();
+    is_client_running_in_snapshot(&snapshot, role)
 }
 
 fn is_cli_server_log_path(val: &str) -> bool {
@@ -274,11 +343,12 @@ pub fn classify_agy_cli_args(
         return AgyProcessRole::IdeOrDesktopHub;
     }
 
-    // 3. Scan option tokens strictly before `--` to find the first non-flag positional subcommand
-    //    and any explicit `--log-file=...cli-server.log` / `--server` flags.
+    // 3. Scan option tokens strictly before `--` to find the first two non-flag positional
+    //    subcommands and any explicit `--log-file=...cli-server.log` / `--server` flags.
     let mut has_cli_server_log = false;
     let mut explicit_shared_attach = false;
     let mut first_pos_idx: Option<usize> = None;
+    let mut second_pos_idx: Option<usize> = None;
     let mut idx = 0usize;
     while idx < opt_end {
         let tok = opt_args[idx].as_str();
@@ -315,6 +385,8 @@ pub fn classify_agy_cli_args(
                 | "--profile"
                 | "--file"
                 | "-f"
+                | "--port"
+                | "--host"
         ) {
             idx += 2;
             continue;
@@ -325,18 +397,32 @@ pub fn classify_agy_cli_args(
         }
         if first_pos_idx.is_none() {
             first_pos_idx = Some(idx);
+        } else if second_pos_idx.is_none() {
+            second_pos_idx = Some(idx);
         }
         idx += 1;
     }
 
     let first_pos = first_pos_idx.map(|i| opt_args[i].as_str());
-    let second_pos = first_pos_idx.and_then(|i| opt_args.get(i + 1).map(String::as_str));
+    let second_pos = second_pos_idx.map(|i| opt_args[i].as_str());
 
     if first_pos == Some("server") {
         if matches!(second_pos, Some("start" | "stop" | "status" | "restart")) {
             return AgyProcessRole::CliManagementCommand;
         }
         if matches!(second_pos, Some("run") | None) {
+            return AgyProcessRole::CliSharedServerDaemon;
+        }
+    }
+
+    // Official `agy` (`v1.6.0+`) `remote-control` managed shared daemon parity:
+    // `start|run|serve` (or bare `remote-control`) runs as a managed shared daemon alongside
+    // `cli-server.json`, while `stop|status|restart` are one-shot management commands.
+    if first_pos == Some("remote-control") {
+        if matches!(second_pos, Some("stop" | "status" | "restart")) {
+            return AgyProcessRole::CliManagementCommand;
+        }
+        if matches!(second_pos, Some("start" | "run" | "serve") | None) {
             return AgyProcessRole::CliSharedServerDaemon;
         }
     }
@@ -365,7 +451,7 @@ pub fn classify_agy_cli_args(
     AgyProcessRole::CliStandaloneEmbedded
 }
 
-fn read_live_cli_server_pid(sys: &System) -> Option<u32> {
+fn read_live_cli_server_pid_from_entries(entries: &[ProcessEntrySnapshot]) -> Option<u32> {
     let gemini_root = crate::targets::keyring_store::resolve_gemini_root_dir()?;
     let path = gemini_root
         .join("antigravity-cli")
@@ -377,13 +463,10 @@ fn read_live_cli_server_pid(sys: &System) -> Option<u32> {
     if pid == 0 {
         return None;
     }
-    let proc_ = sys.process(Pid::from_u32(pid))?;
-    let is_fake_sandbox_cli = crate::sandbox::is_sandboxed()
-        && proc_
-            .cmd()
-            .iter()
-            .any(|a| a.to_string_lossy() == "--ag-fake-cli-server");
-    let stem = Path::new(&*proc_.name().to_string_lossy())
+    let entry = entries.iter().find(|e| e.pid == pid)?;
+    let is_fake_sandbox_cli =
+        crate::sandbox::is_sandboxed() && entry.args.iter().any(|a| a == "--ag-fake-cli-server");
+    let stem = Path::new(&entry.name)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
@@ -391,11 +474,9 @@ fn read_live_cli_server_pid(sys: &System) -> Option<u32> {
     (stem == "agy" || is_fake_sandbox_cli).then_some(pid)
 }
 
-/// Returns `true` when any `agy` CLI process (shared `agy server` daemon, shared-server-attached
-/// TUI client, or standalone embedded CLI session) is currently running, excluding IDE `--hub` daemons.
-pub fn is_any_agy_cli_running() -> bool {
-    let sys = capture_system_full();
-    let shared_alive = read_live_cli_server_pid(&sys).is_some();
+pub fn is_any_agy_cli_running_in_snapshot(snapshot: &ProcessEntriesSnapshot) -> bool {
+    let entries = snapshot.entries();
+    let shared_alive = read_live_cli_server_pid_from_entries(entries).is_some();
     if shared_alive {
         return true;
     }
@@ -406,8 +487,8 @@ pub fn is_any_agy_cli_running() -> bool {
         return false;
     }
     let auto_start = crate::targets::keyring_store::is_cli_shared_server_auto_start_configured();
-    for proc_ in sys.processes().values() {
-        let stem = Path::new(&*proc_.name().to_string_lossy())
+    for entry in entries {
+        let stem = Path::new(&entry.name)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
@@ -415,18 +496,49 @@ pub fn is_any_agy_cli_running() -> bool {
         if stem != "agy" {
             continue;
         }
-        let args: Vec<String> = proc_
-            .cmd()
-            .iter()
-            .skip(1)
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
         if matches!(
-            classify_agy_cli_args(&args, shared_alive, auto_start),
+            classify_agy_cli_args(&entry.args, shared_alive, auto_start),
             AgyProcessRole::CliSharedServerDaemon
                 | AgyProcessRole::CliSharedServerClient
                 | AgyProcessRole::CliStandaloneEmbedded
         ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when any `agy` CLI process (shared `agy server` daemon, shared-server-attached
+/// TUI client, or standalone embedded CLI session) is currently running, excluding IDE `--hub` daemons.
+pub fn is_any_agy_cli_running() -> bool {
+    let snapshot = ProcessEntriesSnapshot::capture();
+    is_any_agy_cli_running_in_snapshot(&snapshot)
+}
+
+pub fn is_unmanaged_standalone_agy_cli_active_in_snapshot(
+    snapshot: &ProcessEntriesSnapshot,
+) -> bool {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        return st.agy_cli_active;
+    }
+    if crate::sandbox::is_sandboxed() {
+        return false;
+    }
+    let entries = snapshot.entries();
+    let shared_alive = read_live_cli_server_pid_from_entries(entries).is_some();
+    let auto_start = crate::targets::keyring_store::is_cli_shared_server_auto_start_configured();
+    for entry in entries {
+        let stem = Path::new(&entry.name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if stem != "agy" {
+            continue;
+        }
+        if classify_agy_cli_args(&entry.args, shared_alive, auto_start)
+            == AgyProcessRole::CliStandaloneEmbedded
+        {
             return true;
         }
     }
@@ -444,31 +556,8 @@ pub fn is_unmanaged_standalone_agy_cli_active() -> bool {
     if crate::sandbox::is_sandboxed() {
         return false;
     }
-    let sys = capture_system_full();
-    let shared_alive = read_live_cli_server_pid(&sys).is_some();
-    let auto_start = crate::targets::keyring_store::is_cli_shared_server_auto_start_configured();
-    for proc_ in sys.processes().values() {
-        let stem = Path::new(&*proc_.name().to_string_lossy())
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if stem != "agy" {
-            continue;
-        }
-        let args: Vec<String> = proc_
-            .cmd()
-            .iter()
-            .skip(1)
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        if classify_agy_cli_args(&args, shared_alive, auto_start)
-            == AgyProcessRole::CliStandaloneEmbedded
-        {
-            return true;
-        }
-    }
-    false
+    let snapshot = ProcessEntriesSnapshot::capture();
+    is_unmanaged_standalone_agy_cli_active_in_snapshot(&snapshot)
 }
 
 /// Backwards-compatible alias for `is_unmanaged_standalone_agy_cli_active`.
@@ -538,18 +627,30 @@ pub fn locate_default_agy_cli_binary(preferred_exe: Option<&Path>) -> Option<Pat
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Spawn `agy server start` with sanitized environment variables, hidden console window, and
-/// non-inheritable stdio handles so neither `agy server start` nor its detached background
-/// `agy server` daemon can inherit `ag-switcher-core`'s stdout/stderr IPC pipes (which would
-/// otherwise hang `CoreClient.execJson` on Windows until the 45s timeout).
+/// Spawn `agy server start` (or `agy remote-control start`) with sanitized environment variables,
+/// hidden console window, and non-inheritable stdio handles so neither the launcher nor its
+/// detached background daemon can inherit `ag-switcher-core`'s stdout/stderr IPC pipes (which
+/// would otherwise hang `CoreClient.execJson` on Windows until the 45s timeout).
 pub fn spawn_agy_cli_server_start(agy_exe: &Path) -> Result<(), String> {
+    spawn_agy_cli_server_start_with_args(agy_exe, &["server", "start"])
+}
+
+pub fn spawn_agy_cli_server_start_with_args(
+    agy_exe: &Path,
+    launch_args: &[&str],
+) -> Result<(), String> {
     if !agy_exe.is_file() {
         return Err(format!("agy CLI executable not found at {:?}", agy_exe));
     }
+    let effective_args: &[&str] = if launch_args.is_empty() {
+        &["server", "start"]
+    } else {
+        launch_args
+    };
 
     #[cfg(target_os = "windows")]
     {
-        run_win32_no_inherit_and_wait(agy_exe, &["server", "start"], 8_000)
+        run_win32_no_inherit_and_wait(agy_exe, effective_args, 8_000)
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -558,7 +659,7 @@ pub fn spawn_agy_cli_server_start(agy_exe: &Path) -> Result<(), String> {
 
         let mut cmd = Command::new(agy_exe);
         sanitize_ide_relaunch_env(&mut cmd);
-        cmd.args(["server", "start"])
+        cmd.args(effective_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -580,7 +681,8 @@ pub fn spawn_agy_cli_server_start(agy_exe: &Path) -> Result<(), String> {
                 Ok(Some(status)) => {
                     if !status.success() {
                         return Err(format!(
-                            "agy server start exited with non-zero status {:?}",
+                            "agy {} exited with non-zero status {:?}",
+                            effective_args.join(" "),
                             status.code()
                         ));
                     }
@@ -596,8 +698,10 @@ pub fn spawn_agy_cli_server_start(agy_exe: &Path) -> Result<(), String> {
                 }
                 Err(e) => {
                     return Err(format!(
-                        "Failed waiting for agy server start ({:?}): {}",
-                        agy_exe, e
+                        "Failed waiting for agy {} ({:?}): {}",
+                        effective_args.join(" "),
+                        agy_exe,
+                        e
                     ));
                 }
             }
@@ -605,28 +709,37 @@ pub fn spawn_agy_cli_server_start(agy_exe: &Path) -> Result<(), String> {
     }
 }
 
-pub fn snapshot_client_launch_command(role: DetectedBinaryRole) -> (Option<PathBuf>, Vec<String>) {
-    let sys = capture_system_full();
-    for root_pid in find_top_level_client_pids(&sys, role) {
-        if let Some(proc_) = sys.process(Pid::from_u32(root_pid)) {
-            let exe = proc_.exe().map(Path::to_path_buf);
-            let raw_args: Vec<String> = proc_
-                .cmd()
-                .iter()
-                .skip(1)
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
-            return (exe, extract_safe_profile_relaunch_args(&raw_args));
+pub fn snapshot_client_launch_command_in_snapshot(
+    snapshot: &ProcessEntriesSnapshot,
+    role: DetectedBinaryRole,
+) -> (Option<PathBuf>, Vec<String>) {
+    let entries = snapshot.entries();
+    for root_pid in find_top_level_client_pids_from_entries(entries, role) {
+        if let Some(entry) = entries.iter().find(|e| e.pid == root_pid) {
+            let exe = (!entry.exe_path.as_os_str().is_empty()).then(|| entry.exe_path.clone());
+            return (exe, extract_safe_profile_relaunch_args(&entry.args));
         }
     }
     (None, Vec::new())
 }
 
-pub fn locate_default_client_binary(role: DetectedBinaryRole) -> Option<PathBuf> {
+pub fn snapshot_client_launch_command(role: DetectedBinaryRole) -> (Option<PathBuf>, Vec<String>) {
+    let snapshot = ProcessEntriesSnapshot::capture();
+    snapshot_client_launch_command_in_snapshot(&snapshot, role)
+}
+
+pub fn locate_default_client_binary_in_snapshot(
+    snapshot: Option<&ProcessEntriesSnapshot>,
+    role: DetectedBinaryRole,
+) -> Option<PathBuf> {
     if crate::sandbox::is_sandboxed() {
         return None;
     }
-    if let (Some(live_exe), _) = snapshot_client_launch_command(role) {
+    let live_exe = match snapshot {
+        Some(snap) => snapshot_client_launch_command_in_snapshot(snap, role).0,
+        None => snapshot_client_launch_command(role).0,
+    };
+    if let Some(live_exe) = live_exe {
         if live_exe.exists() {
             return Some(live_exe);
         }
@@ -668,15 +781,21 @@ pub fn locate_default_client_binary(role: DetectedBinaryRole) -> Option<PathBuf>
             DetectedBinaryRole::AntigravityIde => vec![
                 PathBuf::from("/usr/bin/antigravity-ide"),
                 PathBuf::from("/usr/local/bin/antigravity-ide"),
+                PathBuf::from("/usr/share/antigravity-ide/antigravity-ide"),
             ],
             DetectedBinaryRole::DesktopApp => vec![
                 PathBuf::from("/usr/bin/antigravity"),
                 PathBuf::from("/usr/local/bin/antigravity"),
+                PathBuf::from("/usr/share/antigravity/antigravity"),
             ],
             _ => Vec::new(),
         };
         list.into_iter().find(|p| p.exists())
     }
+}
+
+pub fn locate_default_client_binary(role: DetectedBinaryRole) -> Option<PathBuf> {
+    locate_default_client_binary_in_snapshot(None, role)
 }
 
 pub fn compare_version_tuples(left: &str, right: &str) -> Ordering {
@@ -698,14 +817,67 @@ pub fn compare_version_tuples(left: &str, right: &str) -> Ordering {
     Ordering::Equal
 }
 
-pub fn query_client_semver(
+pub fn query_client_semver_in_snapshot(
+    snapshot: Option<&ProcessEntriesSnapshot>,
     role: DetectedBinaryRole,
     preferred_exe: Option<&Path>,
 ) -> Option<String> {
     let target_exe = preferred_exe
         .map(Path::to_path_buf)
-        .or_else(|| locate_default_client_binary(role))?;
+        .or_else(|| locate_default_client_binary_in_snapshot(snapshot, role))?;
     read_binary_version(&target_exe)
+}
+
+pub fn query_client_semver(
+    role: DetectedBinaryRole,
+    preferred_exe: Option<&Path>,
+) -> Option<String> {
+    query_client_semver_in_snapshot(None, role, preferred_exe)
+}
+
+/// Read `"version"` from `<install_dir>/resources/app/package.json` adjacent to `exe_path`
+/// (resolving symlinks and supporting both `<install_dir>/<bin>` and `<install_dir>/bin/<bin>`
+/// layouts on Linux / Electron installations).
+pub(crate) fn read_package_json_version_near_binary(exe_path: &Path) -> Option<String> {
+    let resolved = std::fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+    let mut candidate_roots: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = resolved.parent() {
+        candidate_roots.push(parent.to_path_buf());
+        if let Some(grandparent) = parent.parent() {
+            candidate_roots.push(grandparent.to_path_buf());
+        }
+    }
+    if resolved != exe_path {
+        if let Some(parent) = exe_path.parent() {
+            if !candidate_roots.iter().any(|p| p == parent) {
+                candidate_roots.push(parent.to_path_buf());
+            }
+            if let Some(grandparent) = parent.parent() {
+                if !candidate_roots.iter().any(|p| p == grandparent) {
+                    candidate_roots.push(grandparent.to_path_buf());
+                }
+            }
+        }
+    }
+
+    for root in candidate_roots {
+        let pkg_path = root.join("resources").join("app").join("package.json");
+        let Ok(raw) = std::fs::read_to_string(&pkg_path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(ver) = doc
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return Some(ver.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -724,7 +896,7 @@ fn read_binary_version(exe_path: &Path) -> Option<String> {
     let mut unused_handle = 0u32;
     let blob_len = unsafe { GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut unused_handle) };
     if blob_len == 0 {
-        return None;
+        return read_package_json_version_near_binary(exe_path);
     }
 
     let mut buffer = vec![0u8; blob_len as usize];
@@ -737,7 +909,7 @@ fn read_binary_version(exe_path: &Path) -> Option<String> {
         )
     };
     if ok == 0 {
-        return None;
+        return read_package_json_version_near_binary(exe_path);
     }
 
     let root_subblock: Vec<u16> = OsStr::new("\\").encode_wide().chain(Some(0)).collect();
@@ -755,7 +927,7 @@ fn read_binary_version(exe_path: &Path) -> Option<String> {
         || info_ptr.is_null()
         || (info_len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
     {
-        return None;
+        return read_package_json_version_near_binary(exe_path);
     }
 
     let fixed = unsafe { &*(info_ptr as *const VS_FIXEDFILEINFO) };
@@ -766,24 +938,34 @@ fn read_binary_version(exe_path: &Path) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn parse_macos_info_plist_version(plist_text: &str) -> Option<String> {
+    let marker = plist_text.find("CFBundleShortVersionString")?;
+    let tail = plist_text.get(marker..)?;
+    let open = tail.find("<string>")? + "<string>".len();
+    let inner = tail.get(open..)?;
+    let close = inner.find("</string>")?;
+    let trimmed = inner.get(..close)?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+#[cfg(target_os = "macos")]
 fn read_binary_version(exe_path: &Path) -> Option<String> {
     let raw = exe_path.to_string_lossy();
     let bundle_dir = match raw.find(".app") {
         Some(idx) => PathBuf::from(raw.get(..idx + 4)?),
         None => exe_path.to_path_buf(),
     };
-    let plist_text = std::fs::read_to_string(bundle_dir.join("Contents/Info.plist")).ok()?;
-    let marker = plist_text.find("CFBundleShortVersionString")?;
-    let tail = plist_text.get(marker..)?;
-    let open = tail.find("<string>")? + "<string>".len();
-    let inner = tail.get(open..)?;
-    let close = inner.find("</string>")?;
-    Some(inner.get(..close)?.trim().to_string())
+    if let Ok(plist_text) = std::fs::read_to_string(bundle_dir.join("Contents/Info.plist")) {
+        if let Some(ver) = parse_macos_info_plist_version(&plist_text) {
+            return Some(ver);
+        }
+    }
+    read_package_json_version_near_binary(exe_path)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn read_binary_version(_exe_path: &Path) -> Option<String> {
-    None
+fn read_binary_version(exe_path: &Path) -> Option<String> {
+    read_package_json_version_near_binary(exe_path)
 }
 
 fn collect_descendant_hub_pids_from_entries(
@@ -1061,26 +1243,73 @@ pub fn force_terminate_pid_with_exit_code(pid: u32, exit_code: u32) -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = exit_code;
-        let ok = Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if ok {
-            let deadline = Instant::now() + Duration::from_millis(1_500);
-            let mut check_sys = System::new();
-            while Instant::now() < deadline {
-                check_sys.refresh_processes_specifics(
-                    ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
-                    ProcessRefreshKind::new(),
-                );
-                if check_sys.process(Pid::from_u32(pid)).is_none() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-        ok
+        terminate_unix_pid_graceful_then_kill(pid)
     }
+}
+
+/// Unix (`macOS` / `Linux`) graceful-then-forced termination helper: sends `SIGTERM` first with a
+/// bounded `400ms` exit poll (treating `None`, `Zombie`, and `Dead` as exited) so signal traps
+/// and sockets/SQLite flush cleanly before escalating to `SIGKILL` (`kill -9`).
+/// Callers in production MUST invoke this exclusively through `force_terminate_pid_with_exit_code`
+/// after passing its ancestor & positive hub-binary allowlist checks.
+#[cfg(not(target_os = "windows"))]
+fn terminate_unix_pid_graceful_then_kill(pid: u32) -> bool {
+    // Instantiate a fresh `System::new()` on every poll tick: in `sysinfo 0.31.4`, reusing a
+    // `System` across `ProcessesToUpdate::Some(&[sys_pid])` sets `remove_processes = false` on
+    // macOS and skips `clear_procs()` on Linux (leaving already-reaped PIDs cached indefinitely
+    // and preventing macOS `update_process` from refreshing `process_status` to `Zombie`).
+    let is_unix_pid_exited = || -> bool {
+        let mut check_sys = System::new();
+        let sys_pid = Pid::from_u32(pid);
+        check_sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[sys_pid]),
+            ProcessRefreshKind::new(),
+        );
+        match check_sys.process(sys_pid) {
+            None => true,
+            Some(p) => matches!(
+                p.status(),
+                sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+            ),
+        }
+    };
+
+    let pid_str = pid.to_string();
+    let term_ok = Command::new("kill")
+        .args(["-TERM", &pid_str])
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    if term_ok {
+        let term_deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < term_deadline {
+            if is_unix_pid_exited() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if is_unix_pid_exited() {
+            return true;
+        }
+    }
+
+    // Process ignored SIGTERM or exceeded the 400ms graceful window -> escalate to SIGKILL.
+    let kill_ok = Command::new("kill")
+        .args(["-9", &pid_str])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !kill_ok {
+        return is_unix_pid_exited();
+    }
+
+    let kill_deadline = Instant::now() + Duration::from_millis(1_100);
+    while Instant::now() < kill_deadline {
+        if is_unix_pid_exited() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 fn is_stripped_relaunch_env_key(key: &std::ffi::OsStr) -> bool {
@@ -1466,9 +1695,89 @@ pub fn classify_editor_storage_folders_for_process(
     }
 }
 
+fn has_remote_ide_server_path_marker(raw: &str) -> bool {
+    let norm = raw.replace('\\', "/").to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "/.vscode-server/",
+        "/.vscode-server-insiders/",
+        "/.antigravity-server/",
+        "/.cursor-server/",
+        "/.windsurf-server/",
+        "/.vscodium-server/",
+        "/vscode/vscode-server/",
+    ];
+    MARKERS.iter().any(|m| norm.contains(m))
+}
+
+/// Returns `true` when `entry` is a Remote-SSH, Dev Container, or GitHub Codespaces headless
+/// Linux server Extension Host (`node` under `~/.vscode-server`, `~/.antigravity-server`,
+/// `~/.cursor-server`, `~/.windsurf-server`, `~/.vscodium-server`, or `/vscode/vscode-server`
+/// running with `--type=extensionHost` or `bootstrap-fork`, excluding `ptyHost`, `fileWatcher`,
+/// and the shared remote multiplexer `server-main.js`).
+pub fn is_remote_ide_extension_host_entry(entry: &ProcessEntrySnapshot) -> bool {
+    let stem = binary_stem_lower(&entry.name, &entry.exe_path);
+    if stem != "node" {
+        return false;
+    }
+
+    let exe_str = entry.exe_path.to_string_lossy();
+    let in_remote_server_dir = has_remote_ide_server_path_marker(&exe_str)
+        || entry
+            .args
+            .iter()
+            .any(|a| !a.trim().starts_with('-') && has_remote_ide_server_path_marker(a));
+    if !in_remote_server_dir {
+        return false;
+    }
+
+    let mut has_ext_host_type = false;
+    let mut has_other_type = false;
+    let mut has_bootstrap_fork = false;
+    let mut has_ext_host_entrypoint = false;
+
+    let mut idx = 0usize;
+    while idx < entry.args.len() {
+        let lower = entry.args[idx].trim().to_ascii_lowercase();
+        if lower == "--type" {
+            if let Some(next) = entry.args.get(idx + 1) {
+                if next.trim().eq_ignore_ascii_case("extensionhost") {
+                    has_ext_host_type = true;
+                } else {
+                    has_other_type = true;
+                }
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(ty) = lower.strip_prefix("--type=") {
+            if ty == "extensionhost" {
+                has_ext_host_type = true;
+            } else {
+                has_other_type = true;
+            }
+        } else if !lower.starts_with('-') {
+            let norm = lower.replace('\\', "/");
+            if norm.ends_with("/bootstrap-fork")
+                || norm.ends_with("/bootstrap-fork.js")
+                || norm == "bootstrap-fork"
+                || norm == "bootstrap-fork.js"
+            {
+                has_bootstrap_fork = true;
+            } else if norm.contains("extensionhostprocess") {
+                has_ext_host_entrypoint = true;
+            }
+        }
+        idx += 1;
+    }
+
+    has_ext_host_type || (!has_other_type && (has_bootstrap_fork || has_ext_host_entrypoint))
+}
+
 /// Returns the set of roaming config folder names belonging to currently running IDE/Desktop
-/// processes, plus a boolean indicating whether any supported editor host is open.
-pub fn detect_running_editor_storage_folders() -> (HashSet<&'static str>, bool) {
+/// processes using a pre-captured `ProcessEntriesSnapshot`, plus whether any editor host is open.
+pub fn detect_running_editor_storage_folders_in_snapshot(
+    snapshot: &ProcessEntriesSnapshot,
+) -> (HashSet<&'static str>, bool) {
     if let Some(st) = crate::sandbox::read_runtime_state() {
         let mut folders = HashSet::new();
         if st.ide_running {
@@ -1492,6 +1801,24 @@ pub fn detect_running_editor_storage_folders() -> (HashSet<&'static str>, bool) 
         }
         let any_open = !folders.is_empty();
         return (folders, any_open);
+    }
+    let mut folders = HashSet::new();
+    for entry in snapshot.entries() {
+        for &folder in classify_editor_storage_folders_for_process(&entry.name, &entry.exe_path) {
+            folders.insert(folder);
+        }
+    }
+    let any_open = !folders.is_empty();
+    (folders, any_open)
+}
+
+/// Returns the set of roaming config folder names belonging to currently running IDE/Desktop
+/// processes, plus a boolean indicating whether any supported editor host is open.
+pub fn detect_running_editor_storage_folders() -> (HashSet<&'static str>, bool) {
+    if let Some(st) = crate::sandbox::read_runtime_state() {
+        let empty = ProcessEntriesSnapshot::default();
+        let _ = st;
+        return detect_running_editor_storage_folders_in_snapshot(&empty);
     }
     let sys = capture_system_exe_only();
     let mut folders = HashSet::new();
@@ -1546,10 +1873,10 @@ pub fn resolve_ide_host_for_descendant_from_entries(
     Some(resolved)
 }
 
-/// Resolve both the top-level Electron `root_pid` AND the per-window host process PID
-/// (`window_host_pid`, e.g. that project window's Extension Host utility process) for a descendant
-/// `agy --hub` or Extension Host PID so multiple open VS Code / Antigravity IDE windows are
-/// partitioned independently.
+/// Resolve both the top-level host `root_pid` AND the per-window host process PID
+/// (`window_host_pid`, e.g. that project window's Electron Extension Host utility process OR
+/// Remote-SSH / Dev Container / Codespaces headless server Extension Host `node` process) for a
+/// descendant `agy --hub` or Extension Host PID so multiple open windows are partitioned independently.
 pub fn resolve_ide_window_host_from_entries(
     entries: &[ProcessEntrySnapshot],
     descendant_pid: u32,
@@ -1558,6 +1885,10 @@ pub fn resolve_ide_window_host_from_entries(
     let mut curr = lookup(descendant_pid)?;
     let mut visited = HashSet::new();
     visited.insert(curr.pid);
+
+    if is_remote_ide_extension_host_entry(curr) {
+        return Some((curr.pid, curr.pid));
+    }
 
     let mut nearest_ide_pid = None;
     if is_supported_ide_host_executable(&curr.name, &curr.exe_path) {
@@ -1570,6 +1901,12 @@ pub fn resolve_ide_window_host_from_entries(
             let Some(parent) = lookup(ppid) else {
                 break;
             };
+            if is_remote_ide_extension_host_entry(parent) {
+                // Scope each Remote-SSH / DevContainer / Codespaces window strictly to its own
+                // Extension Host PID (never grouping sibling remote windows under the shared
+                // remote server multiplexer PID).
+                return Some((parent.pid, parent.pid));
+            }
             if is_supported_ide_host_executable(&parent.name, &parent.exe_path) {
                 nearest_ide_pid = Some(parent.pid);
                 break;
@@ -1906,7 +2243,8 @@ fn run_win32_no_inherit_and_wait(exe: &Path, args: &[&str], timeout_ms: u32) -> 
         let got_code = unsafe { GetExitCodeProcess(pi.hProcess, &mut exit_code) != 0 };
         if got_code && exit_code != 0 {
             Err(format!(
-                "agy server start exited with non-zero status Some({})",
+                "agy {} exited with non-zero status Some({})",
+                args.join(" "),
                 exit_code
             ))
         } else {
@@ -1918,8 +2256,10 @@ fn run_win32_no_inherit_and_wait(exe: &Path, args: &[&str], timeout_ms: u32) -> 
         Ok(())
     } else {
         Err(format!(
-            "Failed waiting for agy server start ({:?}): wait status {}",
-            exe, wait_res
+            "Failed waiting for agy {} ({:?}): wait status {}",
+            args.join(" "),
+            exe,
+            wait_res
         ))
     };
 
@@ -2634,5 +2974,533 @@ mod tests {
         ));
         // Non-existent live PID returns false cleanly without invoking kill/taskkill.
         assert!(!force_terminate_pid(u32::MAX));
+    }
+
+    #[test]
+    fn process_entries_snapshot_shares_state_and_targeted_pid_refresh_finds_self() {
+        let entries = vec![
+            ProcessEntrySnapshot {
+                pid: 1000,
+                ppid: Some(4),
+                name: "Antigravity IDE.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+                ),
+                args: vec!["--profile".into(), "Work".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 1010,
+                ppid: Some(1000),
+                name: "Antigravity IDE.exe".into(),
+                exe_path: PathBuf::from(
+                    r"C:\Users\dev\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+                ),
+                args: vec!["--type=renderer".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 2000,
+                ppid: Some(4),
+                name: "Code.exe".into(),
+                exe_path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                args: vec![],
+            },
+        ];
+        let snap = ProcessEntriesSnapshot::from_entries(entries);
+        assert!(is_client_running_in_snapshot(
+            &snap,
+            DetectedBinaryRole::AntigravityIde
+        ));
+        assert!(!is_client_running_in_snapshot(
+            &snap,
+            DetectedBinaryRole::DesktopApp
+        ));
+        let (exe, relaunch) =
+            snapshot_client_launch_command_in_snapshot(&snap, DetectedBinaryRole::AntigravityIde);
+        assert!(exe
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .is_some_and(|s| s.ends_with("Antigravity IDE.exe")));
+        assert_eq!(relaunch, vec!["--profile", "Work"]);
+
+        let (folders, any_open) = detect_running_editor_storage_folders_in_snapshot(&snap);
+        assert!(any_open);
+        assert!(folders.contains("Antigravity IDE"));
+        assert!(folders.contains("Code"));
+        assert!(!folders.contains("Antigravity"));
+
+        // Targeted PID refresh finds the live current test process without scanning the full OS.
+        let self_pid = std::process::id();
+        let targeted = refresh_targeted_pids(&[self_pid]);
+        assert!(
+            targeted.process(Pid::from_u32(self_pid)).is_some(),
+            "ProcessesToUpdate::Some must resolve live self PID"
+        );
+        let missing = refresh_targeted_pids(&[0, u32::MAX]);
+        assert!(missing.process(Pid::from_u32(u32::MAX)).is_none());
+    }
+
+    #[test]
+    fn classify_agy_cli_args_remote_control_parity_and_fail_closed_boundaries() {
+        // Managed `agy remote-control` daemon variants
+        for daemon_args in [
+            vec!["remote-control".to_string(), "start".to_string()],
+            vec!["remote-control".to_string(), "run".to_string()],
+            vec!["remote-control".to_string(), "serve".to_string()],
+            vec!["remote-control".to_string()],
+            vec![
+                "--port".to_string(),
+                "8080".to_string(),
+                "remote-control".to_string(),
+                "start".to_string(),
+            ],
+            vec![
+                "remote-control".to_string(),
+                "--port".to_string(),
+                "8080".to_string(),
+                "start".to_string(),
+            ],
+        ] {
+            assert_eq!(
+                classify_agy_cli_args(&daemon_args, false, false),
+                AgyProcessRole::CliSharedServerDaemon,
+                "Expected CliSharedServerDaemon for {:?}",
+                daemon_args
+            );
+        }
+
+        // One-shot `agy remote-control` management commands
+        for mgmt_args in [
+            vec!["remote-control".to_string(), "stop".to_string()],
+            vec!["remote-control".to_string(), "status".to_string()],
+            vec!["remote-control".to_string(), "restart".to_string()],
+        ] {
+            assert_eq!(
+                classify_agy_cli_args(&mgmt_args, false, false),
+                AgyProcessRole::CliManagementCommand,
+                "Expected CliManagementCommand for {:?}",
+                mgmt_args
+            );
+        }
+
+        // Fail-closed: `--no-server`, prompts, and `--` trailing args MUST remain standalone!
+        for standalone_args in [
+            vec![
+                "--no-server".to_string(),
+                "remote-control".to_string(),
+                "start".to_string(),
+            ],
+            vec!["--prompt".to_string(), "remote-control start".to_string()],
+            vec![
+                "ask".to_string(),
+                "remote-control".to_string(),
+                "start".to_string(),
+            ],
+            vec![
+                "run".to_string(),
+                "--".to_string(),
+                "remote-control".to_string(),
+                "start".to_string(),
+            ],
+            vec!["remote-control".to_string(), "unknown-subcmd".to_string()],
+        ] {
+            assert_eq!(
+                classify_agy_cli_args(&standalone_args, false, false),
+                AgyProcessRole::CliStandaloneEmbedded,
+                "Expected fail-closed CliStandaloneEmbedded for {:?}",
+                standalone_args
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_agy_cli_server_start_with_args_passes_remote_control_start() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("rc-spawned.txt");
+
+        #[cfg(target_os = "windows")]
+        let launcher = {
+            let p = tmp.path().join("rc-launcher.cmd");
+            std::fs::write(
+                &p,
+                format!(
+                    "@echo off\r\necho %1-%2>\"{}\"\r\nexit /b 0\r\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            p
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let launcher = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = tmp.path().join("rc-launcher.sh");
+            std::fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\necho \"$1-$2\" > \"{}\"\nexit 0\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        spawn_agy_cli_server_start_with_args(&launcher, &["remote-control", "start"])
+            .expect("remote-control launcher should succeed");
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap().trim(),
+            "remote-control-start"
+        );
+    }
+
+    #[test]
+    fn remote_ssh_devcontainer_and_codespaces_extension_hosts_partition_per_window() {
+        let entries = vec![
+            // Shared VS Code Remote-SSH multiplexer (`server-main.js` — MUST NOT be window host!)
+            ProcessEntrySnapshot {
+                pid: 100,
+                ppid: Some(1),
+                name: "node".into(),
+                exe_path: PathBuf::from(
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/node",
+                ),
+                args: vec![
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/out/server-main.js"
+                        .into(),
+                    "--host=127.0.0.1".into(),
+                ],
+            },
+            // Remote Window 1 Extension Host (`--type=extensionHost`) + child `agy --hub`
+            ProcessEntrySnapshot {
+                pid: 201,
+                ppid: Some(100),
+                name: "node".into(),
+                exe_path: PathBuf::from(
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/node",
+                ),
+                args: vec![
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/out/bootstrap-fork"
+                        .into(),
+                    "--type=extensionHost".into(),
+                ],
+            },
+            ProcessEntrySnapshot {
+                pid: 301,
+                ppid: Some(201),
+                name: "agy".into(),
+                exe_path: PathBuf::from("/home/dev/.vscode-server/extensions/google/bin/agy"),
+                args: vec!["--hub".into()],
+            },
+            // Remote Window 2 Extension Host (Codespaces `/vscode/vscode-server`, `bootstrap-fork`)
+            // parenting `agy --hub` via intermediate shell
+            ProcessEntrySnapshot {
+                pid: 202,
+                ppid: Some(100),
+                name: "node".into(),
+                exe_path: PathBuf::from("/vscode/vscode-server/bin/linux-x64/commit1/node"),
+                args: vec!["/vscode/vscode-server/bin/linux-x64/commit1/out/bootstrap-fork".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 250,
+                ppid: Some(202),
+                name: "sh".into(),
+                exe_path: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), "agy --hub".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 302,
+                ppid: Some(250),
+                name: "agy".into(),
+                exe_path: PathBuf::from("/home/dev/.gemini/bin/agy"),
+                args: vec!["--hub".into()],
+            },
+            // Antigravity Remote Server launched via system `/usr/bin/node`
+            ProcessEntrySnapshot {
+                pid: 203,
+                ppid: Some(1),
+                name: "node".into(),
+                exe_path: PathBuf::from("/usr/bin/node"),
+                args: vec![
+                    "/home/dev/.antigravity-server/bin/rev1/out/bootstrap-fork".into(),
+                    "--type=extensionHost".into(),
+                ],
+            },
+            ProcessEntrySnapshot {
+                pid: 303,
+                ppid: Some(203),
+                name: "agy".into(),
+                exe_path: PathBuf::from("/home/dev/.antigravity-server/extensions/google/bin/agy"),
+                args: vec!["--hub".into()],
+            },
+            // Remote `ptyHost` & `fileWatcher` helpers MUST NOT be classified as IDE window hosts!
+            ProcessEntrySnapshot {
+                pid: 204,
+                ppid: Some(100),
+                name: "node".into(),
+                exe_path: PathBuf::from(
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/node",
+                ),
+                args: vec![
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/out/bootstrap-fork"
+                        .into(),
+                    "--type=ptyHost".into(),
+                ],
+            },
+            ProcessEntrySnapshot {
+                pid: 304,
+                ppid: Some(204),
+                name: "agy".into(),
+                exe_path: PathBuf::from("/home/dev/.gemini/bin/agy"),
+                args: vec!["--hub".into()],
+            },
+            // Unrelated user `node` script outside remote server directories
+            ProcessEntrySnapshot {
+                pid: 205,
+                ppid: Some(1),
+                name: "node".into(),
+                exe_path: PathBuf::from("/usr/bin/node"),
+                args: vec!["/srv/myapp/server.js".into(), "--type=extensionHost".into()],
+            },
+            ProcessEntrySnapshot {
+                pid: 305,
+                ppid: Some(205),
+                name: "agy".into(),
+                exe_path: PathBuf::from("/home/dev/.gemini/bin/agy"),
+                args: vec!["--hub".into()],
+            },
+        ];
+
+        assert_eq!(
+            classify_hub_host_from_entries(&entries, 301),
+            (Some((201, 201)), HubHostKind::IdeWindow)
+        );
+        assert_eq!(
+            classify_hub_host_from_entries(&entries, 302),
+            (Some((202, 202)), HubHostKind::IdeWindow)
+        );
+        assert_eq!(
+            classify_hub_host_from_entries(&entries, 303),
+            (Some((203, 203)), HubHostKind::IdeWindow)
+        );
+        assert_eq!(
+            classify_hub_host_from_entries(&entries, 304),
+            (None, HubHostKind::Standalone),
+            "ptyHost terminal child hub must remain Standalone"
+        );
+        assert_eq!(
+            classify_hub_host_from_entries(&entries, 305),
+            (None, HubHostKind::Standalone),
+            "Non-remote user node process must remain Standalone"
+        );
+
+        // Forks (`cursor`, `windsurf`, `vscodium`) also classify cleanly
+        for dir in [
+            "/home/dev/.cursor-server/bin/c1/node",
+            "/home/dev/.windsurf-server/bin/w1/node",
+            "/home/dev/.vscodium-server/bin/v1/node",
+        ] {
+            let entry = ProcessEntrySnapshot {
+                pid: 900,
+                ppid: Some(1),
+                name: "node".into(),
+                exe_path: PathBuf::from(dir),
+                args: vec!["--type=extensionHost".into()],
+            };
+            assert!(
+                is_remote_ide_extension_host_entry(&entry),
+                "Expected remote Extension Host match for {}",
+                dir
+            );
+        }
+    }
+
+    #[test]
+    fn read_package_json_version_near_binary_supports_direct_bin_subdir_and_corrupt_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Direct `<install>/antigravity` + `<install>/resources/app/package.json`
+        let direct_install = tmp.path().join("direct-install");
+        let direct_bin = direct_install.join("antigravity");
+        let direct_pkg = direct_install
+            .join("resources")
+            .join("app")
+            .join("package.json");
+        std::fs::create_dir_all(direct_pkg.parent().unwrap()).unwrap();
+        std::fs::write(&direct_bin, "elf").unwrap();
+        std::fs::write(&direct_pkg, r#"{"name":"antigravity","version":"2.44.1"}"#).unwrap();
+        assert_eq!(
+            read_package_json_version_near_binary(&direct_bin).as_deref(),
+            Some("2.44.1")
+        );
+
+        // 2. Wrapper layout `<install>/bin/antigravity` + `<install>/resources/app/package.json`
+        let bin_install = tmp.path().join("wrapper-install");
+        let bin_exe = bin_install.join("bin").join("antigravity");
+        let bin_pkg = bin_install
+            .join("resources")
+            .join("app")
+            .join("package.json");
+        std::fs::create_dir_all(bin_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bin_pkg.parent().unwrap()).unwrap();
+        std::fs::write(&bin_exe, "sh").unwrap();
+        std::fs::write(&bin_pkg, r#"{"version":"  2.45.3  "}"#).unwrap();
+        assert_eq!(
+            read_package_json_version_near_binary(&bin_exe).as_deref(),
+            Some("2.45.3")
+        );
+
+        // 3. Corrupt JSON / missing version -> None
+        let bad_install = tmp.path().join("bad-install");
+        let bad_bin = bad_install.join("antigravity");
+        let bad_pkg = bad_install
+            .join("resources")
+            .join("app")
+            .join("package.json");
+        std::fs::create_dir_all(bad_pkg.parent().unwrap()).unwrap();
+        std::fs::write(&bad_bin, "elf").unwrap();
+        std::fs::write(&bad_pkg, "{not-valid-json").unwrap();
+        assert_eq!(read_package_json_version_near_binary(&bad_bin), None);
+
+        std::fs::write(&bad_pkg, r#"{"version":"   "}"#).unwrap();
+        assert_eq!(read_package_json_version_near_binary(&bad_bin), None);
+
+        #[cfg(unix)]
+        {
+            let link_dir = tmp.path().join("usr_bin");
+            std::fs::create_dir_all(&link_dir).unwrap();
+            let symlink = link_dir.join("antigravity");
+            std::os::unix::fs::symlink(&direct_bin, &symlink).unwrap();
+            assert_eq!(
+                read_package_json_version_near_binary(&symlink).as_deref(),
+                Some("2.44.1")
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn unix_force_terminate_delivers_sigterm_first_and_escalates_to_sigkill_within_budget() {
+        use std::process::{Child, Stdio};
+
+        // RAII guard ensures spawned test children are always killed & reaped even on panic.
+        struct ChildCleanupGuard(Option<Child>);
+        impl Drop for ChildCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("sigterm_seen.txt");
+
+        // 1. Cooperative child trapping SIGTERM -> exits cleanly well inside the 400ms window
+        //    (invoking `terminate_unix_pid_graceful_then_kill` directly avoids BSD/macOS shebang
+        //    `proc_pidpath` resolving `#!/bin/sh` scripts to `/bin/sh`, while allowlist tests
+        //    separately verify `force_terminate_pid_with_exit_code`'s positive hub gate).
+        let coop_script = format!(
+            "trap 'echo SIGTERM_CAUGHT > \"{}\"; exit 0' TERM; while true; do sleep 0.05; done",
+            marker.display()
+        );
+        let mut coop_guard = ChildCleanupGuard(Some(
+            Command::new("/bin/sh")
+                .args(["-c", &coop_script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        let coop_pid = coop_guard.0.as_ref().unwrap().id();
+        thread::sleep(Duration::from_millis(80));
+
+        let started = Instant::now();
+        assert!(terminate_unix_pid_graceful_then_kill(coop_pid));
+        if let Some(mut child) = coop_guard.0.take() {
+            let _ = child.wait();
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "Cooperative SIGTERM shutdown took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap().trim(),
+            "SIGTERM_CAUGHT",
+            "Unix terminate_unix_pid_graceful_then_kill must send SIGTERM before SIGKILL"
+        );
+
+        // 2. Parent-reaped cooperative child (mirrors Electron / `AG App` immediately reaping
+        //    exited child `language_server` / `agy --hub` via `waitpid`!): verifies fresh
+        //    `System::new()` polling detects `None` well under `500ms` without stalling `400ms`
+        //    or escalating to `SIGKILL` on both macOS and Linux.
+        let reaped_marker = tmp.path().join("sigterm_reaped.txt");
+        let reaped_script = format!(
+            "trap 'echo SIGTERM_REAPED > \"{}\"; exit 0' TERM; while true; do sleep 0.05; done",
+            reaped_marker.display()
+        );
+        let mut reaped_child = Command::new("/bin/sh")
+            .args(["-c", &reaped_script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let reaped_pid = reaped_child.id();
+        let reaper = thread::spawn(move || reaped_child.wait());
+        thread::sleep(Duration::from_millis(80));
+
+        let started_reaped = Instant::now();
+        let reaped_ok = terminate_unix_pid_graceful_then_kill(reaped_pid);
+        let reaped_elapsed = started_reaped.elapsed();
+        let reaped_status = reaper
+            .join()
+            .expect("reaper thread join")
+            .expect("reaped child wait");
+        assert!(reaped_ok);
+        assert!(
+            reaped_status.success(),
+            "Parent-reaped cooperative child should exit 0 via SIGTERM, got {:?}",
+            reaped_status
+        );
+        assert!(
+            reaped_elapsed < Duration::from_millis(500),
+            "Parent-reaped cooperative SIGTERM shutdown stalled for {:?} (stale sysinfo cache?)",
+            reaped_elapsed
+        );
+        assert_eq!(
+            std::fs::read_to_string(&reaped_marker).unwrap().trim(),
+            "SIGTERM_REAPED",
+            "Parent-reaped child must receive SIGTERM cleanly before any SIGKILL fallback"
+        );
+
+        // 3. Stubborn child ignoring SIGTERM -> must escalate to SIGKILL after ~400ms grace
+        let mut stubborn_guard = ChildCleanupGuard(Some(
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; while true; do sleep 0.05; done"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        let stubborn_pid = stubborn_guard.0.as_ref().unwrap().id();
+        thread::sleep(Duration::from_millis(80));
+
+        let started_stub = Instant::now();
+        assert!(terminate_unix_pid_graceful_then_kill(stubborn_pid));
+        if let Some(mut child) = stubborn_guard.0.take() {
+            let _ = child.wait();
+        }
+        assert!(
+            started_stub.elapsed() >= Duration::from_millis(350)
+                && started_stub.elapsed() < Duration::from_secs(2),
+            "SIGTERM->SIGKILL escalation took unexpected duration {:?}",
+            started_stub.elapsed()
+        );
     }
 }
