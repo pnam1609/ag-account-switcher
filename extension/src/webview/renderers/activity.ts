@@ -20,7 +20,7 @@ import {
   fmtUsd,
   formatRelativeUpdated,
 } from '../format';
-import { ICON_EXTERNAL, ICON_REFRESH } from '../icons';
+import { ICON_DOWNLOAD, ICON_EXTERNAL, ICON_REFRESH } from '../icons';
 import type { WebviewSurface } from '../state';
 
 const RANGES: ReadonlyArray<{ value: ActivityRange; label: string }> = [
@@ -401,13 +401,21 @@ export function renderActivityView(
   const parts: string[] = [];
 
   if (surface === 'explorer') {
+    const canExport = Boolean(
+      activity && !activity.error && (activity.totalTokens > 0 || activity.apiTurns > 0),
+    );
+    const disabledAttr = canExport ? '' : ' disabled aria-disabled="true"';
     parts.push(
       `<header class="explorer-hdr">` +
       `<div class="explorer-title-group">` +
       `<h1 class="explorer-title">Activity &amp; Cost Explorer</h1>` +
       `<span id="lastUpdatedText" class="explorer-sub tabular-nums">${escHtml(formatRelativeUpdated(lastUpdatedMs))}</span>` +
       `</div>` +
+      `<div class="explorer-actions">` +
+      `<button type="button" class="pill-btn explorer-export-btn" data-action="export-activity" data-format="csv" aria-label="Export activity report as CSV" title="Export CSV"${disabledAttr}>${ICON_DOWNLOAD}<span>Export CSV</span></button>` +
+      `<button type="button" class="pill-btn explorer-export-btn" data-action="export-activity" data-format="json" aria-label="Export activity report as JSON" title="Export JSON"${disabledAttr}>${ICON_DOWNLOAD}<span>Export JSON</span></button>` +
       `<button type="button" class="pill-btn explorer-refresh-btn" data-action="refresh" aria-label="Refresh activity data">${ICON_REFRESH}<span>Refresh</span></button>` +
+      `</div>` +
       `</header>`,
     );
   }

@@ -2,8 +2,9 @@
 
 use crate::auth::ensure_fresh_grants;
 use crate::domain::{
-    fraction_to_pct, sanitize_google_action_url, AccountProfile, GrantTrack, ModelQuotaEntry,
-    OAuthGrant, QuotaBucket, QuotaGroup, QuotaSnapshot,
+    fraction_to_pct, is_claude_pool_signature, is_gemini_pool_signature,
+    sanitize_google_action_url, AccountProfile, GrantTrack, ModelQuotaEntry, OAuthGrant,
+    QuotaBucket, QuotaGroup, QuotaSnapshot,
 };
 use crate::spec::{
     build_hub_user_agent, CLOUDCODE_LOAD_ENDPOINTS, CLOUDCODE_MODELS_ENDPOINTS,
@@ -13,8 +14,22 @@ use crate::spec::{
 use crate::vault::Vault;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+const QUOTA_POLL_LEASE_FILENAME: &str = ".quota-poll-lease.json";
+const MAX_QUOTA_REFRESH_CONCURRENCY: usize = 3;
+const TIER_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
+const STANDBY_NORMAL_POLL_INTERVAL_SECS: i64 = 15 * 60;
+const STANDBY_FULL_UNUSED_POLL_INTERVAL_SECS: i64 = 30 * 60;
+const MIN_RETRY_AFTER_SECS: u64 = 30;
+const MAX_RETRY_AFTER_SECS: u64 = 900;
+const DEFAULT_RETRY_AFTER_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountQuotaRefreshResult {
@@ -30,11 +45,51 @@ pub struct AccountQuotaRefreshResult {
     pub validation_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub appeal_url: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaRefreshReport {
     pub results: Vec<AccountQuotaRefreshResult>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped_by_lease: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuotaRefreshOptions {
+    pub passive: bool,
+    pub poll_interval_secs: u64,
+    pub active_account_id: Option<String>,
+    pub failover_threshold_pct: i32,
+}
+
+impl Default for QuotaRefreshOptions {
+    fn default() -> Self {
+        Self {
+            passive: false,
+            poll_interval_secs: 60,
+            active_account_id: None,
+            failover_threshold_pct: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct QuotaPollLeaseState {
+    #[serde(default)]
+    last_passive_poll_ms: i64,
+    #[serde(default)]
+    leader_pid: u32,
+    #[serde(default)]
+    account_backoff_until: BTreeMap<String, i64>,
+}
+
+enum PassiveLeaseAttempt {
+    Acquired(BTreeMap<String, i64>),
+    Skipped(BTreeMap<String, i64>),
 }
 
 #[derive(Debug, Error)]
@@ -53,6 +108,10 @@ enum QuotaQueryError {
     },
     #[error("Account quota access forbidden: {reason}")]
     Forbidden { reason: String },
+    #[error(
+        "Quota endpoint rate-limited (429 Too Many Requests); retry after {retry_after_secs}s"
+    )]
+    RateLimited { retry_after_secs: u64 },
     #[error("Quota endpoint unavailable")]
     Unavailable,
 }
@@ -67,6 +126,10 @@ struct WireQuotaSummary {
 struct WireQuotaGroup {
     #[serde(rename = "displayName")]
     display_name: Option<String>,
+    #[serde(default, rename = "modelIds")]
+    model_ids: Vec<String>,
+    #[serde(default)]
+    models: Vec<String>,
     #[serde(default)]
     buckets: Vec<WireQuotaBucket>,
 }
@@ -82,6 +145,10 @@ struct WireQuotaBucket {
     reset_time: Option<String>,
     #[serde(rename = "displayName")]
     display_name: Option<String>,
+    #[serde(default, rename = "modelIds")]
+    model_ids: Vec<String>,
+    #[serde(default)]
+    models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,9 +168,53 @@ impl Default for CloudCodeEndpoints<'static> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct OwnedCloudCodeEndpoints {
+    load: Vec<String>,
+    quota_summary: Vec<String>,
+    available_models: Vec<String>,
+}
+
+impl OwnedCloudCodeEndpoints {
+    fn from_borrowed(ep: &CloudCodeEndpoints<'_>) -> Self {
+        Self {
+            load: ep.load.iter().map(|&s| s.to_string()).collect(),
+            quota_summary: ep.quota_summary.iter().map(|&s| s.to_string()).collect(),
+            available_models: ep.available_models.iter().map(|&s| s.to_string()).collect(),
+        }
+    }
+
+    fn load_refs(&self) -> Vec<&str> {
+        self.load.iter().map(String::as_str).collect()
+    }
+
+    fn summary_refs(&self) -> Vec<&str> {
+        self.quota_summary.iter().map(String::as_str).collect()
+    }
+
+    fn models_refs(&self) -> Vec<&str> {
+        self.available_models.iter().map(String::as_str).collect()
+    }
+}
+
+struct SingleRefreshOutcome {
+    result: AccountQuotaRefreshResult,
+    profile: AccountProfile,
+    backoff_until: Option<i64>,
+    clear_backoff: bool,
+}
+
 pub async fn refresh_vault_quotas(
     vault: &Vault,
     only_account_id: Option<&str>,
+) -> Result<QuotaRefreshReport, String> {
+    refresh_vault_quotas_with_options(vault, only_account_id, &QuotaRefreshOptions::default()).await
+}
+
+pub async fn refresh_vault_quotas_with_options(
+    vault: &Vault,
+    only_account_id: Option<&str>,
+    options: &QuotaRefreshOptions,
 ) -> Result<QuotaRefreshReport, String> {
     if crate::sandbox::loopback_test_google_base_url().is_some() {
         let load_owned = crate::sandbox::cloudcode_load_endpoints();
@@ -117,16 +228,42 @@ pub async fn refresh_vault_quotas(
             quota_summary: &sum_refs,
             available_models: &mod_refs,
         };
-        return refresh_vault_quotas_with_endpoints(vault, only_account_id, &overrides).await;
+        return refresh_vault_quotas_with_endpoints_and_options(
+            vault,
+            only_account_id,
+            &overrides,
+            options,
+        )
+        .await;
     }
-    refresh_vault_quotas_with_endpoints(vault, only_account_id, &CloudCodeEndpoints::default())
-        .await
+    refresh_vault_quotas_with_endpoints_and_options(
+        vault,
+        only_account_id,
+        &CloudCodeEndpoints::default(),
+        options,
+    )
+    .await
 }
 
 pub async fn refresh_vault_quotas_with_endpoints(
     vault: &Vault,
     only_account_id: Option<&str>,
     endpoints: &CloudCodeEndpoints<'_>,
+) -> Result<QuotaRefreshReport, String> {
+    refresh_vault_quotas_with_endpoints_and_options(
+        vault,
+        only_account_id,
+        endpoints,
+        &QuotaRefreshOptions::default(),
+    )
+    .await
+}
+
+pub async fn refresh_vault_quotas_with_endpoints_and_options(
+    vault: &Vault,
+    only_account_id: Option<&str>,
+    endpoints: &CloudCodeEndpoints<'_>,
+    options: &QuotaRefreshOptions,
 ) -> Result<QuotaRefreshReport, String> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(18))
@@ -135,31 +272,535 @@ pub async fn refresh_vault_quotas_with_endpoints(
 
     let vault_root = vault.root().to_path_buf();
     let only_id = only_account_id.map(str::to_string);
-    let profiles = tokio::task::spawn_blocking(move || {
+    let passive = options.passive;
+    let explicit_active_id = options.active_account_id.clone();
+
+    let (profiles, active_ids) = tokio::task::spawn_blocking(move || {
         let blocking_vault = Vault::open_at(vault_root)?;
-        match only_id.as_deref() {
-            Some(id) => Ok(vec![blocking_vault.load_account(id)?]),
-            None => blocking_vault.list_accounts(),
+        let list = match only_id.as_deref() {
+            Some(id) => vec![blocking_vault.load_account(id)?],
+            None => blocking_vault.list_accounts()?,
+        };
+        let mut active_set = HashSet::new();
+        if let Some(id) = explicit_active_id {
+            active_set.insert(id);
         }
+        if passive {
+            if let Ok(manifest) = blocking_vault.load_manifest() {
+                if let Some(last_id) = manifest.last_active_id {
+                    active_set.insert(last_id);
+                }
+                let tombstones: HashSet<String> = manifest.tombstone_digests.into_iter().collect();
+                let clients =
+                    crate::targets::detect_clients_status_with_profiles(&list, &tombstones);
+                for client in [&clients.ide, &clients.classic, &clients.agy] {
+                    if let Some(ref cid) = client.active_account_id {
+                        active_set.insert(cid.clone());
+                    } else if let Some(ref email) = client.active_email {
+                        if let Some(matched) = list
+                            .iter()
+                            .find(|p| p.email.trim().eq_ignore_ascii_case(email.trim()))
+                        {
+                            active_set.insert(matched.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok::<_, String>((list, active_set))
     })
     .await
     .map_err(|e| format!("Vault read worker task failed: {}", e))??;
 
-    let mut results = Vec::with_capacity(profiles.len());
-    for mut profile in profiles {
-        let item = refresh_single_profile(&http, vault, &mut profile, endpoints).await;
-        results.push(item);
+    if profiles.is_empty() {
+        return Ok(QuotaRefreshReport {
+            results: Vec::new(),
+            skipped_by_lease: false,
+        });
     }
 
-    Ok(QuotaRefreshReport { results })
+    let now_dt = chrono::Utc::now();
+    let now_ms = now_dt.timestamp_millis();
+    let now_secs = now_dt.timestamp();
+
+    let backoff_map = if options.passive && only_account_id.is_none() {
+        let lease_root = vault.root().to_path_buf();
+        let interval_secs = options.poll_interval_secs;
+        let attempt = tokio::task::spawn_blocking(move || {
+            try_acquire_passive_poll_lease(lease_root, now_ms, interval_secs)
+        })
+        .await
+        .map_err(|e| format!("Poll lease worker task failed: {}", e))??;
+
+        match attempt {
+            PassiveLeaseAttempt::Skipped(backoffs) => {
+                let cached_results = profiles
+                    .iter()
+                    .map(|p| cached_result_for_profile(p, backoffs.get(&p.id).copied(), now_secs))
+                    .collect();
+                return Ok(QuotaRefreshReport {
+                    results: cached_results,
+                    skipped_by_lease: true,
+                });
+            }
+            PassiveLeaseAttempt::Acquired(backoffs) => backoffs,
+        }
+    } else if options.passive {
+        let lease_root = vault.root().to_path_buf();
+        tokio::task::spawn_blocking(move || load_backoff_map(lease_root, now_secs))
+            .await
+            .map_err(|e| format!("Poll lease read worker task failed: {}", e))??
+    } else {
+        BTreeMap::new()
+    };
+
+    let owned_endpoints = Arc::new(OwnedCloudCodeEndpoints::from_borrowed(endpoints));
+    let semaphore = Arc::new(Semaphore::new(MAX_QUOTA_REFRESH_CONCURRENCY));
+    let mut results_by_idx: Vec<Option<AccountQuotaRefreshResult>> = vec![None; profiles.len()];
+    let mut backoff_updates: Vec<(String, i64)> = Vec::new();
+    let mut backoff_clears: Vec<String> = Vec::new();
+
+    if !options.passive {
+        let batch: Vec<(usize, AccountProfile)> = profiles.into_iter().enumerate().collect();
+        let outcomes = run_bounded_profile_refreshes(
+            &http,
+            vault.root().to_path_buf(),
+            Arc::clone(&owned_endpoints),
+            Arc::clone(&semaphore),
+            batch,
+            false,
+        )
+        .await;
+        for (idx, outcome) in outcomes {
+            if let Some(until) = outcome.backoff_until {
+                backoff_updates.push((outcome.result.account_id.clone(), until));
+            } else if outcome.clear_backoff {
+                backoff_clears.push(outcome.result.account_id.clone());
+            }
+            results_by_idx[idx] = Some(outcome.result);
+        }
+    } else {
+        // Phase 1: Always poll active account(s) first (unless under active HTTP 429 cooldown).
+        let mut active_batch: Vec<(usize, AccountProfile)> = Vec::new();
+        let mut standby_profiles: Vec<(usize, AccountProfile)> = Vec::new();
+        let mut active_states: Vec<AccountProfile> = Vec::new();
+
+        for (idx, profile) in profiles.into_iter().enumerate() {
+            if active_ids.contains(&profile.id) || only_account_id.is_some() {
+                if let Some(&until) = backoff_map.get(&profile.id).filter(|&&u| u > now_secs) {
+                    active_states.push(profile.clone());
+                    results_by_idx[idx] =
+                        Some(cached_result_for_profile(&profile, Some(until), now_secs));
+                } else {
+                    active_batch.push((idx, profile));
+                }
+            } else {
+                standby_profiles.push((idx, profile));
+            }
+        }
+
+        if !active_batch.is_empty() {
+            let active_outcomes = run_bounded_profile_refreshes(
+                &http,
+                vault.root().to_path_buf(),
+                Arc::clone(&owned_endpoints),
+                Arc::clone(&semaphore),
+                active_batch,
+                true,
+            )
+            .await;
+            for (idx, outcome) in active_outcomes {
+                if let Some(until) = outcome.backoff_until {
+                    backoff_updates.push((outcome.result.account_id.clone(), until));
+                } else if outcome.clear_backoff {
+                    backoff_clears.push(outcome.result.account_id.clone());
+                }
+                active_states.push(outcome.profile);
+                results_by_idx[idx] = Some(outcome.result);
+            }
+        }
+
+        let need_pre_failover_standby_refresh = active_states.iter().any(|p| {
+            is_account_pre_failover_urgent(p, options.failover_threshold_pct.clamp(0, 99))
+        });
+
+        // Phase 2: Evaluate standby accounts under tiered cadence & pre-failover urgency.
+        let mut standby_batch: Vec<(usize, AccountProfile)> = Vec::new();
+        let phase2_now = chrono::Utc::now().timestamp();
+        for (idx, profile) in standby_profiles {
+            let backoff_until = backoff_map.get(&profile.id).copied();
+            if should_poll_standby_in_passive(
+                &profile,
+                phase2_now,
+                options.poll_interval_secs,
+                need_pre_failover_standby_refresh,
+                backoff_until,
+            ) {
+                standby_batch.push((idx, profile));
+            } else {
+                results_by_idx[idx] = Some(cached_result_for_profile(
+                    &profile,
+                    backoff_until,
+                    phase2_now,
+                ));
+            }
+        }
+
+        if !standby_batch.is_empty() {
+            let standby_outcomes = run_bounded_profile_refreshes(
+                &http,
+                vault.root().to_path_buf(),
+                Arc::clone(&owned_endpoints),
+                Arc::clone(&semaphore),
+                standby_batch,
+                true,
+            )
+            .await;
+            for (idx, outcome) in standby_outcomes {
+                if let Some(until) = outcome.backoff_until {
+                    backoff_updates.push((outcome.result.account_id.clone(), until));
+                } else if outcome.clear_backoff {
+                    backoff_clears.push(outcome.result.account_id.clone());
+                }
+                results_by_idx[idx] = Some(outcome.result);
+            }
+        }
+    }
+
+    if !backoff_updates.is_empty() || !backoff_clears.is_empty() {
+        let lease_root = vault.root().to_path_buf();
+        let finish_secs = chrono::Utc::now().timestamp();
+        let _ = tokio::task::spawn_blocking(move || {
+            update_account_backoffs(lease_root, &backoff_updates, &backoff_clears, finish_secs)
+        })
+        .await;
+    }
+
+    let results: Vec<AccountQuotaRefreshResult> = results_by_idx.into_iter().flatten().collect();
+    Ok(QuotaRefreshReport {
+        results,
+        skipped_by_lease: false,
+    })
 }
 
-async fn persist_profile_if_exists(vault: &Vault, profile: &AccountProfile) {
-    let vault_root = vault.root().to_path_buf();
+async fn run_bounded_profile_refreshes(
+    http: &reqwest::Client,
+    vault_root: PathBuf,
+    endpoints: Arc<OwnedCloudCodeEndpoints>,
+    semaphore: Arc<Semaphore>,
+    batch: Vec<(usize, AccountProfile)>,
+    passive: bool,
+) -> Vec<(usize, SingleRefreshOutcome)> {
+    let mut join_set: JoinSet<(usize, SingleRefreshOutcome)> = JoinSet::new();
+    for (idx, mut profile) in batch {
+        let http_clone = http.clone();
+        let root_clone = vault_root.clone();
+        let ep_clone = Arc::clone(&endpoints);
+        let sem_clone = Arc::clone(&semaphore);
+        join_set.spawn(async move {
+            let _permit = sem_clone.acquire_owned().await;
+            let outcome =
+                refresh_single_profile(&http_clone, &root_clone, &mut profile, &ep_clone, passive)
+                    .await;
+            (idx, outcome)
+        });
+    }
+
+    let mut collected = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(pair) = res {
+            collected.push(pair);
+        }
+    }
+    collected.sort_by_key(|(idx, _)| *idx);
+    collected
+}
+
+fn parse_lease_state(raw: Option<Vec<u8>>) -> QuotaPollLeaseState {
+    raw.and_then(|bytes| serde_json::from_slice::<QuotaPollLeaseState>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn try_acquire_passive_poll_lease(
+    vault_root: PathBuf,
+    now_ms: i64,
+    poll_interval_secs: u64,
+) -> Result<PassiveLeaseAttempt, String> {
+    let vault = Vault::open_at(vault_root)?;
+    let now_secs = now_ms / 1000;
+    let clamped_secs = poll_interval_secs.clamp(1, 3600) as i64;
+    let min_gap_ms = (clamped_secs * 1000 * 4) / 5;
+
+    vault.with_locked_aux_file(QUOTA_POLL_LEASE_FILENAME, |existing| {
+        let mut state = parse_lease_state(existing);
+        state
+            .account_backoff_until
+            .retain(|_, &mut until| until > now_secs);
+
+        let within_lease = state.last_passive_poll_ms > 0
+            && now_ms >= state.last_passive_poll_ms
+            && (now_ms - state.last_passive_poll_ms) < min_gap_ms;
+        if within_lease {
+            return Ok((
+                None,
+                PassiveLeaseAttempt::Skipped(state.account_backoff_until),
+            ));
+        }
+
+        state.last_passive_poll_ms = now_ms;
+        state.leader_pid = std::process::id();
+        let bytes = serde_json::to_vec(&state)
+            .map_err(|e| format!("Failed serializing poll lease state: {}", e))?;
+        Ok((
+            Some(bytes),
+            PassiveLeaseAttempt::Acquired(state.account_backoff_until),
+        ))
+    })
+}
+
+fn load_backoff_map(vault_root: PathBuf, now_secs: i64) -> Result<BTreeMap<String, i64>, String> {
+    let vault = Vault::open_at(vault_root)?;
+    let raw = vault.read_aux_file_locked(QUOTA_POLL_LEASE_FILENAME)?;
+    let mut state = parse_lease_state(raw);
+    state
+        .account_backoff_until
+        .retain(|_, &mut until| until > now_secs);
+    Ok(state.account_backoff_until)
+}
+
+fn update_account_backoffs(
+    vault_root: PathBuf,
+    updates: &[(String, i64)],
+    clears: &[String],
+    now_secs: i64,
+) -> Result<(), String> {
+    let vault = Vault::open_at(vault_root)?;
+    vault.with_locked_aux_file(QUOTA_POLL_LEASE_FILENAME, |existing| {
+        let mut state = parse_lease_state(existing);
+        state
+            .account_backoff_until
+            .retain(|_, &mut until| until > now_secs);
+        for id in clears {
+            state.account_backoff_until.remove(id);
+        }
+        for (id, until) in updates {
+            if *until > now_secs {
+                state
+                    .account_backoff_until
+                    .entry(id.clone())
+                    .and_modify(|cur| *cur = (*cur).max(*until))
+                    .or_insert(*until);
+            }
+        }
+        let bytes = serde_json::to_vec(&state)
+            .map_err(|e| format!("Failed serializing poll backoff state: {}", e))?;
+        Ok((Some(bytes), ()))
+    })
+}
+
+fn is_account_pre_failover_urgent(profile: &AccountProfile, threshold_pct: i32) -> bool {
+    if profile.disabled || profile.banned || profile.validation_blocked {
+        return true;
+    }
+    let Some(ref snap) = profile.quota else {
+        return false;
+    };
+    if snap.is_forbidden {
+        return true;
+    }
+    let (claude_pct, gemini_pct) = snap.summary_percentages();
+    let min_pct = match (claude_pct, gemini_pct) {
+        (Some(c), Some(g)) => Some(c.min(g)),
+        (Some(c), None) => Some(c),
+        (None, Some(g)) => Some(g),
+        (None, None) => None,
+    };
+    min_pct.is_some_and(|pct| pct <= threshold_pct)
+}
+
+fn is_healthy_full_unused_standby(profile: &AccountProfile, snap: &QuotaSnapshot) -> bool {
+    if snap.is_forbidden || profile.last_used > snap.last_updated {
+        return false;
+    }
+    let mut non_weekly_found = false;
+    let mut all_non_weekly_full = true;
+    let mut any_bucket = false;
+    let mut all_buckets_full = true;
+
+    for group in &snap.groups {
+        for bucket in &group.buckets {
+            any_bucket = true;
+            let is_full = bucket.remaining_fraction >= 0.995;
+            all_buckets_full &= is_full;
+            let win_tag = format!("{} {}", bucket.window, bucket.bucket_id).to_ascii_lowercase();
+            if !win_tag.contains("week") && !win_tag.contains("7d") {
+                non_weekly_found = true;
+                all_non_weekly_full &= is_full;
+            }
+        }
+    }
+
+    if non_weekly_found {
+        return all_non_weekly_full;
+    }
+    if any_bucket {
+        return all_buckets_full;
+    }
+    if !snap.models.is_empty() {
+        return snap.models.iter().all(|m| m.remaining_pct >= 100);
+    }
+    false
+}
+
+fn should_poll_standby_in_passive(
+    profile: &AccountProfile,
+    now_secs: i64,
+    poll_interval_secs: u64,
+    need_pre_failover_refresh: bool,
+    backoff_until: Option<i64>,
+) -> bool {
+    if backoff_until.is_some_and(|until| until > now_secs) {
+        return false;
+    }
+    if profile.disabled
+        || profile.banned
+        || profile.validation_blocked
+        || profile.quota.as_ref().is_some_and(|q| q.is_forbidden)
+    {
+        return false;
+    }
+
+    let Some(ref snap) = profile.quota else {
+        return true;
+    };
+
+    let age_secs = now_secs.saturating_sub(snap.last_updated);
+    if need_pre_failover_refresh {
+        return age_secs >= (poll_interval_secs.max(60) as i64);
+    }
+
+    if is_healthy_full_unused_standby(profile, snap) {
+        age_secs >= STANDBY_FULL_UNUSED_POLL_INTERVAL_SECS
+    } else {
+        age_secs >= STANDBY_NORMAL_POLL_INTERVAL_SECS
+    }
+}
+
+fn cached_result_for_profile(
+    profile: &AccountProfile,
+    backoff_until: Option<i64>,
+    now_secs: i64,
+) -> AccountQuotaRefreshResult {
+    let (claude_pct, gemini_pct) = profile
+        .quota
+        .as_ref()
+        .map(QuotaSnapshot::summary_percentages)
+        .unwrap_or((None, None));
+    let subscription_tier = profile
+        .quota
+        .as_ref()
+        .and_then(|q| q.subscription_tier.clone());
+    let is_blocked = profile.disabled
+        || profile.banned
+        || profile.validation_blocked
+        || profile.quota.as_ref().is_some_and(|q| q.is_forbidden);
+    let remaining_backoff = backoff_until
+        .filter(|&u| u > now_secs)
+        .map(|u| (u - now_secs) as u64);
+
+    let error = if let Some(secs) = remaining_backoff {
+        Some(format!(
+            "Rate-limit cooldown active ({}s remaining); using cached quota",
+            secs
+        ))
+    } else if is_blocked {
+        profile
+            .quota
+            .as_ref()
+            .and_then(|q| q.forbidden_reason.clone())
+    } else {
+        None
+    };
+
+    AccountQuotaRefreshResult {
+        account_id: profile.id.clone(),
+        email: profile.email.clone(),
+        ok: !is_blocked && remaining_backoff.is_none(),
+        claude_pct,
+        gemini_pct,
+        subscription_tier,
+        error,
+        validation_url: if profile.validation_blocked {
+            profile.validation_url.clone()
+        } else {
+            None
+        },
+        appeal_url: if profile.banned {
+            profile.appeal_url.clone()
+        } else {
+            None
+        },
+        cached: true,
+        retry_after_secs: remaining_backoff,
+    }
+}
+
+/// Returns `true` when `v1internal:loadCodeAssist` should be queried for this profile.
+/// Explicit manual refreshes always re-probe; passive polls reuse cached `project_id` +
+/// `subscription_tier` for up to 24 hours.
+pub fn should_probe_code_assist_tier(
+    profile: &AccountProfile,
+    passive: bool,
+    now_secs: i64,
+) -> bool {
+    if !passive {
+        return true;
+    }
+    let has_project = profile
+        .project_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_tier = profile
+        .quota
+        .as_ref()
+        .and_then(|q| q.subscription_tier.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+    let fresh = profile
+        .tier_checked_at
+        .is_some_and(|ts| now_secs >= ts && now_secs - ts < TIER_CACHE_TTL_SECS);
+    !(has_project && has_tier && fresh)
+}
+
+/// Parses an HTTP `Retry-After` header (integer seconds or HTTP-date) and clamps it to `[30, 900]` seconds.
+pub fn parse_retry_after_secs(
+    headers: &reqwest::header::HeaderMap,
+    now: chrono::DateTime<chrono::Utc>,
+) -> u64 {
+    let Some(raw) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return DEFAULT_RETRY_AFTER_SECS;
+    };
+
+    if let Ok(secs) = raw.parse::<u64>() {
+        return secs.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = dt.timestamp().saturating_sub(now.timestamp()).max(0) as u64;
+        return delta.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS);
+    }
+    DEFAULT_RETRY_AFTER_SECS
+}
+
+async fn persist_profile_if_exists(vault_root: &Path, profile: &AccountProfile) {
+    let root = vault_root.to_path_buf();
     let snapshot = profile.clone();
     let account_id = snapshot.id.clone();
     match tokio::task::spawn_blocking(move || {
-        let blocking_vault = Vault::open_at(vault_root)?;
+        let blocking_vault = Vault::open_at(root)?;
         blocking_vault.save_account_if_exists(&snapshot)
     })
     .await
@@ -221,11 +862,11 @@ fn is_terminal_oauth_refresh_error(lower_err: &str) -> bool {
 }
 
 async fn handle_refresh_grant_error(
-    vault: &Vault,
+    vault_root: &Path,
     profile: &mut AccountProfile,
     refresh_err: &str,
     profile_dirty: bool,
-) -> AccountQuotaRefreshResult {
+) -> SingleRefreshOutcome {
     let safe_err = crate::utils::redact::redact_secrets(refresh_err);
     let lower_err = safe_err.to_ascii_lowercase();
     if is_terminal_oauth_refresh_error(&lower_err) {
@@ -251,45 +892,12 @@ async fn handle_refresh_grant_error(
                 });
             }
         }
-        persist_profile_if_exists(vault, profile).await;
+        persist_profile_if_exists(vault_root, profile).await;
     } else if profile_dirty {
-        persist_profile_if_exists(vault, profile).await;
+        persist_profile_if_exists(vault_root, profile).await;
     }
-    AccountQuotaRefreshResult {
-        account_id: profile.id.clone(),
-        email: profile.email.clone(),
-        ok: false,
-        claude_pct: None,
-        gemini_pct: None,
-        subscription_tier: profile
-            .quota
-            .as_ref()
-            .and_then(|q| q.subscription_tier.clone()),
-        error: Some(safe_err),
-        validation_url: None,
-        appeal_url: None,
-    }
-}
-
-async fn refresh_single_profile(
-    http: &reqwest::Client,
-    vault: &Vault,
-    profile: &mut AccountProfile,
-    endpoints: &CloudCodeEndpoints<'_>,
-) -> AccountQuotaRefreshResult {
-    let mut grants_mutated = match ensure_fresh_grants(profile, false).await {
-        Ok(mutated) => mutated,
-        Err(refresh_err) => {
-            return handle_refresh_grant_error(vault, profile, &refresh_err, false).await;
-        }
-    };
-
-    let now = chrono::Utc::now().timestamp();
-    let Some((_, mut grant)) = select_fresh_quota_grant(profile, now) else {
-        if grants_mutated {
-            persist_profile_if_exists(vault, profile).await;
-        }
-        return AccountQuotaRefreshResult {
+    SingleRefreshOutcome {
+        result: AccountQuotaRefreshResult {
             account_id: profile.id.clone(),
             email: profile.email.clone(),
             ok: false,
@@ -299,18 +907,144 @@ async fn refresh_single_profile(
                 .quota
                 .as_ref()
                 .and_then(|q| q.subscription_tier.clone()),
-            error: Some("No active OAuth grant available".to_string()),
+            error: Some(safe_err),
             validation_url: None,
             appeal_url: None,
+            cached: false,
+            retry_after_secs: None,
+        },
+        profile: profile.clone(),
+        backoff_until: None,
+        clear_backoff: false,
+    }
+}
+
+async fn handle_rate_limited_outcome(
+    vault_root: &Path,
+    profile: &mut AccountProfile,
+    retry_after_secs: u64,
+    profile_dirty: bool,
+    preserved_tier: Option<String>,
+) -> SingleRefreshOutcome {
+    if profile_dirty {
+        persist_profile_if_exists(vault_root, profile).await;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let backoff_until = now.saturating_add(retry_after_secs as i64);
+    let (cached_claude, cached_gemini) = profile
+        .quota
+        .as_ref()
+        .map(QuotaSnapshot::summary_percentages)
+        .unwrap_or((None, None));
+    tracing::warn!(
+        account_id = %profile.id,
+        retry_after_secs,
+        "Cloud Code quota endpoint rate-limited (HTTP 429); preserving cached quota and backing off"
+    );
+    SingleRefreshOutcome {
+        result: AccountQuotaRefreshResult {
+            account_id: profile.id.clone(),
+            email: profile.email.clone(),
+            ok: false,
+            claude_pct: cached_claude,
+            gemini_pct: cached_gemini,
+            subscription_tier: preserved_tier,
+            error: Some(format!(
+                "Cloud Code quota endpoint rate-limited (HTTP 429); backing off for {}s",
+                retry_after_secs
+            )),
+            validation_url: None,
+            appeal_url: None,
+            cached: true,
+            retry_after_secs: Some(retry_after_secs),
+        },
+        profile: profile.clone(),
+        backoff_until: Some(backoff_until),
+        clear_backoff: false,
+    }
+}
+
+async fn refresh_single_profile(
+    http: &reqwest::Client,
+    vault_root: &Path,
+    profile: &mut AccountProfile,
+    endpoints: &OwnedCloudCodeEndpoints,
+    passive: bool,
+) -> SingleRefreshOutcome {
+    let mut grants_mutated = match ensure_fresh_grants(profile, false).await {
+        Ok(mutated) => mutated,
+        Err(refresh_err) => {
+            return handle_refresh_grant_error(vault_root, profile, &refresh_err, false).await;
+        }
+    };
+
+    let now = chrono::Utc::now().timestamp();
+    let Some((_, mut grant)) = select_fresh_quota_grant(profile, now) else {
+        if grants_mutated {
+            persist_profile_if_exists(vault_root, profile).await;
+        }
+        return SingleRefreshOutcome {
+            result: AccountQuotaRefreshResult {
+                account_id: profile.id.clone(),
+                email: profile.email.clone(),
+                ok: false,
+                claude_pct: None,
+                gemini_pct: None,
+                subscription_tier: profile
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.subscription_tier.clone()),
+                error: Some("No active OAuth grant available".to_string()),
+                validation_url: None,
+                appeal_url: None,
+                cached: false,
+                retry_after_secs: None,
+            },
+            profile: profile.clone(),
+            backoff_until: None,
+            clear_backoff: false,
         };
     };
 
     let ua = build_hub_user_agent();
-    let (mut discovered_proj, mut tier) =
-        probe_code_assist_tier(http, &grant.access_token, &ua, endpoints.load).await;
-    if let Some(ref pid) = discovered_proj {
-        profile.project_id = Some(pid.clone());
+    let load_refs = endpoints.load_refs();
+    let summary_refs = endpoints.summary_refs();
+    let models_refs = endpoints.models_refs();
+
+    let mut discovered_proj: Option<String> = None;
+    let mut tier: Option<String> = None;
+    let mut tier_probed = false;
+
+    if should_probe_code_assist_tier(profile, passive, now) {
+        tier_probed = true;
+        match probe_code_assist_tier(http, &grant.access_token, &ua, &load_refs).await {
+            Ok((p, t)) => {
+                discovered_proj = p;
+                tier = t;
+                if let Some(ref pid) = discovered_proj {
+                    profile.project_id = Some(pid.clone());
+                }
+                if discovered_proj.is_some() || tier.is_some() {
+                    profile.tier_checked_at = Some(now);
+                }
+            }
+            Err(retry_after_secs) => {
+                let preserved_tier = profile
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.subscription_tier.clone());
+                return handle_rate_limited_outcome(
+                    vault_root,
+                    profile,
+                    retry_after_secs,
+                    grants_mutated,
+                    preserved_tier,
+                )
+                .await;
+            }
+        }
     }
+
     let mut effective_project = profile
         .project_id
         .as_deref()
@@ -322,7 +1056,7 @@ async fn refresh_single_profile(
         &grant.access_token,
         &ua,
         &effective_project,
-        endpoints.quota_summary,
+        &summary_refs,
     )
     .await;
 
@@ -334,35 +1068,60 @@ async fn refresh_single_profile(
                 let Some((_, refreshed_grant)) = select_fresh_quota_grant(profile, retry_now)
                 else {
                     if grants_mutated || discovered_proj.is_some() {
-                        persist_profile_if_exists(vault, profile).await;
+                        persist_profile_if_exists(vault_root, profile).await;
                     }
-                    return AccountQuotaRefreshResult {
-                        account_id: profile.id.clone(),
-                        email: profile.email.clone(),
-                        ok: false,
-                        claude_pct: None,
-                        gemini_pct: None,
-                        subscription_tier: tier.clone().or_else(|| {
-                            profile
-                                .quota
-                                .as_ref()
-                                .and_then(|q| q.subscription_tier.clone())
-                        }),
-                        error: Some("No active OAuth grant available".to_string()),
-                        validation_url: None,
-                        appeal_url: None,
+                    return SingleRefreshOutcome {
+                        result: AccountQuotaRefreshResult {
+                            account_id: profile.id.clone(),
+                            email: profile.email.clone(),
+                            ok: false,
+                            claude_pct: None,
+                            gemini_pct: None,
+                            subscription_tier: tier.clone().or_else(|| {
+                                profile
+                                    .quota
+                                    .as_ref()
+                                    .and_then(|q| q.subscription_tier.clone())
+                            }),
+                            error: Some("No active OAuth grant available".to_string()),
+                            validation_url: None,
+                            appeal_url: None,
+                            cached: false,
+                            retry_after_secs: None,
+                        },
+                        profile: profile.clone(),
+                        backoff_until: None,
+                        clear_backoff: false,
                     };
                 };
                 grant = refreshed_grant;
-                if discovered_proj.is_none() && tier.is_none() {
-                    let (retry_proj, retry_tier) =
-                        probe_code_assist_tier(http, &grant.access_token, &ua, endpoints.load)
+                if tier_probed && discovered_proj.is_none() && tier.is_none() {
+                    match probe_code_assist_tier(http, &grant.access_token, &ua, &load_refs).await {
+                        Ok((retry_proj, retry_tier)) => {
+                            if let Some(ref pid) = retry_proj {
+                                profile.project_id = Some(pid.clone());
+                            }
+                            if retry_proj.is_some() || retry_tier.is_some() {
+                                profile.tier_checked_at = Some(retry_now);
+                            }
+                            discovered_proj = retry_proj;
+                            tier = retry_tier;
+                        }
+                        Err(retry_after_secs) => {
+                            let preserved_tier = profile
+                                .quota
+                                .as_ref()
+                                .and_then(|q| q.subscription_tier.clone());
+                            return handle_rate_limited_outcome(
+                                vault_root,
+                                profile,
+                                retry_after_secs,
+                                grants_mutated,
+                                preserved_tier,
+                            )
                             .await;
-                    if let Some(ref pid) = retry_proj {
-                        profile.project_id = Some(pid.clone());
+                        }
                     }
-                    discovered_proj = retry_proj;
-                    tier = retry_tier;
                 }
                 effective_project = profile
                     .project_id
@@ -374,13 +1133,13 @@ async fn refresh_single_profile(
                     &grant.access_token,
                     &ua,
                     &effective_project,
-                    endpoints.quota_summary,
+                    &summary_refs,
                 )
                 .await;
             }
             Err(refresh_err) => {
                 return handle_refresh_grant_error(
-                    vault,
+                    vault_root,
                     profile,
                     &refresh_err,
                     grants_mutated || discovered_proj.is_some(),
@@ -400,37 +1159,64 @@ async fn refresh_single_profile(
     });
 
     match summary_res {
-        Ok(groups) => {
+        Ok((groups, wire_models)) => {
             let (effective_groups, models) = if groups.is_empty() {
-                let models = query_available_models(
+                let models = match query_available_models(
                     http,
                     &grant.access_token,
                     &ua,
                     &effective_project,
-                    endpoints.available_models,
+                    &models_refs,
                 )
-                .await;
+                .await
+                {
+                    Ok(m) => m,
+                    Err(QuotaQueryError::RateLimited { retry_after_secs }) => {
+                        return handle_rate_limited_outcome(
+                            vault_root,
+                            profile,
+                            retry_after_secs,
+                            profile_dirty,
+                            preserved_tier,
+                        )
+                        .await;
+                    }
+                    Err(_) => Vec::new(),
+                };
                 if models.is_empty() {
                     if profile_dirty {
-                        persist_profile_if_exists(vault, profile).await;
+                        persist_profile_if_exists(vault_root, profile).await;
                     }
-                    return AccountQuotaRefreshResult {
-                        account_id: profile.id.clone(),
-                        email: profile.email.clone(),
-                        ok: false,
-                        claude_pct: None,
-                        gemini_pct: None,
-                        subscription_tier: preserved_tier,
-                        error: Some(
-                            "Cloud Code quota service returned no quota buckets".to_string(),
-                        ),
-                        validation_url: None,
-                        appeal_url: None,
+                    return SingleRefreshOutcome {
+                        result: AccountQuotaRefreshResult {
+                            account_id: profile.id.clone(),
+                            email: profile.email.clone(),
+                            ok: false,
+                            claude_pct: None,
+                            gemini_pct: None,
+                            subscription_tier: preserved_tier,
+                            error: Some(
+                                "Cloud Code quota service returned no quota buckets".to_string(),
+                            ),
+                            validation_url: None,
+                            appeal_url: None,
+                            cached: false,
+                            retry_after_secs: None,
+                        },
+                        profile: profile.clone(),
+                        backoff_until: None,
+                        clear_backoff: false,
                     };
                 }
                 (synthesize_groups_from_models(&models), models)
             } else {
-                (groups, Vec::new())
+                let prev_models = profile
+                    .quota
+                    .as_ref()
+                    .map(|q| q.models.as_slice())
+                    .unwrap_or(&[]);
+                let merged_models = merge_summary_models(&groups, wire_models, prev_models);
+                (groups, merged_models)
             };
             let snapshot = QuotaSnapshot {
                 groups: effective_groups,
@@ -447,19 +1233,36 @@ async fn refresh_single_profile(
             profile.validation_url = None;
             profile.appeal_url = None;
             profile.quota = Some(snapshot);
-            persist_profile_if_exists(vault, profile).await;
+            persist_profile_if_exists(vault_root, profile).await;
 
-            AccountQuotaRefreshResult {
-                account_id: profile.id.clone(),
-                email: profile.email.clone(),
-                ok: true,
-                claude_pct,
-                gemini_pct,
-                subscription_tier: sub_tier,
-                error: None,
-                validation_url: None,
-                appeal_url: None,
+            SingleRefreshOutcome {
+                result: AccountQuotaRefreshResult {
+                    account_id: profile.id.clone(),
+                    email: profile.email.clone(),
+                    ok: true,
+                    claude_pct,
+                    gemini_pct,
+                    subscription_tier: sub_tier,
+                    error: None,
+                    validation_url: None,
+                    appeal_url: None,
+                    cached: false,
+                    retry_after_secs: None,
+                },
+                profile: profile.clone(),
+                backoff_until: None,
+                clear_backoff: true,
             }
+        }
+        Err(QuotaQueryError::RateLimited { retry_after_secs }) => {
+            handle_rate_limited_outcome(
+                vault_root,
+                profile,
+                retry_after_secs,
+                profile_dirty,
+                preserved_tier,
+            )
+            .await
         }
         Err(QuotaQueryError::ValidationBlocked {
             reason,
@@ -490,21 +1293,28 @@ async fn refresh_single_profile(
                     });
                 }
             }
-            persist_profile_if_exists(vault, profile).await;
-            AccountQuotaRefreshResult {
-                account_id: profile.id.clone(),
-                email: profile.email.clone(),
-                ok: false,
-                claude_pct: None,
-                gemini_pct: None,
-                subscription_tier: profile
-                    .quota
-                    .as_ref()
-                    .and_then(|q| q.subscription_tier.clone())
-                    .or(tier),
-                error: Some(safe_reason),
-                validation_url,
-                appeal_url: None,
+            persist_profile_if_exists(vault_root, profile).await;
+            SingleRefreshOutcome {
+                result: AccountQuotaRefreshResult {
+                    account_id: profile.id.clone(),
+                    email: profile.email.clone(),
+                    ok: false,
+                    claude_pct: None,
+                    gemini_pct: None,
+                    subscription_tier: profile
+                        .quota
+                        .as_ref()
+                        .and_then(|q| q.subscription_tier.clone())
+                        .or(tier),
+                    error: Some(safe_reason),
+                    validation_url,
+                    appeal_url: None,
+                    cached: false,
+                    retry_after_secs: None,
+                },
+                profile: profile.clone(),
+                backoff_until: None,
+                clear_backoff: false,
             }
         }
         Err(QuotaQueryError::Suspended { reason, appeal_url }) => {
@@ -521,17 +1331,24 @@ async fn refresh_single_profile(
                 is_forbidden: true,
                 forbidden_reason: Some(safe_reason.clone()),
             });
-            persist_profile_if_exists(vault, profile).await;
-            AccountQuotaRefreshResult {
-                account_id: profile.id.clone(),
-                email: profile.email.clone(),
-                ok: false,
-                claude_pct: None,
-                gemini_pct: None,
-                subscription_tier: preserved_tier,
-                error: Some(safe_reason),
-                validation_url: None,
-                appeal_url,
+            persist_profile_if_exists(vault_root, profile).await;
+            SingleRefreshOutcome {
+                result: AccountQuotaRefreshResult {
+                    account_id: profile.id.clone(),
+                    email: profile.email.clone(),
+                    ok: false,
+                    claude_pct: None,
+                    gemini_pct: None,
+                    subscription_tier: preserved_tier,
+                    error: Some(safe_reason),
+                    validation_url: None,
+                    appeal_url,
+                    cached: false,
+                    retry_after_secs: None,
+                },
+                profile: profile.clone(),
+                backoff_until: None,
+                clear_backoff: false,
             }
         }
         Err(QuotaQueryError::Forbidden { reason }) => {
@@ -560,65 +1377,102 @@ async fn refresh_single_profile(
                     });
                 }
             }
-            persist_profile_if_exists(vault, profile).await;
-            AccountQuotaRefreshResult {
-                account_id: profile.id.clone(),
-                email: profile.email.clone(),
-                ok: false,
-                claude_pct: None,
-                gemini_pct: None,
-                subscription_tier: profile
-                    .quota
-                    .as_ref()
-                    .and_then(|q| q.subscription_tier.clone())
-                    .or(tier),
-                error: Some(safe_reason),
-                validation_url: None,
-                appeal_url: None,
+            persist_profile_if_exists(vault_root, profile).await;
+            SingleRefreshOutcome {
+                result: AccountQuotaRefreshResult {
+                    account_id: profile.id.clone(),
+                    email: profile.email.clone(),
+                    ok: false,
+                    claude_pct: None,
+                    gemini_pct: None,
+                    subscription_tier: profile
+                        .quota
+                        .as_ref()
+                        .and_then(|q| q.subscription_tier.clone())
+                        .or(tier),
+                    error: Some(safe_reason),
+                    validation_url: None,
+                    appeal_url: None,
+                    cached: false,
+                    retry_after_secs: None,
+                },
+                profile: profile.clone(),
+                backoff_until: None,
+                clear_backoff: false,
             }
         }
         Err(QuotaQueryError::Unauthorized) => {
             if profile_dirty {
-                persist_profile_if_exists(vault, profile).await;
+                persist_profile_if_exists(vault_root, profile).await;
             }
-            AccountQuotaRefreshResult {
-                account_id: profile.id.clone(),
-                email: profile.email.clone(),
-                ok: false,
-                claude_pct: None,
-                gemini_pct: None,
-                subscription_tier: preserved_tier,
-                error: Some(
-                    "Cloud Code quota endpoint rejected access token (HTTP 401 Unauthorized)"
-                        .to_string(),
-                ),
-                validation_url: None,
-                appeal_url: None,
-            }
-        }
-        Err(QuotaQueryError::Unavailable) => {
-            let models = query_available_models(
-                http,
-                &grant.access_token,
-                &ua,
-                &effective_project,
-                endpoints.available_models,
-            )
-            .await;
-            if models.is_empty() {
-                if profile_dirty {
-                    persist_profile_if_exists(vault, profile).await;
-                }
-                return AccountQuotaRefreshResult {
+            SingleRefreshOutcome {
+                result: AccountQuotaRefreshResult {
                     account_id: profile.id.clone(),
                     email: profile.email.clone(),
                     ok: false,
                     claude_pct: None,
                     gemini_pct: None,
                     subscription_tier: preserved_tier,
-                    error: Some("Cloud Code quota service returned no quota buckets".to_string()),
+                    error: Some(
+                        "Cloud Code quota endpoint rejected access token (HTTP 401 Unauthorized)"
+                            .to_string(),
+                    ),
                     validation_url: None,
                     appeal_url: None,
+                    cached: false,
+                    retry_after_secs: None,
+                },
+                profile: profile.clone(),
+                backoff_until: None,
+                clear_backoff: false,
+            }
+        }
+        Err(QuotaQueryError::Unavailable) => {
+            let models = match query_available_models(
+                http,
+                &grant.access_token,
+                &ua,
+                &effective_project,
+                &models_refs,
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(QuotaQueryError::RateLimited { retry_after_secs }) => {
+                    return handle_rate_limited_outcome(
+                        vault_root,
+                        profile,
+                        retry_after_secs,
+                        profile_dirty,
+                        preserved_tier,
+                    )
+                    .await;
+                }
+                Err(_) => Vec::new(),
+            };
+            if models.is_empty() {
+                if profile_dirty {
+                    persist_profile_if_exists(vault_root, profile).await;
+                }
+                return SingleRefreshOutcome {
+                    result: AccountQuotaRefreshResult {
+                        account_id: profile.id.clone(),
+                        email: profile.email.clone(),
+                        ok: false,
+                        claude_pct: None,
+                        gemini_pct: None,
+                        subscription_tier: preserved_tier,
+                        error: Some(
+                            "Cloud Code quota service returned no quota buckets".to_string(),
+                        ),
+                        validation_url: None,
+                        appeal_url: None,
+                        cached: false,
+                        retry_after_secs: None,
+                    },
+                    profile: profile.clone(),
+                    backoff_until: None,
+                    clear_backoff: false,
                 };
             }
             let synthesized_groups = synthesize_groups_from_models(&models);
@@ -637,17 +1491,24 @@ async fn refresh_single_profile(
             profile.validation_url = None;
             profile.appeal_url = None;
             profile.quota = Some(snapshot);
-            persist_profile_if_exists(vault, profile).await;
-            AccountQuotaRefreshResult {
-                account_id: profile.id.clone(),
-                email: profile.email.clone(),
-                ok: true,
-                claude_pct,
-                gemini_pct,
-                subscription_tier: sub_tier,
-                error: None,
-                validation_url: None,
-                appeal_url: None,
+            persist_profile_if_exists(vault_root, profile).await;
+            SingleRefreshOutcome {
+                result: AccountQuotaRefreshResult {
+                    account_id: profile.id.clone(),
+                    email: profile.email.clone(),
+                    ok: true,
+                    claude_pct,
+                    gemini_pct,
+                    subscription_tier: sub_tier,
+                    error: None,
+                    validation_url: None,
+                    appeal_url: None,
+                    cached: false,
+                    retry_after_secs: None,
+                },
+                profile: profile.clone(),
+                backoff_until: None,
+                clear_backoff: true,
             }
         }
     }
@@ -658,7 +1519,7 @@ async fn probe_code_assist_tier(
     token: &str,
     ua: &str,
     load_endpoints: &[&str],
-) -> (Option<String>, Option<String>) {
+) -> Result<(Option<String>, Option<String>), u64> {
     let req_body = json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
     for &url in load_endpoints {
         let Ok(resp) = http
@@ -671,6 +1532,10 @@ async fn probe_code_assist_tier(
         else {
             continue;
         };
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = parse_retry_after_secs(resp.headers(), chrono::Utc::now());
+            return Err(retry_after);
+        }
         if !resp.status().is_success() {
             continue;
         }
@@ -691,9 +1556,9 @@ async fn probe_code_assist_tier(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        return (proj, tier);
+        return Ok((proj, tier));
     }
-    (None, None)
+    Ok((None, None))
 }
 
 async fn query_grouped_summary(
@@ -702,7 +1567,7 @@ async fn query_grouped_summary(
     ua: &str,
     project_id: &str,
     summary_endpoints: &[&str],
-) -> Result<Vec<QuotaGroup>, QuotaQueryError> {
+) -> Result<(Vec<QuotaGroup>, Vec<ModelQuotaEntry>), QuotaQueryError> {
     let body = json!({ "project": project_id });
     let mut attach_consumer_header = project_id == CONSUMER_DEFAULT_PROJECT;
 
@@ -720,6 +1585,10 @@ async fn query_grouped_summary(
                 break;
             };
             let code = resp.status();
+            if code == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let retry_after_secs = parse_retry_after_secs(resp.headers(), chrono::Utc::now());
+                return Err(QuotaQueryError::RateLimited { retry_after_secs });
+            }
             if code == reqwest::StatusCode::UNAUTHORIZED {
                 return Err(QuotaQueryError::Unauthorized);
             }
@@ -762,44 +1631,214 @@ async fn query_grouped_summary(
             let Ok(parsed) = resp.json::<WireQuotaSummary>().await else {
                 break;
             };
-            let groups: Vec<QuotaGroup> = parsed
-                .groups
-                .into_iter()
-                .filter_map(|g| {
-                    let buckets: Vec<QuotaBucket> = g
-                        .buckets
-                        .into_iter()
-                        .filter_map(|b| {
-                            let fraction = b.remaining_fraction?;
-                            let id = b.bucket_id.unwrap_or_default();
-                            let win = b.window.unwrap_or_else(|| {
-                                let l = id.to_ascii_lowercase();
-                                if l.contains("week") || l.contains("7d") {
-                                    "weekly".to_string()
-                                } else {
-                                    "5h".to_string()
-                                }
+
+            let mut groups: Vec<QuotaGroup> = Vec::new();
+            let mut wire_models: Vec<ModelQuotaEntry> = Vec::new();
+
+            for g in parsed.groups {
+                let group_name = g.display_name.unwrap_or_else(|| "Models".to_string());
+                let group_model_ids: Vec<String> = g
+                    .model_ids
+                    .into_iter()
+                    .chain(g.models)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+
+                let mut buckets: Vec<QuotaBucket> = Vec::new();
+                let mut primary_bucket_pct: Option<(i32, Option<String>)> = None;
+
+                for b in g.buckets {
+                    let Some(fraction) = b.remaining_fraction else {
+                        continue;
+                    };
+                    let id = b.bucket_id.unwrap_or_default();
+                    let win = b.window.unwrap_or_else(|| {
+                        let l = id.to_ascii_lowercase();
+                        if l.contains("week") || l.contains("7d") {
+                            "weekly".to_string()
+                        } else {
+                            "5h".to_string()
+                        }
+                    });
+                    let clamped = fraction.clamp(0.0, 1.0);
+                    let pct = fraction_to_pct(clamped);
+                    let is_weekly = {
+                        let tag = format!("{} {}", win, id).to_ascii_lowercase();
+                        tag.contains("week") || tag.contains("7d")
+                    };
+
+                    if !is_weekly
+                        && primary_bucket_pct
+                            .as_ref()
+                            .map_or(true, |(cur, _)| pct < *cur)
+                    {
+                        primary_bucket_pct = Some((pct, b.reset_time.clone()));
+                    }
+
+                    for mid in b.model_ids.into_iter().chain(b.models) {
+                        let clean = mid.trim();
+                        if !clean.is_empty() && !is_weekly {
+                            wire_models.push(ModelQuotaEntry {
+                                model_id: clean.to_string(),
+                                display_name: b
+                                    .display_name
+                                    .clone()
+                                    .or_else(|| Some(group_name.clone())),
+                                remaining_pct: pct,
+                                reset_time: b.reset_time.clone(),
                             });
-                            Some(QuotaBucket {
-                                bucket_id: id,
-                                window: win,
-                                remaining_fraction: fraction.clamp(0.0, 1.0),
-                                reset_time: b.reset_time,
-                                display_name: b.display_name,
-                            })
-                        })
-                        .collect();
-                    (!buckets.is_empty()).then(|| QuotaGroup {
-                        display_name: g.display_name.unwrap_or_else(|| "Models".to_string()),
-                        buckets,
-                    })
-                })
-                .collect();
-            return Ok(groups);
+                        }
+                    }
+
+                    buckets.push(QuotaBucket {
+                        bucket_id: id,
+                        window: win,
+                        remaining_fraction: clamped,
+                        reset_time: b.reset_time,
+                        display_name: b.display_name,
+                    });
+                }
+
+                if buckets.is_empty() {
+                    continue;
+                }
+
+                if !group_model_ids.is_empty() {
+                    let (pct, reset_time) = primary_bucket_pct.unwrap_or_else(|| {
+                        let first = &buckets[0];
+                        (
+                            fraction_to_pct(first.remaining_fraction),
+                            first.reset_time.clone(),
+                        )
+                    });
+                    for mid in group_model_ids {
+                        wire_models.push(ModelQuotaEntry {
+                            model_id: mid,
+                            display_name: Some(group_name.clone()),
+                            remaining_pct: pct,
+                            reset_time: reset_time.clone(),
+                        });
+                    }
+                }
+
+                groups.push(QuotaGroup {
+                    display_name: group_name,
+                    buckets,
+                });
+            }
+
+            return Ok((groups, wire_models));
         }
     }
 
     Err(QuotaQueryError::Unavailable)
+}
+
+fn merge_summary_models(
+    groups: &[QuotaGroup],
+    wire_models: Vec<ModelQuotaEntry>,
+    previous_models: &[ModelQuotaEntry],
+) -> Vec<ModelQuotaEntry> {
+    let temp_snap = QuotaSnapshot {
+        groups: groups.to_vec(),
+        models: Vec::new(),
+        subscription_tier: None,
+        last_updated: 0,
+        is_forbidden: false,
+        forbidden_reason: None,
+    };
+    let (fresh_claude_pct, fresh_gemini_pct) = temp_snap.summary_percentages();
+
+    let mut out: Vec<ModelQuotaEntry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for entry in wire_models {
+        let key = entry.model_id.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            out.push(entry);
+        }
+    }
+
+    // Synthesize primary bucket entries from groups so `NamedModel` works reliably even
+    // when upstream `retrieveUserQuotaSummary` only returns grouped buckets.
+    for group in groups {
+        let mut added_non_weekly = false;
+        for bucket in &group.buckets {
+            let win_tag = format!("{} {}", bucket.window, bucket.bucket_id).to_ascii_lowercase();
+            if win_tag.contains("week") || win_tag.contains("7d") {
+                continue;
+            }
+            added_non_weekly = true;
+            let model_id = if bucket.bucket_id.trim().is_empty() {
+                group.display_name.clone()
+            } else {
+                bucket.bucket_id.clone()
+            };
+            let key = model_id.trim().to_ascii_lowercase();
+            if !key.is_empty() && seen.insert(key) {
+                out.push(ModelQuotaEntry {
+                    model_id,
+                    display_name: bucket
+                        .display_name
+                        .clone()
+                        .or_else(|| Some(group.display_name.clone())),
+                    remaining_pct: fraction_to_pct(bucket.remaining_fraction),
+                    reset_time: bucket.reset_time.clone(),
+                });
+            }
+        }
+        if !added_non_weekly {
+            if let Some(bucket) = group.buckets.first() {
+                let model_id = if bucket.bucket_id.trim().is_empty() {
+                    group.display_name.clone()
+                } else {
+                    bucket.bucket_id.clone()
+                };
+                let key = model_id.trim().to_ascii_lowercase();
+                if !key.is_empty() && seen.insert(key) {
+                    out.push(ModelQuotaEntry {
+                        model_id,
+                        display_name: bucket
+                            .display_name
+                            .clone()
+                            .or_else(|| Some(group.display_name.clone())),
+                        remaining_pct: fraction_to_pct(bucket.remaining_fraction),
+                        reset_time: bucket.reset_time.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Retain previously discovered per-model entries (e.g. from `fetchAvailableModels` or prior
+    // snapshots) and refresh their percentages from the latest matching pool summary.
+    for prev in previous_models {
+        let key = prev.model_id.trim().to_ascii_lowercase();
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        let sig = format!(
+            "{} {}",
+            prev.model_id,
+            prev.display_name.as_deref().unwrap_or_default()
+        );
+        let refreshed_pct = if is_claude_pool_signature(&sig) {
+            fresh_claude_pct.unwrap_or(prev.remaining_pct)
+        } else if is_gemini_pool_signature(&sig) {
+            fresh_gemini_pct.unwrap_or(prev.remaining_pct)
+        } else {
+            prev.remaining_pct
+        };
+        out.push(ModelQuotaEntry {
+            model_id: prev.model_id.clone(),
+            display_name: prev.display_name.clone(),
+            remaining_pct: refreshed_pct.clamp(0, 100),
+            reset_time: prev.reset_time.clone(),
+        });
+    }
+
+    out
 }
 
 fn synthesize_groups_from_models(models: &[ModelQuotaEntry]) -> Vec<QuotaGroup> {
@@ -811,20 +1850,12 @@ fn synthesize_groups_from_models(models: &[ModelQuotaEntry]) -> Vec<QuotaGroup> 
             "{} {}",
             m.model_id,
             m.display_name.as_deref().unwrap_or_default()
-        )
-        .to_ascii_lowercase();
-        if (sig.contains("claude")
-            || sig.contains("anthropic")
-            || sig.contains("3p")
-            || sig.contains("third")
-            || sig.contains("sonnet")
-            || sig.contains("opus")
-            || sig.contains("haiku")
-            || sig.contains("gpt"))
+        );
+        if is_claude_pool_signature(&sig)
             && best_claude.map_or(true, |cur| m.remaining_pct < cur.remaining_pct)
         {
             best_claude = Some(m);
-        } else if sig.contains("gemini")
+        } else if is_gemini_pool_signature(&sig)
             && best_gemini.map_or(true, |cur| m.remaining_pct < cur.remaining_pct)
         {
             best_gemini = Some(m);
@@ -865,7 +1896,7 @@ async fn query_available_models(
     ua: &str,
     project_id: &str,
     models_endpoints: &[&str],
-) -> Vec<ModelQuotaEntry> {
+) -> Result<Vec<ModelQuotaEntry>, QuotaQueryError> {
     let body = json!({ "project": project_id });
     for &endpoint in models_endpoints {
         let Ok(resp) = http
@@ -878,6 +1909,10 @@ async fn query_available_models(
         else {
             continue;
         };
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_after_secs = parse_retry_after_secs(resp.headers(), chrono::Utc::now());
+            return Err(QuotaQueryError::RateLimited { retry_after_secs });
+        }
         if !resp.status().is_success() {
             continue;
         }
@@ -910,10 +1945,10 @@ async fn query_available_models(
             });
         }
         if !entries.is_empty() {
-            return entries;
+            return Ok(entries);
         }
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 /// Extract and sanitize Google's account verification (`validation_url`) or suspension appeal

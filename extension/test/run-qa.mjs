@@ -6674,6 +6674,453 @@ async function runSuiteA() {
     assert.equal(alerts.isLowQuotaAlertMuted(legacyMuteMap, lowRolled, 1_001_000), false);
   });
 
+  await test('Elemental Model Pricing, cacheWrite Math, LiteLLM Collision/Offline Disk Cache, Argon/Haiku/GPT Pool Parity, Jittered Polling & Explorer Export', async () => {
+    litellmPricing.resetPricingCatalogForTests();
+    const now = new Date('2027-01-02T12:00:00.000Z');
+    const tsMs = now.getTime() - 60_000;
+
+    // 1. Elemental model classification & rates (never $0!)
+    assert.deepEqual(activityAggregator.classifyModel('Orchestrator (Carbon)'), {
+      displayName: 'Orchestrator (Carbon)',
+      family: 'gemini',
+    });
+    assert.deepEqual(activityAggregator.classifyModel('Orchestrator (Neon)'), {
+      displayName: 'Orchestrator (Neon)',
+      family: 'gemini',
+    });
+    assert.deepEqual(activityAggregator.classifyModel('Gemini Carbon (High)'), {
+      displayName: 'Gemini Carbon',
+      family: 'gemini',
+    });
+    assert.deepEqual(activityAggregator.classifyModel('gemini-4-neon'), {
+      displayName: 'Gemini Neon',
+      family: 'gemini',
+    });
+    assert.deepEqual(activityAggregator.classifyModel('gemini-argon'), {
+      displayName: 'Gemini Argon',
+      family: 'gemini',
+    });
+    assert.deepEqual(activityAggregator.classifyModel('Gemini Helium (High)'), {
+      displayName: 'Gemini Helium',
+      family: 'gemini',
+    });
+    assert.deepEqual(activityAggregator.classifyModel('gemini-4-hydrogen'), {
+      displayName: 'Gemini Hydrogen',
+      family: 'gemini',
+    });
+
+    const elementalConvos = {
+      'c-orch-carbon': {
+        mtimeMs: tsMs,
+        title: 'Orchestrator Carbon Task',
+        turns: [
+          {
+            // Gemini Pro default: input=2, output=12, cache=0.2, cacheWrite=2.5 ($/1M)
+            // cost = (100k*2 + 50k*12 + 200k*0.2 + 100k*2.5)/1e6 = (200k+600k+40k+250k)/1e6 = 1.09
+            inp: 100_000,
+            out: 50_000,
+            cache: 200_000,
+            cacheWrite: 100_000,
+            reas: 0,
+            model: 'Orchestrator (Carbon)',
+            tsMs,
+          },
+        ],
+      },
+      'c-helium': {
+        mtimeMs: tsMs,
+        title: 'Gemini Helium Task',
+        turns: [
+          {
+            // Gemini Flash default (NOT Pro!): input=0.5, output=3, cache=0.05
+            // cost = (1_000_000*0.5 + 100_000*3)/1e6 = 0.80
+            inp: 1_000_000,
+            out: 100_000,
+            cache: 0,
+            reas: 0,
+            model: 'Gemini Helium',
+            tsMs,
+          },
+        ],
+      },
+      'c-hydrogen': {
+        mtimeMs: tsMs,
+        title: 'Gemini Hydrogen Task',
+        turns: [
+          {
+            // Flash-Lite default: input=0.1, output=0.4
+            // cost = (1_000_000*0.1 + 1_000_000*0.4)/1e6 = 0.50
+            inp: 1_000_000,
+            out: 1_000_000,
+            cache: 0,
+            reas: 0,
+            model: 'gemini-4-hydrogen',
+            tsMs,
+          },
+        ],
+      },
+      'c-haiku': {
+        mtimeMs: tsMs,
+        title: 'Claude Haiku 4.5 Task',
+        turns: [
+          {
+            // Claude Haiku 4.5 default: input=1, output=5, cache=0.1, cacheWrite=1.25
+            // cost = (1_000_000*1 + 200_000*5 + 400_000*1.25)/1e6 = (1M + 1M + 500k)/1e6 = 2.50
+            inp: 1_000_000,
+            out: 200_000,
+            cache: 0,
+            cacheWrite: 400_000,
+            reas: 0,
+            model: 'claude-haiku-4.5',
+            tsMs,
+          },
+        ],
+      },
+    };
+
+    const orchAgg = activityAggregator.aggregateActivity(
+      { 'c-orch-carbon': elementalConvos['c-orch-carbon'] },
+      '24h',
+      activityAggregator.DEFAULT_RATES,
+      now,
+    );
+    assert.equal(orchAgg.estimatedCostUsd, 1.09, 'Orchestrator (Carbon) with cacheWrite must use Pro rates (never $0)');
+    assert.equal(orchAgg.cacheWriteTokens, 100_000);
+    assert.equal(orchAgg.totalTokens, 450_000);
+    assert.equal(orchAgg.cacheSavedUsd, 0.36, 'cacheSavedUsd must count cache reads only, not cache writes');
+
+    const heliumAgg = activityAggregator.aggregateActivity(
+      { 'c-helium': elementalConvos['c-helium'] },
+      '24h',
+      activityAggregator.DEFAULT_RATES,
+      now,
+    );
+    assert.equal(heliumAgg.estimatedCostUsd, 0.8, 'Gemini Helium must use Gemini Flash rate, NOT Pro');
+
+    const hydrogenAgg = activityAggregator.aggregateActivity(
+      { 'c-hydrogen': elementalConvos['c-hydrogen'] },
+      '24h',
+      activityAggregator.DEFAULT_RATES,
+      now,
+    );
+    assert.equal(hydrogenAgg.estimatedCostUsd, 0.5, 'Gemini Hydrogen must use Flash-Lite rate');
+
+    const haikuAgg = activityAggregator.aggregateActivity(
+      { 'c-haiku': elementalConvos['c-haiku'] },
+      '24h',
+      activityAggregator.DEFAULT_RATES,
+      now,
+    );
+    assert.equal(haikuAgg.estimatedCostUsd, 2.5, 'Haiku default must use Claude Haiku 4.5 ($1/$5 + $1.25 cacheWrite)');
+
+    // 2. LiteLLM collision fix (`gemini-3.1-pro` must NOT clobber `gemini-3-pro`) + offline disk cache hydration
+    const tempPricingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-litellm-cache-'));
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          'vertex_ai/gemini-3.1-pro': {
+            mode: 'chat',
+            input_cost_per_token: 0.000004,
+            output_cost_per_token: 0.00002,
+            cache_creation_input_token_cost: 0.000005,
+          },
+          'google/gemini-3-pro-preview': {
+            mode: 'chat',
+            input_cost_per_token: 0.000002,
+            output_cost_per_token: 0.000012,
+          },
+        }),
+      });
+      await litellmPricing.initPricingCatalog({ fsPath: tempPricingDir });
+      assert.equal(
+        litellmPricing.resolveLiteLlmPricing('gemini-3.1-pro')?.inputCostPerToken,
+        0.000004,
+      );
+      assert.equal(
+        litellmPricing.resolveLiteLlmPricing('gemini-3-pro')?.inputCostPerToken,
+        0.000002,
+        'gemini-3.1-pro must NOT overwrite gemini-3-pro in LiteLLM registry',
+      );
+      assert.equal(
+        litellmPricing.resolveLiteLlmPricing('gemini-3.2-pro')?.inputCostPerToken,
+        0.000002,
+        'Unknown minor version should fall back to gemini-3-pro at lookup time',
+      );
+      assert.ok(
+        fs.existsSync(path.join(tempPricingDir, 'litellm-pricing-cache.json')),
+        'initPricingCatalog must persist litellm-pricing-cache.json to globalStorageUri',
+      );
+
+      // Cold/offline restart: reset memory, fail network -> disk cache hydrates instantly!
+      litellmPricing.resetPricingCatalogForTests();
+      globalThis.fetch = async () => {
+        throw new Error('offline ECONNREFUSED');
+      };
+      await litellmPricing.initPricingCatalog({ fsPath: tempPricingDir });
+      assert.equal(
+        litellmPricing.resolveLiteLlmPricing('gemini-3.1-pro')?.cacheWriteCostPerToken,
+        0.000005,
+        'Offline cold start must hydrate cached LiteLLM rates from globalStorageUri',
+      );
+      assert.equal(
+        litellmPricing.resolveLiteLlmPricing('gemini-3-pro')?.inputCostPerToken,
+        0.000002,
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      litellmPricing.resetPricingCatalogForTests();
+      fs.rmSync(tempPricingDir, { recursive: true, force: true });
+    }
+
+    // 3. AccountCardBuilder `argon`, `haiku`, `gpt`, and `3Pro` non-collision alignment
+    const argonLocal = {
+      userStatus: {
+        email: 'argon@example.com',
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            { label: 'Gemini Argon', modelId: 'gemini-argon', quotaInfo: { remainingFraction: 0.42 } },
+            { label: 'Gemini 3Pro', modelId: 'gemini-3pro', quotaInfo: { remainingFraction: 0.65 } },
+            { label: 'Claude Haiku 4.5', modelId: 'claude-haiku-4-5', quotaInfo: { remainingFraction: 0.19 } },
+          ],
+        },
+      },
+    };
+    const argonAcc = {
+      id: 'acc-argon',
+      email: 'argon@example.com',
+      channels: ['unified'],
+      has_device_profile: true,
+      disabled: false,
+      banned: false,
+      validation_blocked: false,
+      active_on: ['ide'],
+      last_used: Math.floor(Date.now() / 1000),
+      quota: { last_updated: 1, is_forbidden: false, groups: [] },
+    };
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(argonAcc, argonLocal, Date.now(), 'gemini'),
+      42,
+      'Gemini Argon must classify into Gemini pool',
+    );
+    assert.equal(
+      cardBuilder.resolveLiveActivePoolPct(argonAcc, argonLocal, Date.now(), 'claude'),
+      19,
+      'Claude Haiku 4.5 must classify into Claude / 3P pool',
+    );
+
+    // 4. Jittered background polling bounds (±15%) + passive flag + dispose() zero-leak teardown
+    assert.equal(switcherController.computeJitteredPollDelayMs(60_000, () => 0), 51_000);
+    assert.equal(switcherController.computeJitteredPollDelayMs(60_000, () => 0.5), 60_000);
+    assert.equal(switcherController.computeJitteredPollDelayMs(60_000, () => 1), 69_000);
+
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    let scheduledPollCb = null;
+    let scheduledPollDelay = 0;
+    let clearedCount = 0;
+    const refreshQuotaCalls = [];
+    try {
+      globalThis.setTimeout = (fn, delay) => {
+        if (delay >= 20_000) {
+          scheduledPollCb = fn;
+          scheduledPollDelay = delay;
+          return { __mockPollTimer: true };
+        }
+        return origSetTimeout(fn, delay);
+      };
+      globalThis.clearTimeout = (handle) => {
+        if (handle && handle.__mockPollTimer) {
+          clearedCount++;
+          scheduledPollCb = null;
+          return;
+        }
+        return origClearTimeout(handle);
+      };
+
+      const fakeList = {
+        clients: { ide: { running: false }, classic: { running: false }, agy: { running: false } },
+        accounts: [],
+      };
+      const pollCore = {
+        ping: async () => ({ version: '1.1.0', os: 'win32', arch: 'x64', vault_dir: '/tmp', account_count: 0 }),
+        list: async () => fakeList,
+        hubStatus: async () => null,
+        captureCurrent: async () => ({ captured: [], warnings: [] }),
+        refreshQuotas: async (id, opts) => {
+          refreshQuotaCalls.push({ id, opts });
+          return { results: [], skipped_by_lease: Boolean(opts?.passive) };
+        },
+        recommendFallback: async () => ({ should_switch: false, reason: 'none' }),
+      };
+      const pollCfg = new configStore.ConfigStore({
+        globalState: { get: (_k, d) => d, update: async () => {} },
+      });
+      const pollOut = ctx.mockVscode.window.createOutputChannel();
+      const pollSb = new statusBar.SwitcherStatusBar();
+      const pollSidebar = new sidebarProvider.SidebarProvider(ctx.mockVscode.Uri.file(extDir), {
+        onReady: async () => {},
+        onRefresh: async () => {},
+        onCaptureCurrent: async () => {},
+        onAddAccount: async () => {},
+        onAddAccountByToken: async () => {},
+        onSwitchAccount: async () => {},
+        onReauthAccount: async () => {},
+        onAddAccountChannel: async () => {},
+        onCopyAccountToken: async () => {},
+        onRemoveAccount: async () => {},
+        onUpdateAutoSwitch: async () => {},
+        onSetActivityRange: async () => {},
+        onOpenActivityExplorer: async () => {},
+        onSetPollInterval: async () => {},
+      });
+      const pollExp = new activityExplorerPanel.ActivityExplorerPanel(ctx.mockVscode.Uri.file(extDir), {
+        onReady: async () => {},
+        onRefresh: async () => {},
+        onSetActivityRange: async () => {},
+      });
+      const pollAct = new activityService.ActivityService(pollCore, { fsPath: os.tmpdir() });
+      const pollCtrl = new switcherController.SwitcherController(
+        pollCore,
+        pollCfg,
+        pollSb,
+        pollAct,
+        pollSidebar,
+        pollExp,
+        pollOut,
+      );
+
+      await pollCtrl.initializeRuntime();
+      assert.ok(
+        scheduledPollDelay >= 51_000 && scheduledPollDelay <= 69_000,
+        `Background poll delay ${scheduledPollDelay}ms must stay within 60s ±15%`,
+      );
+      assert.equal(refreshQuotaCalls[0]?.opts?.passive, true, 'Startup passive refresh must pass passive: true');
+
+      // Manual refresh passes NO passive flag
+      await pollCtrl.refreshState(true);
+      assert.equal(refreshQuotaCalls[1]?.opts, undefined, 'Manual refreshState(true) must NOT pass passive flag');
+
+      // Firing background timer invokes passive refresh and reschedules
+      const tickFn = scheduledPollCb;
+      assert.ok(tickFn, 'Background setTimeout callback must be armed');
+      tickFn();
+      await new Promise((r) => origSetTimeout(r, 25));
+      assert.equal(refreshQuotaCalls[2]?.opts?.passive, true, 'Background poll tick must pass passive: true');
+      assert.ok(scheduledPollCb, 'Background poll tick must schedule next jittered setTimeout');
+
+      // dispose() cancels pending timer cleanly (zero leaks!)
+      pollCtrl.dispose();
+      assert.equal(scheduledPollCb, null, 'dispose() must clear active jittered pollTimer');
+      assert.ok(clearedCount >= 1);
+      pollSb.dispose();
+      pollSidebar.dispose();
+      pollExp.dispose();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+
+    // 5. Explorer CSV & JSON export validation, secret redaction, formula neutralization & showSaveDialog handler
+    assert.equal(sidebarProvider.isValidWebviewMessage({ type: 'exportActivity', format: 'csv' }), true);
+    assert.equal(sidebarProvider.isValidWebviewMessage({ type: 'exportActivity', format: 'json' }), true);
+    assert.equal(sidebarProvider.isValidWebviewMessage({ type: 'exportActivity', format: 'xml' }), false);
+
+    const dirtyExportSummary = {
+      ...orchAgg,
+      recentThreads: [
+        {
+          id: 'thr-secret-1',
+          title: '=HYPERLINK("http://evil") ya29.a0SUPER_SECRET_EXPORT_TOKEN_1234567890',
+          primaryModel: 'Orchestrator (Carbon)',
+          turns: 1,
+          tokens: 450_000,
+          costUsd: 1.09,
+          updatedAtMs: tsMs,
+        },
+      ],
+    };
+    const csvOut = activityAggregator.buildActivityExportCsv(dirtyExportSummary);
+    const jsonOut = activityAggregator.buildActivityExportJson(dirtyExportSummary, now);
+    assert.ok(!csvOut.includes('ya29.a0SUPER_SECRET_EXPORT_TOKEN'), 'CSV export must redact OAuth tokens');
+    assert.ok(!jsonOut.includes('ya29.a0SUPER_SECRET_EXPORT_TOKEN'), 'JSON export must redact OAuth tokens');
+    assert.ok(csvOut.includes("'=HYPERLINK("), 'CSV export must neutralize spreadsheet formula injection');
+    const parsedJson = JSON.parse(jsonOut);
+    assert.equal(parsedJson.schema, 'ag-account-switcher-activity-v1');
+    assert.equal(parsedJson.summary.estimatedCostUsd, 1.09);
+    assert.equal(parsedJson.summary.cacheWriteTokens, 100_000);
+
+    const exportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-explorer-export-'));
+    try {
+      const csvPath = path.join(exportDir, 'report.csv');
+      const jsonPath = path.join(exportDir, 'report.json');
+      const expCore = { convCatalog: async () => ({ items: [] }) };
+      const expCfg = new configStore.ConfigStore({
+        globalState: { get: (_k, d) => d, update: async () => {} },
+      });
+      const expOut = ctx.mockVscode.window.createOutputChannel();
+      const expSb = new statusBar.SwitcherStatusBar();
+      const expSidebar = new sidebarProvider.SidebarProvider(ctx.mockVscode.Uri.file(extDir), {
+        onReady: async () => {},
+        onRefresh: async () => {},
+        onCaptureCurrent: async () => {},
+        onAddAccount: async () => {},
+        onAddAccountByToken: async () => {},
+        onSwitchAccount: async () => {},
+        onReauthAccount: async () => {},
+        onAddAccountChannel: async () => {},
+        onCopyAccountToken: async () => {},
+        onRemoveAccount: async () => {},
+        onUpdateAutoSwitch: async () => {},
+        onSetActivityRange: async () => {},
+        onOpenActivityExplorer: async () => {},
+        onSetPollInterval: async () => {},
+      });
+      const expPanel = new activityExplorerPanel.ActivityExplorerPanel(ctx.mockVscode.Uri.file(extDir), {
+        onReady: async () => {},
+        onRefresh: async () => {},
+        onSetActivityRange: async () => {},
+        onExportActivity: async (fmt) => {
+          await expCtrl.exportActivity(fmt);
+        },
+      });
+      const expActSvc = new activityService.ActivityService(expCore, { fsPath: exportDir });
+      expActSvc.getCachedSummary = () => dirtyExportSummary;
+      const expCtrl = new switcherController.SwitcherController(
+        expCore,
+        expCfg,
+        expSb,
+        expActSvc,
+        expSidebar,
+        expPanel,
+        expOut,
+      );
+
+      ctx.setNextSaveDialogUri(ctx.mockVscode.Uri.file(csvPath));
+      await expCtrl.exportActivity('csv');
+      assert.ok(fs.existsSync(csvPath), 'exportActivity(csv) must write CSV file');
+      assert.ok(fs.readFileSync(csvPath, 'utf8').includes('Orchestrator (Carbon)'));
+
+      ctx.setNextSaveDialogUri(ctx.mockVscode.Uri.file(jsonPath));
+      await expCtrl.exportActivity('json');
+      assert.ok(fs.existsSync(jsonPath), 'exportActivity(json) must write JSON file');
+      assert.equal(JSON.parse(fs.readFileSync(jsonPath, 'utf8')).summary.estimatedCostUsd, 1.09);
+
+      // Cancelled dialog writes nothing and does not throw
+      ctx.setNextSaveDialogUri(undefined);
+      await expCtrl.exportActivity('csv');
+
+      expCtrl.dispose();
+      expSb.dispose();
+      expSidebar.dispose();
+      expPanel.dispose();
+    } finally {
+      fs.rmSync(exportDir, { recursive: true, force: true });
+    }
+  });
+
   return { cardBuilder, statusBarTooltip: ctx.mods.statusBarTooltip };
 }
 
@@ -8806,6 +9253,32 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         `document.querySelector('.explorer-shell')?.classList.contains('is-loading') || false`,
       );
       assert.equal(loadingCleared, false, 'Explorer loading=false must clear .explorer-shell.is-loading');
+
+      // Explorer Export CSV & Export JSON header buttons: visible, 0 overflow, post typed exportActivity message
+      const expExportCheck = await cdp.evalJson(`(() => {
+        window.__postedMessages = [];
+        const csvBtn = document.querySelector('.explorer-export-btn[data-format="csv"]');
+        const jsonBtn = document.querySelector('.explorer-export-btn[data-format="json"]');
+        if (csvBtn) csvBtn.click();
+        if (jsonBtn) jsonBtn.click();
+        return {
+          hasCsv: Boolean(csvBtn) && !csvBtn.disabled,
+          hasJson: Boolean(jsonBtn) && !jsonBtn.disabled,
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          posted: window.__postedMessages,
+        };
+      })()`);
+      assert.equal(expExportCheck.hasCsv, true, 'Explorer must render enabled Export CSV button when data exists');
+      assert.equal(expExportCheck.hasJson, true, 'Explorer must render enabled Export JSON button when data exists');
+      assert.equal(expExportCheck.overflow, false, 'Explorer header with Export buttons must have 0 horizontal overflow');
+      assert.deepEqual(
+        expExportCheck.posted,
+        [
+          { type: 'exportActivity', format: 'csv' },
+          { type: 'exportActivity', format: 'json' },
+        ],
+        'Clicking Export CSV & Export JSON must post typed exportActivity messages to Extension Host',
+      );
     });
 
     await test('Zero Console Errors & Zero Uncaught Page Exceptions across entire Chromium Suite B', () => {

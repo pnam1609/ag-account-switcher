@@ -145,6 +145,7 @@ mod tests {
             email: "bob@studio.dev".into(),
             display_name: None,
             project_id: None,
+            tier_checked_at: None,
             preferred_track: track,
             grants,
             telemetry: None,

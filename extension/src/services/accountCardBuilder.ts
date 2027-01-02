@@ -17,8 +17,8 @@ import type {
 } from '../core/types';
 import { parseUserTier } from '../utils/lsTypes';
 
-const THIRD_PARTY_RE = /3p|third|gpt|claude|anthropic|sonnet|opus|haiku/i;
-const GEMINI_FAMILY_RE = /gemini|orchestrator|neon|carbon|helium|hydrogen/i;
+const THIRD_PARTY_RE = /(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])|third|gpt|claude|anthropic|sonnet|opus|haiku/i;
+const GEMINI_FAMILY_RE = /gemini|orchestrator|neon|carbon|helium|hydrogen|argon/i;
 const INTERNAL_MODEL_RE = /tab_|chat_\d+/i;
 const WEEKLY_WINDOW_RE = /7d|week/i;
 
