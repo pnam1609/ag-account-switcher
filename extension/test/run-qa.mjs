@@ -5720,8 +5720,9 @@ async function runSuiteA() {
       ['publish-openvsx', publishOvsxSection],
     ]) {
       assert.ok(
-        section.includes('ref: ${{ needs.resolve-release.outputs.tag }}'),
-        `${jobName} must checkout the immutable release tag via actions/checkout`,
+        section.includes('ref: ${{ github.sha }}') &&
+          !section.includes('ref: ${{ needs.resolve-release.outputs.tag }}'),
+        `${jobName} must checkout the immutable workflow commit (\${{ github.sha }}) for lockfile-pinned CLIs so historical tags without devDependencies vsce/ovsx can also be republished`,
       );
       const installStepMatch =
         /- name: Install lockfile-pinned Marketplace CLIs[\s\S]*?(?=\n      - name:|$)/.exec(section);
