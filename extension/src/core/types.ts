@@ -10,6 +10,7 @@
 export type TransportProtocol = 'http' | 'https';
 export type ActivityRange = 'all' | '30d' | '7d' | '24h';
 export type AutoSwitchPoolMode = 'claude' | 'gemini' | 'any';
+export type StatusBarPoolMode = 'auto' | 'gemini' | 'claude' | 'both' | 'iconOnly';
 export type ModelFamily = 'other' | 'claude' | 'gemini';
 export type SidebarTabId = 'activity' | 'accounts';
 export type QuotaWindowKind = 'weekly' | '5h' | string;
@@ -63,6 +64,7 @@ export type WebviewToExtensionMessage =
   | { ms: number; type: 'setPollInterval' }
   | { type: 'openActivityExplorer' }
   | { range: ActivityRange; type: 'setActivityRange' }
+  | { accountId: string; type: 'setAccountLabel' }
   | { accountId: string; type: 'addAccountChannel' }
   | { accountId: string; type: 'copyAccountToken' }
   | { patch: Partial<AutoSwitchConfigView>; type: 'updateAutoSwitch' }
@@ -229,6 +231,7 @@ export interface AccountCard extends AccountTierIdentity, AccountLifecycleFlags 
   resetTime: string;
   quotaGroups?: Array<QuotaSummaryGroup>;
   trackingId?: string;
+  label?: string;
   name?: string;
   email: string;
   id: string;

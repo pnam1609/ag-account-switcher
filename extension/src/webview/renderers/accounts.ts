@@ -26,11 +26,13 @@ import {
   ICON_CHEVRON_DOWN_SM,
   ICON_CHEVRON_RIGHT,
   ICON_CLOCK,
+  ICON_CLOSE,
   ICON_ERROR,
   ICON_KEY,
   ICON_MORE,
   ICON_ORBIT,
   ICON_SWAP,
+  ICON_TAG,
   ICON_TRASH,
   ICON_WARN,
 } from '../icons';
@@ -49,6 +51,32 @@ export interface AccountsRenderOptions {
   openCardMenuId: string | null;
   claudeFoldOpen: boolean;
   expandedStandbyIds: ReadonlySet<string>;
+  standbyFilter: string;
+}
+
+const STANDBY_FILTER_MIN_COUNT = 6;
+
+function renderAccountIdentity(
+  email: string,
+  label: string | undefined,
+  variant: 'hero' | 'standby',
+): string {
+  const safeEmail = escHtml(email);
+  const cleanLabel = typeof label === 'string' ? label.trim() : '';
+  const emailCls = variant === 'hero' ? 'acct-email hero-email' : 'acct-email';
+  if (!cleanLabel) {
+    return `<span class="${emailCls}" translate="no" title="${safeEmail}">${safeEmail}</span>`;
+  }
+  const safeLabel = escHtml(cleanLabel);
+  const fullTitle = `${safeLabel} · ${safeEmail}`;
+  const labelCls = variant === 'hero' ? 'acct-label hero-label' : 'acct-label';
+  const wrapCls = variant === 'hero' ? 'acct-identity hero-identity' : 'acct-identity';
+  return (
+    `<span class="${wrapCls}" title="${fullTitle}">` +
+    `<span class="${labelCls}">${safeLabel}</span>` +
+    `<span class="${emailCls} is-sub" translate="no">${safeEmail}</span>` +
+    `</span>`
+  );
 }
 
 function renderCardMenuControl(
@@ -70,6 +98,9 @@ function renderCardMenuControl(
     `title="Authorize Unified 2.40+, Google Cloud / Vertex AI Enterprise, or Standard OAuth channel for ${safeEmail}">` +
     `${ICON_CHANNEL}` +
     `<span class="card-menu-copy"><span class="card-menu-title">Add OAuth Channel</span><span class="card-menu-sub">Unified 2.40+ · Enterprise</span></span>` +
+    `</button>` +
+    `<button type="button" class="card-menu-opt" role="menuitem" data-action="set-account-label" data-id="${safeTrackingId}">` +
+    `${ICON_TAG}<span>Set Label…</span>` +
     `</button>` +
     `<button type="button" class="card-menu-opt" role="menuitem" data-action="copy-account-token" data-id="${safeTrackingId}">` +
     `${ICON_KEY}<span>Copy Refresh Token</span>` +
@@ -341,7 +372,7 @@ function renderHeroCard(
     `<article class="hero-card${blockedUi ? ' is-blocked' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}" aria-label="Active account ${safeEmail}">` +
     `<div class="hero-header">` +
     `<span class="active-dot${blockedUi ? ' is-error' : ''}" aria-hidden="true" title="${blockedUi ? 'Active account needs attention' : 'Active account'}"></span>` +
-    `<span class="acct-email hero-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
+    renderAccountIdentity(card.email, card.label, 'hero') +
     `<span class="tier-pill tier-${tier.variant}" title="${escHtml(tier.tooltip)}">${escHtml(tier.label)}</span>` +
     rightMeta +
     `</div>` +
@@ -380,7 +411,7 @@ function renderStandbyCard(
       `<article class="standby-card is-blocked${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}">` +
       `<div class="standby-top">` +
       `<span class="lead-ico is-error">${ICON_ERROR}</span>` +
-      `<span class="acct-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
+      renderAccountIdentity(card.email, card.label, 'standby') +
       `<span class="tier-pill tier-${tier.variant}" title="${escHtml(tier.tooltip)}">${escHtml(tier.label)}</span>` +
       actionHtml +
       `</div>` +
@@ -454,7 +485,7 @@ function renderStandbyCard(
     `<button type="button" class="standby-toggle-btn" data-action="toggle-standby-expand" data-id="${safeId}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="${extraId}" title="${isExpanded ? 'Hide Claude 5h/7d quotas' : 'Show Claude 5h/7d quotas'}">` +
     `<span class="standby-chev">${ICON_CHEVRON_RIGHT}</span>` +
     leadSeverityHtml +
-    `<span class="acct-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
+    renderAccountIdentity(card.email, card.label, 'standby') +
     stateTag +
     `</button>` +
     `<span class="tier-pill tier-${tier.variant}" title="${escHtml(tier.tooltip)}">${escHtml(tier.label)}</span>` +
@@ -502,21 +533,50 @@ export function renderAccountsTab(
     }
 
     if (standbyCards.length > 0) {
-      const standbyRows = standbyCards
-        .map((card) =>
-          renderStandbyCard(
-            card,
-            threshold,
-            opts.expandedStandbyIds.has(card.id),
-            opts.openCardMenuId,
-          ),
-        )
-        .join('');
+      const showFilter = standbyCards.length >= STANDBY_FILTER_MIN_COUNT;
+      const rawFilter = showFilter ? opts.standbyFilter : '';
+      const needle = rawFilter.trim().toLowerCase();
+      const visibleStandby = needle
+        ? standbyCards.filter(
+            (card) =>
+              card.email.toLowerCase().includes(needle) ||
+              (card.label ? card.label.toLowerCase().includes(needle) : false),
+          )
+        : standbyCards;
+
+      const filterHtml = showFilter
+        ? `<div class="standby-filter-wrap">` +
+          `<input type="text" id="standbyFilterInput" class="standby-filter-input" data-action="filter-standby" ` +
+          `value="${escHtml(rawFilter)}" placeholder="Filter accounts…" aria-label="Filter standby accounts" spellcheck="false" autocomplete="off" />` +
+          (rawFilter
+            ? `<button type="button" class="icon-dismiss-btn standby-filter-clear" data-action="clear-standby-filter" aria-label="Clear account filter" title="Clear filter">${ICON_CLOSE}</button>`
+            : '') +
+          `</div>`
+        : '';
+
+      const standbyRows =
+        visibleStandby.length > 0
+          ? visibleStandby
+              .map((card) =>
+                renderStandbyCard(
+                  card,
+                  threshold,
+                  opts.expandedStandbyIds.has(card.id),
+                  opts.openCardMenuId,
+                ),
+              )
+              .join('')
+          : `<div class="standby-filter-empty">No matching accounts.</div>`;
+
+      const countText = needle
+        ? `STANDBY · ${visibleStandby.length} / ${standbyCards.length}`
+        : `STANDBY · ${standbyCards.length}`;
 
       parts.push(
         `<section class="standby-section" aria-label="Standby accounts">` +
+        filterHtml +
         `<div class="section-hdr">` +
-        `<span class="section-title tabular-nums">STANDBY · ${standbyCards.length}</span>` +
+        `<span class="section-title tabular-nums">${escHtml(countText)}</span>` +
         `</div>` +
         `<div class="standby-list">${standbyRows}</div>` +
         `</section>`,

@@ -74,13 +74,14 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
     await wb.saveEvidenceScreenshot('02-sidebar-swap-completed');
   });
 
-  e2e('opens native QuickPick on Status Bar click, pins Active first, sorts Standby by quota, and switches', async ({
+  e2e('opens native QuickPick on Status Bar click, pins Active first, sorts Standby by pool quota, treats active-healthy Enter as no-op, and switches', async ({
     wb,
     page,
     sidebar,
   }) => {
     const [alpha, beta, gamma] = DEFAULT_MOCK_ACCOUNTS;
-    // Seed with Gamma (44%) active so Standby has Alpha (92%) sorted above Beta (86%)
+    // Seed with Gamma (G 44% / C 35%) active; under default autoSwitchPool="any",
+    // Standby Beta (min(86, 89) = 86%) sorts above Alpha (min(92, 64) = 64%).
     await wb.seedAccounts(seedThreeStandardAccounts(), gamma.email);
 
     const statusBar = page.locator('.statusbar-item').filter({ hasText: '5h: 44% · 7d: 76%' }).first();
@@ -92,13 +93,25 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
 
     const rowTexts = await qpWidget.locator('.quick-input-list .monaco-list-row').allTextContents();
     const gammaIdx = rowTexts.findIndex((t) => t.includes(gamma.email));
-    const alphaIdx = rowTexts.findIndex((t) => t.includes(alpha.email));
     const betaIdx = rowTexts.findIndex((t) => t.includes(beta.email));
+    const alphaIdx = rowTexts.findIndex((t) => t.includes(alpha.email));
 
     expect(gammaIdx).toBeGreaterThanOrEqual(0);
-    expect(alphaIdx).toBeGreaterThan(gammaIdx);
-    expect(betaIdx).toBeGreaterThan(alphaIdx);
+    expect(betaIdx).toBeGreaterThan(gammaIdx);
+    expect(alphaIdx).toBeGreaterThan(betaIdx);
 
+    // Clicking already-active healthy Gamma closes QuickPick cleanly without switching
+    await qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: gamma.email })
+      .first()
+      .click();
+    await expect(qpWidget).toBeHidden();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(gamma.email);
+
+    // Re-open QuickPick and select Beta -> switches cleanly
+    await statusBar.click();
+    await expect(qpWidget).toBeVisible();
     await qpWidget
       .locator('.quick-input-list .monaco-list-row')
       .filter({ hasText: beta.email })
@@ -402,5 +415,67 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
     await cpRemovePromise;
     await expect(sidebar.locator('[data-account-id="acc-alpha"]')).toHaveCount(0);
     await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+  });
+
+  e2e('supports [⋯] -> Set Label… in Sidebar & QuickPick, 1-keystroke switchNextHealthy, and redacted copyDiagnostics', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha, beta, gamma] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
+
+    // 1. Open Beta's [⋯] overflow menu -> click Set Label… -> submit "Work Main"
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="toggle-card-menu"]')
+      .click();
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="set-account-label"]')
+      .click();
+
+    const inputBox = page.locator('.quick-input-widget input.input');
+    await expect(inputBox).toBeVisible();
+    await inputBox.fill('Work Main');
+    await page.keyboard.press('Enter');
+
+    await expect(
+      sidebar.locator('.standby-card[data-account-id="acc-beta"] .acct-label'),
+    ).toHaveText('Work Main');
+    await expect(
+      sidebar.locator('.standby-card[data-account-id="acc-beta"] .acct-email'),
+    ).toHaveText(beta.email);
+
+    // 2. Verify QuickPick shows "Work Main · <beta.email>" and Claude reset countdown
+    void wb.executeCommand('antigravitySwitcher.openQuickPick');
+    const qpWidget = page.locator('.quick-input-widget');
+    await expect(qpWidget).toBeVisible();
+    const betaQpRow = qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: `Work Main · ${beta.email}` })
+      .first();
+    await expect(betaQpRow).toBeVisible();
+    await expect(betaQpRow).toContainText('Claude 5h:');
+    await page.keyboard.press('Escape');
+    await expect(qpWidget).toBeHidden();
+
+    // 3. 1-keystroke switchNextHealthy rotates from Alpha to top healthy standby Beta (min(86,89)=86% > Gamma 35%)
+    await wb.executeCommand('antigravitySwitcher.switchNextHealthy');
+    await expect(sidebar.locator('.hero-card .hero-label')).toHaveText('Work Main');
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+
+    // 4. copyDiagnostics writes strictly redacted Markdown report to sandbox clipboard with zero emails/tokens
+    await wb.executeCommand('antigravitySwitcher.copyDiagnostics');
+    await expect
+      .poll(() => wb.readSandboxClipboard())
+      .toContain('AG Account Switcher — Redacted Diagnostic Report');
+    const report = wb.readSandboxClipboard();
+    expect(report).toContain('total=3, healthy=3, blocked=0');
+    expect(report).toContain('statusBarPool=auto');
+    for (const acc of [alpha, beta, gamma]) {
+      expect(report).not.toContain(acc.email);
+      expect(report).not.toContain(acc.refreshToken);
+    }
+    expect(report).not.toMatch(/ya29\.[A-Za-z0-9._-]{6,}/);
+    expect(report).not.toMatch(/1\/\/[A-Za-z0-9._-]{6,}/);
   });
 });

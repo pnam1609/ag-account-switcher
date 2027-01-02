@@ -48,6 +48,9 @@ export function activate(context: vscode.ExtensionContext): void {
       onReauthAccount: async (accountId) => {
         await controller.verifyOrReauthAccount(accountId);
       },
+      onSetAccountLabel: async (accountId) => {
+        await vscode.commands.executeCommand('antigravitySwitcher.setAccountLabel', { accountId });
+      },
       onAddAccountChannel: async (accountId) => {
         await vscode.commands.executeCommand('antigravitySwitcher.addAccountChannel', { accountId });
       },
@@ -101,6 +104,11 @@ export function activate(context: vscode.ExtensionContext): void {
     { webviewOptions: { retainContextWhenHidden: false } },
   );
 
+  const extensionVersion =
+    typeof (context.extension.packageJSON as { version?: unknown } | undefined)?.version === 'string'
+      ? ((context.extension.packageJSON as { version: string }).version)
+      : 'unknown';
+
   context.subscriptions.push(
     loggerAttachment,
     output,
@@ -110,7 +118,7 @@ export function activate(context: vscode.ExtensionContext): void {
     controller,
     webviewRegistration,
     vscode.workspace.onDidChangeConfiguration((e) => controller.handleConfigurationChange(e)),
-    ...registerCommands(controller, context.extension.id),
+    ...registerCommands(controller, context.extension.id, extensionVersion),
   );
 
   void initPricingCatalog().catch(() => undefined);
