@@ -1,7 +1,9 @@
 use ag_switcher_core::activity;
 use ag_switcher_core::auth;
-use ag_switcher_core::domain::GrantTrack;
-use ag_switcher_core::policy::{select_failover_candidate_with_live_pct, MonitoredQuotaPool};
+use ag_switcher_core::domain::{AccountProfile, GrantTrack};
+use ag_switcher_core::policy::{
+    select_failover_candidate, select_failover_candidate_with_live_pct, MonitoredQuotaPool,
+};
 use ag_switcher_core::protocol::{
     AccountView, CopyTokenResponse, ListResponse, PingResponse, ResponseEnvelope,
 };
@@ -636,11 +638,62 @@ fn handle_conv_catalog(json_mode: bool) -> ExitCode {
     }
 }
 
+fn extract_switch_target_selector<'a>(args: &'a [&'a str]) -> Result<Option<&'a str>, String> {
+    match lookup_flag_value(args, "--id") {
+        FlagValue::Present(val) => return Ok(Some(val)),
+        FlagValue::MissingValue => {
+            return Err("Missing value for --id <account_id|email>".to_string());
+        }
+        FlagValue::Absent => {}
+    }
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx];
+        if matches!(arg, "--host-pid" | "--threshold" | "--pool" | "--min-gain") {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return Ok(Some(arg));
+    }
+    Ok(None)
+}
+
+fn resolve_switch_account_id(
+    profiles: &[AccountProfile],
+    selector: &str,
+) -> Result<String, String> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err("Missing account ID or email.".to_string());
+    }
+    if let Some(exact_id) = profiles.iter().find(|p| p.id == trimmed) {
+        return Ok(exact_id.id.clone());
+    }
+    let email_matches: Vec<&AccountProfile> = profiles
+        .iter()
+        .filter(|p| p.email.eq_ignore_ascii_case(trimmed))
+        .collect();
+    match email_matches.as_slice() {
+        [single] => Ok(single.id.clone()),
+        [] => Err(format!("Account '{}' not found by ID or email.", trimmed)),
+        many => {
+            let ids: Vec<&str> = many.iter().map(|p| p.id.as_str()).collect();
+            Err(format!(
+                "Ambiguous email '{}': matched {} accounts ({}). Specify the exact account ID instead.",
+                trimmed,
+                many.len(),
+                ids.join(", ")
+            ))
+        }
+    }
+}
+
 async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
-    let id = match required_flag_or_positional(args, "--id", "<account_id>") {
-        Ok(id) => id,
-        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
-    };
     if args
         .iter()
         .any(|&a| a == "--targets" || a.starts_with("--targets="))
@@ -674,15 +727,112 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
             );
         }
     };
+    let pool_arg = match optional_flag_value(args, "--pool") {
+        Ok(v) => v,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
+    let threshold: i32 = match lookup_flag_value(args, "--threshold") {
+        FlagValue::Absent => 5,
+        FlagValue::Present(raw) => match raw.parse::<i32>() {
+            Ok(val) => val.clamp(0, 100),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --threshold (expected integer 0..100)",
+                );
+            }
+        },
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --threshold (expected integer 0..100)",
+            );
+        }
+    };
+    let min_gain: i32 = match lookup_flag_value(args, "--min-gain") {
+        FlagValue::Absent => 10,
+        FlagValue::Present(raw) => match raw.parse::<i32>() {
+            Ok(val) => val.clamp(0, 100),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --min-gain (expected integer 0..100)",
+                );
+            }
+        },
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --min-gain (expected integer 0..100)",
+            );
+        }
+    };
+
+    let target_selector = match extract_switch_target_selector(args) {
+        Ok(sel) => sel,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
+    if target_selector.is_none() && !is_auto {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "Missing required --id <account_id|email> (or pass --auto)",
+        );
+    }
 
     let vault = match Vault::open_default() {
         Ok(v) => v,
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
     };
 
+    let resolved_id = if let Some(selector) = target_selector {
+        let profiles = match vault.list_accounts() {
+            Ok(list) => list,
+            Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
+        };
+        // Exact profile ID matches go straight through (keeping Extension Host `--id <id> --auto`
+        // semantics 100% unchanged); otherwise resolve exact case-insensitive email match.
+        match resolve_switch_account_id(&profiles, selector) {
+            Ok(id) => id,
+            Err(msg) => return emit_error(json_mode, "SWITCH_FAILED", &msg),
+        }
+    } else {
+        // Standalone `ag-switcher-core switch --auto` (without `--id`): evaluate failover policy
+        // (defaults: threshold 5, pool Any, min_gain 10, excluding current active account).
+        let profiles = match vault.list_accounts() {
+            Ok(list) => list,
+            Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
+        };
+        let tombstones = vault.suppressed_fingerprints();
+        let clients = targets::detect_clients_status_with_profiles(&profiles, &tombstones);
+        let active_id = clients
+            .ide
+            .active_account_id
+            .or(clients.classic.active_account_id)
+            .or(clients.agy.active_account_id)
+            .or_else(|| vault.last_active_account_id());
+        let pool = MonitoredQuotaPool::from_arg(pool_arg);
+        let rec =
+            select_failover_candidate(&profiles, active_id.as_deref(), &pool, threshold, min_gain);
+        match (rec.should_switch, rec.candidate_id) {
+            (true, Some(cand_id)) => cand_id,
+            _ => {
+                return emit_error(
+                    json_mode,
+                    "NO_FAILOVER_CANDIDATE",
+                    &format!("Auto-switch skipped: {}", rec.reason),
+                );
+            }
+        }
+    };
+
     match targets::execute_account_switch_with_options(
         &vault,
-        id,
+        &resolved_id,
         sync_wsl,
         is_auto,
         initiator_host_pid,
@@ -998,7 +1148,7 @@ fn print_help() {
            capture            Capture active account(s) from local IDE / Desktop / Keyring\n\
            oauth-login        Authenticate via Google OAuth PKCE (Standard / Unified / GCP)\n\
            add-token          Add or merge an account using a refresh_token or JSON payload (stdin)\n\
-           switch             1-Click Sync All (in-place Hub Hot-Reconnect, sibling sync & WSL)\n\
+           switch             1-Click Sync All (<id|email>, --id <id|email>, or --auto failover; Hub Hot-Reconnect & WSL)\n\
            quota              Fetch fresh Claude & Gemini quota percentages (--passive for tiered background polling)\n\
            conv-catalog       List local conversations and resolved titles from SQLite / brain artifacts\n\
            copy-token         Copy an account's refresh token directly to the OS clipboard (--id <id>)\n\
@@ -1007,4 +1157,99 @@ fn print_help() {
            import-backup      Import backup archive",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ag_switcher_core::domain::OAuthGrant;
+    use std::collections::BTreeMap;
+
+    fn mk_prof(id: &str, email: &str) -> AccountProfile {
+        let mut grants = BTreeMap::new();
+        grants.insert(
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: "ya29.test".into(),
+                refresh_token: format!("1//0g_{}", id),
+                expires_in: 3600,
+                expires_at: 1_950_000_000,
+                token_type: "Bearer".into(),
+                id_token: None,
+            },
+        );
+        AccountProfile {
+            id: id.into(),
+            email: email.into(),
+            display_name: None,
+            project_id: None,
+            preferred_track: GrantTrack::Unified,
+            grants,
+            telemetry: None,
+            quota: None,
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
+            tier_checked_at: None,
+            created_at: 1,
+            last_used: 1,
+        }
+    }
+
+    #[test]
+    fn extract_switch_target_selector_handles_flag_positional_and_auto_modes() {
+        assert_eq!(
+            extract_switch_target_selector(&["--id", "acc-1", "--auto"]).unwrap(),
+            Some("acc-1")
+        );
+        assert_eq!(
+            extract_switch_target_selector(&["--id=alice@example.com"]).unwrap(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            extract_switch_target_selector(&["--sync-wsl", "alice@example.com"]).unwrap(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            extract_switch_target_selector(&["--host-pid", "4242", "alice@example.com"]).unwrap(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            extract_switch_target_selector(&["--auto", "--sync-wsl"]).unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_switch_target_selector(&["--auto", "--threshold", "10", "--pool", "gemini"])
+                .unwrap(),
+            None
+        );
+        assert!(extract_switch_target_selector(&["--id"]).is_err());
+    }
+
+    #[test]
+    fn resolve_switch_account_id_prefers_exact_id_then_unique_email_and_rejects_ambiguous() {
+        let profiles = vec![
+            mk_prof("acc-1", "alice@example.com"),
+            mk_prof("acc-2", "dup@example.com"),
+            mk_prof("acc-3", "DUP@example.com"),
+        ];
+
+        assert_eq!(
+            resolve_switch_account_id(&profiles, "acc-2").unwrap(),
+            "acc-2"
+        );
+        assert_eq!(
+            resolve_switch_account_id(&profiles, "ALICE@EXAMPLE.COM").unwrap(),
+            "acc-1"
+        );
+
+        let amb = resolve_switch_account_id(&profiles, "dup@example.com").unwrap_err();
+        assert!(amb.contains("Ambiguous email"));
+        assert!(amb.contains("acc-2") && amb.contains("acc-3"));
+
+        let miss = resolve_switch_account_id(&profiles, "missing@example.com").unwrap_err();
+        assert!(miss.contains("not found by ID or email"));
+    }
 }
