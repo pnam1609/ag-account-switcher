@@ -6595,9 +6595,19 @@ async function runSuiteA() {
       `Expected 1..8 local skills, found ${skillDirs.length}: ${skillDirs.join(', ')}`,
     );
 
+    const {
+      PURE_DOCS_PATH_PATTERN,
+      areAllPathsPureDocsOrGovernance,
+      extractMarkdownLinkTargets,
+      isGitHubApiPayloadPureDocs,
+      isPureDocsOrGovernancePath,
+      stripMarkdownCodeBlocksAndSpans,
+      verifyDocsFastGate,
+    } = await import(pathToFileURL(path.join(repoRoot, 'scripts', 'verify-docs-fast-gate.mjs')).href);
+
     const skillSizeViolations = [];
     const brokenAgentLinks = [];
-    const mdLinkRe = /\]\((\.[^)#\s]+\.(?:md|yml|yaml|png|svg))(?:#[^)]+)?\)/g;
+    const uriSchemeRe = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
     for (const skillName of skillDirs) {
       const skillMd = path.join(skillsDir, skillName, 'SKILL.md');
@@ -6611,7 +6621,11 @@ async function runSuiteA() {
     const markdownFilesToAudit = [
       ...allAgentFiles,
       ...walkFiles(path.join(repoRoot, 'docs'), (f) => f.endsWith('.md')),
+      ...walkFiles(path.join(repoRoot, '.github', 'ISSUE_TEMPLATE'), (f) => f.endsWith('.md')),
       path.join(repoRoot, 'README.md'),
+      path.join(extDir, 'README.md'),
+      path.join(repoRoot, 'CHANGELOG.md'),
+      path.join(extDir, 'CHANGELOG.md'),
       path.join(repoRoot, 'CONTRIBUTING.md'),
       path.join(repoRoot, 'SECURITY.md'),
       path.join(repoRoot, 'AGENTS.md'),
@@ -6619,13 +6633,17 @@ async function runSuiteA() {
     ].filter((f) => fs.existsSync(f));
 
     for (const mdFile of markdownFilesToAudit) {
-      const content = fs.readFileSync(mdFile, 'utf8');
-      mdLinkRe.lastIndex = 0;
-      let m;
-      while ((m = mdLinkRe.exec(content)) !== null) {
-        const target = path.resolve(path.dirname(mdFile), m[1]);
-        if (!existsExactCase(target)) {
-          brokenAgentLinks.push(`${path.relative(repoRoot, mdFile).replace(/\\/g, '/')} -> ${m[1]}`);
+      const cleanContent = stripMarkdownCodeBlocksAndSpans(fs.readFileSync(mdFile, 'utf8'));
+      for (const extractedTarget of extractMarkdownLinkTargets(cleanContent)) {
+        const rawTarget = extractedTarget.split('?')[0];
+        if (!rawTarget || rawTarget.startsWith('#') || uriSchemeRe.test(rawTarget)) {
+          continue;
+        }
+        const target = rawTarget.startsWith('/')
+          ? path.resolve(repoRoot, `.${rawTarget}`)
+          : path.resolve(path.dirname(mdFile), rawTarget);
+        if (rawTarget.includes('\\') || !existsExactCase(target)) {
+          brokenAgentLinks.push(`${path.relative(repoRoot, mdFile).replace(/\\/g, '/')} -> ${rawTarget}`);
         }
       }
     }
@@ -6726,13 +6744,9 @@ async function runSuiteA() {
     );
 
     // 5b. Pure-Docs Fast-Gate (`scripts/verify-docs-fast-gate.mjs` & `ci.yml` preflight parity + negative fault tests)
-    const {
-      PURE_DOCS_PATH_PATTERN,
-      areAllPathsPureDocsOrGovernance,
-      isGitHubApiPayloadPureDocs,
-      isPureDocsOrGovernancePath,
-      verifyDocsFastGate,
-    } = await import(pathToFileURL(path.join(repoRoot, 'scripts', 'verify-docs-fast-gate.mjs')).href);
+    const { classifyPrePushScope, collectChangedFiles } = await import(
+      pathToFileURL(path.join(repoRoot, 'scripts', 'verify-pre-push.mjs')).href
+    );
 
     // Verify ci.yml preflight embeds the exact same PURE_DOCS_PATH_PATTERN regex and gates both `rust` and `extension` on `should_run_code_ci`
     assert.ok(
@@ -6764,16 +6778,37 @@ async function runSuiteA() {
       ciWfRaw.includes('run: node scripts/verify-docs-fast-gate.mjs'),
       'ci.yml preflight must execute node scripts/verify-docs-fast-gate.mjs when docs_only == true',
     );
-    const ciRustSection = ciWfRaw.slice(ciWfRaw.indexOf('  rust:'), ciWfRaw.indexOf('  extension:'));
-    const ciExtSection = ciWfRaw.slice(ciWfRaw.indexOf('  extension:'));
     assert.ok(
-      ciRustSection.includes("needs.preflight.outputs.should_run_code_ci == 'true'"),
-      'ci.yml rust job must gate on needs.preflight.outputs.should_run_code_ci == true',
+      ciWfRaw.includes('name: Check Duplicate Push & E2E Scope'),
+      'ci.yml preflight must preserve "Check Duplicate Push & E2E Scope" check-run name',
     );
-    assert.ok(
-      ciExtSection.includes("needs.preflight.outputs.should_run_code_ci == 'true'"),
-      'ci.yml extension job must gate on needs.preflight.outputs.should_run_code_ci == true',
+    const ciWfNoComments = ciWfRaw
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\s*#.*$/, ''))
+      .join('\n');
+    assert.equal(
+      /\$\{\{\s*matrix\.os\s*\}\}/.test(ciWfNoComments),
+      false,
+      'ci.yml must avoid job-level strategy.matrix "${{ matrix.os }}" names so skipped jobs emit exact per-OS Branch Protection check runs',
     );
+    const staticCiJobs = [
+      ['  rust-ubuntu:', 'name: Rust Core (ubuntu-latest)', '  rust-windows:'],
+      ['  rust-windows:', 'name: Rust Core (windows-latest)', '  rust-macos:'],
+      ['  rust-macos:', 'name: Rust Core (macos-15)', '  extension-ubuntu:'],
+      ['  extension-ubuntu:', 'name: Extension, QA & Playwright E2E (ubuntu-latest)', '  extension-windows:'],
+      ['  extension-windows:', 'name: Extension, QA & Playwright E2E (windows-latest)', null],
+    ];
+    for (const [jobKey, expectedName, nextJobKey] of staticCiJobs) {
+      const startIdx = ciWfRaw.indexOf(jobKey);
+      assert.ok(startIdx >= 0, `ci.yml must declare static job ${jobKey.trim()}`);
+      const endIdx = nextJobKey ? ciWfRaw.indexOf(nextJobKey) : ciWfRaw.length;
+      const section = ciWfRaw.slice(startIdx, endIdx);
+      assert.ok(section.includes(expectedName), `ci.yml ${jobKey.trim()} must preserve exact check name "${expectedName}"`);
+      assert.ok(
+        section.includes("needs.preflight.outputs.should_run == 'true' && needs.preflight.outputs.should_run_code_ci == 'true'"),
+        `ci.yml ${jobKey.trim()} must gate on should_run && should_run_code_ci`,
+      );
+    }
 
     for (const allowedDocPath of [
       'README.md',
@@ -6916,6 +6951,10 @@ async function runSuiteA() {
         fs.writeFileSync(path.join(tmpDocsRepo, 'CHANGELOG.md'), changelogText, 'utf8');
         fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'CHANGELOG.md'), changelogText, 'utf8');
         fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Demo\nSee [Guide](./docs/guide.md).\n', 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, 'CONTRIBUTING.md'), '# Contributing\n', 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, 'SECURITY.md'), '# Security\n', 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, '.github', 'PULL_REQUEST_TEMPLATE.md'), '## Summary\n', 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, '.github', 'FUNDING.yml'), 'github: pnam1609\n', 'utf8');
         fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'README.md'), '# Ext\n[License](./LICENSE)\n', 'utf8');
         fs.writeFileSync(path.join(tmpDocsRepo, 'docs', 'guide.md'), '# Guide\n', 'utf8');
         fs.writeFileSync(
@@ -6952,15 +6991,226 @@ async function runSuiteA() {
       );
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /SKILL\.md line cap violations/);
 
-      // Fault 4: Broken or case-mismatched relative link
+      // Fault 4: Broken or case-mismatched relative links across CommonMark variants
+      //   4a: bare relative path without leading './'
       seedFixture();
-      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Demo\nSee [Guide](./docs/GUIDE.md).\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Demo\nSee [Guide](docs/GUIDE.md).\n', 'utf8');
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4b: nested clickable badge/image link (`[![Docs](https://...)](./docs/GUIDE.md)`)
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n[![Docs](https://img.shields.io/badge/docs-blue.svg)](./docs/GUIDE.md)\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4c: CommonMark §6.1 multi-backtick spans wrapping odd inner backticks must NOT erase prose links between spans
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\nEscape `` ` `` in Markdown, see [Guide](./docs/GUIDE.md), or `` ` ``.\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4d: CommonMark §4.5 leading 3-backtick inline span (` ```npm test``` `) must NOT open an unclosed fake fence
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n```npm test``` must pass.\n\nSee [Guide](./docs/GUIDE.md).\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4e: CommonMark §6.3 single-quoted link title (`[Guide](./docs/GUIDE.md 'Guide')`)
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        "# Demo\nSee [Guide](./docs/GUIDE.md 'Guide Title').\n",
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4f: Fenced illustrative broken link inside ```markdown ... ``` block is ignored cleanly (matching Suite A)
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n```markdown\n[Illustrative](./docs/nonexistent.md)\n```\nSee [Guide](./docs/guide.md).\n',
+        'utf8',
+      );
+      assert.equal(verifyDocsFastGate(tmpDocsRepo).skillsCount, 1);
+      //   4g: CommonMark §6.3 parenthesized destination (`./docs/arch_(v2).svg`) resolves without truncating at ')'
+      seedFixture();
+      fs.writeFileSync(path.join(tmpDocsRepo, 'docs', 'arch_(v2).svg'), '<svg/>', 'utf8');
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n![Arch](./docs/arch_(v2).svg)\n',
+        'utf8',
+      );
+      assert.equal(verifyDocsFastGate(tmpDocsRepo).skillsCount, 1);
+      //   4h: CommonMark §6.1 multi-line inline code spans must NOT cross-pair and erase live links between them
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n`span1\nend` and [Broken](./docs/GUIDE.md) and `span2\nend`\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4i: Raw HTML `<a href>` and `<img src>` relative links are audited (including quoted `>` attributes, while HTML comments are ignored)
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n<!-- <img src="./docs/ignored.png"> -->\n<img alt="RED -> GREEN" src="./docs/MISSING.png">\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4j: `<!--` inside inline code span must NOT pair with a later `-->` comment and erase prose links between them
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\nUse `<!--` token.\n\nSee [Broken](./docs/GUIDE.md).\n\n<!-- footer -->\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4k: Windows backslash links (`docs\\guide.md`) and Dual-Changelog broken/VSIX-escaping relative links are rejected
+      seedFixture();
+      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Demo\nSee [Win](docs\\guide.md).\n', 'utf8');
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      seedFixture();
+      const escapedChangelog = '# Changelog\n\n## [Unreleased]\n- See [Guide](./docs/guide.md).\n';
+      fs.writeFileSync(path.join(tmpDocsRepo, 'CHANGELOG.md'), escapedChangelog, 'utf8');
+      fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'CHANGELOG.md'), escapedChangelog, 'utf8');
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
 
-      // Fault 5: extension/README.md relative link escaping outside extension/
+      // Fault 5: extension/README.md relative link escaping outside extension/ (extensionless ../LICENSE, nested badge, balanced brackets, & quoted-`>` HTML href)
       seedFixture();
-      fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'README.md'), '# Ext\n[Guide](../docs/guide.md)\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'README.md'), '# Ext\n[License](../LICENSE)\n', 'utf8');
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'extension', 'README.md'),
+        '# Ext\n[![License](https://img.shields.io/badge/MIT-blue.svg)](../LICENSE)\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'extension', 'README.md'),
+        '# Ext\n[License [MIT]](../LICENSE)\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'extension', 'README.md'),
+        '# Ext\n<a title="Host -> Sidecar" href="../LICENSE">License</a>\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
+
+      // Fault 6: .github/FUNDING.yml sponsor tamper & required governance doc deletion
+      seedFixture();
+      fs.writeFileSync(path.join(tmpDocsRepo, '.github', 'FUNDING.yml'), 'github: attacker\n', 'utf8');
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /FUNDING\.yml must configure github sponsor pnam1609/);
+      seedFixture();
+      fs.rmSync(path.join(tmpDocsRepo, 'AGENTS.md'), { force: true });
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /AGENTS\.md must exist with exact casing/);
+
+      // Fault 7: Tracked git symlink (mode 120000) in git index & verify-pre-push.mjs rename + unstaged porcelain handling
+      seedFixture();
+      execFileSync('git', ['init', '-b', 'develop'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'qa@example.com'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'QA'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      fs.mkdirSync(path.join(tmpDocsRepo, 'core', 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDocsRepo, 'core', 'src', 'main.rs'), 'fn main() {}\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'base'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+
+      // 7a: Unstaged modification (`" M README.md"`) must preserve full filename without `.trim()` slicing `" M "` -> `"EADME.md"`
+      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Modified\nSee [Guide](./docs/guide.md).\n', 'utf8');
+      assert.deepEqual(collectChangedFiles(tmpDocsRepo), ['README.md']);
+      assert.equal(classifyPrePushScope(collectChangedFiles(tmpDocsRepo), false).pureDocsOnly, true);
+
+      // 7b: Committed code-to-docs rename (`git mv core/src/main.rs docs/moved.md`) & non-HEAD pushedRevs (`--from-hook` localSha)
+      execFileSync('git', ['checkout', '-b', 'topic'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['checkout', '--', 'README.md'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['mv', 'core/src/main.rs', 'docs/moved.md'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'rename code to docs'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      const topicSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpDocsRepo, encoding: 'utf8' }).trim();
+      const renamePaths = collectChangedFiles(tmpDocsRepo).sort();
+      assert.deepEqual(renamePaths, ['core/src/main.rs', 'docs/moved.md']);
+      const renameScope = classifyPrePushScope(renamePaths, false);
+      assert.equal(renameScope.pureDocsOnly, false);
+      assert.equal(renameScope.coreTouched, true);
+      assert.equal(renameScope.extOrGovernanceTouched, true);
+
+      // Even if HEAD sits on a pure-docs branch, passing `topicSha` in `pushedRevs` diffs `topicSha` (not `HEAD`)
+      execFileSync('git', ['checkout', '-b', 'docs-only', 'develop'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Pure docs branch\n', 'utf8');
+      execFileSync('git', ['add', 'README.md'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'docs only'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      assert.deepEqual(collectChangedFiles(tmpDocsRepo, [topicSha]).sort(), ['core/src/main.rs', 'docs/moved.md']);
+      assert.equal(classifyPrePushScope(collectChangedFiles(tmpDocsRepo, [topicSha]), false).coreTouched, true);
+      execFileSync('git', ['checkout', 'topic'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+
+      // 7c: Mixed docs + governance/config (`README.md` + `rust-toolchain.toml` or `.github/dependabot.yml`) never skips all gates
+      const toolchainScope = classifyPrePushScope(['README.md', 'rust-toolchain.toml'], false);
+      assert.equal(toolchainScope.pureDocsOnly, false);
+      assert.equal(toolchainScope.coreTouched, true);
+      assert.equal(toolchainScope.extOrGovernanceTouched, true);
+      const dependabotScope = classifyPrePushScope(['README.md', '.github/dependabot.yml'], false);
+      assert.equal(dependabotScope.pureDocsOnly, false);
+      assert.equal(dependabotScope.extOrGovernanceTouched, true);
+
+      // 7d: Git index mode 120000 symlink detection (`SUP-002`) & fail-closed shallow/single-branch base resolution
+      const blobSha = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+        cwd: tmpDocsRepo,
+        input: '../LICENSE',
+        encoding: 'utf8',
+      }).trim();
+      execFileSync('git', ['update-index', '--add', '--cacheinfo', `120000,${blobSha},docs/evil-link.md`], {
+        cwd: tmpDocsRepo,
+        stdio: 'ignore',
+      });
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Forbidden symlinks or gitlinks detected/);
+
+      // Single-branch repo lacking origin/develop, develop, and origin/main must return [] -> fail closed to FULL mode
+      execFileSync('git', ['branch', '-D', 'develop'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Dirty single-branch\n', 'utf8');
+      assert.deepEqual(collectChangedFiles(tmpDocsRepo), []);
+      const singleBranchScope = classifyPrePushScope(collectChangedFiles(tmpDocsRepo), false);
+      assert.equal(singleBranchScope.runAll, true);
+      assert.equal(singleBranchScope.pureDocsOnly, false);
+      assert.equal(singleBranchScope.coreTouched, true);
+      assert.equal(singleBranchScope.extOrGovernanceTouched, true);
+
+      // 7e: Boundary checks (99 vs 100 PR files, 249 vs 250 /compare files, Windows backslash path, --classify-github-json CLI)
+      assert.equal(isPureDocsOrGovernancePath('docs\\architecture\\overview.md'), true);
+      assert.equal(
+        isGitHubApiPayloadPureDocs(
+          JSON.stringify(Array.from({ length: 99 }, (_, i) => ({ filename: `docs/p-${i}.md` }))),
+          'pr-files',
+        ),
+        true,
+      );
+      assert.equal(
+        isGitHubApiPayloadPureDocs(
+          JSON.stringify({ status: 'ahead', files: Array.from({ length: 249 }, (_, i) => ({ filename: `docs/f-${i}.md` })) }),
+          'compare',
+        ),
+        true,
+      );
+      assert.equal(
+        isGitHubApiPayloadPureDocs(
+          JSON.stringify({ status: 'ahead', files: Array.from({ length: 250 }, (_, i) => ({ filename: `docs/f-${i}.md` })) }),
+          'compare',
+        ),
+        false,
+      );
+      const cliClassifyRes = spawnSync(
+        process.execPath,
+        [path.join(repoRoot, 'scripts', 'verify-docs-fast-gate.mjs'), '--classify-github-json', 'pr-files'],
+        { input: JSON.stringify([{ filename: 'README.md' }]), encoding: 'utf8' },
+      );
+      assert.equal(cliClassifyRes.status, 0);
+      assert.equal(cliClassifyRes.stdout, 'true');
     } finally {
       fs.rmSync(tmpDocsRepo, { recursive: true, force: true, maxRetries: 3 });
     }
