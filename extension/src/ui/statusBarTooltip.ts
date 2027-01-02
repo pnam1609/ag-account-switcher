@@ -199,8 +199,82 @@ interface PoolMeterData {
   title: 'Gemini' | 'Claude / 3P';
   fivePct: number | null;
   fiveReset: string;
+  fivePace?: string;
   sevenPct: number | null;
   sevenReset: string;
+}
+
+const FIVE_HOUR_WINDOW_MINUTES = 300;
+const MIN_PACE_ELAPSED_MINUTES = 5;
+
+export interface WindowPaceEstimate {
+  etaMinutes: number;
+  label: string;
+}
+
+/**
+ * Projects time-to-exhaustion inside a rolling 5h (`300m`) quota window when
+ * remaining quota is strictly between `0%` and `100%`, `elapsedMin >= 5`,
+ * and the projected exhaustion occurs strictly before `resetTime`.
+ */
+export function computeWindowPaceEta(
+  remainingPct: number | null | undefined,
+  resetTime: string | null | undefined,
+  nowMs = Date.now(),
+): WindowPaceEstimate | null {
+  if (
+    typeof remainingPct !== 'number' ||
+    !Number.isFinite(remainingPct) ||
+    remainingPct <= 0 ||
+    remainingPct >= 100
+  ) {
+    return null;
+  }
+  const raw = typeof resetTime === 'string' ? resetTime.trim() : '';
+  if (!raw) return null;
+
+  const resetMs = Date.parse(raw);
+  if (Number.isNaN(resetMs)) return null;
+
+  const minutesUntilReset = (resetMs - nowMs) / 60_000;
+  if (
+    !Number.isFinite(minutesUntilReset) ||
+    minutesUntilReset <= 0 ||
+    minutesUntilReset > FIVE_HOUR_WINDOW_MINUTES
+  ) {
+    return null;
+  }
+
+  const elapsedMin = FIVE_HOUR_WINDOW_MINUTES - minutesUntilReset;
+  if (elapsedMin < MIN_PACE_ELAPSED_MINUTES) {
+    return null;
+  }
+
+  const usedPct = 100 - remainingPct;
+  const burnRatePerMin = usedPct / elapsedMin;
+  if (!Number.isFinite(burnRatePerMin) || burnRatePerMin <= 0) {
+    return null;
+  }
+
+  const etaMinutes = remainingPct / burnRatePerMin;
+  if (!Number.isFinite(etaMinutes) || etaMinutes >= minutesUntilReset) {
+    return null;
+  }
+
+  const roundedMin = Math.max(1, Math.round(etaMinutes));
+  let span: string;
+  if (roundedMin >= 60) {
+    const h = Math.floor(roundedMin / 60);
+    const m = roundedMin % 60;
+    span = m > 0 ? `${h}h ${m}m` : `${h}h`;
+  } else {
+    span = `${roundedMin}m`;
+  }
+
+  return {
+    etaMinutes,
+    label: `~${span} left at current pace`,
+  };
 }
 
 const UI_FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif";
@@ -344,10 +418,12 @@ function extractPoolMeters(
   const g5 = gemini?.fiveHour?.percentage ?? quota?.gemini_pct ?? null;
   const g7 = gemini?.weekly?.percentage ?? null;
   if (g5 != null || g7 != null) {
+    const g5Clamped = g5 != null ? clampPct(g5) : null;
     pools.push({
       title: 'Gemini',
-      fivePct: g5 != null ? clampPct(g5) : null,
+      fivePct: g5Clamped,
       fiveReset: formatTooltipCountdown(gemini?.fiveHour?.resetTime),
+      fivePace: computeWindowPaceEta(g5Clamped, gemini?.fiveHour?.resetTime)?.label ?? '',
       sevenPct: g7 != null ? clampPct(g7) : null,
       sevenReset: formatTooltipCountdown(gemini?.weekly?.resetTime),
     });
@@ -356,10 +432,12 @@ function extractPoolMeters(
   const c5 = claude?.fiveHour?.percentage ?? quota?.claude_pct ?? null;
   const c7 = claude?.weekly?.percentage ?? null;
   if (c5 != null || c7 != null) {
+    const c5Clamped = c5 != null ? clampPct(c5) : null;
     pools.push({
       title: 'Claude / 3P',
-      fivePct: c5 != null ? clampPct(c5) : null,
+      fivePct: c5Clamped,
       fiveReset: formatTooltipCountdown(claude?.fiveHour?.resetTime),
+      fivePace: computeWindowPaceEta(c5Clamped, claude?.fiveHour?.resetTime)?.label ?? '',
       sevenPct: c7 != null ? clampPct(c7) : null,
       sevenReset: formatTooltipCountdown(claude?.weekly?.resetTime),
     });
@@ -587,6 +665,17 @@ export function buildUnifiedHoverCardSvg(opts: UnifiedCardOptions): {
         y += 14;
       } else {
         y += 5;
+      }
+
+      const paceLabel = p.fivePace ? sanitizeSvgText(p.fivePace, 44) : '';
+      if (paceLabel) {
+        y += 6;
+        const paceColor = isErr ? palette.err : isWarn ? palette.warn : palette.fgMuted;
+        svgParts.push(
+          `<text x="${leftX}" y="${y + 9.5}" fill="${paceColor}" font-family="${UI_FONT}" font-size="10" font-weight="400">${escHtml(paceLabel)}</text>`,
+        );
+        altSegs.push(paceLabel);
+        y += 12;
       }
 
       altParts.push(`${p.title}: ${altSegs.join(', ')}`);

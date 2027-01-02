@@ -33,6 +33,10 @@ const LEVEL_TAG_MAP = new Map<LogLevel, string>([
   [LogLevel.DIAG, 'DIAG'],
 ]);
 
+const LOG_RING_BUFFER_MAX = 50;
+const ISO_CLOCK_PREFIX_RE = /^\[\d{2}:\d{2}:\d{2}(?:\.\d{3})?\]/;
+const diagnosticRingBuffer: string[] = [];
+
 const sinkState: {
   channel: OutputSink | null;
   floor: LogLevel;
@@ -40,6 +44,25 @@ const sinkState: {
   channel: null,
   floor: LogLevel.INFO,
 };
+
+function pushToRingBuffer(redactedLine: string): void {
+  diagnosticRingBuffer.push(redactedLine);
+  if (diagnosticRingBuffer.length > LOG_RING_BUFFER_MAX) {
+    diagnosticRingBuffer.splice(0, diagnosticRingBuffer.length - LOG_RING_BUFFER_MAX);
+  }
+}
+
+export function getRecentDiagnosticLogs(maxLines = 40): string[] {
+  const cap = Math.max(0, Math.min(LOG_RING_BUFFER_MAX, Math.floor(maxLines)));
+  if (cap === 0 || diagnosticRingBuffer.length === 0) {
+    return [];
+  }
+  return diagnosticRingBuffer.slice(-cap);
+}
+
+export function clearDiagnosticLogBuffer(): void {
+  diagnosticRingBuffer.length = 0;
+}
 
 function renderArg(value: unknown): string {
   return value instanceof Error ? value.message : String(value);
@@ -63,11 +86,19 @@ function dispatchToSink(
   message: string,
   details: readonly unknown[],
 ): void {
-  if (!sinkState.channel) return;
-  if (level !== LogLevel.DIAG && level < sinkState.floor) return;
+  const shouldBuffer = level >= LogLevel.INFO;
+  const shouldEmitToChannel =
+    Boolean(sinkState.channel) && (level === LogLevel.DIAG || level >= sinkState.floor);
+  if (!shouldBuffer && !shouldEmitToChannel) return;
+
   const entry = formatLogEntry(scope, level, message, details);
-  sinkState.channel.appendLine(entry);
-  appendSandboxOutputLog(entry);
+  if (shouldBuffer) {
+    pushToRingBuffer(entry);
+  }
+  if (shouldEmitToChannel && sinkState.channel) {
+    sinkState.channel.appendLine(entry);
+    appendSandboxOutputLog(entry);
+  }
 }
 
 export function attachOutputChannel(
@@ -86,8 +117,11 @@ export function attachOutputChannel(
 }
 
 export function appendSafeLog(channel: OutputSink | null, line: string): void {
-  if (!channel) return;
   const redacted = redactSecrets(line);
+  const clock = new Date().toISOString().substring(11, 23);
+  const ringEntry = ISO_CLOCK_PREFIX_RE.test(redacted) ? redacted : `[${clock}] ${redacted}`;
+  pushToRingBuffer(ringEntry);
+  if (!channel) return;
   channel.appendLine(redacted);
   appendSandboxOutputLog(redacted);
 }

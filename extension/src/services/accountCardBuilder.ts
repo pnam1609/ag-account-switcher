@@ -65,6 +65,7 @@ export interface BuildCardsOptions {
   list: ListResponse | null;
   switchingAccountId?: string | null;
   localDataAt: number;
+  accountLabels?: Record<string, string>;
 }
 
 function normalizeEmail(raw?: string | null): string {
@@ -393,6 +394,7 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
       tierName: tierIdentity.tierName || account.quota?.subscription_tier || null,
       id: account.id,
       email: account.email,
+      label: input.accountLabels?.[emailNorm] || undefined,
       name: account.name ?? undefined,
       trackingId: account.id,
       isActive,
@@ -422,6 +424,7 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
       ...liveTier,
       id: `local:${hubEmail}`,
       email: hubUser.email || hubEmail,
+      label: input.accountLabels?.[hubEmail] || undefined,
       name: hubUser.name,
       isActive: true,
       isLocal: true,

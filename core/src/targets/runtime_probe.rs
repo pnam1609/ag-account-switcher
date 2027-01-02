@@ -1254,7 +1254,12 @@ pub fn force_terminate_pid_with_exit_code(pid: u32, exit_code: u32) -> bool {
 /// after passing its ancestor & positive hub-binary allowlist checks.
 #[cfg(not(target_os = "windows"))]
 fn terminate_unix_pid_graceful_then_kill(pid: u32) -> bool {
-    let is_unix_pid_exited = |check_sys: &mut System| -> bool {
+    // Instantiate a fresh `System::new()` on every poll tick: in `sysinfo 0.31.4`, reusing a
+    // `System` across `ProcessesToUpdate::Some(&[sys_pid])` sets `remove_processes = false` on
+    // macOS and skips `clear_procs()` on Linux (leaving already-reaped PIDs cached indefinitely
+    // and preventing macOS `update_process` from refreshing `process_status` to `Zombie`).
+    let is_unix_pid_exited = || -> bool {
+        let mut check_sys = System::new();
         let sys_pid = Pid::from_u32(pid);
         check_sys.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[sys_pid]),
@@ -1275,16 +1280,15 @@ fn terminate_unix_pid_graceful_then_kill(pid: u32) -> bool {
         .output()
         .is_ok_and(|o| o.status.success());
 
-    let mut check_sys = System::new();
     if term_ok {
         let term_deadline = Instant::now() + Duration::from_millis(400);
         while Instant::now() < term_deadline {
-            if is_unix_pid_exited(&mut check_sys) {
+            if is_unix_pid_exited() {
                 return true;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        if is_unix_pid_exited(&mut check_sys) {
+        if is_unix_pid_exited() {
             return true;
         }
     }
@@ -1295,12 +1299,12 @@ fn terminate_unix_pid_graceful_then_kill(pid: u32) -> bool {
         .output()
         .is_ok_and(|o| o.status.success());
     if !kill_ok {
-        return is_unix_pid_exited(&mut check_sys);
+        return is_unix_pid_exited();
     }
 
     let kill_deadline = Instant::now() + Duration::from_millis(1_100);
     while Instant::now() < kill_deadline {
-        if is_unix_pid_exited(&mut check_sys) {
+        if is_unix_pid_exited() {
             break;
         }
         thread::sleep(Duration::from_millis(20));
@@ -3430,7 +3434,51 @@ mod tests {
             "Unix terminate_unix_pid_graceful_then_kill must send SIGTERM before SIGKILL"
         );
 
-        // 2. Stubborn child ignoring SIGTERM -> must escalate to SIGKILL after ~400ms grace
+        // 2. Parent-reaped cooperative child (mirrors Electron / `AG App` immediately reaping
+        //    exited child `language_server` / `agy --hub` via `waitpid`!): verifies fresh
+        //    `System::new()` polling detects `None` well under `500ms` without stalling `400ms`
+        //    or escalating to `SIGKILL` on both macOS and Linux.
+        let reaped_marker = tmp.path().join("sigterm_reaped.txt");
+        let reaped_script = format!(
+            "trap 'echo SIGTERM_REAPED > \"{}\"; exit 0' TERM; while true; do sleep 0.05; done",
+            reaped_marker.display()
+        );
+        let mut reaped_child = Command::new("/bin/sh")
+            .args(["-c", &reaped_script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let reaped_pid = reaped_child.id();
+        let reaper = thread::spawn(move || reaped_child.wait());
+        thread::sleep(Duration::from_millis(80));
+
+        let started_reaped = Instant::now();
+        let reaped_ok = terminate_unix_pid_graceful_then_kill(reaped_pid);
+        let reaped_elapsed = started_reaped.elapsed();
+        let reaped_status = reaper
+            .join()
+            .expect("reaper thread join")
+            .expect("reaped child wait");
+        assert!(reaped_ok);
+        assert!(
+            reaped_status.success(),
+            "Parent-reaped cooperative child should exit 0 via SIGTERM, got {:?}",
+            reaped_status
+        );
+        assert!(
+            reaped_elapsed < Duration::from_millis(500),
+            "Parent-reaped cooperative SIGTERM shutdown stalled for {:?} (stale sysinfo cache?)",
+            reaped_elapsed
+        );
+        assert_eq!(
+            std::fs::read_to_string(&reaped_marker).unwrap().trim(),
+            "SIGTERM_REAPED",
+            "Parent-reaped child must receive SIGTERM cleanly before any SIGKILL fallback"
+        );
+
+        // 3. Stubborn child ignoring SIGTERM -> must escalate to SIGKILL after ~400ms grace
         let mut stubborn_guard = ChildCleanupGuard(Some(
             Command::new("/bin/sh")
                 .args(["-c", "trap '' TERM; while true; do sleep 0.05; done"])

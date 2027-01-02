@@ -437,18 +437,22 @@ async function loadExtensionModules() {
   const infoMessages = [];
   const infoPrompts = [];
   const errorMessages = [];
+  const errorPrompts = [];
   const openedExternalUrls = [];
   const copiedClipboardTexts = [];
   let nextWarningResponse = undefined;
   let nextInfoResponse = undefined;
+  let nextErrorResponse = undefined;
   let nextInputBoxResponse = undefined;
   let nextSaveDialogUri = undefined;
   let nextOpenDialogUris = undefined;
   const configMap = new Map();
 
   const mockVscode = {
+    version: '1.96.0',
     env: {
       appName: 'Antigravity',
+      remoteName: undefined,
       openExternal: async (uri) => {
         openedExternalUrls.push(typeof uri === 'string' ? uri : uri.toString());
         return true;
@@ -545,9 +549,12 @@ async function loadExtensionModules() {
         nextWarningResponse = undefined;
         return typeof resp === 'function' ? resp(message, optionsOrItem, items) : resp;
       },
-      showErrorMessage: async (msg) => {
+      showErrorMessage: async (msg, ...items) => {
         errorMessages.push(msg);
-        return undefined;
+        errorPrompts.push({ message: msg, items });
+        const resp = nextErrorResponse;
+        nextErrorResponse = undefined;
+        return typeof resp === 'function' ? resp(msg, items) : resp;
       },
       showInputBox: async (options) => {
         const resp = nextInputBoxResponse;
@@ -962,6 +969,7 @@ async function loadExtensionModules() {
     infoMessages,
     infoPrompts,
     errorMessages,
+    errorPrompts,
     openedExternalUrls,
     copiedClipboardTexts,
     configMap,
@@ -970,6 +978,9 @@ async function loadExtensionModules() {
     },
     setNextInfoResponse: (val) => {
       nextInfoResponse = val;
+    },
+    setNextErrorResponse: (val) => {
+      nextErrorResponse = val;
     },
     setNextInputBoxResponse: (val) => {
       nextInputBoxResponse = val;
@@ -1441,12 +1452,18 @@ async function runSuiteA() {
     sb.setAutoSwitchConfig({ enabled: true, threshold: 5, pool: 'any' });
 
     // Fixture account[0]: Gemini 5h=94%, 7d=88%, Claude 5h=4%, 7d=62%
-    // Status Bar MUST default to Gemini 5h · 7d (NOT switch to Claude, NO email!)
+    // Under statusBarPool="auto" + autoSwitchPool="any", low Claude (4% <= 5%) MUST surface as bottleneck with warningBackground!
     sb.update(fixture, 5);
-    assert.equal(item.text, '$(ag-switcher-logo) 5h: 94% · 7d: 88%');
+    assert.equal(item.text, '$(ag-switcher-logo) C 5h: 4% · 7d: 62%');
+    assert.equal(item.backgroundColor?.id, 'statusBarItem.warningBackground');
     assert.ok(!item.text.includes('@'), `StatusBar must omit email, got: ${item.text}`);
     assert.ok(!/%\s*ctx\b/i.test(item.text), `StatusBar must have ZERO "% ctx" clutter, got: ${item.text}`);
-    assert.equal(item.backgroundColor, undefined, 'Healthy Gemini (94%) must not trigger warningBackground');
+
+    // Explicitly selecting statusBarPool="gemini" keeps Gemini 5h · 7d and healthy background even when Claude is 4%
+    sb.setStatusBarPool('gemini');
+    assert.equal(item.text, '$(ag-switcher-logo) 5h: 94% · 7d: 88%');
+    assert.equal(item.backgroundColor, undefined, 'Healthy Gemini (94%) must not trigger warningBackground in gemini mode');
+    sb.setStatusBarPool('auto');
     assert.equal(item.tooltip.isTrusted, false, 'Tooltip MarkdownString must keep isTrusted=false');
     assert.equal(item.tooltip.supportHtml, true, 'Tooltip MarkdownString must enable supportHtml');
     assert.equal(item.tooltip.supportThemeIcons, true, 'Tooltip MarkdownString must enable supportThemeIcons');
@@ -1506,24 +1523,21 @@ async function runSuiteA() {
     assert.ok(hcLightSvg.includes('#0F4A85') && hcLightSvg.includes('fill="#FFFFFF" stroke="#0F4A85"'), 'HC Light theme must use HC Light contrast tokens');
     ctx.setMockColorThemeKind(2); // Restore Dark
 
-    // Healthy account -> $(ag-switcher-logo) 5h: 94% · 7d: 88%
-    sb.update(fixture, 5);
-    assert.equal(item.text, '$(ag-switcher-logo) 5h: 94% · 7d: 88%');
-    assert.equal(item.backgroundColor, undefined);
-
-    // Healthy Claude + Pro tier verification -> warm orange Claude 5h (#E09158) + pastel blue Pro pill (#1B283A)
+    // Healthy account (both Gemini 94% and Claude 85% above threshold) -> default $(ag-switcher-logo) 5h: 94% · 7d: 88%
     const healthyClaudePro = structuredClone(fixture);
     healthyClaudePro.accounts[0].quota.subscription_tier = 'Google AI Pro';
     healthyClaudePro.accounts[0].quota.claude_pct = 85;
     healthyClaudePro.accounts[0].quota.groups[0].buckets[0].remaining_fraction = 0.85;
     sb.update(healthyClaudePro, 5);
+    assert.equal(item.text, '$(ag-switcher-logo) 5h: 94% · 7d: 88%');
+    assert.equal(item.backgroundColor, undefined);
     const proDarkSvg = decodeTooltipSvg(item.tooltip.value);
     assert.ok(proDarkSvg.includes('x="10" y="103" width="284" height="5"'), 'Healthy card Gemini 5h track must sit at exact Figma rhythm y=103');
     assert.ok(proDarkSvg.includes('#E09158'), 'Healthy Claude 5h must use v2.3 warm orange (#E09158)');
     assert.ok(proDarkSvg.includes('fill="#1B283A" stroke="#2C486B"') && proDarkSvg.includes('>Pro<'), 'Pro tier pill must use v2.3 pastel blue palette');
 
-    // Low Gemini (4% <= threshold 5) -> warningBackground + Gemini 5h: 4% · 7d: 62%
-    const lowGeminiState = structuredClone(fixture);
+    // Low Gemini (4% <= threshold 5) with healthy Claude -> warningBackground + Gemini 5h: 4% · 7d: 62%
+    const lowGeminiState = structuredClone(healthyClaudePro);
     lowGeminiState.accounts[0].quota.gemini_pct = 4;
     lowGeminiState.accounts[0].quota.groups[1].buckets[0].remaining_fraction = 0.04;
     lowGeminiState.accounts[0].quota.groups[1].buckets[1].remaining_fraction = 0.62;
@@ -1586,7 +1600,7 @@ async function runSuiteA() {
     highStandby.quota.groups[0].buckets[0].remaining_fraction = 1.0;
     highStandby.quota.groups[0].buckets[1].remaining_fraction = 1.0;
 
-    const items = quickPick.buildAccountQuickPickItems(fixture, 5);
+    const items = quickPick.buildAccountQuickPickItems(fixture, 5, { pool: 'gemini' });
     const seps = items.filter((i) => i.kind === ctx.mockVscode.QuickPickItemKind.Separator);
     assert.deepEqual(
       seps.map((s) => s.label),
@@ -1601,6 +1615,7 @@ async function runSuiteA() {
     assert.match(accItems[0].label, /^\$\(check\)\s/);
     assert.equal(accItems[0].description, 'Ultra · G 94% / 88% · C 4%');
     assert.ok(accItems[0].detail.includes('$(clock) Gemini 5h:'), 'Detail must use native $(clock) Codicon');
+    assert.ok(accItems[0].detail.includes('Claude 5h:'), 'Detail must include Claude reset countdown when available');
     assert.ok(accItems[0].detail.includes('Active (IDE, agy)'), 'Active detail must format friendly client labels');
     assert.ok(!accItems[0].detail.includes('Channels:'), 'QuickPick detail must omit internal OAuth channel noise');
     assert.equal(accItems[0].buttons?.length, 2, 'Account rows must expose inline Copy Refresh Token and Delete Account buttons');
@@ -1608,7 +1623,7 @@ async function runSuiteA() {
       accItems[0].buttons.map((b) => b.iconPath.id),
       ['key', 'trash'],
     );
-    assert.equal(accItems[0].action, 'switch');
+    assert.equal(accItems[0].action, 'noop', 'Already-active healthy account must map to noop on Enter');
 
     // Standby accounts must sort healthiest Gemini 5h first and push blocked accounts to the bottom
     assert.equal(accItems[1].account.id, 'dup-12', 'Highest Gemini 5h standby (100%) must sort first in Standby');
@@ -1676,7 +1691,7 @@ async function runSuiteA() {
     );
   });
 
-  await test('Strict Webview Security (isValidWebviewMessage & resolveAccountIdFromCommandArg): accepts all 14 valid variants, rejects hostile & removed payloads', () => {
+  await test('Strict Webview Security (isValidWebviewMessage & resolveAccountIdFromCommandArg): accepts all 15 valid variants, rejects hostile & removed payloads', () => {
     const validMessages = [
       { type: 'ready' },
       { type: 'refresh' },
@@ -1684,6 +1699,7 @@ async function runSuiteA() {
       { type: 'addAccount' },
       { type: 'addAccountByToken' },
       { type: 'switchAccount', accountId: 'dup-01' },
+      { type: 'setAccountLabel', accountId: 'dup-02' },
       { type: 'copyAccountToken', accountId: 'dup-05' },
       { type: 'reauthAccount', accountId: 'acc-blocked-02' },
       { type: 'addAccountChannel', accountId: 'dup-03' },
@@ -1722,6 +1738,8 @@ async function runSuiteA() {
       { type: 'switchAccount', accountId: '' },
       { type: 'switchAccount', accountId: '   ' },
       { type: 'switchAccount', accountId: 'x'.repeat(161) },
+      { type: 'setAccountLabel', accountId: '' },
+      { type: 'setAccountLabel', accountId: 99 },
       { type: 'copyAccountToken', accountId: '' },
       { type: 'copyAccountToken', accountId: 42 },
       { type: 'removeAccount', accountId: 123 },
@@ -3738,7 +3756,7 @@ async function runSuiteA() {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(extDir, 'package.json'), 'utf8'));
       const manifestCmdIds = pkg.contributes.commands.map((c) => c.command);
-      assert.equal(cmdDisposables.length, manifestCmdIds.length, 'registerCommands must register all 13 manifest commands');
+      assert.equal(cmdDisposables.length, manifestCmdIds.length, 'registerCommands must register all 17 manifest commands');
       for (const id of manifestCmdIds) {
         assert.ok(ctx.registeredCommands.has(id), `Missing registered command handler for ${id}`);
       }
@@ -4071,8 +4089,8 @@ async function runSuiteA() {
         false,
         'activate() must register SidebarProvider with retainContextWhenHidden: false',
       );
-      assert.equal(ctx.registeredCommands.size, 13, 'activate() must register all 13 commands');
-      assert.ok(subscriptions.length >= 20, 'activate() must push all core disposables & commands to context.subscriptions');
+      assert.equal(ctx.registeredCommands.size, 17, 'activate() must register all 17 commands');
+      assert.ok(subscriptions.length >= 24, 'activate() must push all core disposables & commands to context.subscriptions');
     } finally {
       for (const sub of subscriptions) {
         sub.dispose?.();
@@ -4093,7 +4111,7 @@ async function runSuiteA() {
       }
       fs.rmSync(actTemp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
-    assert.equal(ctx.registeredCommands.size, 0, 'Disposing context.subscriptions must unregister all 13 commands');
+    assert.equal(ctx.registeredCommands.size, 0, 'Disposing context.subscriptions must unregister all 17 commands');
   });
 
   await test('Scope S5 Regressions (S5-01/02/04/06/07/08/09/10/11/12): EPIPE, redact parity & idempotency, stdout/stderr caps, strict booleans & ExternalSyncWatcher lifecycle', async () => {
@@ -4548,8 +4566,20 @@ async function runSuiteA() {
     );
     assert.equal(
       pkg.contributes.commands.length,
-      13,
-      `Expected 13 contributed commands after removing switchAccountTarget, got ${pkg.contributes.commands.length}`,
+      17,
+      `Expected 17 contributed commands, got ${pkg.contributes.commands.length}`,
+    );
+    assert.ok(
+      Array.isArray(pkg.contributes.keybindings) &&
+        pkg.contributes.keybindings.some(
+          (k) => k.command === 'antigravitySwitcher.switchNextHealthy' && k.key === 'ctrl+alt+shift+a' && k.mac === 'cmd+alt+shift+a',
+        ),
+      'switchNextHealthy chord keybinding must be declared',
+    );
+    assert.ok(
+      Array.isArray(pkg.contributes.menus['issue/reporter']) &&
+        pkg.contributes.menus['issue/reporter'].some((m) => m.command === 'antigravitySwitcher.reportIssue'),
+      'menus["issue/reporter"] must register antigravitySwitcher.reportIssue',
     );
     assert.ok(
       !pkg.contributes.commands.some((c) => c.command === 'antigravitySwitcher.switchAccountTarget'),
@@ -4589,8 +4619,8 @@ async function runSuiteA() {
     const configKeys = Object.keys(configProps);
     assert.equal(
       configKeys.length,
-      10,
-      `Expected 10 contributed antigravitySwitcher.* settings, got ${configKeys.length}`,
+      12,
+      `Expected 12 contributed antigravitySwitcher.* settings, got ${configKeys.length}`,
     );
     const nonApplicationScopes = configKeys.filter(
       (k) => !k.startsWith('antigravitySwitcher.') || configProps[k]?.scope !== 'application',
@@ -6802,6 +6832,382 @@ async function runSuiteA() {
     assert.equal(alerts.isLowQuotaAlertMuted(legacyMuteMap, lowRolled, 1_001_000), false);
   });
 
+  await test('PR 6 UX & Diagnostics (Suite A): statusBarPool 5 modes, Hover pace ETA, accountLabels, pool-aware QuickPick & active-noop, switchNextHealthy, Logger ring buffer, redactDiagnosticReport & copyDiagnostics/reportIssue', async () => {
+    // 1. All 5 statusBarPool modes + auto+any Claude 0% errorBackground
+    const baseList = createDirtyStressList(0);
+    const active0 = baseList.accounts[0];
+    // Case: Gemini 100% / 90%, Claude 0% / 50%
+    active0.quota.gemini_pct = 100;
+    active0.quota.claude_pct = 0;
+    active0.quota.groups[0].buckets[0].remaining_fraction = 0;
+    active0.quota.groups[0].buckets[1].remaining_fraction = 0.5;
+    active0.quota.groups[1].buckets[0].remaining_fraction = 1.0;
+    active0.quota.groups[1].buckets[1].remaining_fraction = 0.9;
+
+    const sb = new statusBar.SwitcherStatusBar();
+    const item = ctx.statusBarItemsCreated[ctx.statusBarItemsCreated.length - 1];
+    sb.setAutoSwitchConfig({ enabled: false, threshold: 5, pool: 'any' });
+    sb.setStatusBarPool('auto');
+    sb.update(baseList, 5);
+    assert.equal(
+      item.text,
+      '$(ag-switcher-logo) C 5h: 0% · 7d: 50%',
+      'statusBarPool="auto" + autoSwitchPool="any" must surface Claude 0% bottleneck even when Gemini is 100%',
+    );
+    assert.equal(
+      item.backgroundColor?.id,
+      'statusBarItem.errorBackground',
+      'Claude 0% under auto+any must trigger errorBackground so Claude-primary users never miss depletion',
+    );
+
+    // statusBarPool="gemini" ignores Claude 0%
+    sb.setStatusBarPool('gemini');
+    assert.equal(item.text, '$(ag-switcher-logo) 5h: 100% · 7d: 90%');
+    assert.equal(item.backgroundColor, undefined);
+
+    // statusBarPool="claude" shows C 5h/7d and drives background from Claude
+    sb.setStatusBarPool('claude');
+    assert.equal(item.text, '$(ag-switcher-logo) C 5h: 0% · 7d: 50%');
+    assert.equal(item.backgroundColor?.id, 'statusBarItem.errorBackground');
+
+    // statusBarPool="both" renders compact G/C 5h summary driven by min(g5, c5)
+    sb.setStatusBarPool('both');
+    assert.equal(item.text, '$(ag-switcher-logo) G 100% · C 0%');
+    assert.equal(item.backgroundColor?.id, 'statusBarItem.errorBackground');
+
+    // statusBarPool="iconOnly" renders bare icon + alert background off active autoSwitchPool
+    sb.setStatusBarPool('iconOnly');
+    assert.equal(item.text, '$(ag-switcher-logo)');
+    assert.equal(item.backgroundColor?.id, 'statusBarItem.errorBackground');
+    sb.setAutoSwitchConfig({ enabled: false, threshold: 5, pool: 'gemini' });
+    assert.equal(item.text, '$(ag-switcher-logo)');
+    assert.equal(item.backgroundColor, undefined, 'iconOnly with autoSwitchPool=gemini must follow Gemini (100%)');
+
+    // statusBarPool="auto" with autoSwitchPool="claude" -> C 5h · 7d
+    sb.setStatusBarPool('auto');
+    sb.setAutoSwitchConfig({ enabled: false, threshold: 5, pool: 'claude' });
+    assert.equal(item.text, '$(ag-switcher-logo) C 5h: 0% · 7d: 50%');
+    assert.equal(item.backgroundColor?.id, 'statusBarItem.errorBackground');
+
+    // Blocked account overrides iconOnly with Verify + errorBackground
+    sb.setStatusBarPool('iconOnly');
+    const blockedOnly = structuredClone(baseList);
+    blockedOnly.accounts[0].validation_blocked = true;
+    sb.update(blockedOnly, 5);
+    assert.equal(item.text, '$(ag-switcher-logo) Verify');
+    assert.equal(item.backgroundColor?.id, 'statusBarItem.errorBackground');
+    sb.dispose();
+
+    // 2. Hover Tooltip Window Pace / Exhaustion ETA math & SVG rendering
+    const fixedNow = Date.parse('2027-01-02T12:00:00.000Z');
+    // 60m elapsed (240m until reset), 80% used (20% left) -> burn=80/60=1.333%/m -> eta=15m < 240m
+    const fastPace = ctx.mods.statusBarTooltip.computeWindowPaceEta(
+      20,
+      new Date(fixedNow + 240 * 60_000).toISOString(),
+      fixedNow,
+    );
+    assert.ok(fastPace && Math.abs(fastPace.etaMinutes - 15) < 0.01);
+    assert.equal(fastPace.label, '~15m left at current pace');
+
+    // Hour+ formatting: 60m elapsed, 40% used (60% left) -> eta=90m < 240m -> "~1h 30m left at current pace"
+    const hourPace = ctx.mods.statusBarTooltip.computeWindowPaceEta(
+      60,
+      new Date(fixedNow + 240 * 60_000).toISOString(),
+      fixedNow,
+    );
+    assert.equal(hourPace?.label, '~1h 30m left at current pace');
+
+    // Boundary rejections: 100%, 0%, elapsed < 5m, exhaustion after reset, reset > 300m, past reset
+    assert.equal(ctx.mods.statusBarTooltip.computeWindowPaceEta(100, new Date(fixedNow + 200 * 60_000).toISOString(), fixedNow), null);
+    assert.equal(ctx.mods.statusBarTooltip.computeWindowPaceEta(0, new Date(fixedNow + 200 * 60_000).toISOString(), fixedNow), null);
+    assert.equal(ctx.mods.statusBarTooltip.computeWindowPaceEta(50, new Date(fixedNow + 297 * 60_000).toISOString(), fixedNow), null, 'elapsedMin < 5 must return null');
+    assert.equal(ctx.mods.statusBarTooltip.computeWindowPaceEta(90, new Date(fixedNow + 60 * 60_000).toISOString(), fixedNow), null, 'ETA >= minutesUntilReset must stay quiet');
+    assert.equal(ctx.mods.statusBarTooltip.computeWindowPaceEta(50, new Date(fixedNow + 360 * 60_000).toISOString(), fixedNow), null, 'reset > 300m must return null');
+    assert.equal(ctx.mods.statusBarTooltip.computeWindowPaceEta(50, new Date(fixedNow - 60_000).toISOString(), fixedNow), null, 'past reset must return null');
+
+    // Render Hover SVG with active burning pool and confirm pace line appears cleanly with isTrusted=false
+    const paceList = createDirtyStressList(0);
+    paceList.accounts[0].quota.groups[1].buckets[0].remaining_fraction = 0.25;
+    paceList.accounts[0].quota.groups[1].buckets[0].reset_time = new Date(Date.now() + 240 * 60_000).toISOString();
+    const paceMd = ctx.mods.statusBarTooltip.buildStreamlinedTooltip(paceList.accounts[0], paceList, 5, { themeKind: 2 });
+    assert.equal(paceMd.isTrusted, false);
+    const paceSvgMatch = paceMd.value.match(/src="data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+)"/);
+    assert.ok(paceSvgMatch);
+    const paceSvg = Buffer.from(paceSvgMatch[1], 'base64').toString('utf8');
+    assert.ok(paceSvg.includes('left at current pace'), 'Hover SVG must render pace indicator when exhausting before reset');
+
+    // 3. ConfigStore statusBarPool & accountLabels clamping + XSS safety
+    const cfgStore = new configStore.ConfigStore({
+      globalState: { get: (_k, d) => d, update: async () => undefined },
+    });
+    ctx.configMap.set('statusBarPool', 'bogus-mode');
+    assert.equal(cfgStore.getStatusBarPool(), 'auto', 'Invalid statusBarPool must clamp to auto');
+    ctx.configMap.set('statusBarPool', 'both');
+    assert.equal(cfgStore.getStatusBarPool(), 'both');
+
+    assert.equal(configStore.sanitizeAccountLabel('  Work\t\nPrimary  '), 'Work Primary');
+    assert.equal(configStore.sanitizeAccountLabel('A'.repeat(40)).length, 24, 'Account label must clamp to <= 24 chars');
+    ctx.configMap.set('accountLabels', {
+      '  ALICE@Example.COM ': '  Production Cluster Primary Very Long Name  ',
+      'bad-empty@example.com': '   ',
+      'num@example.com': 12345,
+    });
+    const labels = cfgStore.getAccountLabels();
+    assert.equal(labels['alice@example.com']?.length, 24);
+    assert.equal(labels['bad-empty@example.com'], undefined);
+    assert.equal(labels['num@example.com'], undefined);
+    await cfgStore.setAccountLabel('ALICE@Example.COM', 'Work Main');
+    assert.equal(cfgStore.getAccountLabel('alice@example.com'), 'Work Main');
+    await cfgStore.setAccountLabel('alice@example.com', '   ');
+    assert.equal(cfgStore.getAccountLabel('alice@example.com'), undefined, 'Empty submission must clear label');
+    ctx.configMap.clear();
+
+    // 4. Pool-aware QuickPick sorting (`claude`, `any`, `gemini`), account labels & active-healthy noop guard
+    const qpList = {
+      clients: { ide: { running: true, active_account_id: 'a-act', active_email: 'act@example.com' }, classic: { running: false }, agy: { running: false } },
+      accounts: [
+        {
+          id: 'a-act', email: 'act@example.com', channels: ['unified'], active_on: ['ide'], last_used: 10,
+          has_device_profile: false, disabled: false, banned: false, validation_blocked: false,
+          quota: { gemini_pct: 80, claude_pct: 80, is_forbidden: false, last_updated: 10, groups: [] },
+        },
+        {
+          id: 'a-gem-hi', email: 'gemhi@example.com', channels: ['unified'], active_on: [], last_used: 9,
+          has_device_profile: false, disabled: false, banned: false, validation_blocked: false,
+          quota: {
+            gemini_pct: 95, claude_pct: 20, is_forbidden: false, last_updated: 10,
+            groups: [
+              { display_name: 'Gemini', buckets: [{ bucket_id: 'g5', window: '5h', remaining_fraction: 0.95, reset_time: new Date(Date.now() + 2 * 3600_000).toISOString() }] },
+              { display_name: 'Claude / 3P', buckets: [{ bucket_id: 'c5', window: '5h', remaining_fraction: 0.2, reset_time: new Date(Date.now() + 90 * 60_000).toISOString() }] },
+            ],
+          },
+        },
+        {
+          id: 'a-cla-hi', email: 'clahi@example.com', channels: ['unified'], active_on: [], last_used: 8,
+          has_device_profile: false, disabled: false, banned: false, validation_blocked: false,
+          quota: {
+            gemini_pct: 70, claude_pct: 92, is_forbidden: false, last_updated: 10,
+            groups: [
+              { display_name: 'Gemini', buckets: [{ bucket_id: 'g5', window: '5h', remaining_fraction: 0.7, reset_time: new Date(Date.now() + 3 * 3600_000).toISOString() }] },
+              { display_name: 'Claude / 3P', buckets: [{ bucket_id: 'c5', window: '5h', remaining_fraction: 0.92, reset_time: new Date(Date.now() + 3 * 3600_000).toISOString() }] },
+            ],
+          },
+        },
+      ],
+    };
+    const qGem = quickPick.buildAccountQuickPickItems(qpList, 5, { pool: 'gemini', accountLabels: { 'clahi@example.com': 'Claude Star' } }).filter((i) => i.account);
+    assert.equal(qGem[1].account.id, 'a-gem-hi', 'gemini pool must rank highest Gemini 5h standby first');
+    assert.ok(qGem[2].label.includes('Claude Star · clahi@example.com'), 'QuickPick label must display alias + email');
+
+    const qCla = quickPick.buildAccountQuickPickItems(qpList, 5, { pool: 'claude' }).filter((i) => i.account);
+    assert.equal(qCla[1].account.id, 'a-cla-hi', 'claude pool must rank highest Claude 5h standby first');
+    assert.ok(qCla[1].detail.includes('Claude 5h:'), 'QuickPick detail must surface Claude reset countdown');
+
+    const qAny = quickPick.buildAccountQuickPickItems(qpList, 5, { pool: 'any' }).filter((i) => i.account);
+    assert.equal(qAny[1].account.id, 'a-cla-hi', 'any pool must rank min(70,92)=70 above min(95,20)=20');
+
+    // Pressing Enter on already-active healthy account closes cleanly with undefined (no switch!)
+    ctx.setNextQuickPickDriver((qp) => {
+      qp.fireAccept(qp.items.find((i) => i.account?.id === 'a-act'));
+    });
+    const activePickResult = await quickPick.showAccountQuickPick(qpList, 5, { pool: 'any' });
+    assert.equal(activePickResult, undefined, 'Accepting already-active healthy account in QuickPick must be a clean no-op');
+
+    // 5. Logger 50-entry redacted ring buffer + redactDiagnosticReport PII/path/secret scrubbing
+    logger.clearDiagnosticLogBuffer();
+    const diagLog = logger.createLogger('DiagRingTest');
+    for (let i = 1; i <= 60; i++) {
+      diagLog.info(`Event #${i} user=secret.user.${i}@corp.example token=ya29.a0SECRET_RING_${i} rt=1//0gREFRESH_RING_${i}`);
+    }
+    const recent40 = logger.getRecentDiagnosticLogs(40);
+    assert.equal(recent40.length, 40);
+    assert.equal(logger.getRecentDiagnosticLogs(100).length, 50, 'Ring buffer must cap strictly at 50 entries');
+    assert.ok(recent40[0].includes('Event #21') && recent40[39].includes('Event #60'), 'Ring buffer must retain most recent entries');
+    assert.ok(!recent40.join('\n').includes('a0SECRET_RING_'), 'Ring buffer must redact ya29.* on ingress');
+    assert.ok(!recent40.join('\n').includes('0gREFRESH_RING_'), 'Ring buffer must redact 1//* on ingress');
+
+    const fakeHome = process.platform === 'win32' ? 'C:\\Users\\alice_dev' : '/home/alice_dev';
+    const fakeWs = process.platform === 'win32' ? 'D:\\PrivateRepos\\secret-project' : '/opt/private/secret-project';
+    const rawDiag = [
+      `Active account: alice.personal@gmail.com and bob+tag@corp.co.uk (%40 url: charlie%40work.io)`,
+      `Home path backslash: ${fakeHome}\\.antigravity-switcher\\vault`,
+      `Home path forward: ${fakeHome.replace(/\\/g, '/')}/.gemini/google_accounts.json`,
+      `WSL path: /home/wsluser/.gemini/antigravity-cli/daemon/cli-server.json`,
+      `macOS path: /Users/macdev/Library/Application Support/Antigravity`,
+      `Bare multiline POSIX home: /home/bare_posix`,
+      `Quoted macOS home: "/Users/quoted_mac"`,
+      `Bare Windows home with pipe: C:\\Users\\bare_win | running`,
+      `Paren POSIX home: (dir=/home/paren_user)`,
+      `Workspace: ${fakeWs}\\src\\secret.ts and ${fakeWs.replace(/\\/g, '/')}/README.md`,
+      `Secrets: csrf_token="csrf_top_secret_99" --csrf-token cli_csrf_888 --csrf_token=eq_csrf_777 --csrf_token "quoted csrf 666" --csrf-token 'sq_csrf_555' --csrf-token="esc\\"csrf444" Bearer my_bearer_secret_777 ya29.a0ACCESS_999 1//0gREFRESH_999`,
+    ].join('\n');
+    const redactedDiag = redact.redactDiagnosticReport(rawDiag, { homeDir: fakeHome, workspaceDirs: [fakeWs] });
+    assert.ok(!redactedDiag.includes('alice.personal@gmail.com'), 'Email must be scrubbed');
+    assert.ok(!redactedDiag.includes('bob+tag@corp.co.uk'), 'Plus-addressed email must be scrubbed');
+    assert.ok(!redactedDiag.includes('charlie%40work.io'), 'URL-encoded email must be scrubbed');
+    assert.ok(redactedDiag.includes('[EMAIL]'));
+    assert.ok(!redactedDiag.includes('alice_dev'), 'OS homedir username must be scrubbed');
+    assert.ok(!redactedDiag.includes('wsluser'), 'POSIX /home/<user> path must be scrubbed');
+    assert.ok(!redactedDiag.includes('macdev'), 'macOS /Users/<user> path must be scrubbed');
+    assert.ok(!redactedDiag.includes('bare_posix'), 'Multiline non-slash-terminated /home/<user> must be scrubbed');
+    assert.ok(!redactedDiag.includes('quoted_mac'), 'Quoted non-slash-terminated "/Users/<user>" must be scrubbed');
+    assert.ok(!redactedDiag.includes('bare_win'), 'Delimiter-terminated C:\\Users\\<user> must be scrubbed');
+    assert.ok(!redactedDiag.includes('paren_user'), 'Parenthesized /home/<user> must be scrubbed');
+    assert.ok(!redactedDiag.includes('secret-project'), 'Workspace path must be scrubbed');
+    assert.ok(redactedDiag.includes('[WORKSPACE]'));
+    assert.ok(!redactedDiag.includes('csrf_top_secret_99') && !redactedDiag.includes('cli_csrf_888'), 'CSRF tokens must be scrubbed');
+    assert.ok(!redactedDiag.includes('eq_csrf_777'), 'Equals-separated --csrf_token=secret must be scrubbed');
+    assert.ok(!redactedDiag.includes('quoted csrf 666'), 'Double-quoted --csrf_token "secret" must be scrubbed');
+    assert.ok(!redactedDiag.includes('sq_csrf_555'), "Single-quoted --csrf-token 'secret' must be scrubbed");
+    assert.ok(!redactedDiag.includes('csrf444'), 'Escaped-quote --csrf-token="..." must be scrubbed');
+    assert.ok(!redactedDiag.includes('my_bearer_secret_777') && !redactedDiag.includes('a0ACCESS_999') && !redactedDiag.includes('0gREFRESH_999'));
+    assert.equal(
+      redact.redactDiagnosticReport(redactedDiag, { homeDir: fakeHome, workspaceDirs: [fakeWs] }),
+      redactedDiag,
+      'redactDiagnosticReport must be strictly idempotent',
+    );
+
+    // 6. Commands: switchNextHealthy, setAccountLabel, copyDiagnostics, reportIssue (native + fallback) & error-toast "Copy Diagnostics"
+    const switchedTargets = [];
+    const diagSb = new statusBar.SwitcherStatusBar();
+    const diagOut = ctx.mockVscode.window.createOutputChannel('DiagCmdQA');
+    const diagSidebar = new sidebarProvider.SidebarProvider(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onCaptureCurrent: async () => {},
+      onAddAccount: async () => {},
+      onAddAccountByToken: async () => {},
+      onSwitchAccount: async () => {},
+      onReauthAccount: async () => {},
+      onSetAccountLabel: async () => {},
+      onAddAccountChannel: async () => {},
+      onCopyAccountToken: async () => {},
+      onRemoveAccount: async () => {},
+      onUpdateAutoSwitch: async () => {},
+      onSetActivityRange: async () => {},
+      onOpenActivityExplorer: async () => {},
+      onSetPollInterval: async () => {},
+    });
+    const diagExp = new activityExplorerPanel.ActivityExplorerPanel(ctx.mockVscode.Uri.file(extDir), {
+      onReady: async () => {},
+      onRefresh: async () => {},
+      onSetActivityRange: async () => {},
+    });
+    const diagCore = {
+      ping: async () => ({ version: '1.1.0', os: process.platform, arch: process.arch, vault_dir: path.join(os.homedir(), '.antigravity-switcher'), account_count: 3 }),
+      list: async () => qpList,
+      hubStatus: async () => ({ hubs: [{ pid: 123, port: 4444, protocol: 'http', csrf_token: 'super-secret-csrf', running_cascades: 0 }], running_cascades: [], primary_user_status: null }),
+      recommendFallback: async (opts) => {
+        assert.equal(opts.excludeId, 'a-act');
+        assert.equal(opts.threshold, 0);
+        assert.equal(opts.minGain, 1);
+        assert.equal(opts.activePct, 0);
+        return { should_switch: true, candidate_id: 'a-cla-hi', candidate_email: 'clahi@example.com', candidate_pct: 70, reason: 'Best healthy standby' };
+      },
+      switchAccount: async (id) => {
+        switchedTargets.push(id);
+        return { account_id: id, email: 'clahi@example.com', outcomes: [{ target: 'ide', mode: 'hot_switch_in_place', detail: '' }] };
+      },
+    };
+    const diagCtrl = new switcherController.SwitcherController(
+      diagCore,
+      cfgStore,
+      diagSb,
+      { getCachedSummary: () => createDirtyActivitySummary('24h', 0), getSummary: async () => createDirtyActivitySummary('24h', 0), updateUserPricing: () => undefined },
+      diagSidebar,
+      diagExp,
+      diagOut,
+    );
+    const diagDisposables = registerCommandsMod.registerCommands(diagCtrl, 'pnam1609.ag-account-switcher', '1.1.0');
+    try {
+      await diagCtrl.refreshState(false);
+
+      // 6a. switchNextHealthy rotates to top healthy standby in 1 call
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.switchNextHealthy');
+      assert.deepEqual(switchedTargets, ['a-cla-hi'], 'switchNextHealthy must rotate to recommendFallback winner');
+
+      // 6b. setAccountLabel persists sanitized label & updates snapshot cards
+      ctx.setNextInputBoxResponse('  Primary Work  ');
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.setAccountLabel', { accountId: 'a-cla-hi' });
+      assert.equal(cfgStore.getAccountLabel('clahi@example.com'), 'Primary Work');
+      assert.equal(diagCtrl.buildSnapshot().accountCards.find((c) => c.id === 'a-cla-hi')?.label, 'Primary Work');
+
+      // 6c. copyDiagnostics writes strictly redacted Markdown report to clipboard
+      ctx.copiedClipboardTexts.length = 0;
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.copyDiagnostics');
+      assert.equal(ctx.copiedClipboardTexts.length, 1);
+      const copiedReport = ctx.copiedClipboardTexts[0];
+      assert.ok(copiedReport.includes('AG Account Switcher — Redacted Diagnostic Report'));
+      assert.ok(copiedReport.includes('v1.1.0'));
+      assert.ok(copiedReport.includes('total=3, healthy=3, blocked=0'));
+      assert.ok(copiedReport.includes('hubs=1, runningCascades=0'));
+      assert.ok(copiedReport.includes('statusBarPool=auto'));
+      assert.ok(!copiedReport.includes('act@example.com') && !copiedReport.includes('clahi@example.com') && !copiedReport.includes('secret.user.'));
+      assert.ok(!copiedReport.includes('super-secret-csrf') && !copiedReport.includes('a0SECRET_RING_'));
+      assert.ok(!copiedReport.includes(extDir), 'Workspace directory must never appear raw in diagnostic report');
+
+      // 6d. reportIssue invokes workbench.action.openIssueReporter with redacted body AND copies to clipboard
+      ctx.executedCommands.length = 0;
+      ctx.copiedClipboardTexts.length = 0;
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.reportIssue');
+      assert.equal(ctx.copiedClipboardTexts.length, 1);
+      const issueCall = ctx.executedCommands.find((c) => c[0] === 'workbench.action.openIssueReporter');
+      assert.ok(issueCall, 'reportIssue must invoke workbench.action.openIssueReporter');
+      assert.equal(issueCall[1]?.extensionId, 'pnam1609.ag-account-switcher');
+      assert.ok(issueCall[1]?.issueBody?.includes('Redacted Diagnostic Report'));
+
+      // 6e. reportIssue fallback when openIssueReporter throws on custom VS Code fork -> opens GitHub bug_report.yml URL
+      ctx.openedExternalUrls.length = 0;
+      const origExec = ctx.mockVscode.commands.executeCommand;
+      ctx.mockVscode.commands.executeCommand = async (cmd, ...args) => {
+        if (cmd === 'workbench.action.openIssueReporter') {
+          throw new Error('command not found on custom fork');
+        }
+        return origExec(cmd, ...args);
+      };
+      try {
+        await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.reportIssue');
+      } finally {
+        ctx.mockVscode.commands.executeCommand = origExec;
+      }
+      assert.equal(ctx.openedExternalUrls.length, 1, 'Fallback must open GitHub bug report URL');
+      assert.ok(ctx.openedExternalUrls[0].startsWith('https://github.com/pnam1609/ag-account-switcher/issues/new?template=bug_report.yml&logs='));
+
+      // 6e-ii. Changing statusBarPool while Switching… spinner is active must preserve the spinner
+      const diagSbItem = ctx.statusBarItemsCreated[ctx.statusBarItemsCreated.length - 1];
+      diagSb.setLoading('Switching…');
+      ctx.configMap.set('statusBarPool', 'both');
+      diagCtrl.handleConfigurationChange({
+        affectsConfiguration: (k) => k === 'antigravitySwitcher.statusBarPool',
+      });
+      assert.equal(
+        diagSbItem.text,
+        '$(sync~spin) Switching…',
+        'Changing statusBarPool config while switching must NOT clobber active Switching… spinner',
+      );
+      ctx.configMap.set('statusBarPool', 'auto');
+
+      // 6f. Error notification includes "Copy Diagnostics" button and triggers copyDiagnostics when clicked
+      ctx.errorPrompts.length = 0;
+      ctx.copiedClipboardTexts.length = 0;
+      ctx.setNextErrorResponse('Copy Diagnostics');
+      diagCtrl.handleCommandError('Switch failed', new Error('boom ya29.a0SECRET_ERR'));
+      await new Promise((r) => setTimeout(r, 25));
+      assert.ok(ctx.errorPrompts[0]?.items?.includes('Copy Diagnostics'), 'Error toast must include Copy Diagnostics button');
+      assert.ok(ctx.errorPrompts[0]?.items?.includes('Show Output'), 'Error toast must retain Show Output button');
+      assert.equal(ctx.copiedClipboardTexts.length, 1, 'Clicking Copy Diagnostics on error toast must copy redacted report');
+      assert.ok(!ctx.copiedClipboardTexts[0].includes('a0SECRET_ERR'));
+    } finally {
+      for (const d of diagDisposables) d.dispose();
+      diagCtrl.dispose();
+      diagSidebar.dispose();
+      diagExp.dispose();
+      diagSb.dispose();
+      diagOut.dispose();
+      ctx.configMap.clear();
+    }
+  });
+
   await test('Elemental Model Pricing, cacheWrite Math, LiteLLM Collision/Offline Disk Cache, Argon/Haiku/GPT Pool Parity, Jittered Polling & Explorer Export', async () => {
     litellmPricing.resetPricingCatalogForTests();
     const now = new Date('2027-01-02T12:00:00.000Z');
@@ -8087,7 +8493,7 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(v21.heroTierRightOfEmailAndLeftOfMore, true, 'Active Hero Tier Pill must be right-aligned beside [⋯] inside card bounds');
       assert.equal(v21.heroMenuHiddenWhenOpen, false, 'Card [⋯] menu must open visibly on click');
       assert.equal(v21.heroMenuInsideViewport, true, 'Card [⋯] menu must stay within viewport bounds');
-      assert.deepEqual(v21.heroMenuLabels, ['Add OAuth Channel', 'Copy Refresh Token', 'Delete Account']);
+      assert.deepEqual(v21.heroMenuLabels, ['Add OAuth Channel', 'Set Label…', 'Copy Refresh Token', 'Delete Account']);
       assert.equal(v21.heroChannelSub, 'Unified 2.40+ · Enterprise', 'Add OAuth Channel menu item must display Enterprise sublabel');
       assert.deepEqual(v21.heroChannelMsgs, [{ type: 'addAccountChannel', accountId: 'acc-long-01' }]);
       assert.equal(v21.heroMenuClosedAfterChannel, true, 'Card [⋯] menu must close after clicking Add OAuth Channel');
@@ -8109,11 +8515,14 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       await cdp.evalJson(`document.querySelector('.hero-card .card-more-btn').click();`);
       await waitFrames();
       await pressKey('ArrowDown', 'ArrowDown', 40);
+      const focusedOpt0 = await cdp.evalJson(`document.activeElement?.dataset?.action`);
+      assert.equal(focusedOpt0, 'set-account-label', 'First ArrowDown inside card [⋯] menu must move focus to Set Label…');
+      await pressKey('ArrowDown', 'ArrowDown', 40);
       const focusedOpt1 = await cdp.evalJson(`document.activeElement?.dataset?.action`);
-      assert.equal(focusedOpt1, 'copy-account-token', 'First ArrowDown inside card [⋯] menu must move focus to Copy Refresh Token');
+      assert.equal(focusedOpt1, 'copy-account-token', 'Second ArrowDown inside card [⋯] menu must move focus to Copy Refresh Token');
       await pressKey('ArrowDown', 'ArrowDown', 40);
       const focusedOpt2 = await cdp.evalJson(`document.activeElement?.dataset?.action`);
-      assert.equal(focusedOpt2, 'remove-account', 'Second ArrowDown inside card [⋯] menu must move focus to Delete Account');
+      assert.equal(focusedOpt2, 'remove-account', 'Third ArrowDown inside card [⋯] menu must move focus to Delete Account');
       await pressKey('Escape', 'Escape', 27);
       const cardMenuAfterEsc = await cdp.evalJson(`({
         hidden: Boolean(document.querySelector('.hero-card .card-menu.hidden')),
@@ -9525,6 +9934,188 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
         ],
         'Clicking Export CSV & Export JSON must post typed exportActivity messages to Extension Host',
       );
+    });
+
+    await test('PR 6 UX (Suite B): 24-char Account Labels + XSS escaping, [⋯] -> Set Label… keyboard a11y, and >= 6 standby inline filter across 240px/320px & 4 themes', async () => {
+      currentHtml = buildHarnessHtml({
+        surface: 'sidebar',
+        sidebarCss,
+        explorerCss,
+        jsText,
+        preSeededState: null,
+      });
+      await navigateAndWait(240, 820);
+
+      // 1. Small setup (5 standby cards): filter input MUST be completely omitted
+      const smallSnap = {
+        ...dirtySnapshot,
+        accountCards: dirtySnapshot.accountCards.slice(0, 6).map((c, idx) =>
+          idx === 0
+            ? { ...c, label: 'Production Cluster 24Chr' }
+            : idx === 1
+              ? { ...c, label: XSS_IMG_PAYLOAD }
+              : c,
+        ),
+      };
+      await postToWebview({ type: 'snapshot', snapshot: smallSnap });
+      const smallCheck = await cdp.evalJson(`({
+        hasFilter: Boolean(document.getElementById('standbyFilterInput')),
+        heroLabel: document.querySelector('.hero-card .hero-label')?.textContent?.trim() || '',
+        xssGlobal: window.__xss,
+        overflow240: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      })`);
+      assert.equal(smallCheck.hasFilter, false, 'Filter input must be omitted when standbyCards.length < 6');
+      assert.equal(smallCheck.heroLabel, 'Production Cluster 24Chr');
+      assert.equal(smallCheck.xssGlobal, undefined, 'XSS payload in account label must be strictly escaped');
+      assert.equal(smallCheck.overflow240, false, '24-char label on Hero/Standby must have 0 horizontal overflow at 240px');
+
+      // 2. Large setup (>= 6 standby cards) with 24-char labels + XSS label across 240px & 320px and all 4 themes
+      const labeledDirtySnap = {
+        ...dirtySnapshot,
+        accountCards: dirtySnapshot.accountCards.map((c, idx) =>
+          idx === 0
+            ? { ...c, label: 'Primary Production 24Chr' }
+            : c.id === 'dup-01'
+              ? { ...c, label: 'Claude Workhorse Primary' }
+              : c.id === 'dup-02'
+                ? { ...c, label: XSS_IMG_PAYLOAD }
+                : c,
+        ),
+      };
+      await postToWebview({ type: 'snapshot', snapshot: labeledDirtySnap });
+
+      const themeList = ['vscode-dark', 'vscode-light', 'vscode-high-contrast', 'vscode-high-contrast-light'];
+      for (const width of [240, 320]) {
+        await setViewport(width);
+        for (const cls of themeList) {
+          await applyThemeInPage(cls);
+          const layoutCheck = await cdp.evalJson(`(() => {
+            const filterEl = document.getElementById('standbyFilterInput');
+            const fr = filterEl?.getBoundingClientRect();
+            const heroMore = document.querySelector('.hero-card .card-more-btn')?.getBoundingClientRect();
+            const heroCard = document.querySelector('.hero-card')?.getBoundingClientRect();
+            return {
+              hasFilter: Boolean(filterEl),
+              filterFits: Boolean(fr && fr.left >= 0 && fr.right <= window.innerWidth + 0.5),
+              heroMoreInside: Boolean(heroMore && heroCard && heroMore.right <= heroCard.right + 0.5),
+              overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+              xss: window.__xss,
+            };
+          })()`);
+          assert.equal(layoutCheck.hasFilter, true, `Filter input must render at ${width}px (${cls})`);
+          assert.equal(layoutCheck.filterFits, true, `Filter input must stay inside viewport at ${width}px (${cls})`);
+          assert.equal(layoutCheck.heroMoreInside, true, `24-char label must not push [⋯] off Hero card at ${width}px (${cls})`);
+          assert.equal(layoutCheck.overflow, false, `Labeled cards + filter must have 0 overflow at ${width}px (${cls})`);
+          assert.equal(layoutCheck.xss, undefined, `XSS in label must never execute (${cls})`);
+        }
+      }
+      await applyThemeInPage('vscode-dark');
+      await setViewport(240);
+
+      // 3. [⋯] -> Set Label… keyboard accessibility (ArrowDown -> Home -> End -> ArrowUp -> Enter/click)
+      await cdp.evalJson(`(() => {
+        window.__postedMessages = [];
+        document.querySelector('.hero-card .card-more-btn').click();
+      })()`);
+      await waitFrames();
+      await pressKey('End', 'End', 35);
+      assert.equal(await cdp.evalJson(`document.activeElement?.dataset?.action`), 'remove-account');
+      await pressKey('Home', 'Home', 36);
+      assert.equal(await cdp.evalJson(`document.activeElement?.dataset?.action`), 'add-account-channel');
+      await pressKey('ArrowDown', 'ArrowDown', 40);
+      assert.equal(await cdp.evalJson(`document.activeElement?.dataset?.action`), 'set-account-label');
+      await cdp.evalJson(`document.activeElement.click();`);
+      await waitFrames();
+      const labelMsg = await cdp.evalJson(`({
+        msgs: window.__postedMessages,
+        menuClosed: Boolean(document.querySelector('.hero-card .card-menu.hidden')),
+        focusedMore: Boolean(document.activeElement?.classList?.contains('card-more-btn')),
+      })`);
+      assert.deepEqual(labelMsg.msgs, [{ type: 'setAccountLabel', accountId: 'acc-long-01' }]);
+      assert.equal(labelMsg.menuClosed, true);
+      assert.equal(labelMsg.focusedMore, true);
+
+      // 3b. [UIX-001] Pointer click outside open [⋯] menu must NOT collapse menu on mousedown/focusin mid-click
+      const midClickCheck = await cdp.evalJson(`(() => {
+        window.__postedMessages = [];
+        const moreBtn = document.querySelector('.standby-card[data-account-id="dup-02"] .card-more-btn');
+        moreBtn.click();
+        const menu = document.querySelector('#card-menu-dup-02');
+        const swapBtn = document.querySelector('.standby-card[data-account-id="dup-01"] [data-action="switch-account"]');
+        document.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+        swapBtn.focus();
+        const hiddenMidClick = menu.classList.contains('hidden');
+        document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+        swapBtn.click();
+        const hiddenAfterClick = menu.classList.contains('hidden');
+        return { hiddenMidClick, hiddenAfterClick, msgs: window.__postedMessages };
+      })()`);
+      assert.equal(midClickCheck.hiddenMidClick, false, 'pointerdown + focusin must NOT collapse card menu before click fires');
+      assert.equal(midClickCheck.hiddenAfterClick, true, 'click outside card menu must close it cleanly');
+      assert.deepEqual(midClickCheck.msgs, [{ type: 'switchAccount', accountId: 'dup-01' }], 'Sibling [⇄] click must fire reliably');
+
+      // 4. Client-side filter by label and email + IME composition guard + vscode.getState() persistence + Escape clear
+      const imeCheck = await cdp.evalJson(`(() => {
+        const input = document.getElementById('standbyFilterInput');
+        input.focus();
+        input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        input.value = 'no_match_ime_draft';
+        input.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }));
+        const countDuringIme = document.querySelectorAll('.standby-card').length;
+        input.value = 'Workhorse';
+        input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: 'Workhorse' }));
+        return {
+          countDuringIme,
+          afterImeIds: [...document.querySelectorAll('.standby-card')].map(el => el.dataset.accountId),
+        };
+      })()`);
+      assert.ok(imeCheck.countDuringIme >= 30, 'Mid-composition IME input must NOT trigger destructive re-render');
+      assert.deepEqual(imeCheck.afterImeIds, ['dup-01'], 'compositionend must apply standby filter');
+
+      await cdp.evalJson(`(() => {
+        const input = document.getElementById('standbyFilterInput');
+        input.focus();
+        input.value = 'Workhorse';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await waitFrames();
+      const filteredByLabel = await cdp.evalJson(`({
+        visibleIds: [...document.querySelectorAll('.standby-card')].map(el => el.dataset.accountId),
+        sectionTitle: document.querySelector('.standby-section .section-title')?.textContent?.trim() || '',
+        persistedFilter: window.__savedState?.standbyFilter || '',
+        stillFocused: document.activeElement?.id === 'standbyFilterInput',
+      })`);
+      assert.deepEqual(filteredByLabel.visibleIds, ['dup-01'], 'Typing label query must filter standby cards by label');
+      assert.match(filteredByLabel.sectionTitle, /^STANDBY · 1 \/ \d+$/);
+      assert.equal(filteredByLabel.persistedFilter, 'Workhorse', 'standbyFilter must persist in vscode.setState()');
+      assert.equal(filteredByLabel.stillFocused, true, 'Filter input must preserve focus while typing');
+
+      // Pressing Escape inside non-empty filter clears filter cleanly
+      await pressKey('Escape', 'Escape', 27);
+      const afterFilterEsc = await cdp.evalJson(`({
+        val: document.getElementById('standbyFilterInput')?.value || '',
+        cardCount: document.querySelectorAll('.standby-card').length,
+        persistedFilter: window.__savedState?.standbyFilter || '',
+      })`);
+      assert.equal(afterFilterEsc.val, '');
+      assert.ok(afterFilterEsc.cardCount >= 30, 'Clearing filter must restore full standby list');
+      assert.equal(afterFilterEsc.persistedFilter, '');
+
+      // Rehydration from persisted standbyFilter via vscode.getState()
+      currentHtml = buildHarnessHtml({
+        surface: 'sidebar',
+        sidebarCss,
+        explorerCss,
+        jsText,
+        preSeededState: { activeTab: 'accounts', snapshot: labeledDirtySnap, standbyFilter: 'fresh.free.user' },
+      });
+      await navigateAndWait(240, 820);
+      const rehydratedFilter = await cdp.evalJson(`({
+        val: document.getElementById('standbyFilterInput')?.value || '',
+        visibleIds: [...document.querySelectorAll('.standby-card')].map(el => el.dataset.accountId),
+      })`);
+      assert.equal(rehydratedFilter.val, 'fresh.free.user');
+      assert.deepEqual(rehydratedFilter.visibleIds, ['acc-no-quota-03'], 'Frame-1 getState() must restore standbyFilter immediately');
     });
 
     await test('Zero Console Errors & Zero Uncaught Page Exceptions across entire Chromium Suite B', () => {

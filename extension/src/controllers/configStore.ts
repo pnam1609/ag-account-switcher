@@ -3,6 +3,7 @@ import { MUTED_LOW_QUOTA_STATE_KEY, readStrictBoolean } from '../constants';
 import type {
   AutoSwitchConfigView,
   AutoSwitchPoolMode,
+  StatusBarPoolMode,
 } from '../core/types';
 import type { LowQuotaMuteMap } from '../ui/alerts';
 
@@ -55,6 +56,57 @@ export class ConfigStore {
     }
   }
 
+  public getStatusBarPool(): StatusBarPoolMode {
+    const raw = this.cfg().get<unknown>('statusBarPool', 'auto');
+    if (
+      raw === 'auto' ||
+      raw === 'gemini' ||
+      raw === 'claude' ||
+      raw === 'both' ||
+      raw === 'iconOnly'
+    ) {
+      return raw;
+    }
+    return 'auto';
+  }
+
+  public getAccountLabels(): Record<string, string> {
+    const raw = this.cfg().get<unknown>('accountLabels', {});
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return {};
+    }
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      const emailKey = k.trim().toLowerCase();
+      if (!emailKey) continue;
+      const label = sanitizeAccountLabel(v);
+      if (label) {
+        clean[emailKey] = label;
+      }
+    }
+    return clean;
+  }
+
+  public getAccountLabel(email: string): string | undefined {
+    const key = email.trim().toLowerCase();
+    if (!key) return undefined;
+    return this.getAccountLabels()[key];
+  }
+
+  public async setAccountLabel(email: string, rawLabel: string): Promise<string | undefined> {
+    const key = email.trim().toLowerCase();
+    if (!key) return undefined;
+    const next = this.getAccountLabels();
+    const sanitized = sanitizeAccountLabel(rawLabel);
+    if (sanitized) {
+      next[key] = sanitized;
+    } else {
+      delete next[key];
+    }
+    await this.cfg().update('accountLabels', next, vscode.ConfigurationTarget.Global);
+    return sanitized || undefined;
+  }
+
   public getPollIntervalMs(): number {
     const secs = clampFiniteInt(this.cfg().get<unknown>('pollIntervalSeconds', 60), 30, 3600, 60);
     return secs * 1000;
@@ -99,6 +151,22 @@ export class ConfigStore {
   public async saveMuteMap(next: LowQuotaMuteMap): Promise<void> {
     await this.context.globalState.update(MUTED_LOW_QUOTA_STATE_KEY, next);
   }
+}
+
+export const MAX_ACCOUNT_LABEL_CHARS = 24;
+
+export function sanitizeAccountLabel(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    return '';
+  }
+  const normalized = raw
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) {
+    return '';
+  }
+  return Array.from(normalized).slice(0, MAX_ACCOUNT_LABEL_CHARS).join('').trim();
 }
 
 function clampFiniteInt(raw: unknown, min: number, max: number, fallback: number): number {
