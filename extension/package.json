@@ -1,7 +1,7 @@
 {
   "name": "ag-account-switcher",
-  "displayName": "AG Account Switcher — Auto-Switch for Antigravity",
-  "description": "Switch Antigravity accounts mid-chat without breaking active AI threads or closing windows. Auto-switch on low quota + token/cost tracker (IDE, Desktop & CLI).",
+  "displayName": "%displayName%",
+  "description": "%description%",
   "version": "1.1.0",
   "publisher": "pnam1609",
   "icon": "media/icon.png",
@@ -14,21 +14,24 @@
   "bugs": {
     "url": "https://github.com/pnam1609/ag-account-switcher/issues"
   },
+  "sponsor": {
+    "url": "https://github.com/sponsors/pnam1609"
+  },
   "galleryBanner": {
     "color": "#16171B",
     "theme": "dark"
   },
   "keywords": [
     "antigravity",
-    "antigravity ide",
     "agy",
     "account switcher",
     "auto-switch",
     "multi-account",
     "quota",
+    "rate limit",
+    "token usage",
     "gemini",
-    "claude",
-    "google ai"
+    "claude"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -42,7 +45,8 @@
     "vscode": "^1.90.0"
   },
   "categories": [
-    "Other",
+    "AI",
+    "Chat",
     "Visualization"
   ],
   "activationEvents": [
@@ -52,7 +56,7 @@
   "contributes": {
     "icons": {
       "ag-switcher-logo": {
-        "description": "AG Account Switcher Logo",
+        "description": "%icon.logo.description%",
         "default": {
           "fontPath": "./media/ag-icons.woff",
           "fontCharacter": "\\ea01"
@@ -63,7 +67,7 @@
       "activitybar": [
         {
           "id": "antigravitySwitcher",
-          "title": "AG Account Switcher",
+          "title": "%viewsContainers.antigravitySwitcher.title%",
           "icon": "media/icon.svg"
         }
       ]
@@ -72,7 +76,7 @@
       "antigravitySwitcher": [
         {
           "id": "antigravitySwitcher.accountsView",
-          "name": "AG Account Switcher",
+          "name": "%views.accountsView.name%",
           "type": "webview",
           "icon": "media/icon.svg"
         }
@@ -81,100 +85,100 @@
     "commands": [
       {
         "command": "antigravitySwitcher.openQuickPick",
-        "category": "Antigravity",
-        "title": "Switch Account…",
+        "category": "%command.category%",
+        "title": "%command.openQuickPick.title%",
         "icon": "$(arrow-swap)"
       },
       {
         "command": "antigravitySwitcher.switchAccount",
-        "category": "Antigravity",
-        "title": "Switch Account (Zero-Interrupt)",
+        "category": "%command.category%",
+        "title": "%command.switchAccount.title%",
         "icon": "$(arrow-swap)"
       },
       {
         "command": "antigravitySwitcher.switchNextHealthy",
-        "category": "Antigravity",
-        "title": "Switch to Next Healthy Account",
+        "category": "%command.category%",
+        "title": "%command.switchNextHealthy.title%",
         "icon": "$(arrow-swap)"
       },
       {
         "command": "antigravitySwitcher.setAccountLabel",
-        "category": "Antigravity",
-        "title": "Set Account Label…",
+        "category": "%command.category%",
+        "title": "%command.setAccountLabel.title%",
         "icon": "$(tag)"
       },
       {
         "command": "antigravitySwitcher.addAccountOAuth",
-        "category": "Antigravity",
-        "title": "Add Account (Google OAuth)",
+        "category": "%command.category%",
+        "title": "%command.addAccountOAuth.title%",
         "icon": "$(add)"
       },
       {
         "command": "antigravitySwitcher.addAccountByToken",
-        "category": "Antigravity",
-        "title": "Add Account by Token…",
+        "category": "%command.category%",
+        "title": "%command.addAccountByToken.title%",
         "icon": "$(key)"
       },
       {
         "command": "antigravitySwitcher.copyAccountToken",
-        "category": "Antigravity",
-        "title": "Copy Account Refresh Token",
+        "category": "%command.category%",
+        "title": "%command.copyAccountToken.title%",
         "icon": "$(key)"
       },
       {
         "command": "antigravitySwitcher.addAccountChannel",
-        "category": "Antigravity",
-        "title": "Add Unified 2.40+ / Enterprise OAuth Channel…"
+        "category": "%command.category%",
+        "title": "%command.addAccountChannel.title%"
       },
       {
         "command": "antigravitySwitcher.captureCurrent",
-        "category": "Antigravity",
-        "title": "Capture Current Active Account",
+        "category": "%command.category%",
+        "title": "%command.captureCurrent.title%",
         "icon": "$(cloud-download)"
       },
       {
         "command": "antigravitySwitcher.refreshAll",
-        "category": "Antigravity",
-        "title": "Refresh Quotas & Status",
+        "category": "%command.category%",
+        "title": "%command.refreshAll.title%",
         "icon": "$(refresh)"
       },
       {
         "command": "antigravitySwitcher.removeAccount",
-        "category": "Antigravity",
-        "title": "Remove Account",
+        "category": "%command.category%",
+        "title": "%command.removeAccount.title%",
         "icon": "$(trash)"
       },
       {
         "command": "antigravitySwitcher.openActivityExplorer",
-        "category": "Antigravity",
-        "title": "Open Activity & Cost Explorer",
+        "category": "%command.category%",
+        "title": "%command.openActivityExplorer.title%",
         "icon": "$(graph)"
       },
       {
         "command": "antigravitySwitcher.exportBackup",
-        "category": "Antigravity",
-        "title": "Export Account Backup…"
+        "category": "%command.category%",
+        "title": "%command.exportBackup.title%"
       },
       {
         "command": "antigravitySwitcher.importBackup",
-        "category": "Antigravity",
-        "title": "Import Account Backup…"
+        "category": "%command.category%",
+        "title": "%command.importBackup.title%"
       },
       {
         "command": "antigravitySwitcher.openSettings",
-        "category": "Antigravity",
-        "title": "Open Switcher Settings"
+        "category": "%command.category%",
+        "title": "%command.openSettings.title%"
       },
       {
         "command": "antigravitySwitcher.copyDiagnostics",
-        "category": "Antigravity",
-        "title": "Copy Redacted Diagnostic Report",
+        "category": "%command.category%",
+        "title": "%command.copyDiagnostics.title%",
         "icon": "$(output)"
       },
       {
         "command": "antigravitySwitcher.reportIssue",
-        "category": "Antigravity",
-        "title": "Report Issue (Redacted Diagnostics)…",
+        "category": "%command.category%",
+        "title": "%command.reportIssue.title%",
         "icon": "$(bug)"
       }
     ],
@@ -198,19 +202,19 @@
           "group": "navigation@1"
         },
         {
-          "command": "antigravitySwitcher.addAccountByToken",
+          "command": "antigravitySwitcher.refreshAll",
           "when": "view == antigravitySwitcher.accountsView",
           "group": "navigation@2"
         },
         {
-          "command": "antigravitySwitcher.captureCurrent",
+          "command": "antigravitySwitcher.addAccountByToken",
           "when": "view == antigravitySwitcher.accountsView",
-          "group": "navigation@3"
+          "group": "1_accounts@1"
         },
         {
-          "command": "antigravitySwitcher.refreshAll",
+          "command": "antigravitySwitcher.captureCurrent",
           "when": "view == antigravitySwitcher.accountsView",
-          "group": "navigation@4"
+          "group": "1_accounts@2"
         },
         {
           "command": "antigravitySwitcher.openActivityExplorer",
@@ -234,8 +238,58 @@
         }
       ]
     },
+    "walkthroughs": [
+      {
+        "id": "agSwitcher.welcome",
+        "title": "%walkthrough.welcome.title%",
+        "description": "%walkthrough.welcome.description%",
+        "steps": [
+          {
+            "id": "connectAccounts",
+            "title": "%walkthrough.step.connectAccounts.title%",
+            "description": "%walkthrough.step.connectAccounts.description%",
+            "media": {
+              "svg": "media/walkthrough/01-connect-accounts.svg",
+              "altText": "%walkthrough.step.connectAccounts.altText%"
+            },
+            "completionEvents": [
+              "onCommand:antigravitySwitcher.captureCurrent",
+              "onCommand:antigravitySwitcher.addAccountOAuth",
+              "onCommand:antigravitySwitcher.addAccountByToken",
+              "onCommand:antigravitySwitcher.importBackup"
+            ]
+          },
+          {
+            "id": "enableAutoSwitch",
+            "title": "%walkthrough.step.enableAutoSwitch.title%",
+            "description": "%walkthrough.step.enableAutoSwitch.description%",
+            "media": {
+              "svg": "media/walkthrough/02-proactive-autoswitch.svg",
+              "altText": "%walkthrough.step.enableAutoSwitch.altText%"
+            },
+            "completionEvents": [
+              "onCommand:antigravitySwitcher.openSettings",
+              "onSettingChanged:antigravitySwitcher.autoSwitchEnabled"
+            ]
+          },
+          {
+            "id": "zeroInterruptResume",
+            "title": "%walkthrough.step.zeroInterruptResume.title%",
+            "description": "%walkthrough.step.zeroInterruptResume.description%",
+            "media": {
+              "svg": "media/walkthrough/03-zero-interrupt-resume.svg",
+              "altText": "%walkthrough.step.zeroInterruptResume.altText%"
+            },
+            "completionEvents": [
+              "onCommand:antigravitySwitcher.openQuickPick",
+              "onCommand:antigravitySwitcher.switchAccount"
+            ]
+          }
+        ]
+      }
+    ],
     "configuration": {
-      "title": "AG Account Switcher",
+      "title": "%config.title%",
       "properties": {
         "antigravitySwitcher.quotaAlertThreshold": {
           "type": "number",
@@ -243,13 +297,13 @@
           "default": 5,
           "minimum": 0,
           "maximum": 50,
-          "description": "Low-quota threshold (%) used for notifications and Auto-Switch triggers."
+          "description": "%config.quotaAlertThreshold.description%"
         },
         "antigravitySwitcher.autoSwitchEnabled": {
           "type": "boolean",
           "scope": "application",
           "default": false,
-          "description": "Automatically switch to the highest-quota healthy account when remaining quota falls to or below the threshold."
+          "description": "%config.autoSwitchEnabled.description%"
         },
         "antigravitySwitcher.autoSwitchPool": {
           "type": "string",
@@ -260,7 +314,7 @@
             "claude"
           ],
           "default": "any",
-          "description": "Quota pool monitored by Auto-Switch (any = lowest of Gemini & Claude 5h, gemini = Gemini 5h, claude = Claude/3P 5h)."
+          "description": "%config.autoSwitchPool.description%"
         },
         "antigravitySwitcher.statusBarPool": {
           "type": "string",
@@ -273,7 +327,7 @@
             "iconOnly"
           ],
           "default": "auto",
-          "description": "Quota pool format displayed in the Status Bar (auto = follows autoSwitchPool and surfaces low/depleted Claude when pool is any, gemini = Gemini 5h/7d, claude = Claude 5h/7d, both = compact G/C 5h summary, iconOnly = icon only)."
+          "description": "%config.statusBarPool.description%"
         },
         "antigravitySwitcher.accountLabels": {
           "type": "object",
@@ -282,7 +336,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Optional short account aliases (<= 24 characters) keyed by lowercase email address, displayed on Sidebar cards and QuickPick."
+          "description": "%config.accountLabels.description%"
         },
         "antigravitySwitcher.pollIntervalSeconds": {
           "type": "number",
@@ -290,36 +344,36 @@
           "default": 60,
           "minimum": 30,
           "maximum": 3600,
-          "description": "Background quota & hub refresh interval in seconds."
+          "description": "%config.pollIntervalSeconds.description%"
         },
         "antigravitySwitcher.syncWsl": {
           "type": "boolean",
           "scope": "application",
           "default": true,
-          "description": "On Windows, automatically synchronize credentials into running WSL distributions during switch."
+          "description": "%config.syncWsl.description%"
         },
         "antigravitySwitcher.cliAutoEnableSharedServer": {
           "type": "boolean",
           "scope": "application",
           "default": true,
-          "description": "Automatically configure \"sharedServer\": \"auto-start\" in ~/.gemini/antigravity-cli/settings.json (only when unset) so open agy CLI terminal sessions switch and auto-resume active turns with zero interruption."
+          "description": "%config.cliAutoEnableSharedServer.description%"
         },
         "antigravitySwitcher.autoCaptureOnStartup": {
           "type": "boolean",
           "scope": "application",
           "default": true,
-          "description": "Automatically capture currently signed-in local Antigravity credentials into ~/.antigravity-switcher/ on startup."
+          "description": "%config.autoCaptureOnStartup.description%"
         },
         "antigravitySwitcher.liveExternalSync": {
           "type": "boolean",
           "scope": "application",
           "default": true,
-          "description": "Immediately detect and sync account changes performed by external switchers or another editor window."
+          "description": "%config.liveExternalSync.description%"
         },
         "antigravitySwitcher.modelPricing": {
           "type": "object",
           "scope": "application",
-          "description": "Model pricing per 1M tokens for Activity & Cost Explorer estimation. Values: { input, output, cache, cacheWrite?, reasoning? }.",
+          "description": "%config.modelPricing.description%",
           "default": {
             "opus": {
               "input": 5,
@@ -372,7 +426,7 @@
           "type": "boolean",
           "scope": "application",
           "default": false,
-          "description": "Enable verbose diagnostic logging in the AG Account Switcher Output Channel."
+          "description": "%config.diagnosticMode.description%"
         }
       }
     }

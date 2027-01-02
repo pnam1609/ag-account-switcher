@@ -8,7 +8,7 @@ Welcome to the documentation for **AG Account Switcher** (`ag-account-switcher`)
 
 ### For End Users (`docs/guides/`)
 - **[Troubleshooting, Platform Setup & FAQ](./guides/troubleshooting-and-faq.md)** — Resolving macOS Keychain prompts, Linux `libsecret` vs. headless SSH `0600` fallback, `agy` CLI `Shared Server` zero-interrupt setup, Windows + WSL2 synchronization, re-verifying blocked sessions, portable backups, and safe diagnostic logging.
-- **[Marketplace Quick Start & Settings (`extension/README.md`)](../extension/README.md)** — Installing the extension, capturing or signing in to accounts, 1-click Zero-Interrupt switching, Auto-Switch configuration, and all `13` commands + `10` settings.
+- **[Marketplace Quick Start & Settings (`extension/README.md`)](../extension/README.md)** — Installing the extension, native VS Code Get Started walkthrough, capturing or signing in to accounts, 1-click Zero-Interrupt switching, Auto-Switch configuration, and all `17` `AG Switcher:` commands + `12` application-scoped settings.
 
 ### For Contributors & System Architects (`docs/architecture/`)
 - **[System Architecture Overview](./architecture/overview.md)** — Hybrid TypeScript Extension Host ↔ Rust Sidecar IPC (`execFile --json` + `stdin`), Per-Window Adaptive Hub Switch (`Case 1` active cascade auto-resume vs. `Case 2` idle `GetAuthStatus` in-place), offline-only SQLite `state.vscdb` safety, cross-process `.vault.lock`, and conversation catalog indexing.

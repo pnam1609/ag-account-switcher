@@ -2,6 +2,20 @@
 
 Thank you for your interest in contributing to **AG Account Switcher**! This project is an open-source (**MIT**-licensed) VS Code & Antigravity IDE extension powered by a lean Rust core sidecar.
 
+> **Quiet Operate Minimalism Scope Note:** **AG Account Switcher** stays intentionally lightweight, native-first, and distraction-free. Please open a [GitHub Discussion](https://github.com/pnam1609/ag-account-switcher/discussions) or [Feature Issue](https://github.com/pnam1609/ag-account-switcher/issues/new/choose) before adding new UI controls, tabs, or settings.
+
+---
+
+## 3-Track Contributor Fast-Path
+
+Choose the lightest setup that matches your change — you do **not** need a full Rust toolchain for docs or extension UI contributions:
+
+| Track | Best For | Required Toolchains | Fast Verification Loop |
+| :--- | :--- | :--- | :--- |
+| **Track 1 — Docs & FAQ** | `README.md`, `extension/README.md`, `docs/guides/*`, typos, troubleshooting | **0 toolchains** (Git / GitHub Web Editor) | Review Markdown links & formatting directly |
+| **Track 2 — Extension UI / TS / CSS** | `extension/src/**`, `extension/media/**`, `package.nls.json`, Webview & themes | **Node.js `22+`** (use a prebuilt `ag-switcher-core` from [Releases](https://github.com/pnam1609/ag-account-switcher/releases) or local cache) | `< 15s`: `cd extension && npm run typecheck && npm run compile && npm test` |
+| **Track 3 — Full Rust Core + E2E** | `core/src/**`, Hub/Desktop/CLI resume, Vault/Keyring, Playwright E2E | **Rust `1.80+`** + **Node.js `22+`** | `node scripts/verify-pre-push.mjs --full` + `cd extension && npm run typecheck:e2e && npm run test:e2e` |
+
 ---
 
 ## Prerequisites

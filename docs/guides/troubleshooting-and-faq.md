@@ -31,17 +31,17 @@ Practical solutions for common setup, credential store, and switching questions 
 ## 2. Account States, OAuth Sign-In & Switching Behavior
 
 ### Remote-SSH / Browser Cannot Reach `127.0.0.1` Callback During OAuth Login
-1. Run **`Antigravity: Add Account (Google OAuth)`** (`+` icon in the sidebar header).
+1. Run **`AG Switcher: Add Account (Google OAuth)`** (`+` icon in the sidebar header).
 2. Complete Google sign-in in your local browser. If your editor runs on a remote machine without port forwarding and the final `http://127.0.0.1:<port>/oauth-callback?code=...&state=...` page shows *"Unable to connect"*, copy the **entire URL** from your browser's address bar and paste it into the VS Code prompt box (or use **`Add Account by Token…`**).
 
 ### Account Card Shows `Session expired · Re-authentication required` (`[Verify]`)
 - Google returned an `invalid_grant` (`401`) or `VALIDATION_REQUIRED` (`403`) challenge for that account.
-- Click **`[Verify]`** on the standby card (or right-click -> **Switch / Re-authenticate**) to complete a fresh OAuth browser handshake; Auto-Switch automatically skips blocked or suspended accounts until re-verified.
+- Click **`[Verify]`** on the standby card (or open the **`[⋯]`** card menu / QuickPick) to complete a fresh OAuth browser handshake; Auto-Switch automatically skips blocked or suspended accounts until re-verified.
 
 ### Migrating Accounts Safely Across Machines (`Export Account Backup…` / `Import Account Backup…`)
 - Local vault files inside `~/.antigravity-switcher/accounts/*.json` are hardware-bound (`agsv3:` HKDF + AES-256-GCM) and cannot be copied directly between machines.
-- To migrate or back up accounts safely across Windows, macOS, Linux, or WSL2/containers, run **`Antigravity: Export Account Backup…`** and choose a passphrase (minimum `8` characters; intentional spaces and Unicode are preserved). The exported JSON (`ag-account-switcher-archive-v3-encrypted`) encrypts all OAuth tokens and profile metadata with **Argon2id** (`64 MiB`, `t=3`, `p=1`) + **AES-256-GCM** (with KDF-header AAD), leaving zero plaintext tokens on disk.
-- On the destination machine, run **`Antigravity: Import Account Backup…`** and enter the same passphrase; imported grants are immediately re-sealed to the destination machine's local `agsv3:` key. Legacy `v2` backup archives exported by earlier versions continue to import seamlessly without a passphrase prompt.
+- To migrate or back up accounts safely across Windows, macOS, Linux, or WSL2/containers, run **`AG Switcher: Export Account Backup…`** and choose a passphrase (minimum `8` characters; intentional spaces and Unicode are preserved). The exported JSON (`ag-account-switcher-archive-v3-encrypted`) encrypts all OAuth tokens and profile metadata with **Argon2id** (`64 MiB`, `t=3`, `p=1`) + **AES-256-GCM** (with KDF-header AAD), leaving zero plaintext tokens on disk.
+- On the destination machine, run **`AG Switcher: Import Account Backup…`** and enter the same passphrase; imported grants are immediately re-sealed to the destination machine's local `agsv3:` key. Legacy `v2` backup archives exported by earlier versions continue to import seamlessly without a passphrase prompt.
 
 ### Why Do Idle Windows Switch Without `"Reconnecting..."` While Active AI Windows Briefly Reconnect?
 **AG Account Switcher** evaluates every open VS Code / Antigravity IDE window independently (**Per-Window Adaptive Switch**):
@@ -56,8 +56,8 @@ Never share raw files from `~/.antigravity-switcher/`, `~/.gemini/`, or `state.v
 
 ### Recommended: 1-Click Redacted Diagnostic Report
 1. Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and run:
-   - **`Antigravity: Report Issue (Redacted Diagnostics)…`** — copies a redacted Markdown diagnostic bundle to your clipboard and opens VS Code's Issue Reporter prefilled (or falls back to the prefilled GitHub Bug Report form on custom forks), **or**
-   - **`Antigravity: Copy Redacted Diagnostic Report`** — copies the redacted Markdown report straight to your clipboard.
+   - **`AG Switcher: Report Issue (Redacted Diagnostics)…`** — copies a redacted Markdown diagnostic bundle to your clipboard and opens VS Code's Issue Reporter prefilled (or falls back to the prefilled GitHub Bug Report form on custom forks), **or**
+   - **`AG Switcher: Copy Redacted Diagnostic Report`** — copies the redacted Markdown report straight to your clipboard.
    - *(Tip: Whenever a switch or command error notification appears, click **`Copy Diagnostics`** directly on the error toast!)*
 2. The generated report automatically scrubs all email addresses (`[EMAIL]`), OS home directory paths (`~`), workspace directories (`[WORKSPACE]`), `csrf_token`s, and OAuth/JWT/API tokens — sharing only OS/arch, editor/extension/core versions, remote type, anonymized account/hub counts, active switcher settings, and the last 40 redacted log lines.
 
@@ -65,7 +65,7 @@ Never share raw files from `~/.antigravity-switcher/`, `~/.gemini/`, or `state.v
 If a maintainer asks for deeper step-by-step traces:
 1. Open VS Code Settings and enable **`antigravitySwitcher.diagnosticMode`**.
 2. Open the **Output** panel (`Ctrl+Shift+U` / `Cmd+Shift+U`) and select **AG Account Switcher** from the dropdown.
-3. Reproduce the issue and run **`Antigravity: Copy Redacted Diagnostic Report`** (or copy the relevant redacted log lines).
+3. Reproduce the issue and run **`AG Switcher: Copy Redacted Diagnostic Report`** (or copy the relevant redacted log lines).
 4. Optional CLI health check:
    ```bash
    node scripts/qa-manual-doctor.mjs

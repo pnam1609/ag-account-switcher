@@ -1703,6 +1703,7 @@ async function runSuiteA() {
       { type: 'captureCurrent' },
       { type: 'addAccount' },
       { type: 'addAccountByToken' },
+      { type: 'importBackup' },
       { type: 'switchAccount', accountId: 'dup-01' },
       { type: 'setAccountLabel', accountId: 'dup-02' },
       { type: 'copyAccountToken', accountId: 'dup-05' },
@@ -1783,7 +1784,9 @@ async function runSuiteA() {
       onCaptureCurrent: async () => calls.push(['captureCurrent']),
       onAddAccount: async () => calls.push(['addAccount']),
       onAddAccountByToken: async () => calls.push(['addAccountByToken']),
+      onImportBackup: async () => calls.push(['importBackup']),
       onSwitchAccount: async (id) => calls.push(['switchAccount', id]),
+      onSetAccountLabel: async (id) => calls.push(['setAccountLabel', id]),
       onCopyAccountToken: async (id) => calls.push(['copyAccountToken', id]),
       onReauthAccount: async (id) => calls.push(['reauthAccount', id]),
       onAddAccountChannel: async (id) => calls.push(['addAccountChannel', id]),
@@ -1878,6 +1881,8 @@ async function runSuiteA() {
         onMsg({ type: 'updateAutoSwitch', patch: { enabled: true, pool: 'claude' } });
         onMsg({ type: 'setActivityRange', range: '30d' });
         onMsg({ type: 'openActivityExplorer' });
+        onMsg({ type: 'importBackup' });
+        onMsg({ type: 'setAccountLabel', accountId: 'dup-19' });
         await new Promise((r) => setTimeout(r, 10));
       }
 
@@ -1900,6 +1905,8 @@ async function runSuiteA() {
       ['updateAutoSwitch', { enabled: true, pool: 'claude' }],
       ['setActivityRange', '30d'],
       ['openActivityExplorer'],
+      ['importBackup'],
+      ['setAccountLabel', 'dup-19'],
     ]);
     provider.dispose();
   });
@@ -4705,26 +4712,117 @@ async function runSuiteA() {
     const woffBytes = fs.readFileSync(woffPath);
     assert.equal(woffBytes.subarray(0, 4).toString('ascii'), 'wOFF', 'ag-icons.woff must carry valid WOFF1 signature');
 
-    assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.length === 10, `Expected 10 SEO keywords, got ${pkg.keywords?.length}`);
-    assert.ok(pkg.keywords.every((k) => typeof k === 'string' && k.trim().length > 0));
+    assert.deepEqual(
+      pkg.categories,
+      ['AI', 'Chat', 'Visualization'],
+      `Expected Marketplace categories ["AI", "Chat", "Visualization"], got ${JSON.stringify(pkg.categories)}`,
+    );
+    assert.deepEqual(
+      pkg.keywords,
+      [
+        'antigravity',
+        'agy',
+        'account switcher',
+        'auto-switch',
+        'multi-account',
+        'quota',
+        'rate limit',
+        'token usage',
+        'gemini',
+        'claude',
+      ],
+      `Expected 10 optimized ASO keywords, got ${JSON.stringify(pkg.keywords)}`,
+    );
+    assert.equal(pkg.keywords.length, 10, 'VSCE hard cap requires strictly 10 SEO keywords');
+    assert.equal(
+      pkg.sponsor?.url,
+      'https://github.com/sponsors/pnam1609',
+      'extension/package.json sponsor.url must point to GitHub Sponsors',
+    );
+    const fundingYmlPath = path.join(repoRoot, '.github', 'FUNDING.yml');
+    assert.ok(fs.existsSync(fundingYmlPath), '.github/FUNDING.yml must exist');
+    assert.ok(
+      fs.readFileSync(fundingYmlPath, 'utf8').includes('pnam1609'),
+      '.github/FUNDING.yml must configure github sponsor pnam1609',
+    );
+
+    // 100% 1-to-1 package.json <-> package.nls.json NLS parity check (zero missing or orphan keys)
+    const nlsPath = path.join(extDir, 'package.nls.json');
+    assert.ok(fs.existsSync(nlsPath), 'extension/package.nls.json must exist');
+    const nls = JSON.parse(fs.readFileSync(nlsPath, 'utf8'));
+    const resolveNls = (value) => {
+      if (typeof value !== 'string') return value;
+      const m = /^%([^%]+)%$/.exec(value);
+      return m ? nls[m[1]] : value;
+    };
+    const referencedNlsKeys = new Set();
+    const collectNlsRefs = (node) => {
+      if (typeof node === 'string') {
+        const m = /^%([^%]+)%$/.exec(node);
+        if (m) referencedNlsKeys.add(m[1]);
+      } else if (Array.isArray(node)) {
+        for (const item of node) collectNlsRefs(item);
+      } else if (node && typeof node === 'object') {
+        for (const val of Object.values(node)) collectNlsRefs(val);
+      }
+    };
+    collectNlsRefs(pkg);
+
+    const nlsKeys = Object.keys(nls);
+    const missingNlsKeys = [...referencedNlsKeys].filter(
+      (k) => typeof nls[k] !== 'string' || nls[k].trim().length === 0,
+    );
+    const orphanNlsKeys = nlsKeys.filter((k) => !referencedNlsKeys.has(k));
+    assert.deepEqual(
+      missingNlsKeys,
+      [],
+      `Missing or empty package.nls.json keys referenced by package.json: ${missingNlsKeys.join(', ')}`,
+    );
+    assert.deepEqual(
+      orphanNlsKeys,
+      [],
+      `Orphan package.nls.json keys not referenced by package.json: ${orphanNlsKeys.join(', ')}`,
+    );
+    assert.match(pkg.displayName, /^%[^%]+%$/, 'displayName must be wired through package.nls.json');
+    assert.match(pkg.description, /^%[^%]+%$/, 'description must be wired through package.nls.json');
+    assert.ok(
+      String(resolveNls(pkg.displayName)).includes('Antigravity Account Switcher'),
+      `Resolved displayName must front-load Antigravity Account Switcher (got "${resolveNls(pkg.displayName)}")`,
+    );
 
     assert.ok(!pkg.activationEvents.includes('*'), 'activationEvents must NEVER include "*"');
 
-    const containerTitle = pkg.contributes.viewsContainers.activitybar[0].title;
-    const viewName = pkg.contributes.views.antigravitySwitcher[0].name;
+    const containerTitleRaw = pkg.contributes.viewsContainers.activitybar[0].title;
+    const viewNameRaw = pkg.contributes.views.antigravitySwitcher[0].name;
+    assert.match(containerTitleRaw, /^%[^%]+%$/, 'viewsContainers title must use NLS key');
+    assert.match(viewNameRaw, /^%[^%]+%$/, 'views name must use NLS key');
+    const containerTitle = resolveNls(containerTitleRaw);
+    const viewName = resolveNls(viewNameRaw);
     assert.equal(
       viewName,
       containerTitle,
-      `View name must match container title to suppress redundant subtitle (got "${viewName}" vs "${containerTitle}")`,
+      `Resolved view name must match container title to suppress redundant subtitle (got "${viewName}" vs "${containerTitle}")`,
     );
 
-    const navItems = pkg.contributes.menus['view/title'].filter((m) =>
+    const viewTitleMenu = pkg.contributes.menus['view/title'];
+    const navItems = viewTitleMenu.filter((m) =>
       String(m.group || '').startsWith('navigation'),
     );
-    assert.ok(navItems.length <= 4, `menus["view/title"] navigation items must be <= 4, got ${navItems.length}`);
+    assert.deepEqual(
+      navItems.map((m) => ({ command: m.command, group: m.group })),
+      [
+        { command: 'antigravitySwitcher.addAccountOAuth', group: 'navigation@1' },
+        { command: 'antigravitySwitcher.refreshAll', group: 'navigation@2' },
+      ],
+      'menus["view/title"] must pin strictly 2 inline navigation icons (+ and refresh) so 240px header title is never crushed',
+    );
     assert.ok(
-      navItems.some((m) => m.command === 'antigravitySwitcher.addAccountByToken'),
-      'addAccountByToken ($(key)) must be promoted to view/title navigation toolbar',
+      viewTitleMenu.some((m) => m.command === 'antigravitySwitcher.addAccountByToken' && m.group === '1_accounts@1'),
+      'addAccountByToken must live in view/title ⋯ overflow menu (1_accounts@1)',
+    );
+    assert.ok(
+      viewTitleMenu.some((m) => m.command === 'antigravitySwitcher.captureCurrent' && m.group === '1_accounts@2'),
+      'captureCurrent must live in view/title ⋯ overflow menu (1_accounts@2)',
     );
     assert.ok(
       pkg.contributes.commands.some((c) => c.command === 'antigravitySwitcher.copyAccountToken'),
@@ -4747,6 +4845,68 @@ async function runSuiteA() {
         pkg.contributes.menus['issue/reporter'].some((m) => m.command === 'antigravitySwitcher.reportIssue'),
       'menus["issue/reporter"] must register antigravitySwitcher.reportIssue',
     );
+    for (const cmd of pkg.contributes.commands) {
+      assert.match(cmd.title, /^%[^%]+%$/, `Command ${cmd.command} title must use NLS key`);
+      assert.match(cmd.category, /^%[^%]+%$/, `Command ${cmd.command} category must use NLS key`);
+      assert.equal(
+        resolveNls(cmd.category),
+        'AG Switcher',
+        `Command ${cmd.command} must use brand-safe category "AG Switcher" (got "${resolveNls(cmd.category)}")`,
+      );
+    }
+
+    // Native Walkthrough (`contributes.walkthroughs`) schema, NLS, theme-safe SVG & command-link audit
+    const contributedCmdSet = new Set(pkg.contributes.commands.map((c) => c.command));
+    const walkthroughs = pkg.contributes.walkthroughs;
+    assert.ok(Array.isArray(walkthroughs) && walkthroughs.length === 1, 'Expected 1 native walkthrough');
+    const welcomeWt = walkthroughs[0];
+    assert.equal(welcomeWt.id, 'agSwitcher.welcome');
+    assert.match(welcomeWt.title, /^%[^%]+%$/);
+    assert.match(welcomeWt.description, /^%[^%]+%$/);
+    assert.equal(welcomeWt.steps?.length, 3, 'agSwitcher.welcome walkthrough must have 3 steps');
+    for (const step of welcomeWt.steps) {
+      assert.match(step.title, /^%[^%]+%$/, `Walkthrough step ${step.id} title must use NLS key`);
+      assert.match(step.description, /^%[^%]+%$/, `Walkthrough step ${step.id} description must use NLS key`);
+      const resolvedStepDesc = String(resolveNls(step.description));
+      for (const cmdMatch of resolvedStepDesc.matchAll(/\(command:([a-zA-Z0-9._-]+)\)/g)) {
+        assert.ok(
+          contributedCmdSet.has(cmdMatch[1]),
+          `Walkthrough step ${step.id} references unknown command: ${cmdMatch[1]}`,
+        );
+      }
+      for (const ce of step.completionEvents || []) {
+        if (ce.startsWith('onCommand:')) {
+          const cid = ce.slice('onCommand:'.length);
+          assert.ok(
+            contributedCmdSet.has(cid),
+            `Walkthrough step ${step.id} completionEvent references unknown command: ${cid}`,
+          );
+        } else if (ce.startsWith('onSettingChanged:')) {
+          const settingKey = ce.slice('onSettingChanged:'.length);
+          assert.ok(
+            Object.prototype.hasOwnProperty.call(pkg.contributes?.configuration?.properties || {}, settingKey),
+            `Walkthrough step ${step.id} completionEvent references unknown setting: ${settingKey}`,
+          );
+        }
+      }
+      assert.ok(step.media?.svg, `Walkthrough step ${step.id} must declare SVG media`);
+      assert.match(step.media.altText, /^%[^%]+%$/, `Walkthrough step ${step.id} media.altText must use NLS key`);
+      const svgAbs = path.join(extDir, step.media.svg);
+      assert.ok(fs.existsSync(svgAbs), `Walkthrough media file missing: ${step.media.svg}`);
+      const svgRaw = fs.readFileSync(svgAbs, 'utf8');
+      assert.ok(svgRaw.includes('var(--vscode-'), `Walkthrough SVG ${step.media.svg} must use VS Code theme variables`);
+      assert.ok(!/<script\b/i.test(svgRaw), `Walkthrough SVG ${step.media.svg} must not contain <script>`);
+      const svgNoXmlns = svgRaw.replace(/xmlns="http:\/\/www\.w3\.org\/2000\/svg"/g, '');
+      assert.ok(
+        !/https?:\/\//i.test(svgNoXmlns),
+        `Walkthrough SVG ${step.media.svg} must not reference external network URLs`,
+      );
+      const svgNoEntities = svgRaw.replace(/&#x?[0-9a-fA-F]+;/g, '');
+      assert.ok(
+        !/(?<![&\w])#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b|\brgba?\s*\(/i.test(svgNoEntities),
+        `Walkthrough SVG ${step.media.svg} must not contain hardcoded #hex/rgb/rgba colors`,
+      );
+    }
     assert.ok(
       !pkg.contributes.commands.some((c) => c.command === 'antigravitySwitcher.switchAccountTarget'),
       'switchAccountTarget command must be removed from package.json',
@@ -4781,12 +4941,23 @@ async function runSuiteA() {
       'addAccountChannel must remain visible in Command Palette',
     );
 
+    assert.match(
+      pkg.contributes?.configuration?.title || '',
+      /^%[^%]+%$/,
+      'contributes.configuration.title must use NLS key',
+    );
     const configProps = pkg.contributes?.configuration?.properties || {};
     const configKeys = Object.keys(configProps);
     assert.equal(
       configKeys.length,
       12,
       `Expected 12 contributed antigravitySwitcher.* settings, got ${configKeys.length}`,
+    );
+    const nonNlsConfigDescs = configKeys.filter((k) => !/^%[^%]+%$/.test(configProps[k]?.description || ''));
+    assert.deepEqual(
+      nonNlsConfigDescs,
+      [],
+      `Every contributed setting description must use an NLS key (violations: ${nonNlsConfigDescs.join(', ')})`,
     );
     const nonApplicationScopes = configKeys.filter(
       (k) => !k.startsWith('antigravitySwitcher.') || configProps[k]?.scope !== 'application',
@@ -7833,11 +8004,15 @@ async function runSuiteA() {
     // 1b. Seam Test: extension/package.json `modelPricing.default` must match DEFAULT_RATES 1:1
     // so startup `updateUserPricing()` leaves `explicitRateKeys` EMPTY and never shadows LiteLLM!
     const pkgManifest = JSON.parse(fs.readFileSync(path.join(extDir, 'package.json'), 'utf8'));
+    const pkgNls = JSON.parse(fs.readFileSync(path.join(extDir, 'package.nls.json'), 'utf8'));
     const pkgPricingProp = pkgManifest.contributes.configuration.properties['antigravitySwitcher.modelPricing'];
+    const rawPricingDesc = String(pkgPricingProp.description || '');
+    const pricingNlsMatch = /^%([^%]+)%$/.exec(rawPricingDesc);
+    const resolvedPricingDesc = pricingNlsMatch ? String(pkgNls[pricingNlsMatch[1]] || '') : rawPricingDesc;
     const pkgDefaultPricing = pkgPricingProp.default;
     assert.ok(
-      pkgPricingProp.description.includes('cacheWrite?') && pkgPricingProp.description.includes('reasoning?'),
-      'package.json modelPricing description must document optional cacheWrite? and reasoning? keys',
+      resolvedPricingDesc.includes('cacheWrite?') && resolvedPricingDesc.includes('reasoning?'),
+      'package.json/package.nls.json modelPricing description must document optional cacheWrite? and reasoning? keys',
     );
     assert.deepEqual(
       Object.keys(pkgDefaultPricing).sort(),
@@ -9693,14 +9868,21 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
 
       const emptyAcct = await cdp.evalJson(`(() => {
         window.__postedMessages = [];
-        document.querySelector('button[data-action="capture-current"]').click();
+        const hasControlPod = Boolean(document.querySelector('section.control-pod'));
+        const primaryAction = document.querySelector('.empty-state button.btn-primary')?.dataset?.action || null;
+        const secondaryAction = document.querySelector('.empty-state button.btn-quiet')?.dataset?.action || null;
         document.querySelector('button[data-action="add-account"]').click();
+        document.querySelector('button[data-action="capture-current"]').click();
         document.querySelector('button[data-action="add-account-by-token"]').click();
+        document.querySelector('button[data-action="import-backup"]').click();
         const errBanner = document.querySelector('.error-banner');
         const errText = errBanner?.querySelector('.error-banner-text')?.textContent || '';
         const errImgs = errBanner?.querySelectorAll('img').length ?? -1;
         return {
           overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          hasControlPod,
+          primaryAction,
+          secondaryAction,
           title: document.querySelector('.em-title')?.textContent?.trim(),
           errText,
           errImgs,
@@ -9710,15 +9892,57 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       })()`);
 
       assert.equal(emptyAcct.overflow, false, 'Empty Accounts state at 240px must have 0 overflow');
+      assert.equal(emptyAcct.hasControlPod, false, 'Empty Accounts state (0 accounts) must NOT render Auto-Switch Control Pod');
+      assert.equal(emptyAcct.primaryAction, 'add-account', 'Empty State primary CTA must be Add Account (Google OAuth)');
+      assert.equal(emptyAcct.secondaryAction, 'capture-current', 'Empty State secondary CTA must be Capture Current Account');
       assert.equal(emptyAcct.title, 'No Accounts Configured');
       assert.ok(emptyAcct.errText.includes('Core binary missing'));
       assert.equal(emptyAcct.errImgs, 0, 'XSS in error banner must not inject <img>');
       assert.equal(emptyAcct.xssTriggered, false);
       assert.deepEqual(emptyAcct.msgs, [
-        { type: 'captureCurrent' },
         { type: 'addAccount' },
+        { type: 'captureCurrent' },
         { type: 'addAccountByToken' },
+        { type: 'importBackup' },
       ]);
+
+      // Verify Empty State zero-overflow & High Contrast parity (card + primary CTA border) across all 4 VS Code themes at 240px
+      const emptyThemeExpectations = [
+        { cls: 'vscode-dark', hcBorder: null },
+        { cls: 'vscode-light', hcBorder: null },
+        { cls: 'vscode-high-contrast', hcBorder: 'rgb(111, 195, 223)' },
+        { cls: 'vscode-high-contrast-light', hcBorder: 'rgb(15, 74, 133)' },
+      ];
+      for (const t of emptyThemeExpectations) {
+        await applyThemeInPage(t.cls);
+        const emptyTheme = await cdp.evalJson(`(() => {
+          const card = document.querySelector('.empty-state');
+          const primaryBtn = document.querySelector('.empty-state .btn-primary');
+          const cs = card ? getComputedStyle(card) : null;
+          const btnCs = primaryBtn ? getComputedStyle(primaryBtn) : null;
+          return {
+            overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            shadow: cs?.boxShadow,
+            borderW: cs?.borderTopWidth,
+            primaryBtnShadow: btnCs?.boxShadow,
+            primaryBtnBorderW: btnCs?.borderTopWidth,
+            primaryBtnBorderColor: btnCs?.borderTopColor,
+          };
+        })()`);
+        assert.equal(emptyTheme.overflow, false, `Empty State at 240px (${t.cls}) must have 0 horizontal overflow`);
+        if (t.hcBorder) {
+          assert.equal(emptyTheme.shadow, 'none', `Empty State (${t.cls}) must have no boxShadow`);
+          assert.equal(emptyTheme.borderW, '1px', `Empty State (${t.cls}) must render 1px contrastBorder`);
+          assert.equal(emptyTheme.primaryBtnShadow, 'none', `Empty State .btn-primary (${t.cls}) must have no boxShadow`);
+          assert.equal(emptyTheme.primaryBtnBorderW, '1px', `Empty State .btn-primary (${t.cls}) must render 1px contrastBorder`);
+          assert.equal(
+            emptyTheme.primaryBtnBorderColor,
+            t.hcBorder,
+            `Empty State .btn-primary (${t.cls}) border must use --vscode-contrastBorder (${t.hcBorder}), got ${emptyTheme.primaryBtnBorderColor}`,
+          );
+        }
+      }
+      await applyThemeInPage('vscode-dark');
 
       // Dismiss error banner
       await cdp.evalJson(`document.querySelector('button[data-action="dismiss-error"]').click();`);
@@ -9736,8 +9960,49 @@ async function runSuiteB(cardBuilder, statusBarTooltip) {
       assert.equal(emptyAct.overflow, false, 'Empty Activity state at 240px must have 0 overflow');
       assert.equal(emptyAct.title, 'No activity in this window');
 
-      // Suspended Hero + Standby cards render accurate status copy & Appeal/Check actions without Session expired text
+      // Verify single-account Auto-Switch enabled renders clean 1-row Control Pod with non-bloating hint
       await cdp.evalJson(`document.getElementById('tab-btn-accounts').click();`);
+      await postToWebview({
+        type: 'snapshot',
+        snapshot: {
+          accountCards: [
+            {
+              id: 'solo-acc-01',
+              trackingId: 'solo-acc-01',
+              email: 'solo@studio.dev',
+              tierName: 'Pro',
+              isActive: true,
+              isLocal: true,
+              isError: false,
+              resetTime: '',
+            },
+          ],
+          autoSwitch: { enabled: true, threshold: 5, pool: 'any' },
+          activity: null,
+          pollIntervalMs: 60_000,
+          lastUpdatedMs: Date.now(),
+          errorBanner: null,
+        },
+      });
+      const soloPod = await cdp.evalJson(`(() => {
+        const pod = document.querySelector('section.control-pod');
+        const sw = pod?.querySelector('.sw-toggle');
+        return {
+          singleAttr: pod?.dataset?.singleAccount,
+          rowCount: pod ? pod.querySelectorAll('.pod-row').length : 0,
+          podHeight: pod ? Math.round(pod.getBoundingClientRect().height) : 0,
+          swTitle: sw?.getAttribute('title') || '',
+          swAria: sw?.getAttribute('aria-label') || '',
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        };
+      })()`);
+      assert.equal(soloPod.singleAttr, 'true');
+      assert.equal(soloPod.rowCount, 1, 'Single-account Auto-Switch Control Pod must stay strictly 1 row');
+      assert.ok(soloPod.podHeight > 0 && soloPod.podHeight <= 42, `Single-account Control Pod must not bloat height (got ${soloPod.podHeight}px)`);
+      assert.ok(soloPod.swTitle.length > 0 && soloPod.swAria.includes('add another account'));
+      assert.equal(soloPod.overflow, false);
+
+      // Suspended Hero + Standby cards render accurate status copy & Appeal/Check actions without Session expired text
       await postToWebview({
         type: 'snapshot',
         snapshot: {

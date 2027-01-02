@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 240" width="420" height="240" role="img" aria-label="Zero-Interrupt IDE, Desktop and agy CLI active-thread resume">
+  <style>
+    .bg { fill: var(--vscode-sideBar-background); }
+    .card { fill: var(--vscode-editorWidget-background); stroke: var(--vscode-contrastBorder, var(--vscode-panel-border)); stroke-width: 1; }
+    .card-active { fill: var(--vscode-editor-background); stroke: var(--vscode-contrastBorder, var(--vscode-charts-blue)); stroke-width: 1.25; }
+    .fg { fill: var(--vscode-foreground); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); }
+    .muted { fill: var(--vscode-descriptionForeground); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); }
+    .mono { fill: var(--vscode-foreground); font-family: var(--vscode-editor-font-family, ui-monospace, monospace); }
+    .dot-ok { fill: var(--vscode-testing-iconPassed, var(--vscode-charts-green)); }
+    .dot-blue { fill: var(--vscode-charts-blue, var(--vscode-textLink-foreground)); }
+    .dot-orange { fill: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground)); }
+    .badge { fill: var(--vscode-input-background); stroke: var(--vscode-contrastBorder, var(--vscode-widget-border)); stroke-width: 1; }
+  </style>
+
+  <rect class="bg" x="0" y="0" width="420" height="240" rx="10" />
+
+  <!-- Row 1: Idle Windows (Case 2) -->
+  <rect class="card" x="22" y="20" width="376" height="58" rx="8" />
+  <circle class="dot-ok" cx="40" cy="40" r="4" />
+  <text class="fg" x="52" y="44" font-size="11.5" font-weight="600">Idle Windows (Case 2)</text>
+  <rect class="badge" x="278" y="29" width="106" height="20" rx="4" />
+  <text class="mono" x="331" y="43" font-size="9.5" text-anchor="middle">&lt; 300ms · 0 kills</text>
+  <text class="muted" x="40" y="64" font-size="10">GetAuthStatus in-place · terminals &amp; debuggers untouched</text>
+
+  <!-- Row 2: Active AI Threads (Case 1) -->
+  <rect class="card-active" x="22" y="90" width="376" height="62" rx="8" />
+  <circle class="dot-blue" cx="40" cy="110" r="4" />
+  <text class="fg" x="52" y="114" font-size="11.5" font-weight="600">Active AI Windows (Case 1)</text>
+  <rect class="badge" x="278" y="99" width="106" height="20" rx="4" />
+  <text class="mono" x="331" y="113" font-size="9.5" text-anchor="middle">1–2s Auto-Resume</text>
+  <text class="muted" x="40" y="135" font-size="10">Hot-reconnects child agy --hub / Desktop LS · continues turn</text>
+
+  <!-- Row 3: agy CLI Shared Server + WSL2 -->
+  <rect class="card" x="22" y="164" width="376" height="56" rx="8" />
+  <circle class="dot-orange" cx="40" cy="184" r="4" />
+  <text class="fg" x="52" y="188" font-size="11.5" font-weight="600">agy CLI Shared Server &amp; WSL2</text>
+  <rect class="badge" x="294" y="173" width="90" height="20" rx="4" />
+  <text class="mono" x="339" y="187" font-size="9.5" text-anchor="middle">auto-start</text>
+  <text class="muted" x="40" y="207" font-size="10">Open terminal TUIs reconnect &amp; resume · stopped apps stay closed</text>
+</svg>

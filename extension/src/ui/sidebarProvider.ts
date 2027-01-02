@@ -16,6 +16,7 @@ export interface SidebarActions {
   onCaptureCurrent(): Promise<void>;
   onAddAccount(): Promise<void>;
   onAddAccountByToken(): Promise<void>;
+  onImportBackup(): Promise<void>;
   onSwitchAccount(accountId: string): Promise<void>;
   onReauthAccount(accountId: string): Promise<void>;
   onSetAccountLabel(accountId: string): Promise<void>;
@@ -41,6 +42,7 @@ export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMe
     case 'captureCurrent':
     case 'addAccount':
     case 'addAccountByToken':
+    case 'importBackup':
     case 'openActivityExplorer':
       return true;
     case 'switchAccount':
@@ -236,6 +238,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         break;
       case 'addAccountByToken':
         await this.actions.onAddAccountByToken();
+        break;
+      case 'importBackup':
+        await this.actions.onImportBackup();
         break;
       case 'switchAccount':
         await this.actions.onSwitchAccount(raw.accountId);

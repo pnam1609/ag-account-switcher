@@ -8,8 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Native VS Code First-Run Onboarding Walkthrough (`contributes.walkthroughs`):**
+  - Added a 3-step *Get Started with AG Account Switcher* walkthrough (`agSwitcher.welcome`) in VS Code's native Welcome editor covering account connection (`Capture Current`, `Google OAuth`, `Import Backup…`), proactive `5h`/`7d` Auto-Switch setup, and zero-interrupt IDE, Desktop (`AG App`), and `agy` CLI resume, backed by 100% `var(--vscode-*)` theme-adaptive SVG illustrations under `extension/media/walkthrough/`.
+- **Empty-State `Import Backup…` Shortcut:**
+  - Added an inline **Import Backup…** link alongside **Add by Token…** in the Empty State (`importBackup` webview action -> `antigravitySwitcher.importBackup`), allowing fresh installs to restore an existing archive directly from the sidebar.
 - **Passphrase-Encrypted Cross-Machine Portable Backups (`Argon2id` + `AES-256-GCM`):**
-  - Upgraded `Antigravity: Export Account Backup…` (`export-backup`) to encrypt the entire backup archive (`ag-account-switcher-archive-v3-encrypted` / `agsv3p:`) using **Argon2id** (`64 MiB`, `t=3`, `p=1`, fresh 16-byte `OsRng` salt) + **AES-256-GCM** (fresh 12-byte nonce and canonical KDF-header AAD) with atomic `0600` file permissions — eliminating plaintext OAuth tokens in backup files while enabling safe cross-machine restore.
+  - Upgraded `AG Switcher: Export Account Backup…` (`export-backup`) to encrypt the entire backup archive (`ag-account-switcher-archive-v3-encrypted` / `agsv3p:`) using **Argon2id** (`64 MiB`, `t=3`, `p=1`, fresh 16-byte `OsRng` salt) + **AES-256-GCM** (fresh 12-byte nonce and canonical KDF-header AAD) with atomic `0600` file permissions — eliminating plaintext OAuth tokens in backup files while enabling safe cross-machine restore.
   - Added native VS Code password InputBox prompts (passphrase + confirmation on export, minimum `8` characters; passphrase prompt with **Try Again** retry on encrypted import) delivering passphrases strictly over `stdin` (`{"passphrase":"..."}`, zero secrets in CLI `argv`, zeroized in Rust memory), while preserving seamless zero-prompt restore for legacy `ag-account-switcher-archive-v2` backups.
 - **Remote-SSH, Dev Containers & GitHub Codespaces Multi-Window Hot-Reconnect & `agy remote-control` (`v1.6.0+`) Parity:**
   - Classified headless Linux remote Extension Host `node` processes (`~/.vscode-server`, `~/.antigravity-server`, `~/.cursor-server`, `~/.windsurf-server`, `~/.vscodium-server`, `/vscode/vscode-server` with `--type=extensionHost` or `bootstrap-fork`, excluding `ptyHost` / `fileWatcher` / shared `server-main.js`) as independent per-window `HubHostKind::IdeWindow` hosts (`window_host_pid` scoped strictly to each remote Extension Host PID), enabling isolated `Case 1` / `Case 2` switching and scoped `.reconnect-peers.json` peer hot-reconnect across multiple Remote-SSH / DevContainer windows.
@@ -22,11 +26,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `antigravitySwitcher.statusBarPool` (`"auto"`, `"gemini"`, `"claude"`, `"both"`, `"iconOnly"`, default `"auto"`): `"auto"` follows `autoSwitchPool` and automatically surfaces low/depleted Claude (`C 5h: xx% · 7d: xx%`) with warning/error backgrounds when monitoring `"any"`; `"both"` displays a compact dual-pool `G xx% · C xx%` readout; `"iconOnly"` shows only the custom logo with pool-driven alert state.
   - Added a calm, single-line burn-rate pace indicator (`~Xm left at current pace`) inside the read-only 4-theme Status Bar Hover Tooltip whenever an active `5h` pool is projected to exhaust before its rolling reset window (`elapsed >= 5m`).
 - **Account Short Labels (`antigravitySwitcher.accountLabels`), Large-Vault Standby Filter & 1-Keystroke Instant Failover:**
-  - Added `antigravitySwitcher.accountLabels` (`<= 24` chars per account) and **`Antigravity: Set Account Label…`** (accessible from each card's **`[⋯]`** overflow menu and the Command Palette), displaying custom aliases cleanly on Active Hero cards, Standby cards, and searchable QuickPick rows.
+  - Added `antigravitySwitcher.accountLabels` (`<= 24` chars per account) and **`AG Switcher: Set Account Label…`** (accessible from each card's **`[⋯]`** overflow menu and the Command Palette), displaying custom aliases cleanly on Active Hero cards, Standby cards, and searchable QuickPick rows.
   - Added an automatic minimalist hairline filter input (`Filter accounts…`, persisted in Webview state) above `STANDBY · N` whenever `6` or more standby accounts are configured, keeping `1–5` account setups clutter-free.
-  - Added **`Antigravity: Switch to Next Healthy Account`** (`antigravitySwitcher.switchNextHealthy`, bound to `Ctrl+Alt+Shift+A` / `Cmd+Alt+Shift+A`) to rotate in one keystroke to the healthiest standby account for your monitored quota pool.
+  - Added **`AG Switcher: Switch to Next Healthy Account`** (`antigravitySwitcher.switchNextHealthy`, bound to `Ctrl+Alt+Shift+A` / `Cmd+Alt+Shift+A`) to rotate in one keystroke to the healthiest standby account for your monitored quota pool.
 - **1-Click Redacted Diagnostics & Issue Reporting (`copyDiagnostics` & `reportIssue`):**
-  - Added **`Antigravity: Copy Redacted Diagnostic Report`** and **`Antigravity: Report Issue (Redacted Diagnostics)…`** (registered in Command Palette and VS Code's `issue/reporter` menu) backed by a bounded `50`-entry redacted in-memory log ring buffer and PII/path/token scrubbing (`[EMAIL]`, `~`, `[WORKSPACE]`, `[REDACTED]`), plus a 1-click **`Copy Diagnostics`** button on error notifications.
+  - Added **`AG Switcher: Copy Redacted Diagnostic Report`** and **`AG Switcher: Report Issue (Redacted Diagnostics)…`** (registered in Command Palette and VS Code's `issue/reporter` menu) backed by a bounded `50`-entry redacted in-memory log ring buffer and PII/path/token scrubbing (`[EMAIL]`, `~`, `[WORKSPACE]`, `[REDACTED]`), plus a 1-click **`Copy Diagnostics`** button on error notifications.
 - **Activity & Cost Explorer CSV/JSON Export & Offline Pricing Cache:**
   - Added minimalist **Export CSV** and **Export JSON** buttons in the **Activity & Cost Explorer** header (backed by native VS Code Save Dialog, secret-redacted conversation titles, and CSV formula-injection neutralization).
   - Persisted the fetched LiteLLM model rate catalog to `globalStorageUri/litellm-pricing-cache.json` for instantaneous cold and offline startup, and added `cacheCreationTokens` (`cacheWrite`) cost accounting.
@@ -36,6 +40,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Marketplace Metadata, Localization (`package.nls.json`) & Command Category Clarity:**
+  - Updated Marketplace categories to `AI`, `Chat`, and `Visualization`, refreshed the 10 search keywords, front-loaded display name and description copy, added GitHub Sponsors metadata (`sponsor` / `.github/FUNDING.yml`), and wired 100% of manifest user-facing strings (`displayName`, `description`, views, commands, walkthroughs, and settings) through `extension/package.nls.json`.
+  - Renamed Command Palette command category from `"Antigravity"` to **`"AG Switcher"`** (`AG Switcher: …`) to avoid confusion with built-in Antigravity commands.
+- **Refined Empty State & Slim `240px` View Title Header:**
+  - Hid the **Auto-Switch** Control Pod when zero accounts are configured, promoted **Add Account (Google OAuth)** as the primary Empty State CTA with **Capture Current Account** as secondary CTA, and added a subtle non-bloating hover/ARIA hint when Auto-Switch is enabled with only 1 account.
+  - Slimmed inline `view/title` toolbar icons to **`+`** (`Add Account (Google OAuth)`) and **`↻`** (`Refresh Quotas & Status`) while moving **Add Account by Token…** and **Capture Current Active Account** cleanly into the `⋯` overflow menu so `"AG ACCOUNT SWITCHER"` stays readable at `240px`.
 - **Single-Pass Process Snapshot, Targeted PID Refresh, Concurrent WSL2 Fan-Out & Unix Graceful Restart:**
   - Eliminated 5–7 redundant full-OS `sysinfo` process scans per account switch and status poll by sharing a single preflight `ProcessEntriesSnapshot` across client-running probes, standalone CLI checks, offline `state.vscdb` editor guards, and hub host-tree classification, and switched `hub_*.json` / `cli-server.json` validation to targeted `ProcessesToUpdate::Some` PID refreshes.
   - Fanned out per-distro WSL2 `/proc` safety probes and credential sync calls concurrently via `tokio::task::JoinSet` (`--running` distros only), cutting multi-distro latency from `O(N * timeout)` to `O(max_distro)` while preserving strict fail-closed aggregation.
@@ -43,7 +53,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Smaller, Faster-Starting Rust Core Sidecar:**
   - Enabled `panic = "abort"` in `[profile.release]`, trimmed `sysinfo` to `default-features = false, features = ["system"]` (dropping unused disk/network/component/rayon threads), and switched the short-lived CLI Tokio runtime to `current_thread`, reducing compiled sidecar size and cold-start overhead.
 - **Pool-Aware QuickPick Ranking & Active-Account Enter No-Op:**
-  - Updated `Antigravity: Switch Account…` QuickPick standby sorting to follow `autoSwitchPool` (`"claude"` ranks by Claude `5h → 7d → Gemini 5h`; `"any"` ranks by `min(Gemini 5h, Claude 5h) → Gemini 5h`; `"gemini"` ranks by Gemini `5h → 7d → Claude 5h`), surfaced Claude reset countdowns alongside Gemini timers, and made pressing Enter on an already-active healthy account close QuickPick cleanly without re-running a switch.
+  - Updated `AG Switcher: Switch Account…` QuickPick standby sorting to follow `autoSwitchPool` (`"claude"` ranks by Claude `5h → 7d → Gemini 5h`; `"any"` ranks by `min(Gemini 5h, Claude 5h) → Gemini 5h`; `"gemini"` ranks by Gemini `5h → 7d → Claude 5h`), surfaced Claude reset countdowns alongside Gemini timers, and made pressing Enter on an already-active healthy account close QuickPick cleanly without re-running a switch.
 
 ### Fixed
 

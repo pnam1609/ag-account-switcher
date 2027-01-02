@@ -523,6 +523,10 @@ function handleClick(event: MouseEvent): void {
       postToHost({ type: 'addAccountByToken' });
       break;
     }
+    case 'import-backup': {
+      postToHost({ type: 'importBackup' });
+      break;
+    }
     case 'set-activity-range': {
       const range = actionEl.dataset.range;
       if (isValidActivityRange(range)) {

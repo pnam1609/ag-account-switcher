@@ -1,7 +1,7 @@
 # UI / UX Design System — v2 Quiet Operate Minimalism
 
 > **Design Source of Truth (Figma):** [✦ AG Account Switcher — Design System & Screens (v2.3) (`35:37`)](https://www.figma.com/design/ANp5M7HamMj1mqgp3G7uiM?node-id=35-37)
-> **Architecture:** Minimalist 2-Tab Vanilla TypeScript + CSS `WebviewView` (`Accounts` & `Activity`) + Full-Width **Activity & Cost Explorer** Editor Panel + 100% Native VS Code Status Bar, Hover Markdown Tooltip, QuickPick, Context Menus, Notifications, and Settings.
+> **Architecture:** Minimalist 2-Tab Vanilla TypeScript + CSS `WebviewView` (`Accounts` & `Activity`) + Full-Width **Activity & Cost Explorer** Editor Panel + 100% Native VS Code Status Bar, Hover Markdown Tooltip, QuickPick, Walkthrough (`contributes.walkthroughs`), Context Menus, Notifications, and Settings.
 
 ---
 
@@ -76,22 +76,25 @@ Zero hardcoded UI chrome hex colors are allowed in extension CSS or TypeScript. 
 
 ### 4.1 Tab 1 — `Accounts`
 1. **Top Segmented Control (`v2 / SegmentedTabs`):** Recessed groove (`bg/recessed`) containing `Accounts` and `Activity` buttons (`role="tablist"`, arrow-key navigable, zero horizontal scroll at `240px`).
-2. **Automation Pod (1-row hairline card):**
-   - **`Auto-Switch` Row:** Toggle switch + 2 separated hairline micro-chips (`[≤ 5% ▾]` `[Any ▾]`, centered horizontally & vertically; both chips remain visible and operable down to `240px`).
-3. **Active Account Hero Card:**
+2. **Automation Pod (1-row hairline card — shown only when `cards.length > 0`):**
+   - Hidden in the **Empty State** (`cards.length === 0`) so 0-account setups never display non-functional failover controls.
+   - **`Auto-Switch` Row:** Toggle switch + 2 separated hairline micro-chips (`[≤ 5% ▾]` `[Any ▾]`, centered horizontally & vertically; both chips remain visible and operable down to `240px`). When only 1 account exists and `autoSwitchEnabled: true`, the Control Pod stays single-row with zero height bloat and exposes a subtle hover/`aria-label` hint noting that adding a standby account enables rotation.
+3. **Empty State (`cards.length === 0`):**
+   - Centered quiet welcome card with monochrome orbit emblem (`ICON_ORBIT`), **1 primary CTA** (**`Add Account (Google OAuth)`** — prioritized because `autoCaptureOnStartup` already runs automatically on startup), **1 secondary CTA** (**`Capture Current Account`**), and a compact wrapped utility link row (**`Add by Token… · Import Backup…`**) wired cleanly through `postMessage` (`importBackup` -> `antigravitySwitcher.importBackup`) with `240px` zero-scroll and 4-theme High Contrast parity (including `1px` `--vscode-contrastBorder` on `.btn-primary`).
+4. **Active Account Hero Card:**
    - **Identity Row:** `6px` green active dot + flex-expanding truncated email (or bold short **Account Label** `<= 24` chars with muted email subtitle when labeled via `antigravitySwitcher.accountLabels`, strictly escaped and `min-width: 0; ellipsis` safe at `240px`) + right-aligned pastel `TierPill` (`Ultra`) + **`[⋯]` Overflow Menu** button (`Add OAuth Channel` with `Unified 2.40+ · Enterprise` sublabel, `Set Label…`, `Copy Refresh Token`, and `Delete Account` with verb-named modal confirmation naming the fallback account).
    - **Gemini Pool (always expanded, top):** 4-column window rows (`[🕐 5h]` / `[🕐 7d]` | track | `%` | individual reset countdown or `—`).
    - **Claude Pool (below Gemini):**
      - At `>= 261px`: Full `5h` + `7d` rows aligned identically to Gemini (with clock icons and individual reset countdowns).
      - At `<= 260px` (`@container (max-width: 260px)`): Automatically collapses into a native `<details>` disclosure (`▸ Claude   5h 85% · 7d 62%`) so the sidebar stays scannable without vertical bloat or horizontal overflow.
-4. **Standby List (`STANDBY · N`):**
+5. **Standby List (`STANDBY · N`):**
    - **Large-Vault Inline Filter (`>= 6` standby accounts):** When `6` or more standby accounts exist, a single minimalist hairline filter input (`Filter accounts…`) renders above `STANDBY · N` to filter standby cards client-side by label or email (persisted in `vscode.getState()`, clearable via `Escape` or `×`, and completely omitted for `1–5` standby setups so compact vaults stay visually spotless).
    - Each standby card displays a collapsible toggle button (`▸`/`▾` + optional bold alias / `email` ellipsis) + right-aligned monochrome `TierPill` + **`[⇄]` Switch** (`v2 / GhostIconButton`) + **`[⋯]` Overflow Menu** (`Add OAuth Channel` with `Unified 2.40+ · Enterprise` sublabel, `Set Label…`, `Copy Refresh Token`, and `Delete Account`) on row 1.
    - Collapsed by default: displays **Gemini `5h` + `7d`** rows (with clock icons and individual reset timers) so users can compare manual switch targets at a glance.
    - Expanded on click (`▾`): reveals **`Gemini`** and **`Claude`** labeled sections with full `5h` + `7d` rows and reset timers, persisting expanded state across auto-refreshes.
    - Validation-blocked / expired accounts display a coral alert icon, `[Verify]` button, and single-line copy (`Session expired · Re-authentication required`).
    - **No In-Webview Right-Click Menus:** All card actions live inside the visible **`[⋯]`** overflow menu (no `menus["webview/context"]` entries), and both Webviews set `data-vscode-context='{"preventDefaultContextMenuItems":true}'` on `<body>` plus `contextmenu` `preventDefault()` to suppress VS Code's default `Cut / Copy / Paste` popup inside the Webview iframe while preserving VS Code's native View Header context menu (`Activity Bar Position`, `Move Primary Side Bar Right`, `Hide Primary Side Bar`).
-5. **Clean Footer:** `Updated 12s ago` (left) and `Auto-refresh · 1m` (right; omitted at `<= 260px`). Zero `WSL ✓` or `Zero-Interrupt` footer clutter.
+6. **Clean Footer:** `Updated 12s ago` (left) and `Auto-refresh · 1m` (right; omitted at `<= 260px`). Zero `WSL ✓` or `Zero-Interrupt` footer clutter.
 
 ### 4.2 Tab 2 — `Activity` & Full-Width `Activity & Cost Explorer`
 - **Range Chips:** `24h` · `7d` · `30d` · `All` alongside the active date window (`Dec 24 – 30`).
@@ -111,7 +114,9 @@ Zero hardcoded UI chrome hex colors are allowed in extension CSS or TypeScript. 
 | **Status Bar (`StatusBarItem`)** | Single right-aligned item using custom app logo font `$(ag-switcher-logo)` (`extension/media/ag-icons.woff` via `contributes.icons`), configurable via `antigravitySwitcher.statusBarPool` (`"auto"` tracks `autoSwitchPool` and surfaces bottleneck `C 5h: xx% · 7d: xx%` + warning/error background when Claude is low/depleted under `"any"`, `"gemini"` shows `5h: 94% · 7d: 88%`, `"claude"` shows `C 5h: 64% · 7d: 81%`, `"both"` shows compact `G 94% · C 64%`, `"iconOnly"` shows bare `$(ag-switcher-logo)` with pool-driven alert background; `$(sync~spin)` while switching, `Verify`/`Suspended`/`Re-auth` when blocked) |
 | **Status Bar Hover Tooltip** | Streamlined read-only `vscode.MarkdownString` (`supportThemeIcons = true`, `supportHtml = true`, `isTrusted = false`) showing active status dot + email + pastel Plan Tier pill (flat `contrastBorder` in HC), theme-synced vector SVG `5h`/`7d` progress bars using v2.3 Soft Semantic Colors (**Gemini** sky blue, **Claude / 3P** warm orange, amber warning / coral error overrides) with reset countdowns, optional calm single-line burn-rate pace indicator (`~42m left at current pace`) when a `5h` pool is projected to exhaust before reset (`elapsed >= 5m`), and a compact status footer (`Auto-Switch · Clients`) |
 | **QuickPick Switcher** | Native `vscode.window.createQuickPick` (`AG Account Switcher`) with `Active`, `Standby` (pool-aware sorting matching `autoSwitchPool`: `"claude"` by Claude `5h → 7d → Gemini 5h`, `"any"` by `min(G5h, C5h) → G5h`, `"gemini"` by Gemini `5h → 7d → C5h`), and `Actions` separators, searchable `Label · email` rows, Title Case tier labels (`Ultra · G 93% / 43% · C 100%`), `$(clock)` Gemini & Claude reset timers, friendly client names (`IDE, Desktop, agy`), clean no-op Enter on already-active healthy accounts, per-row `$(key)` Copy Refresh Token & `$(trash)` Delete Account buttons, and `$(refresh)` / `$(gear)` title bar buttons |
-| **View Title Toolbar & Issue Reporter** | Clean `AG Account Switcher` header (no redundant subtitle) with 4 inline Codicons (`$(add)`, `$(key)`, `$(cloud-download)`, `$(refresh)`) plus overflow `⋯` menu. One-click **`Copy Redacted Diagnostic Report`** (`antigravitySwitcher.copyDiagnostics`) and **`Report Issue (Redacted Diagnostics)…`** (`antigravitySwitcher.reportIssue`) live in the Command Palette, native `menus["issue/reporter"]`, and error toast **`Copy Diagnostics`** buttons — adding zero chrome to the `240px` sidebar toolbar |
+| **View Title Toolbar & Issue Reporter** | Clean `AG Account Switcher` header (no redundant subtitle) with **2 inline Codicons** (`+` `addAccountOAuth` `navigation@1`, `↻` `refreshAll` `navigation@2`) so `"AG ACCOUNT SWITCHER"` is never crushed at `240px`, with `Add Account by Token…` (`1_accounts@1`), `Capture Current Active Account` (`1_accounts@2`), Explorer, Backup, and Settings cleanly folded into the `⋯` overflow menu. One-click **`Copy Redacted Diagnostic Report`** (`antigravitySwitcher.copyDiagnostics`) and **`Report Issue (Redacted Diagnostics)…`** (`antigravitySwitcher.reportIssue`) live in the Command Palette, native `menus["issue/reporter"]`, and error toast **`Copy Diagnostics`** buttons — adding zero chrome to the `240px` sidebar toolbar |
+| **Command Palette** | All 17 user-facing commands use category **`"AG Switcher"`** (`AG Switcher: …`) wired 1-to-1 via `extension/package.nls.json` (`%command.*%`), preventing brand impersonation while keeping all commands discoverable |
+| **First-Run Walkthrough (`contributes.walkthroughs`)** | Native 3-step VS Code Welcome walkthrough (`agSwitcher.welcome` — *Get Started with AG Account Switcher*: Connect Accounts, Enable Proactive Auto-Switch, Zero-Interrupt IDE/Desktop/`agy` CLI Resume) backed by 100% `var(--vscode-*)` theme-adaptive SVG media under `extension/media/walkthrough/` (`0` Webview bloat, `0` hardcoded colors, `0` external URLs) |
 
 ---
 
