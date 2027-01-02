@@ -500,6 +500,14 @@ function handleClick(event: MouseEvent): void {
       postToHost({ type: 'openActivityExplorer' });
       break;
     }
+    case 'export-activity': {
+      const format = actionEl.dataset.format;
+      if (format === 'csv' || format === 'json') {
+        postToHost({ type: 'exportActivity', format });
+        announceStatus(`Exporting activity report as ${format.toUpperCase()}…`);
+      }
+      break;
+    }
     case 'refresh': {
       postToHost({ type: 'refresh' });
       announceStatus('Refreshing…');

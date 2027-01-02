@@ -578,6 +578,7 @@ mod tests {
             email: "std@gmail.com".into(),
             display_name: None,
             project_id: None,
+            tier_checked_at: None,
             preferred_track: GrantTrack::Standard,
             grants: std_grants,
             telemetry: None,
