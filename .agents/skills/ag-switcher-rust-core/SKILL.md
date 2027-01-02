@@ -32,6 +32,10 @@ Distilled from `microsoft/rust-guidelines` (Pragmatic Rust Guidelines), `trailof
    - `stdout` emits **only** `ResponseEnvelope<T>` JSON (or documented NDJSON events for `oauth-login`); all `tracing` diagnostics go strictly to `stderr`; never emit secrets in `protocol.rs` or `.reconnect-peers.json`.
    - Read sensitive runtime inputs (`add-token`, manual OAuth callback) from `stdin`, NEVER CLI `argv`, and pipe clipboard tokens directly via child `stdin` (`copy-token`).
    - Redact tokens/headers/JWTs via `utils::redact::redact_secrets` on every error path and log message.
+7. **CloudCode Upstream Protocol & Multi-Endpoint Fallback Fidelity (`spec/mod.rs`, `telemetry/mod.rs`, `sandbox.rs`):**
+   - Never include internal Googler `.sandbox.googleapis.com` hosts in consumer endpoint lists (`CLOUDCODE_*_ENDPOINTS` must target production `daily-cloudcode-pa.googleapis.com` and `cloudcode-pa.googleapis.com` only).
+   - In multi-endpoint fallback loops, non-`VALIDATION_REQUIRED` / non-`TOS_VIOLATION` `403` responses or `5xx`/transport failures on a non-final endpoint MUST fall through to remaining production endpoints before returning terminal `Forbidden`.
+   - Inspect `v1internal:loadCodeAssist` for `403 VALIDATION_REQUIRED` and `ineligibleTiers[].reasonCode == "VALIDATION_REQUIRED"` (`validationUrl`) symmetrically with `retrieveUserQuotaSummary`, and preserve multi-endpoint fallback chains (`>= 2` loopback paths) inside `sandbox.rs` test overrides.
 
 ## 2. Idiomatic Rust, Async Runtime & Memory Discipline
 

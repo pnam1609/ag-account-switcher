@@ -218,7 +218,7 @@ Distilled from `trailofbits/post-patch-validation` Evidence Contract (comparing 
 | `CHK-015` | Reverse spec check clean (zero undocumented behavior changes or non-tautological test gaps)? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-016` | Post-patch `control` + `exploit` (`PPV_REACHED` vs `origin/<baseRefName>`) + `variant` + suite green? | ✅/⚠️/❌/N/A | {notes} |
 | `CHK-017` | Target-branch & Dual-Changelog hygiene (no `"version"` bump on `develop`; `CHANGELOG.md` === `extension/CHANGELOG.md` under `## [Unreleased]` matching Two-Signal diff)? | ✅/⚠️/❌/N/A | {notes} |
-| `CHK-018` | Unit & Playwright E2E adequacy (`TST-001..007`: error/boundary/seam branches & real-VS-Code E2E flows covered, zero weakened assertions, new UT fails `RED` without fix, `AG_SWITCHER_SANDBOX_ROOT`-isolated)? | ✅/⚠️/❌/N/A | {notes} |
+| `CHK-018` | Unit & Playwright E2E adequacy (`TST-001..007` + `M1–M5`: mechanical `Diff-Branch × Entry-Point × Sandbox-Shim -> spec.e2e.ts:line` trace verified incl. Command Palette/cold-start/`--passive`/multi-endpoint/`blur->focus` paths, zero-bypass sandbox shims, zero weakened assertions, new UT fails `RED` without fix, `AG_SWITCHER_SANDBOX_ROOT`-isolated)? | ✅/⚠️/❌/N/A | {notes} |
 
 ---
 
