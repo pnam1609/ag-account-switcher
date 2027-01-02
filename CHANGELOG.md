@@ -11,6 +11,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Passphrase-Encrypted Cross-Machine Portable Backups (`Argon2id` + `AES-256-GCM`):**
   - Upgraded `Antigravity: Export Account Backup…` (`export-backup`) to encrypt the entire backup archive (`ag-account-switcher-archive-v3-encrypted` / `agsv3p:`) using **Argon2id** (`64 MiB`, `t=3`, `p=1`, fresh 16-byte `OsRng` salt) + **AES-256-GCM** (fresh 12-byte nonce and canonical KDF-header AAD) with atomic `0600` file permissions — eliminating plaintext OAuth tokens in backup files while enabling safe cross-machine restore.
   - Added native VS Code password InputBox prompts (passphrase + confirmation on export, minimum `8` characters; passphrase prompt with **Try Again** retry on encrypted import) delivering passphrases strictly over `stdin` (`{"passphrase":"..."}`, zero secrets in CLI `argv`, zeroized in Rust memory), while preserving seamless zero-prompt restore for legacy `ag-account-switcher-archive-v2` backups.
+- **Activity & Cost Explorer CSV/JSON Export & Offline Pricing Cache:**
+  - Added minimalist **Export CSV** and **Export JSON** buttons in the **Activity & Cost Explorer** header (backed by native VS Code Save Dialog, secret-redacted conversation titles, and CSV formula-injection neutralization).
+  - Persisted the fetched LiteLLM model rate catalog to `globalStorageUri/litellm-pricing-cache.json` for instantaneous cold and offline startup, and added `cacheCreationTokens` (`cacheWrite`) cost accounting.
+- **Antigravity Elemental Model Support & Tiered Background Quota Polling:**
+  - Mapped Antigravity's Elemental model codenames (`Neon`, `Carbon`, `Argon`, `Orchestrator (Carbon/Neon)`, `Helium`, and `Hydrogen`) across Activity cost aggregation, Rust quota pool classification, and live Hub telemetry (never falling back to `$0` for frontier Elemental models), and updated the default Haiku fallback rate to Claude Haiku 4.5 (`$1 / $5` per 1M tokens).
+  - Added `quota --passive` tiered background polling with an atomic cross-window single-leader poll lease (`.quota-poll-lease.json`) paired with `±15%` background timer jitter, tiered standby refresh cadence (skipping blocked/forbidden accounts in passive mode, throttling unused `100%` standbys to `30m` and partial standbys to `15m`, and refreshing stale standbys on-demand pre-failover), a `24h` `loadCodeAssist` tier/project cache, bounded multi-account refresh concurrency (`<= 3`), and dynamic local `agy` release version detection in `User-Agent`.
 
 ### Security
 
@@ -19,6 +25,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Explicitly rejected `--passphrase` flags on CLI `argv`, enforced safe Argon2id parameter bounds (`19 MiB–256 MiB`) and transactional pre-lock decryption validation on import, and extended Rust + TypeScript secret redaction parity to cover `passphrase` key-value pairs.
 
 ### Fixed
+
+- **Cloud Code `HTTP 429` Rate-Limit Shield, Production Endpoint Fallback, `NamedModel` Preservation & LiteLLM Alias Stability:**
+  - Stopped `HTTP 429 Too Many Requests` responses from cascading across fallback/sandbox endpoints (eliminating `4×` request amplification), honoring clamped `Retry-After` cooldowns (`30s–900s`, default `60s`) while preserving cached quota percentages without falsely flagging accounts as forbidden.
+  - Added `https://cloudcode-pa.googleapis.com` production fallback endpoints for `retrieveUserQuotaSummary` and `fetchAvailableModels`, preserved and refreshed per-model `ModelQuotaEntry` records across grouped summary refreshes so `MonitoredQuotaPool::NamedModel` stays accurate, aligned `accountCardBuilder.ts` with `argon`, `haiku`, `gpt`, and non-colliding `3p` matching, and prevented `gemini-3.1-pro` aliases from overwriting `gemini-3-pro` in the LiteLLM rate registry.
 
 - **Wave 2 Extension Host, Refresh Concurrency, Pool Parity & UI/Webview Hardening:**
   - Hardened sidecar IPC (`coreClient.ts`) with `stdin` `EPIPE` error handling & cleanup on cancel/timeout/overflow, bounded `4 MiB` stdout / `256 KiB` rolling stderr buffers, and accurate `CORE_BUFFER_EXCEEDED` vs `CORE_TIMEOUT` classification; expanded TypeScript secret redaction parity (`redact.ts`), strict boolean config parsing (`readStrictBoolean` failing closed on non-booleans), nullable DTO alignment (`types.ts`), `lsClient.ts` response caps & pre-slice redaction, and `ExternalSyncWatcher` disposal/re-entry/post-await guards.

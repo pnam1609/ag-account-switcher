@@ -118,7 +118,7 @@ Configure behavior natively in VS Code Settings (`Settings` → search `antigrav
 | `antigravitySwitcher.cliAutoEnableSharedServer` | `true` | Automatically configure `"sharedServer": "auto-start"` in `~/.gemini/antigravity-cli/settings.json` (only when unset) so open `agy` CLI terminal sessions switch and auto-resume active turns with zero interruption |
 | `antigravitySwitcher.autoCaptureOnStartup` | `true` | Automatically capture signed-in local Antigravity credentials into `~/.antigravity-switcher/` on startup |
 | `antigravitySwitcher.liveExternalSync` | `true` | Detect and sync account changes performed externally or from another editor window |
-| `antigravitySwitcher.modelPricing` | *(preset map)* | Per-1M-token `{ input, output, cache }` rates used for Activity & Cost Explorer estimates |
+| `antigravitySwitcher.modelPricing` | *(preset map)* | Per-1M-token `{ input, output, cache, cacheWrite?, reasoning? }` rates used for Activity & Cost Explorer estimates |
 | `antigravitySwitcher.diagnosticMode` | `false` | Enables redacted diagnostic logs in the **Antigravity Switcher** Output Channel |
 
 ---

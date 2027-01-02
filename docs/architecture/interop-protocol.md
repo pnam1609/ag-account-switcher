@@ -21,13 +21,22 @@ This document defines the purely factual external protocols, storage formats, an
   - `https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist`
   - `https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist`
   - Payload: `{"metadata": {"ideType": "ANTIGRAVITY"}}` -> returns `cloudaicompanionProject`, `paidTier.name` / `currentTier.name`.
+  - **24h Tier/Project Cache:** Passive polls reuse cached `project_id` + `subscription_tier` when `tier_checked_at` is `< 24h` old (explicit manual `quota` refreshes always re-probe).
 - Grouped 5h & weekly quota summary (`POST`):
   - `https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
   - `https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary`
+  - `https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
   - Payload: `{"project": "<project_id | aicode-consumers>"}`, optional header `X-Aicode-Account-Track: consumer`.
+  - Preserves/synthesizes per-model `ModelQuotaEntry` records (including wire `modelIds` and refreshed cached entries) so `MonitoredQuotaPool::NamedModel` works reliably after grouped summary refreshes.
 - Per-model quota fallback (`POST`):
   - `https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
   - `https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels`
+  - `https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
+- **Upstream Rate-Limit Shield, Tiered Passive Polling & Bounded Concurrency:**
+  - **Cross-Window Single-Leader Poll Lease:** Background `quota --passive` ticks coordinate via `~/.antigravity-switcher/.quota-poll-lease.json` under `.vault.lock` (paired with `±15%` Extension Host timer jitter) so multiple open IDE windows emit at most one passive poll cycle per `0.8 * pollIntervalSeconds` window (`skipped_by_lease: true`, `0` upstream HTTP calls on sibling windows).
+  - **Tiered Standby Cadence (`--passive`):** Always polls active account(s); skips `banned`, `validation_blocked`, and `is_forbidden` standbys until manual refresh/verify; throttles healthy `100%` (`>= 99.5%`) unused standbys to `>= 30m` and other healthy standbys to `>= 15m`, while refreshing stale standbys on-demand whenever active quota drops to `<= threshold` (pre-failover).
+  - **Strict `HTTP 429` `Retry-After` Backoff (Zero Endpoint Amplification):** On `429 Too Many Requests` from `loadCodeAssist`, `retrieveUserQuotaSummary`, or `fetchAvailableModels`, stops immediately without cascading across fallback/sandbox endpoints, parses & clamps `Retry-After` (`30s..=900s`, default `60s`), persists per-account cooldown in `.quota-poll-lease.json`, and preserves existing cached quota percentages without marking `is_forbidden = true`.
+  - **Bounded Concurrency & Dynamic `User-Agent`:** Multi-account quota refreshes run with bounded concurrency (`<= 3` simultaneous in-flight requests) and dynamically resolve the locally installed `agy` / Antigravity release version (cached per process, falling back to `HUB_RELEASE_VERSION`).
 
 ---
 
@@ -106,4 +115,4 @@ VS Code, Antigravity IDE (`Antigravity IDE/User/globalStorage/state.vscdb`), and
 All commands emit a single `ResponseEnvelope<T>` JSON line on `stdout` (`{"ok": true, "data": ...}` or `{"ok": false, "error": {"code": "...", "message": "..."}}` with secret redaction), except `oauth-login --json` which emits an NDJSON `{"event": "auth_url", ...}` line first, accepts optional Remote-SSH manual callback URLs via `stdin` (`{"manual_input": "<callback_url>"}` with strict CSRF `state` verification), and emits the final `ResponseEnvelope` before shutting down background `stdin` readers cleanly. All diagnostics write exclusively to `stderr`.
 
 Supported commands:
-- `ping [--ensure-cli-shared-server]`, `status [--passive]`, `hub-status [--workspace <dir>]`, `recommend-fallback [--exclude <id>] [--pool <any|gemini|claude>] [--threshold <0..50>] [--min-gain <pct>] [--active-pct <0..100>]`, `conv-catalog`, `list`, `remove --id <id>`, `copy-token --id <id>`, `oauth-login [--channel <standard|unified|gcp>] [--account-id <id>]`, `add-token` (secret via `stdin`), `capture [--auto]`, `switch --id <id> [--sync-wsl] [--auto] [--host-pid <pid>] [--no-cli-auto-shared-server]`, `quota [--id <id>]`, `export-backup --out <path>` (`{"passphrase":"..."}` via `stdin`; rejects `--passphrase` in `argv` and `< 8`-char passphrases with `WEAK_PASSPHRASE`), `import-backup --in <path>` (optional `{"passphrase":"..."}` via `stdin`; rejects `--passphrase` in `argv`, returns `PASSPHRASE_REQUIRED` / `INVALID_PASSPHRASE` for encrypted `v3` archives, and imports legacy `v2` archives without passphrase).
+- `ping [--ensure-cli-shared-server]`, `status [--passive]`, `hub-status [--workspace <dir>]`, `recommend-fallback [--exclude <id>] [--pool <any|gemini|claude>] [--threshold <0..50>] [--min-gain <pct>] [--active-pct <0..100>]`, `conv-catalog`, `list`, `remove --id <id>`, `copy-token --id <id>`, `oauth-login [--channel <standard|unified|gcp>] [--account-id <id>]`, `add-token` (secret via `stdin`), `capture [--auto]`, `switch --id <id> [--sync-wsl] [--auto] [--host-pid <pid>] [--no-cli-auto-shared-server]`, `quota [--id <id>] [--passive] [--poll-interval <30..3600>] [--threshold <0..50>]`, `export-backup --out <path>` (`{"passphrase":"..."}` via `stdin`; rejects `--passphrase` in `argv` and `< 8`-char passphrases with `WEAK_PASSPHRASE`), `import-backup --in <path>` (optional `{"passphrase":"..."}` via `stdin`; rejects `--passphrase` in `argv`, returns `PASSPHRASE_REQUIRED` / `INVALID_PASSPHRASE` for encrypted `v3` archives, and imports legacy `v2` archives without passphrase).

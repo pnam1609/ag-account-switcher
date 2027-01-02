@@ -68,6 +68,7 @@ fn build_profile(
         email: email.to_string(),
         display_name: Some("Nguyễn Văn A — QA".to_string()),
         project_id: project.map(str::to_string),
+        tier_checked_at: None,
         preferred_track: track,
         grants,
         telemetry: Some(TelemetryIds::generate_random()),

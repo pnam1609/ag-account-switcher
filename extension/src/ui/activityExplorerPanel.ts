@@ -13,6 +13,7 @@ export interface ActivityExplorerActions {
   onReady(): Promise<void>;
   onRefresh(): Promise<void>;
   onSetActivityRange(range: ActivityRange): Promise<void>;
+  onExportActivity?(format: 'csv' | 'json'): Promise<void>;
 }
 
 /**
@@ -125,6 +126,9 @@ export class ActivityExplorerPanel implements vscode.Disposable {
         break;
       case 'setActivityRange':
         await this.actions.onSetActivityRange(raw.range);
+        break;
+      case 'exportActivity':
+        await this.actions.onExportActivity?.(raw.format);
         break;
     }
   }
