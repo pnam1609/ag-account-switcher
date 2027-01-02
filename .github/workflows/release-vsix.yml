@@ -58,8 +58,10 @@ jobs:
               echo "Git tag v${TAG_VER} does not match package.json version ${PKG_VER}!" >&2
               exit 1
             fi
-            NOTES="$(node scripts/extract-release-notes.mjs "${PKG_VER}" --changelog CHANGELOG.md)"
-            if [ -z "$(printf '%s' "${NOTES}" | tr -d '[:space:]')" ]; then
+            TMP_NOTES="$(mktemp)"
+            trap 'rm -f "${TMP_NOTES}"' EXIT
+            node scripts/extract-release-notes.mjs "${PKG_VER}" --changelog CHANGELOG.md --out "${TMP_NOTES}"
+            if [ ! -s "${TMP_NOTES}" ]; then
               echo "CHANGELOG.md is missing a non-empty '## [${PKG_VER}]' section for tag v${TAG_VER}." >&2
               exit 1
             fi
@@ -156,11 +158,11 @@ jobs:
           VSCE_TARGET: ${{ matrix.vsce_target }}
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
+          VSCE_ARGS=(package --no-dependencies --target "${VSCE_TARGET}")
           if [ "${IS_PRERELEASE}" = "true" ]; then
-            EXTRA_ARGS+=(--pre-release)
+            VSCE_ARGS+=(--pre-release)
           fi
-          npx --yes "${VSCE_CLI}" package --no-dependencies --target "${VSCE_TARGET}" "${EXTRA_ARGS[@]}"
+          npx --yes "${VSCE_CLI}" "${VSCE_ARGS[@]}"
 
       - name: Upload VSIX artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -229,15 +231,15 @@ jobs:
           mkdir -p extension/bin
           cp core/target/aarch64-apple-darwin/release/ag-switcher-core extension/bin/ag-switcher-core
           chmod +x extension/bin/ag-switcher-core
-          EXTRA_ARGS=()
-          if [ "${IS_PRERELEASE}" = "true" ]; then
-            EXTRA_ARGS+=(--pre-release)
-          fi
           (
             cd extension
             PKG_NAME="$(node -p "require('./package.json').name")"
             PKG_VERSION="$(node -p "require('./package.json').version")"
-            npx --yes "${VSCE_CLI}" package --no-dependencies --target darwin-arm64 "${EXTRA_ARGS[@]}" -o "${PKG_NAME}-darwin-arm64-${PKG_VERSION}.vsix"
+            VSCE_ARGS=(package --no-dependencies --target darwin-arm64 -o "${PKG_NAME}-darwin-arm64-${PKG_VERSION}.vsix")
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              VSCE_ARGS+=(--pre-release)
+            fi
+            npx --yes "${VSCE_CLI}" "${VSCE_ARGS[@]}"
           )
 
       - name: Upload darwin-arm64 VSIX artifact
@@ -263,15 +265,15 @@ jobs:
           mkdir -p extension/bin
           cp core/target/x86_64-apple-darwin/release/ag-switcher-core extension/bin/ag-switcher-core
           chmod +x extension/bin/ag-switcher-core
-          EXTRA_ARGS=()
-          if [ "${IS_PRERELEASE}" = "true" ]; then
-            EXTRA_ARGS+=(--pre-release)
-          fi
           (
             cd extension
             PKG_NAME="$(node -p "require('./package.json').name")"
             PKG_VERSION="$(node -p "require('./package.json').version")"
-            npx --yes "${VSCE_CLI}" package --no-dependencies --target darwin-x64 "${EXTRA_ARGS[@]}" -o "${PKG_NAME}-darwin-x64-${PKG_VERSION}.vsix"
+            VSCE_ARGS=(package --no-dependencies --target darwin-x64 -o "${PKG_NAME}-darwin-x64-${PKG_VERSION}.vsix")
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              VSCE_ARGS+=(--pre-release)
+            fi
+            npx --yes "${VSCE_CLI}" "${VSCE_ARGS[@]}"
           )
 
       - name: Upload darwin-x64 VSIX artifact
@@ -339,11 +341,11 @@ jobs:
           npm run compile -- --production
           PKG_NAME="$(node -p "require('./package.json').name")"
           PKG_VERSION="$(node -p "require('./package.json').version")"
-          EXTRA_ARGS=()
+          VSCE_ARGS=(package --no-dependencies -o "${PKG_NAME}-universal-${PKG_VERSION}.vsix")
           if [ "${IS_PRERELEASE}" = "true" ]; then
-            EXTRA_ARGS+=(--pre-release)
+            VSCE_ARGS+=(--pre-release)
           fi
-          npx --yes "${VSCE_CLI}" package --no-dependencies "${EXTRA_ARGS[@]}" -o "${PKG_NAME}-universal-${PKG_VERSION}.vsix"
+          npx --yes "${VSCE_CLI}" "${VSCE_ARGS[@]}"
 
       - name: Upload universal VSIX artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

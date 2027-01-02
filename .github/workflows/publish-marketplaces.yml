@@ -54,7 +54,6 @@ jobs:
       contents: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
-      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
     steps:
       - name: Resolve & validate GitHub Release tag
         id: resolve
@@ -83,7 +82,7 @@ jobs:
           fi
 
           if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid release tag '${TAG}'. Expected SemVer tag like v1.1.0 or v1.2.0-beta.1."
+            echo "::error::Invalid release tag '${TAG}'. Expected SemVer tag like v1.1.0."
             exit 1
           fi
 
@@ -95,16 +94,11 @@ jobs:
             exit 1
           fi
 
-          if [[ "${TAG}" == *-* ]]; then
-            IS_PRERELEASE="true"
-          fi
-
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
 
           {
             echo "### Marketplace Publish Plan"
-            echo "- **Release tag:** \`${TAG}\` (prerelease: \`${IS_PRERELEASE}\`)"
+            echo "- **Release tag:** \`${TAG}\` (GitHub prerelease: \`${IS_PRERELEASE}\`)"
             echo "- **VS Code Marketplace:** \`${PUB_VSCODE}\`"
             echo "- **Open VSX (Antigravity):** \`${PUB_OVSX}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -150,12 +144,16 @@ jobs:
         shell: bash
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          IS_PRERELEASE: ${{ needs.resolve-release.outputs.is_prerelease }}
           RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
         run: |
           set -euo pipefail
           if [ -z "${VSCE_PAT}" ]; then
             echo "::error::VSCE_PAT secret is not configured in GitHub Secrets."
+            exit 1
+          fi
+
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            echo "::error::VS Code Marketplace rejects hyphenated SemVer prerelease versions ('${RELEASE_TAG}'). Use a numeric MAJOR.MINOR.PATCH version packaged with --pre-release, or dispatch with publish_vscode=false."
             exit 1
           fi
 
@@ -165,6 +163,11 @@ jobs:
             case "$vsix" in
               *-universal-*.vsix) continue ;;
             esac
+            base="$(basename "$vsix")"
+            if ! awk -v f="$base" '$2 == f || $2 == ("*" f) { found=1 } END { exit !found }' release-assets/SHA256SUMS.txt; then
+              echo "::error::VSIX '${base}' is not covered by SHA256SUMS.txt in release ${RELEASE_TAG}."
+              exit 1
+            fi
             VSIXS+=("$vsix")
           done
           if [ "${#VSIXS[@]}" -ne 6 ]; then
@@ -172,18 +175,15 @@ jobs:
             exit 1
           fi
 
-          EXTRA_ARGS=()
-          if [ "${IS_PRERELEASE}" = "true" ]; then
-            EXTRA_ARGS+=(--pre-release)
-          fi
-
           LOG_FILE="$(mktemp)"
           trap 'rm -f "${LOG_FILE}"' EXIT
 
+          # VS Code Marketplace reads Microsoft.VisualStudio.Code.PreRelease directly from extension.vsixmanifest;
+          # never forward GitHub's mutable isPrerelease toggle as --pre-release (vsce throws if the VSIX was not packaged with --pre-release).
           for attempt in 1 2 3; do
             echo "VS Code Marketplace publish attempt ${attempt}/3 for ${RELEASE_TAG} (${#VSIXS[@]} platform VSIXs)..."
             set +e
-            npx --yes "${VSCE_CLI}" publish --no-dependencies --skip-duplicate "${EXTRA_ARGS[@]}" --packagePath "${VSIXS[@]}" 2>&1 | tee "${LOG_FILE}"
+            npx --yes "${VSCE_CLI}" publish --no-dependencies --skip-duplicate --packagePath "${VSIXS[@]}" 2>&1 | tee "${LOG_FILE}"
             STATUS=${PIPESTATUS[0]}
             set -e
 
@@ -195,8 +195,8 @@ jobs:
               exit 0
             fi
 
-            if grep -Eiq '401|403|Unauthorized|Access Denied|Personal Access Token|TF400813' "${LOG_FILE}"; then
-              echo "::error::VS Code Marketplace rejected authentication/permissions for ${RELEASE_TAG}. Rotate VSCE_PAT and re-run only this job."
+            if grep -Eiq '\((401|403)\)|\bstatus([[:space:]]+code)?[:[:space:]]*(401|403)\b|HTTP/[0-9.]+[[:space:]]+(401|403)\b|Unauthorized|Access Denied|Personal Access Token|TF400813|doesn'\''t support prerelease versions|not packaged as pre-release' "${LOG_FILE}"; then
+              echo "::error::VS Code Marketplace rejected publish for ${RELEASE_TAG} (auth, permissions, or manifest validation). Fix and re-run only this job."
               exit 1
             fi
 
@@ -234,7 +234,7 @@ jobs:
           SETTINGS_JSON="$(curl -fsS --max-time 10 "https://open-vsx.org/api/-/settings" || true)"
           if [ -n "${SETTINGS_JSON}" ]; then
             BANNER_ENABLED="$(printf '%s' "${SETTINGS_JSON}" | jq -r '.bannerEnabled // false' 2>/dev/null || echo 'false')"
-            BANNER_MSG="$(printf '%s' "${SETTINGS_JSON}" | jq -r '.bannerMessage // ""' 2>/dev/null || echo '')"
+            BANNER_MSG="$(printf '%s' "${SETTINGS_JSON}" | jq -r '(.bannerMessage // "") | gsub("[\r\n]+"; " ")' 2>/dev/null || echo '')"
             if [ "${BANNER_ENABLED}" = "true" ] && [ -n "${BANNER_MSG}" ]; then
               echo "::warning::Open VSX site banner is active: ${BANNER_MSG}"
             fi
@@ -277,6 +277,11 @@ jobs:
             case "$vsix" in
               *-universal-*.vsix) continue ;;
             esac
+            base="$(basename "$vsix")"
+            if ! awk -v f="$base" '$2 == f || $2 == ("*" f) { found=1 } END { exit !found }' release-assets/SHA256SUMS.txt; then
+              echo "::error::VSIX '${base}' is not covered by SHA256SUMS.txt in release ${RELEASE_TAG}."
+              exit 1
+            fi
             VSIXS+=("$vsix")
           done
           if [ "${#VSIXS[@]}" -ne 6 ]; then
@@ -287,31 +292,40 @@ jobs:
           LOG_FILE="$(mktemp)"
           trap 'rm -f "${LOG_FILE}"' EXIT
 
-          for attempt in 1 2 3; do
-            echo "Open VSX publish attempt ${attempt}/3 for ${RELEASE_TAG} (${#VSIXS[@]} platform VSIXs)..."
-            set +e
-            npx --yes "${OVSX_CLI}" publish --skip-duplicate --packagePath "${VSIXS[@]}" 2>&1 | tee "${LOG_FILE}"
-            STATUS=${PIPESTATUS[0]}
-            set -e
+          # Publish sequentially per VSIX: ovsx@1.5.0 fans out multiple --packagePath entries concurrently via Promise.allSettled,
+          # which can trigger Open VSX backend conflicts when creating a brand-new extension version across 6 target platforms.
+          for vsix in "${VSIXS[@]}"; do
+            published=0
+            for attempt in 1 2 3; do
+              echo "Open VSX publish attempt ${attempt}/3 for ${RELEASE_TAG}: ${vsix}..."
+              set +e
+              npx --yes "${OVSX_CLI}" publish --skip-duplicate --packagePath "${vsix}" 2>&1 | tee "${LOG_FILE}"
+              STATUS=${PIPESTATUS[0]}
+              set -e
 
-            if [ "${STATUS}" -eq 0 ]; then
-              {
-                echo "### Open VSX (Antigravity) — Published \`${RELEASE_TAG}\`"
-                printf -- "- \`%s\`\n" "${VSIXS[@]}"
-              } >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
+              if [ "${STATUS}" -eq 0 ]; then
+                published=1
+                break
+              fi
 
-            if grep -Eiq 'Invalid access token|sign the publisher agreement|read-only mode|Insufficient access rights|401|403|409' "${LOG_FILE}"; then
-              echo "::error::Open VSX rejected publish for ${RELEASE_TAG} (token, publisher agreement, or registry maintenance). Once resolved, re-run only this job."
+              if grep -Eiq 'Invalid access token|sign the publisher agreement|read-only mode|temporarily unavailable due to maintenance|Insufficient access rights|\((401|403)\)|\bstatus([[:space:]]+code)?[:[:space:]]*(401|403)\b|HTTP/[0-9.]+[[:space:]]+(401|403)\b' "${LOG_FILE}"; then
+                echo "::error::Open VSX rejected publish for ${RELEASE_TAG} (${vsix}) due to token, publisher agreement, or registry maintenance. Once resolved, re-run only this job."
+                exit 1
+              fi
+
+              if [ "${attempt}" -lt 3 ]; then
+                echo "::warning::Open VSX publish attempt ${attempt} for ${vsix} failed transiently; retrying in 20s..."
+                sleep 20
+              fi
+            done
+
+            if [ "${published}" -ne 1 ]; then
+              echo "::error::Open VSX publish failed after 3 attempts for ${RELEASE_TAG} (${vsix})."
               exit 1
-            fi
-
-            if [ "${attempt}" -lt 3 ]; then
-              echo "::warning::Open VSX publish attempt ${attempt} failed transiently; retrying in 20s..."
-              sleep 20
             fi
           done
 
-          echo "::error::Open VSX publish failed after 3 attempts for ${RELEASE_TAG}."
-          exit 1
+          {
+            echo "### Open VSX (Antigravity) — Published \`${RELEASE_TAG}\`"
+            printf -- "- \`%s\`\n" "${VSIXS[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"

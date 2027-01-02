@@ -91,13 +91,13 @@ Triggers on:
 
 ### Workflow 2 — Publish Marketplaces ([`.github/workflows/publish-marketplaces.yml`](../../.github/workflows/publish-marketplaces.yml))
 Triggers via:
-- **Automatic (`workflow_run`):** Fires immediately after `Build & Release Multi-OS VSIX` succeeds on a same-repo `v*` tag push.
+- **Automatic (`workflow_run`):** Fires immediately after `Build & Release Multi-OS VSIX` succeeds on a same-repo `v*` tag push. *(GitHub Actions evaluates `workflow_run` workflows from the default branch `main`, matching our `develop -> main` release promotion order.)*
 - **Manual (`workflow_dispatch`):** Run anytime from **GitHub Actions → Publish Marketplaces → Run workflow** with optional `tag` (e.g. `v1.1.0`; defaults to the latest non-draft GitHub Release) and independent `publish_vscode` / `publish_openvsx` checkboxes.
 
 #### Stages
 1. **`resolve-release`:** Resolves and SemVer-validates the target GitHub Release tag and confirms it is not a draft.
-2. **`publish-vscode` (Independent Job — VS Code Marketplace):** Downloads the `.vsix` assets and `SHA256SUMS.txt` directly from the GitHub Release, verifies `sha256sum -c SHA256SUMS.txt`, and publishes all 6 platform `.vsix` files via `VSCE_PAT` env var with `--skip-duplicate` and 3x transient-error retries (failing immediately on 401/403 auth errors).
-3. **`publish-openvsx` (Independent Job — Open VSX / Antigravity):** Checks Open VSX `/api/-/settings` for active maintenance notices, downloads and verifies `SHA256SUMS.txt` from the GitHub Release, and publishes all 6 platform `.vsix` files via `OVSX_PAT` env var with `--skip-duplicate` and 3x transient-error retries (failing immediately on token, publisher-agreement, or maintenance errors).
+2. **`publish-vscode` (Independent Job — VS Code Marketplace):** Downloads the `.vsix` assets and `SHA256SUMS.txt` directly from the GitHub Release, verifies `sha256sum -c SHA256SUMS.txt` and confirms every selected `.vsix` is listed in `SHA256SUMS.txt`, and publishes all 6 platform `.vsix` files via `VSCE_PAT` env var with `--skip-duplicate` and 3x transient-error retries (failing immediately on anchored HTTP `401`/`403` auth errors or VS Code Marketplace pre-release manifest constraints).
+3. **`publish-openvsx` (Independent Job — Open VSX / Antigravity):** Checks Open VSX `/api/-/settings` for active maintenance notices (sanitized single-line `::warning::`), downloads and verifies `SHA256SUMS.txt` from the GitHub Release, and publishes all 6 platform `.vsix` files **sequentially per VSIX** via `OVSX_PAT` env var with `--skip-duplicate` and 3x transient-error retries (failing immediately on token, publisher-agreement, or maintenance errors).
 
 > **Zero-Rebuild Recovery:** Because `publish-vscode` and `publish-openvsx` are separate jobs reading directly from the GitHub Release with `--skip-duplicate`, if one registry has an outage (e.g. Eclipse maintenance on Open VSX) or an expired token, simply click **Re-run failed jobs** (or dispatch `Publish Marketplaces` with only that marketplace checked) once resolved — no 6-OS rebuild and no manual local downloads required.
 
@@ -129,21 +129,23 @@ node scripts/release.mjs --publisher <your-publisher-id> --repo <your-github-use
 
 This automatically updates `"publisher"`, `"repository"`, `"homepage"`, and `"bugs"` across `extension/package.json` and `core/Cargo.toml`.
 
-### Cutting a New Update (`v1.0.1`, `v1.1.0`, or Pre-Release `v1.1.0-beta.1`)
+### Cutting a New Update (`v1.0.1`, `v1.1.0`, or Pre-Release)
 
 1. Ensure `main` passes all checks in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml).
 2. Add the new version notes to `CHANGELOG.md`, then run the atomic release helper:
    ```bash
-   node scripts/release.mjs 1.0.1
+   node scripts/release.mjs 1.1.0
    ```
    *(Automatically syncs `extension/package.json`, `extension/package-lock.json`, `core/Cargo.toml`, and `CHANGELOG.md` → `extension/CHANGELOG.md`.)*
 3. Commit and push with the `v*` tag:
    ```bash
-   git add -A && git commit -m "chore(release): v1.0.1"
-   git tag -a v1.0.1 -m "Release v1.0.1"
+   git add -A && git commit -m "chore(release): prepare v1.1.0"
+   git tag -a v1.1.0 -m "Release v1.1.0"
    git push origin main --follow-tags
    ```
-4. [`.github/workflows/release-vsix.yml`](../../.github/workflows/release-vsix.yml) automatically validates that the tag matches `package.json`, `Cargo.toml`, and `CHANGELOG.md`, builds all 6 platform targets + Universal `.vsix`, and creates the GitHub Release + `SHA256SUMS.txt` (automatically adding `--pre-release` when the version contains a `-beta`/`-rc` suffix). Once the GitHub Release completes, [`.github/workflows/publish-marketplaces.yml`](../../.github/workflows/publish-marketplaces.yml) automatically downloads and verifies `SHA256SUMS.txt` and publishes all 6 platform `.vsix` files to **VS Code Marketplace** and **Open VSX (Antigravity IDE)** in two independent jobs. Users on both IDEs receive the auto-update automatically.
+4. [`.github/workflows/release-vsix.yml`](../../.github/workflows/release-vsix.yml) automatically validates that the tag matches `package.json`, `Cargo.toml`, and `CHANGELOG.md`, builds all 6 platform targets + Universal `.vsix`, and creates the GitHub Release + `SHA256SUMS.txt`. Once the GitHub Release completes, [`.github/workflows/publish-marketplaces.yml`](../../.github/workflows/publish-marketplaces.yml) automatically downloads and verifies `SHA256SUMS.txt` and publishes all 6 platform `.vsix` files to **VS Code Marketplace** and **Open VSX (Antigravity IDE)** in two independent jobs. Users on both IDEs receive the auto-update automatically.
+
+> **Pre-Release Note (VS Code Marketplace vs. Open VSX):** VS Code Marketplace only accepts numeric `MAJOR.MINOR.PATCH` versions (it rejects hyphenated SemVer suffixes like `1.2.0-beta.1` and reads `Microsoft.VisualStudio.Code.PreRelease` from `extension.vsixmanifest` inside the `.vsix`). Hyphenated SemVer tags (`v1.2.0-beta.1`) are packaged with `--pre-release` for GitHub Releases and Open VSX, while `publish-vscode` fails fast with instructions to dispatch with `publish_vscode=false` or use a numeric `MAJOR.MINOR.PATCH` version.
 
 ---
 
@@ -155,6 +157,8 @@ Prefer re-running via **GitHub Actions → Publish Marketplaces → Run workflow
 # VS Code Marketplace (reads VSCE_PAT from environment)
 npx --yes @vscode/vsce@4.1.1 publish --no-dependencies --skip-duplicate --packagePath release-assets/*-win32-*.vsix release-assets/*-darwin-*.vsix release-assets/*-linux-*.vsix
 
-# Open VSX Registry (reads OVSX_PAT from environment)
-npx --yes ovsx@1.5.0 publish --skip-duplicate --packagePath release-assets/*-win32-*.vsix release-assets/*-darwin-*.vsix release-assets/*-linux-*.vsix
+# Open VSX Registry (reads OVSX_PAT from environment; publish sequentially per target platform)
+for vsix in release-assets/*-win32-*.vsix release-assets/*-darwin-*.vsix release-assets/*-linux-*.vsix; do
+  npx --yes ovsx@1.5.0 publish --skip-duplicate --packagePath "$vsix"
+done
 ```

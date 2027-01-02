@@ -30,7 +30,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import { createRequire } from 'node:module';
@@ -4744,6 +4744,7 @@ async function runSuiteA() {
     const shaPinViolations = [];
     const retiredRunnerViolations = [];
     const windowsShellViolations = [];
+    const macosBash32Violations = [];
     const injectionViolations = [];
 
     const RETIRED_RUNNERS_RE = /\b(macos-12|macos-13|macos-14|ubuntu-20\.04|windows-2019)\b/i;
@@ -4814,6 +4815,7 @@ async function runSuiteA() {
           .map((e) => e.text.replace(/#.*$/, ''))
           .join('\n');
         const isWindowsCapable = /\bwindows-[a-z0-9.-]+\b/i.test(headerText);
+        const isMacosCapable = /\bmacos-[a-z0-9.-]+\b/i.test(headerText);
         const jobHasBashDefault =
           workflowHasBashDefault || /defaults:\s*\n\s+run:\s*\n[\s\S]*?\bshell:\s*bash\b/i.test(headerText);
 
@@ -4901,6 +4903,26 @@ async function runSuiteA() {
               }
             }
           }
+
+          if (isMacosCapable) {
+            const joinedMacRun = runBodyLines
+              .map((rl) => rl.text)
+              .filter((line) => !/^\s*#/.test(line))
+              .join('\n');
+            if (/(?:^|[\s;&|])set\s+-[a-zA-Z]*u\b/.test(joinedMacRun)) {
+              const emptyArrayRe = /\b([A-Za-z_][A-Za-z0-9_]*)=\(\s*\)/g;
+              let arrMatch;
+              while ((arrMatch = emptyArrayRe.exec(joinedMacRun)) !== null) {
+                const arrName = arrMatch[1];
+                const bareExpandRe = new RegExp(`\\$\\{${arrName}\\[@\\]\\}`);
+                if (bareExpandRe.test(joinedMacRun)) {
+                  macosBash32Violations.push(
+                    `${relWf}:${runStartLine} [${job.name} / ${stepName}]: empty array ${arrName}=() expanded via "\${${arrName}[@]}" under set -u crashes macOS Bash 3.2`,
+                  );
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -4911,6 +4933,11 @@ async function runSuiteA() {
       windowsShellViolations,
       [],
       `Windows-capable workflow steps using POSIX syntax without "shell: bash": ${windowsShellViolations.join(' | ')}`,
+    );
+    assert.deepEqual(
+      macosBash32Violations,
+      [],
+      `macOS Bash 3.2 empty-array set -u violations: ${macosBash32Violations.join(' | ')}`,
     );
     assert.deepEqual(
       injectionViolations,
@@ -4930,9 +4957,56 @@ async function runSuiteA() {
       'release-vsix.yml validate-tag must verify Dual-Changelog parity before build',
     );
     assert.ok(
-      validateTagSection.includes('node scripts/extract-release-notes.mjs'),
-      'release-vsix.yml validate-tag must verify CHANGELOG.md contains the target release section before build',
+      validateTagSection.includes('node scripts/extract-release-notes.mjs') &&
+        validateTagSection.includes('--out "${TMP_NOTES}"') &&
+        /\[ !\s*-s "\$\{TMP_NOTES\}" \]/.test(validateTagSection),
+      'release-vsix.yml validate-tag must verify non-empty extracted CHANGELOG.md release notes via --out and [ ! -s "${TMP_NOTES}" ]',
     );
+    // Runtime PPV contract check: extract-release-notes.mjs --out leaves no file for a missing version and writes non-empty notes for an existing version
+    const tmpMissingNotes = path.join(os.tmpdir(), `ag-missing-notes-${process.pid}-${Date.now()}.md`);
+    const tmpPresentNotes = path.join(os.tmpdir(), `ag-present-notes-${process.pid}-${Date.now()}.md`);
+    try {
+      fs.writeFileSync(tmpMissingNotes, 'stale', 'utf8');
+      const missingRes = spawnSync(
+        process.execPath,
+        [
+          path.join(repoRoot, 'scripts', 'extract-release-notes.mjs'),
+          '99.99.99',
+          '--changelog',
+          path.join(repoRoot, 'CHANGELOG.md'),
+          '--out',
+          tmpMissingNotes,
+        ],
+        { encoding: 'utf8' },
+      );
+      assert.equal(missingRes.status, 0, 'extract-release-notes.mjs should exit 0 on missing section');
+      assert.equal(
+        fs.existsSync(tmpMissingNotes),
+        false,
+        'extract-release-notes.mjs --out must delete/omit output file when changelog section is missing',
+      );
+
+      const presentRes = spawnSync(
+        process.execPath,
+        [
+          path.join(repoRoot, 'scripts', 'extract-release-notes.mjs'),
+          '1.1.0',
+          '--changelog',
+          path.join(repoRoot, 'CHANGELOG.md'),
+          '--out',
+          tmpPresentNotes,
+        ],
+        { encoding: 'utf8' },
+      );
+      assert.equal(presentRes.status, 0, 'extract-release-notes.mjs should exit 0 for existing section 1.1.0');
+      assert.ok(
+        fs.existsSync(tmpPresentNotes) && fs.statSync(tmpPresentNotes).size > 0,
+        'extract-release-notes.mjs --out must write non-empty file for existing version 1.1.0',
+      );
+    } finally {
+      fs.rmSync(tmpMissingNotes, { force: true });
+      fs.rmSync(tmpPresentNotes, { force: true });
+    }
     assert.ok(
       !releaseWfRaw.includes('VSCE_PAT') && !releaseWfRaw.includes('OVSX_PAT'),
       'release-vsix.yml must stay decoupled from marketplace secrets (VSCE_PAT/OVSX_PAT belong only in publish-marketplaces.yml)',
@@ -4985,18 +5059,33 @@ async function runSuiteA() {
     const publishOvsxSection = publishWfRaw.slice(publishWfRaw.indexOf('  publish-openvsx:'));
     assert.ok(
       publishVscodeSection.includes('sha256sum -c SHA256SUMS.txt') &&
-        publishOvsxSection.includes('sha256sum -c SHA256SUMS.txt'),
-      'both publish-vscode and publish-openvsx jobs must verify SHA256SUMS.txt before publishing',
+        publishOvsxSection.includes('sha256sum -c SHA256SUMS.txt') &&
+        publishVscodeSection.includes('release-assets/SHA256SUMS.txt') &&
+        publishOvsxSection.includes('release-assets/SHA256SUMS.txt'),
+      'both publish-vscode and publish-openvsx jobs must verify SHA256SUMS.txt and confirm every selected VSIX is checksummed',
     );
     assert.ok(
-      publishVscodeSection.includes('npx --yes "${VSCE_CLI}" publish') &&
-        publishVscodeSection.includes('--skip-duplicate'),
-      'publish-vscode must invoke pinned VSCE_CLI with --skip-duplicate using VSCE_PAT from env',
+      publishVscodeSection.includes('npx --yes "${VSCE_CLI}" publish --no-dependencies --skip-duplicate --packagePath "${VSIXS[@]}"') &&
+        !publishVscodeSection.includes('publish --no-dependencies --skip-duplicate --pre-release') &&
+        publishVscodeSection.includes('if [[ "${RELEASE_TAG}" == *-* ]]; then'),
+      'publish-vscode must invoke pinned VSCE_CLI with --skip-duplicate without forwarding mutable GitHub isPrerelease as --pre-release and must reject hyphenated SemVer tags cleanly',
     );
     assert.ok(
-      publishOvsxSection.includes('npx --yes "${OVSX_CLI}" publish') &&
-        publishOvsxSection.includes('--skip-duplicate'),
-      'publish-openvsx must invoke pinned OVSX_CLI with --skip-duplicate using OVSX_PAT from env',
+      publishOvsxSection.includes('for vsix in "${VSIXS[@]}"; do') &&
+        publishOvsxSection.includes('npx --yes "${OVSX_CLI}" publish --skip-duplicate --packagePath "${vsix}"') &&
+        !publishOvsxSection.includes('ovsx publish --skip-duplicate --packagePath "${VSIXS[@]}"') &&
+        !publishOvsxSection.includes('"${OVSX_CLI}" publish --skip-duplicate --packagePath "${VSIXS[@]}"'),
+      'publish-openvsx must publish each target VSIX sequentially to avoid ovsx Promise.allSettled upload races',
+    );
+    assert.ok(
+      publishOvsxSection.includes('gsub("[\\r\\n]+"; " ")'),
+      'publish-openvsx must sanitize newlines from external Open VSX bannerMessage before emitting ::warning::',
+    );
+    assert.ok(
+      !/grep -Eiq '[^']*\|401\|403/.test(publishVscodeSection) &&
+        !/grep -Eiq '[^']*\|401\|403/.test(publishOvsxSection) &&
+        !/grep -Eiq '[^']*409/.test(publishOvsxSection),
+      'publish retry fail-fast patterns must anchor HTTP 401/403 status codes and never fail-fast on bare 409',
     );
 
     // 2. .agents/ pure-Markdown supply-chain & skill-routing hygiene
