@@ -92,6 +92,18 @@
         "icon": "$(arrow-swap)"
       },
       {
+        "command": "antigravitySwitcher.switchNextHealthy",
+        "category": "Antigravity",
+        "title": "Switch to Next Healthy Account",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "antigravitySwitcher.setAccountLabel",
+        "category": "Antigravity",
+        "title": "Set Account Label…",
+        "icon": "$(tag)"
+      },
+      {
         "command": "antigravitySwitcher.addAccountOAuth",
         "category": "Antigravity",
         "title": "Add Account (Google OAuth)",
@@ -152,9 +164,33 @@
         "command": "antigravitySwitcher.openSettings",
         "category": "Antigravity",
         "title": "Open Switcher Settings"
+      },
+      {
+        "command": "antigravitySwitcher.copyDiagnostics",
+        "category": "Antigravity",
+        "title": "Copy Redacted Diagnostic Report",
+        "icon": "$(output)"
+      },
+      {
+        "command": "antigravitySwitcher.reportIssue",
+        "category": "Antigravity",
+        "title": "Report Issue (Redacted Diagnostics)…",
+        "icon": "$(bug)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "antigravitySwitcher.switchNextHealthy",
+        "key": "ctrl+alt+shift+a",
+        "mac": "cmd+alt+shift+a"
       }
     ],
     "menus": {
+      "issue/reporter": [
+        {
+          "command": "antigravitySwitcher.reportIssue"
+        }
+      ],
       "view/title": [
         {
           "command": "antigravitySwitcher.addAccountOAuth",
@@ -225,6 +261,28 @@
           ],
           "default": "any",
           "description": "Quota pool monitored by Auto-Switch (any = lowest of Gemini & Claude 5h, gemini = Gemini 5h, claude = Claude/3P 5h)."
+        },
+        "antigravitySwitcher.statusBarPool": {
+          "type": "string",
+          "scope": "application",
+          "enum": [
+            "auto",
+            "gemini",
+            "claude",
+            "both",
+            "iconOnly"
+          ],
+          "default": "auto",
+          "description": "Quota pool format displayed in the Status Bar (auto = follows autoSwitchPool and surfaces low/depleted Claude when pool is any, gemini = Gemini 5h/7d, claude = Claude 5h/7d, both = compact G/C 5h summary, iconOnly = icon only)."
+        },
+        "antigravitySwitcher.accountLabels": {
+          "type": "object",
+          "scope": "application",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional short account aliases (<= 24 characters) keyed by lowercase email address, displayed on Sidebar cards and QuickPick."
         },
         "antigravitySwitcher.pollIntervalSeconds": {
           "type": "number",

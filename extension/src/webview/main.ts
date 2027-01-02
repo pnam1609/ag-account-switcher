@@ -39,6 +39,8 @@ const POLL_OPTIONS: ReadonlyArray<{ ms: number; label: string }> = [
 const store = createInitialStore();
 const appEl = document.getElementById('app');
 let isRendering = false;
+let pointerDownInProgress = false;
+let isImeComposing = false;
 
 interface FocusBookmark {
   id?: string;
@@ -47,6 +49,9 @@ interface FocusBookmark {
   dataTab?: string;
   dataRange?: string;
   dataValue?: string;
+  dataFormat?: string;
+  selectionStart?: number | null;
+  selectionEnd?: number | null;
 }
 
 function captureFocusBookmark(): FocusBookmark | null {
@@ -64,6 +69,9 @@ function captureFocusBookmark(): FocusBookmark | null {
       active.dataset.value !== undefined && active.dataset.value !== ''
         ? active.dataset.value
         : undefined,
+    dataFormat: active.dataset.format || undefined,
+    selectionStart: active instanceof HTMLInputElement ? active.selectionStart : undefined,
+    selectionEnd: active instanceof HTMLInputElement ? active.selectionEnd : undefined,
   };
 }
 
@@ -79,10 +87,22 @@ function restoreFocusBookmark(bm: FocusBookmark | null): void {
     if (bm.dataTab) selector += `[data-tab="${CSS.escape(bm.dataTab)}"]`;
     if (bm.dataRange) selector += `[data-range="${CSS.escape(bm.dataRange)}"]`;
     if (bm.dataValue !== undefined) selector += `[data-value="${CSS.escape(bm.dataValue)}"]`;
+    if (bm.dataFormat) selector += `[data-format="${CSS.escape(bm.dataFormat)}"]`;
     target = appEl.querySelector<HTMLElement>(selector);
   }
   if (target && !target.hasAttribute('disabled')) {
     target.focus({ preventScroll: true });
+    if (
+      target instanceof HTMLInputElement &&
+      typeof bm.selectionStart === 'number' &&
+      typeof bm.selectionEnd === 'number'
+    ) {
+      try {
+        target.setSelectionRange(bm.selectionStart, bm.selectionEnd);
+      } catch {
+        // Ignore non-selectable input types
+      }
+    }
   }
 }
 
@@ -191,6 +211,7 @@ function renderApp(): void {
                 openCardMenuId: store.openCardMenuId,
                 claudeFoldOpen: store.claudeFoldOpen,
                 expandedStandbyIds: store.expandedStandbyIds,
+                standbyFilter: store.standbyFilter,
               }) +
               `</div>`
             : `<div id="panel-activity" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-activity">` +
@@ -299,7 +320,7 @@ function closeCardMenuInPlace(returnFocus = false): void {
 }
 
 function handleFocusIn(event: FocusEvent): void {
-  if (isRendering) return;
+  if (isRendering || pointerDownInProgress) return;
   const target = event.target;
   if (!(target instanceof Element)) return;
   if (store.openAsMenu) {
@@ -447,6 +468,27 @@ function handleClick(event: MouseEvent): void {
       }
       break;
     }
+    case 'set-account-label': {
+      const accountId = actionEl.dataset.id;
+      if (accountId) {
+        if (store.openCardMenuId) {
+          setOpenCardMenu(null, true);
+        }
+        postToHost({ type: 'setAccountLabel', accountId });
+        announceStatus('Opening account label input…');
+      }
+      break;
+    }
+    case 'clear-standby-filter': {
+      if (store.standbyFilter) {
+        store.standbyFilter = '';
+        persistStore(store);
+        renderApp();
+        document.getElementById('standbyFilterInput')?.focus({ preventScroll: true });
+        announceStatus('Account filter cleared');
+      }
+      break;
+    }
     case 'add-account-channel': {
       const accountId = actionEl.dataset.id;
       if (accountId) {
@@ -522,6 +564,21 @@ function handleClick(event: MouseEvent): void {
   }
 }
 
+function applyStandbyFilterInput(el: HTMLInputElement): void {
+  store.standbyFilter = el.value.slice(0, 80);
+  persistStore(store);
+  renderApp();
+}
+
+function handleInput(event: Event): void {
+  const el = event.target;
+  if (!(el instanceof HTMLInputElement)) return;
+  if (el.dataset.action === 'filter-standby') {
+    if (isImeComposing || (event as InputEvent).isComposing) return;
+    applyStandbyFilterInput(el);
+  }
+}
+
 function handleChange(event: Event): void {
   const el = event.target;
   if (!(el instanceof HTMLSelectElement)) return;
@@ -545,6 +602,18 @@ function handleKeydown(event: KeyboardEvent): void {
     if (store.openAsMenu) {
       event.preventDefault();
       setOpenAsMenu(null, true);
+      return;
+    }
+    if (
+      event.target instanceof HTMLInputElement &&
+      event.target.dataset.action === 'filter-standby' &&
+      store.standbyFilter
+    ) {
+      event.preventDefault();
+      store.standbyFilter = '';
+      persistStore(store);
+      renderApp();
+      document.getElementById('standbyFilterInput')?.focus({ preventScroll: true });
       return;
     }
   }
@@ -694,12 +763,47 @@ function handleHostMessage(event: MessageEvent): void {
 }
 
 // Attach delegated listeners ONCE (zero listener leaks across re-renders)
+document.addEventListener(
+  'pointerdown',
+  () => {
+    pointerDownInProgress = true;
+  },
+  true,
+);
+document.addEventListener(
+  'pointerup',
+  () => {
+    pointerDownInProgress = false;
+  },
+  true,
+);
+document.addEventListener(
+  'pointercancel',
+  () => {
+    pointerDownInProgress = false;
+  },
+  true,
+);
+window.addEventListener('blur', () => {
+  pointerDownInProgress = false;
+});
 document.addEventListener('click', handleClick);
 document.addEventListener('keydown', handleKeydown);
 document.addEventListener('focusin', handleFocusIn);
 document.addEventListener('contextmenu', (event) => {
   event.preventDefault();
 });
+appEl?.addEventListener('compositionstart', () => {
+  isImeComposing = true;
+});
+appEl?.addEventListener('compositionend', (event) => {
+  isImeComposing = false;
+  const el = event.target;
+  if (el instanceof HTMLInputElement && el.dataset.action === 'filter-standby') {
+    applyStandbyFilterInput(el);
+  }
+});
+appEl?.addEventListener('input', handleInput);
 appEl?.addEventListener('change', handleChange);
 appEl?.addEventListener(
   'toggle',

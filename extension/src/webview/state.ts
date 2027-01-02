@@ -16,6 +16,7 @@ export type AutoSwitchMenuKind = 'threshold' | 'pool';
 interface PersistedWebviewState {
   activeTab?: SidebarTab;
   snapshot?: SidebarSnapshot;
+  standbyFilter?: string;
 }
 
 const DEFAULT_SNAPSHOT: SidebarSnapshot = {
@@ -41,6 +42,7 @@ export interface UiStore {
   loading: boolean;
   openAsMenu: AutoSwitchMenuKind | null;
   openCardMenuId: string | null;
+  standbyFilter: string;
   claudeFoldOpen: boolean;
   expandedStandbyIds: Set<string>;
   dismissedErrorBanner: string | null;
@@ -85,6 +87,7 @@ export function createInitialStore(): UiStore {
     loading: !hasValidSnapshot,
     openAsMenu: null,
     openCardMenuId: null,
+    standbyFilter: typeof persisted.standbyFilter === 'string' ? persisted.standbyFilter.slice(0, 80) : '',
     claudeFoldOpen: false,
     expandedStandbyIds: new Set<string>(),
     dismissedErrorBanner: null,
@@ -97,6 +100,7 @@ export function persistStore(store: UiStore): void {
     const payload: PersistedWebviewState = {
       activeTab: store.activeTab,
       snapshot: store.snapshot,
+      standbyFilter: store.standbyFilter,
     };
     vscodeApi.setState(payload as unknown as Record<string, unknown>);
   } catch {

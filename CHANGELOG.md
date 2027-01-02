@@ -11,6 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Standalone 6-Platform CLI Release Archives & Sigstore SLSA Build Provenance:**
   - GitHub Releases now include prebuilt standalone CLI archives (`ag-switcher-cli-<target>-<version>.zip` for Windows and `.tar.gz` for macOS/Linux) alongside the 6 platform-specific `.vsix` bundles and Universal `.vsix`, all covered by `SHA256SUMS.txt`.
   - Added cryptographic Sigstore / SLSA Build L3 provenance attestations (`actions/attest-build-provenance`) on tagged releases so users can verify downloaded `.vsix` bundles, CLI archives, and `SHA256SUMS.txt` via `gh attestation verify <file> --owner pnam1609`.
+- **Configurable Pool-Aware Status Bar (`antigravitySwitcher.statusBarPool`) & Hover Burn-Rate Pace Indicator:**
+  - Added `antigravitySwitcher.statusBarPool` (`"auto"`, `"gemini"`, `"claude"`, `"both"`, `"iconOnly"`, default `"auto"`): `"auto"` follows `autoSwitchPool` and automatically surfaces low/depleted Claude (`C 5h: xx% · 7d: xx%`) with warning/error backgrounds when monitoring `"any"`; `"both"` displays a compact dual-pool `G xx% · C xx%` readout; `"iconOnly"` shows only the custom logo with pool-driven alert state.
+  - Added a calm, single-line burn-rate pace indicator (`~Xm left at current pace`) inside the read-only 4-theme Status Bar Hover Tooltip whenever an active `5h` pool is projected to exhaust before its rolling reset window (`elapsed >= 5m`).
+- **Account Short Labels (`antigravitySwitcher.accountLabels`), Large-Vault Standby Filter & 1-Keystroke Instant Failover:**
+  - Added `antigravitySwitcher.accountLabels` (`<= 24` chars per account) and **`Antigravity: Set Account Label…`** (accessible from each card's **`[⋯]`** overflow menu and the Command Palette), displaying custom aliases cleanly on Active Hero cards, Standby cards, and searchable QuickPick rows.
+  - Added an automatic minimalist hairline filter input (`Filter accounts…`, persisted in Webview state) above `STANDBY · N` whenever `6` or more standby accounts are configured, keeping `1–5` account setups clutter-free.
+  - Added **`Antigravity: Switch to Next Healthy Account`** (`antigravitySwitcher.switchNextHealthy`, bound to `Ctrl+Alt+Shift+A` / `Cmd+Alt+Shift+A`) to rotate in one keystroke to the healthiest standby account for your monitored quota pool.
+- **1-Click Redacted Diagnostics & Issue Reporting (`copyDiagnostics` & `reportIssue`):**
+  - Added **`Antigravity: Copy Redacted Diagnostic Report`** and **`Antigravity: Report Issue (Redacted Diagnostics)…`** (registered in Command Palette and VS Code's `issue/reporter` menu) backed by a bounded `50`-entry redacted in-memory log ring buffer and PII/path/token scrubbing (`[EMAIL]`, `~`, `[WORKSPACE]`, `[REDACTED]`), plus a 1-click **`Copy Diagnostics`** button on error notifications.
 - **Activity & Cost Explorer CSV/JSON Export & Offline Pricing Cache:**
   - Added minimalist **Export CSV** and **Export JSON** buttons in the **Activity & Cost Explorer** header (backed by native VS Code Save Dialog, secret-redacted conversation titles, and CSV formula-injection neutralization).
   - Persisted the fetched LiteLLM model rate catalog to `globalStorageUri/litellm-pricing-cache.json` for instantaneous cold and offline startup, and added `cacheCreationTokens` (`cacheWrite`) cost accounting.
@@ -22,6 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Smaller, Faster-Starting Rust Core Sidecar:**
   - Enabled `panic = "abort"` in `[profile.release]`, trimmed `sysinfo` to `default-features = false, features = ["system"]` (dropping unused disk/network/component/rayon threads), and switched the short-lived CLI Tokio runtime to `current_thread`, reducing compiled sidecar size and cold-start overhead.
+- **Pool-Aware QuickPick Ranking & Active-Account Enter No-Op:**
+  - Updated `Antigravity: Switch Account…` QuickPick standby sorting to follow `autoSwitchPool` (`"claude"` ranks by Claude `5h → 7d → Gemini 5h`; `"any"` ranks by `min(Gemini 5h, Claude 5h) → Gemini 5h`; `"gemini"` ranks by Gemini `5h → 7d → Claude 5h`), surfaced Claude reset countdowns alongside Gemini timers, and made pressing Enter on an already-active healthy account close QuickPick cleanly without re-running a switch.
 
 ### Fixed
 

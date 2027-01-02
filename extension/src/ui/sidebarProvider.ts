@@ -18,6 +18,7 @@ export interface SidebarActions {
   onAddAccountByToken(): Promise<void>;
   onSwitchAccount(accountId: string): Promise<void>;
   onReauthAccount(accountId: string): Promise<void>;
+  onSetAccountLabel(accountId: string): Promise<void>;
   onAddAccountChannel(accountId: string): Promise<void>;
   onCopyAccountToken(accountId: string): Promise<void>;
   onRemoveAccount(accountId: string): Promise<void>;
@@ -44,6 +45,7 @@ export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMe
       return true;
     case 'switchAccount':
     case 'reauthAccount':
+    case 'setAccountLabel':
     case 'addAccountChannel':
     case 'copyAccountToken':
     case 'removeAccount':
@@ -240,6 +242,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         break;
       case 'reauthAccount':
         await this.actions.onReauthAccount(raw.accountId);
+        break;
+      case 'setAccountLabel':
+        await this.actions.onSetAccountLabel(raw.accountId);
         break;
       case 'addAccountChannel':
         await this.actions.onAddAccountChannel(raw.accountId);

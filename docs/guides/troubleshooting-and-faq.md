@@ -41,11 +41,20 @@ Practical solutions for common setup, credential store, and switching questions 
 
 ## 3. Collecting Safe Redacted Diagnostics for Bug Reports
 
-Never share raw files from `~/.antigravity-switcher/`, `~/.gemini/`, or `state.vscdb`. Instead:
+Never share raw files from `~/.antigravity-switcher/`, `~/.gemini/`, or `state.vscdb`.
 
+### Recommended: 1-Click Redacted Diagnostic Report
+1. Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and run:
+   - **`Antigravity: Report Issue (Redacted Diagnostics)…`** — copies a redacted Markdown diagnostic bundle to your clipboard and opens VS Code's Issue Reporter prefilled (or falls back to the prefilled GitHub Bug Report form on custom forks), **or**
+   - **`Antigravity: Copy Redacted Diagnostic Report`** — copies the redacted Markdown report straight to your clipboard.
+   - *(Tip: Whenever a switch or command error notification appears, click **`Copy Diagnostics`** directly on the error toast!)*
+2. The generated report automatically scrubs all email addresses (`[EMAIL]`), OS home directory paths (`~`), workspace directories (`[WORKSPACE]`), `csrf_token`s, and OAuth/JWT/API tokens — sharing only OS/arch, editor/extension/core versions, remote type, anonymized account/hub counts, active switcher settings, and the last 40 redacted log lines.
+
+### Optional: Verbose `diagnosticMode` & Local Doctor Script
+If a maintainer asks for deeper step-by-step traces:
 1. Open VS Code Settings and enable **`antigravitySwitcher.diagnosticMode`**.
 2. Open the **Output** panel (`Ctrl+Shift+U` / `Cmd+Shift+U`) and select **AG Account Switcher** from the dropdown.
-3. Reproduce the issue and copy the relevant log lines (all `OutputChannel` entries and `--json` errors pass through automatic secret redaction masking `ya29.*`, `1//*`, `eyJ*`, `GOCSPX-*`, and `Bearer` tokens).
+3. Reproduce the issue and run **`Antigravity: Copy Redacted Diagnostic Report`** (or copy the relevant redacted log lines).
 4. Optional CLI health check:
    ```bash
    node scripts/qa-manual-doctor.mjs
