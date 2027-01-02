@@ -5082,8 +5082,10 @@ async function runSuiteA() {
       'publish-openvsx must sanitize newlines from external Open VSX bannerMessage before emitting ::warning::',
     );
     assert.ok(
-      !/grep -Eiq '[^']*\|401\|403/.test(publishVscodeSection) &&
-        !/grep -Eiq '[^']*\|401\|403/.test(publishOvsxSection) &&
+      publishVscodeSection.includes('\\((401|403)\\)') &&
+        publishOvsxSection.includes('\\((401|403)\\)') &&
+        !/grep -Eiq '(?:[^']*\|)?401\|403/.test(publishVscodeSection) &&
+        !/grep -Eiq '(?:[^']*\|)?401\|403/.test(publishOvsxSection) &&
         !/grep -Eiq '[^']*409/.test(publishOvsxSection),
       'publish retry fail-fast patterns must anchor HTTP 401/403 status codes and never fail-fast on bare 409',
     );
