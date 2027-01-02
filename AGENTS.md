@@ -23,6 +23,7 @@ Standalone repository rules for **AG Account Switcher** (`ag-account-switcher` �
 Always follow both repository rule files under `.agents/rules/` before starting work:
 - **Skill Routing & Context Budget:** [`.agents/rules/skill-routing.md`](./.agents/rules/skill-routing.md) — **load only the `1–2` skills matching your role** and open `references/*.md` strictly on demand.
 - **Branching, Dual-Changelog & Release Governance:** [`.agents/rules/changelog-and-release-governance.md`](./.agents/rules/changelog-and-release-governance.md) — branch from `develop` via PRs (no direct pushes to `develop`/`main`), record user-facing `feat`/`fix`/`security` changes under `## [Unreleased]` keeping `CHANGELOG.md` === `extension/CHANGELOG.md` (skip internal `ci`/`test`/`chore`/`.agents/` noise), and bump versions exclusively via `node scripts/release.mjs <version>` during release promotion.
+- **On-Demand PR Creation & Subagent Review Loop (Load ONLY When Creating/Updating a PR):** [`.agents/rules/pr-creation-and-review-loop.md`](./.agents/rules/pr-creation-and-review-loop.md) — **do NOT load during normal coding, debugging, or testing**; read strictly on demand when opening or updating a Pull Request (fast-paths pure non-code/docs PRs, or runs fresh-subagent `ag-switcher-pr-review` verification, parent-thread finding adjudication, and iterative fix/re-review convergence on code/config PRs).
 
 Skill catalog (8 pure-Markdown skills):
 
