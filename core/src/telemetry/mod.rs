@@ -1083,29 +1083,34 @@ async fn refresh_single_profile(
     let mut discovered_proj: Option<String> = None;
     let mut tier: Option<String> = None;
     let mut tier_id: Option<String> = None;
+    let mut load_account_block: Option<QuotaQueryError> = None;
     let mut tier_probed = false;
     let mut tier_meta_mutated = false;
 
     if should_probe_code_assist_tier(profile, passive, now) {
         tier_probed = true;
         match probe_code_assist_tier(http, &grant.access_token, &ua, &load_refs).await {
-            Ok((p, t, tid)) => {
-                discovered_proj = p;
-                tier = t;
-                tier_id = tid;
+            Ok(probe) => {
+                discovered_proj = probe.project_id;
+                tier = probe.tier_name;
+                tier_id = probe.tier_id;
+                load_account_block = probe.account_block;
                 if let Some(ref pid) = discovered_proj {
                     profile.project_id = Some(pid.clone());
                     tier_meta_mutated = true;
                 }
-                if discovered_proj.is_some() || tier.is_some() || tier_id.is_some() {
+                if tier.is_some() || tier_id.is_some() {
+                    if let Some(ref mut q) = profile.quota {
+                        q.subscription_tier = tier.clone();
+                        q.subscription_tier_id = tier_id.clone();
+                    }
+                    tier_meta_mutated = true;
+                }
+                if load_account_block.is_none()
+                    && (discovered_proj.is_some() || tier.is_some() || tier_id.is_some())
+                {
                     profile.tier_checked_at = Some(now);
                     profile.tier_id_checked = true;
-                    if tier.is_some() || tier_id.is_some() {
-                        if let Some(ref mut q) = profile.quota {
-                            q.subscription_tier = tier.clone();
-                            q.subscription_tier_id = tier_id.clone();
-                        }
-                    }
                     tier_meta_mutated = true;
                 }
             }
@@ -1137,14 +1142,19 @@ async fn refresh_single_profile(
         .unwrap_or(CONSUMER_DEFAULT_PROJECT)
         .to_string();
 
-    let mut summary_res = query_grouped_summary(
-        http,
-        &grant.access_token,
-        &ua,
-        &effective_project,
-        &summary_refs,
-    )
-    .await;
+    let mut summary_res =
+        if let Some(block) = take_actionable_account_block(&mut load_account_block) {
+            Err(block)
+        } else {
+            query_grouped_summary(
+                http,
+                &grant.access_token,
+                &ua,
+                &effective_project,
+                &summary_refs,
+            )
+            .await
+        };
 
     if matches!(summary_res, Err(QuotaQueryError::Unauthorized)) {
         match ensure_fresh_grants(profile, true).await {
@@ -1191,29 +1201,35 @@ async fn refresh_single_profile(
                     };
                 };
                 grant = refreshed_grant;
-                if tier_probed && discovered_proj.is_none() && tier.is_none() && tier_id.is_none() {
+                if tier_probed
+                    && ((discovered_proj.is_none() && tier.is_none() && tier_id.is_none())
+                        || load_account_block.is_some())
+                {
                     match probe_code_assist_tier(http, &grant.access_token, &ua, &load_refs).await {
-                        Ok((retry_proj, retry_tier, retry_tier_id)) => {
-                            if let Some(ref pid) = retry_proj {
+                        Ok(retry_probe) => {
+                            if let Some(ref pid) = retry_probe.project_id {
                                 profile.project_id = Some(pid.clone());
                                 tier_meta_mutated = true;
                             }
-                            if retry_proj.is_some()
-                                || retry_tier.is_some()
-                                || retry_tier_id.is_some()
-                            {
-                                profile.tier_checked_at = Some(retry_now);
-                                profile.tier_id_checked = true;
-                                if retry_tier.is_some() || retry_tier_id.is_some() {
-                                    if let Some(ref mut q) = profile.quota {
-                                        q.subscription_tier = retry_tier.clone();
-                                        q.subscription_tier_id = retry_tier_id.clone();
-                                    }
+                            if retry_probe.tier_name.is_some() || retry_probe.tier_id.is_some() {
+                                if let Some(ref mut q) = profile.quota {
+                                    q.subscription_tier = retry_probe.tier_name.clone();
+                                    q.subscription_tier_id = retry_probe.tier_id.clone();
                                 }
                                 tier_meta_mutated = true;
                             }
-                            tier = retry_tier;
-                            tier_id = retry_tier_id;
+                            if retry_probe.account_block.is_none()
+                                && (retry_probe.project_id.is_some()
+                                    || retry_probe.tier_name.is_some()
+                                    || retry_probe.tier_id.is_some())
+                            {
+                                profile.tier_checked_at = Some(retry_now);
+                                profile.tier_id_checked = true;
+                                tier_meta_mutated = true;
+                            }
+                            tier = retry_probe.tier_name;
+                            tier_id = retry_probe.tier_id;
+                            load_account_block = retry_probe.account_block;
                         }
                         Err(retry_after_secs) => {
                             let preserved_tier = profile
@@ -1241,14 +1257,19 @@ async fn refresh_single_profile(
                     .as_deref()
                     .unwrap_or(CONSUMER_DEFAULT_PROJECT)
                     .to_string();
-                summary_res = query_grouped_summary(
-                    http,
-                    &grant.access_token,
-                    &ua,
-                    &effective_project,
-                    &summary_refs,
-                )
-                .await;
+                summary_res =
+                    if let Some(block) = take_actionable_account_block(&mut load_account_block) {
+                        Err(block)
+                    } else {
+                        query_grouped_summary(
+                            http,
+                            &grant.access_token,
+                            &ua,
+                            &effective_project,
+                            &summary_refs,
+                        )
+                        .await
+                    };
             }
             Err(refresh_err) => {
                 return handle_refresh_grant_error(
@@ -1259,6 +1280,24 @@ async fn refresh_single_profile(
                 )
                 .await;
             }
+        }
+    }
+
+    if let Some(load_block) = load_account_block {
+        let keep_summary_err = matches!(
+            summary_res,
+            Err(QuotaQueryError::RateLimited { .. })
+                | Err(QuotaQueryError::ValidationBlocked {
+                    validation_url: Some(_),
+                    ..
+                })
+                | Err(QuotaQueryError::Suspended {
+                    appeal_url: Some(_),
+                    ..
+                })
+        );
+        if !keep_summary_err {
+            summary_res = Err(load_block);
         }
     }
 
@@ -1298,6 +1337,33 @@ async fn refresh_single_profile(
                             profile,
                             retry_after_secs,
                             profile_dirty,
+                            preserved_tier,
+                            preserved_tier_id,
+                        )
+                        .await;
+                    }
+                    Err(QuotaQueryError::ValidationBlocked {
+                        reason,
+                        validation_url,
+                    }) => {
+                        return handle_validation_blocked_outcome(
+                            vault_root,
+                            profile,
+                            &reason,
+                            validation_url,
+                            now,
+                            preserved_tier,
+                            preserved_tier_id,
+                        )
+                        .await;
+                    }
+                    Err(QuotaQueryError::Suspended { reason, appeal_url }) => {
+                        return handle_suspended_outcome(
+                            vault_root,
+                            profile,
+                            &reason,
+                            appeal_url,
+                            now,
                             preserved_tier,
                             preserved_tier_id,
                         )
@@ -1395,87 +1461,28 @@ async fn refresh_single_profile(
             reason,
             validation_url,
         }) => {
-            let safe_reason = crate::utils::redact::redact_secrets(&reason);
-            profile.validation_blocked = true;
-            profile.banned = false;
-            profile.validation_url = validation_url.clone();
-            profile.appeal_url = None;
-            match profile.quota {
-                Some(ref mut q) => {
-                    q.is_forbidden = true;
-                    q.forbidden_reason = Some(safe_reason.clone());
-                    q.last_updated = now;
-                    q.subscription_tier = preserved_tier.clone();
-                    q.subscription_tier_id = preserved_tier_id.clone();
-                }
-                None => {
-                    profile.quota = Some(QuotaSnapshot {
-                        groups: Vec::new(),
-                        models: Vec::new(),
-                        subscription_tier: preserved_tier.clone(),
-                        subscription_tier_id: preserved_tier_id.clone(),
-                        last_updated: now,
-                        is_forbidden: true,
-                        forbidden_reason: Some(safe_reason.clone()),
-                    });
-                }
-            }
-            persist_profile_if_exists(vault_root, profile).await;
-            SingleRefreshOutcome {
-                result: AccountQuotaRefreshResult {
-                    account_id: profile.id.clone(),
-                    email: profile.email.clone(),
-                    ok: false,
-                    claude_pct: None,
-                    gemini_pct: None,
-                    subscription_tier: preserved_tier,
-                    subscription_tier_id: preserved_tier_id,
-                    error: Some(safe_reason),
-                    validation_url,
-                    appeal_url: None,
-                    cached: false,
-                    retry_after_secs: None,
-                },
-                profile: profile.clone(),
-                backoff_until: None,
-                clear_backoff: false,
-            }
+            handle_validation_blocked_outcome(
+                vault_root,
+                profile,
+                &reason,
+                validation_url,
+                now,
+                preserved_tier,
+                preserved_tier_id,
+            )
+            .await
         }
         Err(QuotaQueryError::Suspended { reason, appeal_url }) => {
-            let safe_reason = crate::utils::redact::redact_secrets(&reason);
-            profile.banned = true;
-            profile.validation_blocked = false;
-            profile.validation_url = None;
-            profile.appeal_url = appeal_url.clone();
-            profile.quota = Some(QuotaSnapshot {
-                groups: Vec::new(),
-                models: Vec::new(),
-                subscription_tier: preserved_tier.clone(),
-                subscription_tier_id: preserved_tier_id.clone(),
-                last_updated: now,
-                is_forbidden: true,
-                forbidden_reason: Some(safe_reason.clone()),
-            });
-            persist_profile_if_exists(vault_root, profile).await;
-            SingleRefreshOutcome {
-                result: AccountQuotaRefreshResult {
-                    account_id: profile.id.clone(),
-                    email: profile.email.clone(),
-                    ok: false,
-                    claude_pct: None,
-                    gemini_pct: None,
-                    subscription_tier: preserved_tier,
-                    subscription_tier_id: preserved_tier_id,
-                    error: Some(safe_reason),
-                    validation_url: None,
-                    appeal_url,
-                    cached: false,
-                    retry_after_secs: None,
-                },
-                profile: profile.clone(),
-                backoff_until: None,
-                clear_backoff: false,
-            }
+            handle_suspended_outcome(
+                vault_root,
+                profile,
+                &reason,
+                appeal_url,
+                now,
+                preserved_tier,
+                preserved_tier_id,
+            )
+            .await
         }
         Err(QuotaQueryError::Forbidden { reason }) => {
             profile.validation_blocked = false;
@@ -1573,6 +1580,33 @@ async fn refresh_single_profile(
                     )
                     .await;
                 }
+                Err(QuotaQueryError::ValidationBlocked {
+                    reason,
+                    validation_url,
+                }) => {
+                    return handle_validation_blocked_outcome(
+                        vault_root,
+                        profile,
+                        &reason,
+                        validation_url,
+                        now,
+                        preserved_tier,
+                        preserved_tier_id,
+                    )
+                    .await;
+                }
+                Err(QuotaQueryError::Suspended { reason, appeal_url }) => {
+                    return handle_suspended_outcome(
+                        vault_root,
+                        profile,
+                        &reason,
+                        appeal_url,
+                        now,
+                        preserved_tier,
+                        preserved_tier_id,
+                    )
+                    .await;
+                }
                 Err(_) => Vec::new(),
             };
             if models.is_empty() {
@@ -1643,12 +1677,233 @@ async fn refresh_single_profile(
     }
 }
 
+struct CodeAssistTierProbe {
+    project_id: Option<String>,
+    tier_name: Option<String>,
+    tier_id: Option<String>,
+    account_block: Option<QuotaQueryError>,
+}
+
+fn take_actionable_account_block(slot: &mut Option<QuotaQueryError>) -> Option<QuotaQueryError> {
+    let has_action_url = matches!(
+        slot.as_ref(),
+        Some(QuotaQueryError::ValidationBlocked {
+            validation_url: Some(_),
+            ..
+        }) | Some(QuotaQueryError::Suspended {
+            appeal_url: Some(_),
+            ..
+        })
+    );
+    if has_action_url {
+        slot.take()
+    } else {
+        None
+    }
+}
+
+fn classify_cloudcode_account_block(err_text: &str) -> Option<QuotaQueryError> {
+    let lower = err_text.to_ascii_lowercase();
+    if lower.contains("validation_required")
+        || lower.contains("verify your account")
+        || lower.contains("validation_url")
+    {
+        let validation_url = extract_google_action_url(err_text, false);
+        return Some(QuotaQueryError::ValidationBlocked {
+            reason: err_text.to_string(),
+            validation_url,
+        });
+    }
+    if lower.contains("tos_violation")
+        || lower.contains("account has been disabled")
+        || lower.contains("appeal_url")
+    {
+        let appeal_url = extract_google_action_url(err_text, true);
+        return Some(QuotaQueryError::Suspended {
+            reason: err_text.to_string(),
+            appeal_url,
+        });
+    }
+    None
+}
+
+fn extract_load_code_assist_ineligible_block(
+    doc: &Value,
+    has_current_tier: bool,
+) -> Option<QuotaQueryError> {
+    if has_current_tier {
+        return None;
+    }
+    let tiers = doc.get("ineligibleTiers")?.as_array()?;
+    for entry in tiers {
+        let reason_code = entry
+            .get("reasonCode")
+            .or_else(|| entry.get("reason_code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let reason_msg = entry
+            .get("validationErrorMessage")
+            .or_else(|| entry.get("validation_error_message"))
+            .or_else(|| entry.get("reasonMessage"))
+            .or_else(|| entry.get("reason_message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_validation_url = entry
+            .get("validationUrl")
+            .or_else(|| entry.get("validation_url"))
+            .and_then(Value::as_str)
+            .and_then(sanitize_google_action_url)
+            .or_else(|| {
+                entry
+                    .get("validationLearnMoreUrl")
+                    .or_else(|| entry.get("validation_learn_more_url"))
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_google_action_url)
+            });
+
+        let code_lower = reason_code.to_ascii_lowercase();
+        let msg_lower = reason_msg.unwrap_or_default().to_ascii_lowercase();
+        if code_lower == "validation_required"
+            || msg_lower.contains("validation_required")
+            || msg_lower.contains("verify your account")
+            || (raw_validation_url.is_some() && code_lower.contains("validation"))
+        {
+            let reason = match (reason_code.is_empty(), reason_msg) {
+                (false, Some(msg)) => format!("{}: {}", reason_code, msg),
+                (false, None) => reason_code.to_string(),
+                (true, Some(msg)) => msg.to_string(),
+                (true, None) => "VALIDATION_REQUIRED".to_string(),
+            };
+            return Some(QuotaQueryError::ValidationBlocked {
+                reason,
+                validation_url: raw_validation_url,
+            });
+        }
+
+        if code_lower == "tos_violation" || msg_lower.contains("account has been disabled") {
+            let appeal_url = entry
+                .get("appealUrl")
+                .or_else(|| entry.get("appeal_url"))
+                .and_then(Value::as_str)
+                .and_then(sanitize_google_action_url);
+            let reason = reason_msg
+                .map(str::to_string)
+                .unwrap_or_else(|| "TOS_VIOLATION".to_string());
+            return Some(QuotaQueryError::Suspended { reason, appeal_url });
+        }
+    }
+    None
+}
+
+async fn handle_validation_blocked_outcome(
+    vault_root: &Path,
+    profile: &mut AccountProfile,
+    reason: &str,
+    validation_url: Option<String>,
+    now: i64,
+    preserved_tier: Option<String>,
+    preserved_tier_id: Option<String>,
+) -> SingleRefreshOutcome {
+    let safe_reason = crate::utils::redact::redact_secrets(reason);
+    profile.validation_blocked = true;
+    profile.banned = false;
+    profile.validation_url = validation_url.clone();
+    profile.appeal_url = None;
+    match profile.quota {
+        Some(ref mut q) => {
+            q.is_forbidden = true;
+            q.forbidden_reason = Some(safe_reason.clone());
+            q.last_updated = now;
+            q.subscription_tier = preserved_tier.clone();
+            q.subscription_tier_id = preserved_tier_id.clone();
+        }
+        None => {
+            profile.quota = Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: preserved_tier.clone(),
+                subscription_tier_id: preserved_tier_id.clone(),
+                last_updated: now,
+                is_forbidden: true,
+                forbidden_reason: Some(safe_reason.clone()),
+            });
+        }
+    }
+    persist_profile_if_exists(vault_root, profile).await;
+    SingleRefreshOutcome {
+        result: AccountQuotaRefreshResult {
+            account_id: profile.id.clone(),
+            email: profile.email.clone(),
+            ok: false,
+            claude_pct: None,
+            gemini_pct: None,
+            subscription_tier: preserved_tier,
+            subscription_tier_id: preserved_tier_id,
+            error: Some(safe_reason),
+            validation_url,
+            appeal_url: None,
+            cached: false,
+            retry_after_secs: None,
+        },
+        profile: profile.clone(),
+        backoff_until: None,
+        clear_backoff: false,
+    }
+}
+
+async fn handle_suspended_outcome(
+    vault_root: &Path,
+    profile: &mut AccountProfile,
+    reason: &str,
+    appeal_url: Option<String>,
+    now: i64,
+    preserved_tier: Option<String>,
+    preserved_tier_id: Option<String>,
+) -> SingleRefreshOutcome {
+    let safe_reason = crate::utils::redact::redact_secrets(reason);
+    profile.banned = true;
+    profile.validation_blocked = false;
+    profile.validation_url = None;
+    profile.appeal_url = appeal_url.clone();
+    profile.quota = Some(QuotaSnapshot {
+        groups: Vec::new(),
+        models: Vec::new(),
+        subscription_tier: preserved_tier.clone(),
+        subscription_tier_id: preserved_tier_id.clone(),
+        last_updated: now,
+        is_forbidden: true,
+        forbidden_reason: Some(safe_reason.clone()),
+    });
+    persist_profile_if_exists(vault_root, profile).await;
+    SingleRefreshOutcome {
+        result: AccountQuotaRefreshResult {
+            account_id: profile.id.clone(),
+            email: profile.email.clone(),
+            ok: false,
+            claude_pct: None,
+            gemini_pct: None,
+            subscription_tier: preserved_tier,
+            subscription_tier_id: preserved_tier_id,
+            error: Some(safe_reason),
+            validation_url: None,
+            appeal_url,
+            cached: false,
+            retry_after_secs: None,
+        },
+        profile: profile.clone(),
+        backoff_until: None,
+        clear_backoff: false,
+    }
+}
+
 async fn probe_code_assist_tier(
     http: &reqwest::Client,
     token: &str,
     ua: &str,
     load_endpoints: &[&str],
-) -> Result<(Option<String>, Option<String>, Option<String>), u64> {
+) -> Result<CodeAssistTierProbe, u64> {
     let req_body = json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
     for &url in load_endpoints {
         let Ok(resp) = http
@@ -1664,6 +1919,18 @@ async fn probe_code_assist_tier(
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let retry_after = parse_retry_after_secs(resp.headers(), chrono::Utc::now());
             return Err(retry_after);
+        }
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            let err_text = resp.text().await.unwrap_or_default();
+            if let Some(account_block) = classify_cloudcode_account_block(&err_text) {
+                return Ok(CodeAssistTierProbe {
+                    project_id: None,
+                    tier_name: None,
+                    tier_id: None,
+                    account_block: Some(account_block),
+                });
+            }
+            continue;
         }
         if !resp.status().is_success() {
             continue;
@@ -1689,15 +1956,34 @@ async fn probe_code_assist_tier(
             let id = clean("id");
             (name.or_else(|| id.clone()), id)
         };
-        let (tier_name, tier_id) = ["paidTier", "currentTier"]
-            .iter()
-            .filter_map(|k| doc.get(*k))
+        let current_tier = doc
+            .get("currentTier")
             .map(extract_tier)
-            .find(|(name, id)| name.is_some() || id.is_some())
             .unwrap_or((None, None));
-        return Ok((proj, tier_name, tier_id));
+        let has_current_tier = current_tier.0.is_some() || current_tier.1.is_some();
+        let paid_tier = doc
+            .get("paidTier")
+            .map(extract_tier)
+            .unwrap_or((None, None));
+        let (tier_name, tier_id) = if paid_tier.0.is_some() || paid_tier.1.is_some() {
+            paid_tier
+        } else {
+            current_tier
+        };
+        let account_block = extract_load_code_assist_ineligible_block(&doc, has_current_tier);
+        return Ok(CodeAssistTierProbe {
+            project_id: proj,
+            tier_name,
+            tier_id,
+            account_block,
+        });
     }
-    Ok((None, None, None))
+    Ok(CodeAssistTierProbe {
+        project_id: None,
+        tier_name: None,
+        tier_id: None,
+        account_block: None,
+    })
 }
 
 async fn query_grouped_summary(
@@ -1709,6 +1995,7 @@ async fn query_grouped_summary(
 ) -> Result<(Vec<QuotaGroup>, Vec<ModelQuotaEntry>), QuotaQueryError> {
     let body = json!({ "project": project_id });
     let mut attach_consumer_header = project_id == CONSUMER_DEFAULT_PROJECT;
+    let mut last_generic_forbidden: Option<String> = None;
 
     for &endpoint in summary_endpoints {
         for pass in 0..2 {
@@ -1733,27 +2020,10 @@ async fn query_grouped_summary(
             }
             if code == reqwest::StatusCode::FORBIDDEN {
                 let err_text = resp.text().await.unwrap_or_default();
+                if let Some(account_block) = classify_cloudcode_account_block(&err_text) {
+                    return Err(account_block);
+                }
                 let lower = err_text.to_ascii_lowercase();
-                if lower.contains("validation_required")
-                    || lower.contains("verify your account")
-                    || lower.contains("validation_url")
-                {
-                    let validation_url = extract_google_action_url(&err_text, false);
-                    return Err(QuotaQueryError::ValidationBlocked {
-                        reason: err_text,
-                        validation_url,
-                    });
-                }
-                if lower.contains("tos_violation")
-                    || lower.contains("account has been disabled")
-                    || lower.contains("appeal_url")
-                {
-                    let appeal_url = extract_google_action_url(&err_text, true);
-                    return Err(QuotaQueryError::Suspended {
-                        reason: err_text,
-                        appeal_url,
-                    });
-                }
                 if !attach_consumer_header
                     && pass == 0
                     && lower.contains("consumer")
@@ -1762,7 +2032,10 @@ async fn query_grouped_summary(
                     attach_consumer_header = true;
                     continue;
                 }
-                return Err(QuotaQueryError::Forbidden { reason: err_text });
+                if last_generic_forbidden.is_none() {
+                    last_generic_forbidden = Some(err_text);
+                }
+                break;
             }
             if !code.is_success() {
                 break;
@@ -1871,6 +2144,9 @@ async fn query_grouped_summary(
         }
     }
 
+    if let Some(reason) = last_generic_forbidden {
+        return Err(QuotaQueryError::Forbidden { reason });
+    }
     Err(QuotaQueryError::Unavailable)
 }
 
@@ -2038,20 +2314,28 @@ async fn query_available_models(
     models_endpoints: &[&str],
 ) -> Result<Vec<ModelQuotaEntry>, QuotaQueryError> {
     let body = json!({ "project": project_id });
+    let attach_consumer_header = project_id == CONSUMER_DEFAULT_PROJECT;
     for &endpoint in models_endpoints {
-        let Ok(resp) = http
+        let mut builder = http
             .post(endpoint)
             .bearer_auth(token)
-            .header(reqwest::header::USER_AGENT, ua)
-            .json(&body)
-            .send()
-            .await
-        else {
+            .header(reqwest::header::USER_AGENT, ua);
+        if attach_consumer_header {
+            builder = builder.header(CONSUMER_TRACK_HEADER, CONSUMER_TRACK_VALUE);
+        }
+        let Ok(resp) = builder.json(&body).send().await else {
             continue;
         };
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let retry_after_secs = parse_retry_after_secs(resp.headers(), chrono::Utc::now());
             return Err(QuotaQueryError::RateLimited { retry_after_secs });
+        }
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            let err_text = resp.text().await.unwrap_or_default();
+            if let Some(account_block) = classify_cloudcode_account_block(&err_text) {
+                return Err(account_block);
+            }
+            continue;
         }
         if !resp.status().is_success() {
             continue;

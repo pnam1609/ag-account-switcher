@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Account Verification URL Fidelity, Window-Focus Auto-Recheck & Cloud Code Fallback Hardening:**
+  - Fixed external browser launches for Google account verification, appeal, and OAuth links so pre-encoded query parameters (`continue=` and `plt=`) are forwarded verbatim to the browser without `vscode.Uri.parse` re-encoding corruption.
+  - Added automatic account status re-checking when the editor window regains focus after opening a browser verification or appeal page (with a bounded follow-up retry for Google IAM propagation delay), and updated verification confirmation notifications to distinguish Standby accounts (**`Switch to Account`** CTA) from the currently active account.
+  - Hardened Cloud Code quota and tier probing to detect `VALIDATION_REQUIRED` and `TOS_VIOLATION` returned via `loadCodeAssist` (`ineligibleTiers` and `HTTP 403`) or `fetchAvailableModels`, prioritized production `cloudcode-pa.googleapis.com` ahead of `.sandbox.googleapis.com`, and prevented generic `HTTP 403` responses on intermediate fallback endpoints from short-circuiting healthy fallback hosts.
+
 ## [1.2.0] - 2027-01-02
 
 ### Added

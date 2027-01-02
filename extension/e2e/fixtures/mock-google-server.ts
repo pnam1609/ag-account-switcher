@@ -26,6 +26,7 @@ export interface MockGoogleAccountSeed {
   claude5h: number;
   claude7d: number;
   validationBlocked?: boolean;
+  loadCodeAssistIneligibleValidation?: boolean;
   validationUrl?: string | null;
   validationUrlMode?: 'metadata' | 'help_links' | 'learn_more' | 'omit';
   validationLearnMoreUrl?: string;
@@ -154,6 +155,7 @@ export class MockGoogleCloudServer {
         | 'claude5h'
         | 'claude7d'
         | 'validationBlocked'
+        | 'loadCodeAssistIneligibleValidation'
         | 'validationUrl'
         | 'validationUrlMode'
         | 'validationLearnMoreUrl'
@@ -378,6 +380,33 @@ export class MockGoogleCloudServer {
               message: 'Cloud Code loadCodeAssist denied.',
               status: 'PERMISSION_DENIED',
             },
+          }),
+        );
+        return;
+      }
+      if (authedAcc.loadCodeAssistIneligibleValidation) {
+        const validationUrl =
+          authedAcc.validationUrl === undefined
+            ? `https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt%2B1%2F2%3D&email=${encodeURIComponent(authedAcc.email)}`
+            : authedAcc.validationUrl;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            paidTier: authedAcc.emptyPaidTier
+              ? {}
+              : {
+                  ...(authedAcc.tierId ? { id: authedAcc.tierId } : {}),
+                  name: authedAcc.tier,
+                },
+            currentTier: null,
+            ineligibleTiers: [
+              {
+                tierId: 'free-tier',
+                reasonCode: 'VALIDATION_REQUIRED',
+                reasonMessage: 'Verify your account to continue.',
+                ...(validationUrl ? { validationUrl } : {}),
+              },
+            ],
           }),
         );
         return;

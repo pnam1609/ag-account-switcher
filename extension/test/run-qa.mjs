@@ -433,6 +433,8 @@ async function loadExtensionModules() {
   const registeredCommands = new Map();
   const registeredWebviewProviders = [];
   const configChangeHandlers = new Set();
+  const windowFocusHandlers = new Set();
+  let activeWindowFocusListeners = 0;
   const warningPrompts = [];
   const infoMessages = [];
   const infoPrompts = [];
@@ -536,6 +538,20 @@ async function loadExtensionModules() {
     window: {
       state: { focused: true },
       activeColorTheme: { kind: 2 },
+      onDidChangeWindowState: (cb) => {
+        windowFocusHandlers.add(cb);
+        activeWindowFocusListeners++;
+        let disposed = false;
+        return {
+          dispose() {
+            if (!disposed) {
+              disposed = true;
+              windowFocusHandlers.delete(cb);
+              activeWindowFocusListeners--;
+            }
+          },
+        };
+      },
       showInformationMessage: async (msg, ...items) => {
         infoMessages.push(msg);
         infoPrompts.push({ message: msg, items });
@@ -604,7 +620,6 @@ async function loadExtensionModules() {
           },
         };
       },
-      onDidChangeWindowState: () => ({ dispose() {} }),
       createStatusBarItem: (alignment, priority) => {
         const item = {
           alignment,
@@ -1001,7 +1016,12 @@ async function loadExtensionModules() {
       mockVscode.window.activeColorTheme = { kind };
       for (const cb of themeChangeHandlers) cb({ kind });
     },
+    fireWindowFocusChange: (focused) => {
+      mockVscode.window.state = { focused: Boolean(focused) };
+      for (const cb of [...windowFocusHandlers]) cb({ focused: Boolean(focused) });
+    },
     getActiveThemeListeners: () => activeThemeListeners,
+    getActiveWindowFocusListeners: () => activeWindowFocusListeners,
     getActivePanelListeners: () => activePanelListeners,
     getActiveQuickPickListeners: () => activeQuickPickListeners,
     spawnedMockChildren,
@@ -3858,17 +3878,168 @@ async function runSuiteA() {
       assert.equal(oauthCalls.length, 0, 'Missing safe validation_url must warn instead of looping OAuth');
       assert.ok(ctx.warningPrompts.length >= 1, 'Missing safe validation_url must warn user');
 
-      // 3d. Already unlocked on Google side -> shows verified info toast without opening browser or OAuth
+      // 3d. Standby vs. Active unlocked toast copy, [Switch to Account] CTA, URL query-string preservation & window-focus auto-recheck
+      const { validateSafeExternalUrl, openExternalWithVscode } = ctx.mods.sandboxEnv;
+      const complexVerifyUrl =
+        'https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt%2Babc%2Fdef%3D';
+      assert.equal(validateSafeExternalUrl(complexVerifyUrl), complexVerifyUrl);
+      assert.equal(validateSafeExternalUrl('http://127.0.0.1:54321/o/oauth2/v2/auth?state=ok'), 'http://127.0.0.1:54321/o/oauth2/v2/auth?state=ok');
+      assert.equal(validateSafeExternalUrl('http://accounts.google.com/signin/continue'), null);
+      assert.equal(validateSafeExternalUrl('javascript:alert(1)'), null);
+      assert.equal(validateSafeExternalUrl('https://user:pass@accounts.google.com/signin'), null);
+      const maxLenPrefix = 'https://github.com/pnam1609/ag-account-switcher/issues/new?logs=';
+      const exactMaxUrl = maxLenPrefix + 'a'.repeat(32_768 - maxLenPrefix.length);
+      assert.equal(validateSafeExternalUrl(exactMaxUrl), exactMaxUrl, 'Exact 32768-byte external URL must pass');
+      assert.equal(validateSafeExternalUrl(exactMaxUrl + 'x'), null, '32769-byte external URL must be rejected');
+
+      // Simulate VS Code's `Uri.parse` re-encoding corruption if `Uri.parse` were called directly
+      let uriParseCalled = false;
+      const receivedTargets = [];
+      const corruptingParseUri = (raw) => {
+        uriParseCalled = true;
+        return { toString: () => raw.replace(/=/g, '%3D').replace(/&/g, '%26') };
+      };
+      await openExternalWithVscode(
+        complexVerifyUrl,
+        async (target) => {
+          receivedTargets.push(target);
+          return true;
+        },
+        corruptingParseUri,
+      );
+      assert.equal(uriParseCalled, false, 'openExternalWithVscode must pass raw string without Uri.parse corruption');
+      assert.deepEqual(receivedTargets, [complexVerifyUrl], 'continue= and plt= query parameters must stay byte-for-byte intact');
+
+      // Fallback when a legacy host throws TypeError on string targets
+      let fallbackUsed = false;
+      await openExternalWithVscode(
+        complexVerifyUrl,
+        async (target) => {
+          if (typeof target === 'string') {
+            throw new TypeError('Expected Uri instance');
+          }
+          fallbackUsed = true;
+          return true;
+        },
+        (raw) => ({ fsPath: raw, toString: () => raw }),
+      );
+      assert.equal(fallbackUsed, true, 'openExternalWithVscode must fall back cleanly if host rejects string targets');
+
+      // Standby account unlocked (`active_on: []`) -> truthful Standby message + optional `Switch to Account` CTA
+      const switchedFromVerifyToast = [];
+      verifyCtrl.runSwitch = async (acc, isAuto) => {
+        switchedFromVerifyToast.push({ id: acc.id, isAuto });
+      };
       ctx.openedExternalUrls.length = 0;
       ctx.infoMessages.length = 0;
+      ctx.infoPrompts.length = 0;
       oauthCalls.length = 0;
       quotaBehavior = 'unlocked';
+      ctx.setNextInfoResponse('Switch to Account');
       await verifyCtrl.verifyOrReauthAccount('acc-val-01');
+      await new Promise((r) => setTimeout(r, 15));
       assert.equal(ctx.openedExternalUrls.length, 0);
       assert.equal(oauthCalls.length, 0);
       assert.ok(
-        ctx.infoMessages.some((m) => m.includes('Account verified: verify.me@gmail.com')),
-        'Unlocked account must show verified confirmation',
+        ctx.infoMessages.some((m) => m === 'Account verified: verify.me@gmail.com is ready on Standby.'),
+        `Standby unlocked account must NOT claim "is now active", got: ${JSON.stringify(ctx.infoMessages)}`,
+      );
+      assert.deepEqual(
+        switchedFromVerifyToast,
+        [{ id: 'acc-val-01', isAuto: false }],
+        'Switch to Account CTA on verified Standby toast must switch to that account',
+      );
+
+      // Active account unlocked (`active_on: ['ide']`) -> `"is now active."` without redundant Switch CTA
+      currentAccounts = currentAccounts.map((a) =>
+        a.id === 'acc-val-01'
+          ? {
+              ...a,
+              validation_blocked: true,
+              validation_url: validGoogleVerifyUrl,
+              active_on: ['ide'],
+              quota: { is_forbidden: true, last_updated: 1_700_000_000, groups: [] },
+            }
+          : a.id === 'acc-ban-01'
+            ? { ...a, active_on: [] }
+            : a,
+      );
+      await verifyCtrl.refreshState(false);
+      ctx.infoMessages.length = 0;
+      ctx.infoPrompts.length = 0;
+      quotaBehavior = 'unlocked';
+      await verifyCtrl.verifyOrReauthAccount('acc-val-01');
+      assert.ok(
+        ctx.infoMessages.some((m) => m === 'Account verified: verify.me@gmail.com is now active.'),
+        `Active unlocked account must confirm active state, got: ${JSON.stringify(ctx.infoMessages)}`,
+      );
+      assert.deepEqual(ctx.infoPrompts.at(-1)?.items ?? [], []);
+
+      // Window-focus auto-recheck: Standby account opens browser on [Verify], user returns from Chrome -> heals automatically!
+      currentAccounts = currentAccounts.map((a) =>
+        a.id === 'acc-val-01'
+          ? {
+              ...a,
+              validation_blocked: true,
+              validation_url: validGoogleVerifyUrl,
+              active_on: [],
+              quota: { is_forbidden: true, last_updated: 1_700_000_000, groups: [] },
+            }
+          : a.id === 'acc-ban-01'
+            ? { ...a, active_on: ['ide'] }
+            : a,
+      );
+      await verifyCtrl.refreshState(false);
+      ctx.openedExternalUrls.length = 0;
+      ctx.infoMessages.length = 0;
+      quotaBehavior = 'validation_url';
+      await verifyCtrl.verifyOrReauthAccount('acc-val-01');
+      assert.deepEqual(ctx.openedExternalUrls, [validGoogleVerifyUrl]);
+
+      // Wait >150ms minimum pending age, unlock upstream, and return window focus -> auto-heals without 2nd Verify click!
+      await new Promise((r) => setTimeout(r, 180));
+      verifyCtrl.handleWindowStateChange({ focused: false });
+      quotaBehavior = 'unlocked';
+      ctx.openedExternalUrls.length = 0;
+      ctx.infoMessages.length = 0;
+      verifyCtrl.handleWindowStateChange({ focused: true });
+      await new Promise((r) => setTimeout(r, 260));
+      assert.equal(ctx.openedExternalUrls.length, 0, 'Focus auto-recheck must never re-open browser');
+      assert.equal(verifyCtrl.findAccount('acc-val-01')?.validation_blocked, false);
+      assert.ok(
+        ctx.infoMessages.some((m) => m === 'Account verified: verify.me@gmail.com is ready on Standby.'),
+        `Window-focus auto-recheck must notify Standby readiness once unlocked, got: ${JSON.stringify(ctx.infoMessages)}`,
+      );
+
+      // Unfocused-window direct [Verify] click race: focus event at t=0ms + click at t=10ms -> strictly 1 check & 1 toast
+      currentAccounts = currentAccounts.map((a) =>
+        a.id === 'acc-val-01'
+          ? {
+              ...a,
+              validation_blocked: true,
+              validation_url: validGoogleVerifyUrl,
+              active_on: [],
+              quota: { is_forbidden: true, last_updated: 1_700_000_000, groups: [] },
+            }
+          : a,
+      );
+      await verifyCtrl.refreshState(false);
+      quotaBehavior = 'validation_url';
+      await verifyCtrl.verifyOrReauthAccount('acc-val-01');
+      await new Promise((r) => setTimeout(r, 180));
+      verifyCtrl.handleWindowStateChange({ focused: false });
+      quotaBehavior = 'unlocked';
+      quotaCallCount = 0;
+      ctx.infoMessages.length = 0;
+      verifyCtrl.handleWindowStateChange({ focused: true });
+      await new Promise((r) => setTimeout(r, 10));
+      await verifyCtrl.verifyOrReauthAccount('acc-val-01');
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(quotaCallCount, 1, 'Debounced focus re-check must yield to explicit Verify click without duplicate refreshQuotas');
+      assert.equal(
+        ctx.infoMessages.filter((m) => m.startsWith('Account verified:')).length,
+        1,
+        'Concurrent focus + explicit Verify click must emit strictly 1 verified notification',
       );
 
       // 3e. Banned account with appeal_url opens appeal URL without OAuth loop
@@ -4589,6 +4760,7 @@ async function runSuiteA() {
       },
     };
 
+    const focusListenersBeforeActivate = ctx.getActiveWindowFocusListeners();
     try {
       ctx.registeredWebviewProviders.length = 0;
       extensionEntry.activate(extCtx);
@@ -4599,11 +4771,22 @@ async function runSuiteA() {
         'activate() must register SidebarProvider with retainContextWhenHidden: false',
       );
       assert.equal(ctx.registeredCommands.size, 17, 'activate() must register all 17 commands');
-      assert.ok(subscriptions.length >= 24, 'activate() must push all core disposables & commands to context.subscriptions');
+      assert.equal(
+        ctx.getActiveWindowFocusListeners(),
+        focusListenersBeforeActivate + 1,
+        'activate() must register window focus listener cleanly',
+      );
+      assert.ok(subscriptions.length >= 25, 'activate() must push all core disposables & commands to context.subscriptions');
     } finally {
       for (const sub of subscriptions) {
         sub.dispose?.();
       }
+      assert.equal(
+        ctx.getActiveWindowFocusListeners(),
+        focusListenersBeforeActivate,
+        'Disposing subscriptions must clean up all window focus listeners (0 leaks)',
+      );
+      ctx.mockVscode.window.state = { focused: true };
       extensionEntry.deactivate();
       await new Promise((r) => setTimeout(r, 150));
       ctx.configMap.clear();

@@ -40,12 +40,75 @@ function writeAtomicUtf8(targetPath: string, content: string): void {
   }
 }
 
+const MAX_EXTERNAL_URL_LEN = 32_768;
+
+/**
+ * Validates that an external URL is well-formed, free of control/whitespace characters and
+ * embedded credentials, and uses `https:` (or loopback `http://127.0.0.1` / `localhost` for local OAuth).
+ * Returns the trimmed raw string unmodified so pre-encoded query parameters (`continue=`, `plt=`) stay intact.
+ */
+export function validateSafeExternalUrl(rawUrl: string): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_EXTERNAL_URL_LEN ||
+    /[\s\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username !== '' || parsed.password !== '') {
+      return null;
+    }
+    if (parsed.protocol === 'https:') {
+      return trimmed;
+    }
+    if (parsed.protocol === 'http:') {
+      const host = parsed.hostname.toLowerCase();
+      if (host === '127.0.0.1' || host === 'localhost' || host === '[::1]') {
+        return trimmed;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Launches a validated external URL via VS Code while preserving pre-encoded query parameters
+ * (`continue=https%3A%2F%2F...`, `plt=...`). Passing the raw URL string lets VS Code's
+ * `ExtHostWindow.openUri(target: URI | string)` forward `uriString` verbatim to `$openUri`
+ * instead of decoding and re-encoding nested query components via `vscode.Uri.parse`.
+ */
+export async function openExternalWithVscode(
+  safeUrl: string,
+  openExternalFn: (target: vscode.Uri) => Thenable<boolean> = (target) =>
+    vscode.env.openExternal(target),
+  parseUriFn: (value: string) => vscode.Uri = (value) => vscode.Uri.parse(value, true),
+): Promise<boolean> {
+  try {
+    return await openExternalFn(safeUrl as unknown as vscode.Uri);
+  } catch (err) {
+    if (err instanceof TypeError) {
+      return await openExternalFn(parseUriFn(safeUrl));
+    }
+    throw err;
+  }
+}
+
 /**
  * Opens an external URL in production, or records `{ url, ts }` inside
  * `<sandbox>/slots/<slot>/opened-urls.json` under `AG_SWITCHER_SANDBOX_ROOT`
  * so E2E tests never launch the developer's host OS browser.
  */
 export async function openExternalUrl(rawUrl: string): Promise<boolean> {
+  const safeUrl = validateSafeExternalUrl(rawUrl);
+  if (!safeUrl) {
+    return false;
+  }
   const sandboxRoot = getSandboxRoot();
   if (sandboxRoot) {
     const logPath = path.join(sandboxRoot, 'slots', getWindowSlot(), 'opened-urls.json');
@@ -60,11 +123,11 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
         existing = [];
       }
     }
-    existing.push({ url: rawUrl, ts: Date.now() });
+    existing.push({ url: safeUrl, ts: Date.now() });
     writeAtomicUtf8(logPath, JSON.stringify(existing, null, 2));
     return true;
   }
-  return vscode.env.openExternal(vscode.Uri.parse(rawUrl));
+  return openExternalWithVscode(safeUrl);
 }
 
 /**
