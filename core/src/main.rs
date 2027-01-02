@@ -1293,6 +1293,7 @@ mod tests {
             validation_url: None,
             appeal_url: None,
             tier_checked_at: None,
+            tier_id_checked: false,
             created_at: 1,
             last_used: 1,
         }

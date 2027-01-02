@@ -194,6 +194,10 @@ export class SwitcherController implements vscode.Disposable {
     return this.lastList;
   }
 
+  public getLastLocalData(): LocalQuotaData | null {
+    return this.lastLocalData;
+  }
+
   public findAccount(accountId: string | undefined): AccountView | undefined {
     if (!accountId) return undefined;
     return this.lastList?.accounts.find((a) => a.id === accountId);

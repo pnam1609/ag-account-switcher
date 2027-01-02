@@ -150,7 +150,7 @@ pub struct QuotaGroup {
     pub buckets: Vec<QuotaBucket>,
 }
 
-fn contains_standalone_token(lower: &str, token: &str) -> bool {
+pub(crate) fn contains_standalone_token(lower: &str, token: &str) -> bool {
     let bytes = lower.as_bytes();
     let tok_len = token.len();
     let mut start = 0;
@@ -326,6 +326,8 @@ pub struct AccountProfile {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tier_id_checked: bool,
     pub preferred_track: GrantTrack,
     pub grants: BTreeMap<GrantTrack, OAuthGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

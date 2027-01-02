@@ -43,7 +43,7 @@ export function isTerminalOAuthRefreshReason(reason?: string | null): boolean {
   );
 }
 
-interface LiveTierIdentity {
+export interface LiveTierIdentity {
   tierName: string | null;
   tierId: string | null;
 }
@@ -177,6 +177,45 @@ function extractLiveTierIdentity(hubUser: HubUserStatusPayload | undefined): Liv
   return {
     tierName: tier.name,
     tierId: tier.id,
+  };
+}
+
+/**
+ * Resolves the effective `(tierName, tierId)` identity for an account across Sidebar,
+ * Status Bar Hover, QuickPick, and Command Palette pickers.
+ *
+ * When live `agy --hub` `localData` matches `account.email` and reports a non-empty tier,
+ * it takes precedence while guarding both halves of `(tierName, tierId)` symmetrically so
+ * ID-only or name-only live updates never inherit stale, mismatched vault metadata.
+ */
+export function resolveEffectiveTierIdentity(
+  account: AccountView,
+  localData?: LocalQuotaData | null,
+): LiveTierIdentity {
+  const vaultName = account.quota?.subscription_tier?.trim() || null;
+  const vaultId = account.quota?.subscription_tier_id?.trim() || null;
+
+  const hubEmail = normalizeEmail(localData?.userStatus?.email);
+  const isHubMatch = Boolean(hubEmail && normalizeEmail(account.email) === hubEmail);
+  if (!isHubMatch) {
+    return { tierName: vaultName, tierId: vaultId };
+  }
+
+  const liveTier = parseUserTier(localData?.userStatus?.userTier);
+  const liveName = liveTier.name?.trim() || null;
+  const liveId = liveTier.id?.trim() || null;
+  if (!liveName && !liveId) {
+    return { tierName: vaultName, tierId: vaultId };
+  }
+
+  const sameName = Boolean(
+    liveName && vaultName && liveName.toLowerCase() === vaultName.toLowerCase(),
+  );
+  const sameId = Boolean(liveId && vaultId && liveId.toLowerCase() === vaultId.toLowerCase());
+
+  return {
+    tierId: liveId ?? (sameName ? vaultId : null),
+    tierName: liveName ?? (sameId ? vaultName : null),
   };
 }
 
@@ -382,16 +421,7 @@ export function buildAccountCardsFromRust(input: BuildCardsOptions): AccountCard
       account.id === input.switchingAccountId ||
       (!isActive && pendingEmail.length > 0 && emailNorm === pendingEmail);
 
-    const hasLiveTier = isHubMatch && Boolean(liveTier.tierName || liveTier.tierId);
-    const tierId = hasLiveTier
-      ? liveTier.tierId ||
-        (liveTier.tierName && liveTier.tierName === account.quota?.subscription_tier
-          ? account.quota?.subscription_tier_id ?? null
-          : null)
-      : account.quota?.subscription_tier_id ?? null;
-    const tierName = hasLiveTier
-      ? liveTier.tierName || account.quota?.subscription_tier || null
-      : account.quota?.subscription_tier || null;
+    const { tierId, tierName } = resolveEffectiveTierIdentity(account, input.localData);
 
     builtCards.push({
       tierId,

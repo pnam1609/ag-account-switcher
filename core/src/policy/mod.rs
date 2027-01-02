@@ -68,20 +68,23 @@ fn extract_pool_windows(
     (short_win, long_win)
 }
 
-fn plan_tier_priority(tier: Option<&str>, tier_id: Option<&str>) -> i32 {
+pub(crate) fn plan_tier_priority(tier: Option<&str>, tier_id: Option<&str>) -> i32 {
     let lower = format!(
         "{} {}",
         tier_id.unwrap_or_default(),
         tier.unwrap_or_default()
     )
     .to_ascii_lowercase();
-    if lower.contains("ultra") {
+    if crate::domain::contains_standalone_token(&lower, "ultra") {
         40
-    } else if lower.contains("enterprise") || lower.contains("team") {
+    } else if lower.contains("enterprise")
+        || lower.contains("workspace")
+        || crate::domain::contains_standalone_token(&lower, "team")
+    {
         30
-    } else if lower.contains("pro") {
+    } else if crate::domain::contains_standalone_token(&lower, "pro") {
         20
-    } else if lower.contains("plus") {
+    } else if crate::domain::contains_standalone_token(&lower, "plus") {
         10
     } else {
         0
@@ -302,6 +305,7 @@ mod tests {
             display_name: None,
             project_id: None,
             tier_checked_at: None,
+            tier_id_checked: false,
             preferred_track: GrantTrack::Unified,
             grants,
             telemetry: None,

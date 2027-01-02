@@ -751,6 +751,7 @@ impl Vault {
                 display_name: display_name.filter(|s| !s.trim().is_empty()),
                 project_id: project_id.filter(|s| !s.trim().is_empty()),
                 tier_checked_at: None,
+                tier_id_checked: false,
                 preferred_track: track,
                 grants,
                 telemetry: Some(TelemetryIds::generate_random()),
@@ -1258,6 +1259,7 @@ fn parse_and_unseal_account_record(
         display_name: legacy.name.filter(|s| !s.trim().is_empty()),
         project_id: legacy.token.project_id.filter(|s| !s.trim().is_empty()),
         tier_checked_at: None,
+        tier_id_checked: false,
         preferred_track,
         grants,
         telemetry,
@@ -1343,12 +1345,23 @@ fn merge_duplicate_profile(survivor: &mut AccountProfile, incoming: AccountProfi
     {
         survivor.project_id = incoming.project_id.filter(|s| !s.trim().is_empty());
     }
-    survivor.tier_checked_at = match (survivor.tier_checked_at, incoming.tier_checked_at) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
+    match (survivor.tier_checked_at, incoming.tier_checked_at) {
+        (Some(a), Some(b)) if b > a => {
+            survivor.tier_checked_at = Some(b);
+            survivor.tier_id_checked = incoming.tier_id_checked;
+        }
+        (Some(a), Some(b)) if a == b => {
+            survivor.tier_id_checked |= incoming.tier_id_checked;
+        }
+        (Some(_), Some(_)) | (Some(_), None) => {}
+        (None, Some(b)) => {
+            survivor.tier_checked_at = Some(b);
+            survivor.tier_id_checked = incoming.tier_id_checked;
+        }
+        (None, None) => {
+            survivor.tier_id_checked |= incoming.tier_id_checked;
+        }
+    }
     if survivor.telemetry.is_none() {
         survivor.telemetry = incoming.telemetry;
     }
@@ -1400,11 +1413,18 @@ fn merge_duplicate_profile(survivor: &mut AccountProfile, incoming: AccountProfi
                     .map(str::trim)
                     .unwrap_or_default()
                     .is_empty();
-                if inc_tier_empty {
+                if inc_tier_empty && inc_tier_id_empty {
                     inc_q.subscription_tier = survivor_tier;
-                    if inc_tier_id_empty {
-                        inc_q.subscription_tier_id = survivor_tier_id;
-                    }
+                    inc_q.subscription_tier_id = survivor_tier_id;
+                } else if inc_tier_empty
+                    && survivor_tier.is_some()
+                    && inc_q
+                        .subscription_tier_id
+                        .as_deref()
+                        .zip(survivor_tier_id.as_deref())
+                        .is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b))
+                {
+                    inc_q.subscription_tier = survivor_tier;
                 } else if inc_tier_id_empty
                     && survivor_tier_id.is_some()
                     && inc_q
@@ -1432,11 +1452,18 @@ fn merge_duplicate_profile(survivor: &mut AccountProfile, incoming: AccountProfi
                     .map(str::trim)
                     .unwrap_or_default()
                     .is_empty();
-                if cur_tier_empty {
+                if cur_tier_empty && cur_tier_id_empty {
                     cur.subscription_tier = incoming_tier;
-                    if cur_tier_id_empty {
-                        cur.subscription_tier_id = incoming_tier_id;
-                    }
+                    cur.subscription_tier_id = incoming_tier_id;
+                } else if cur_tier_empty
+                    && incoming_tier.is_some()
+                    && cur
+                        .subscription_tier_id
+                        .as_deref()
+                        .zip(incoming_tier_id.as_deref())
+                        .is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b))
+                {
+                    cur.subscription_tier = incoming_tier;
                 } else if cur_tier_id_empty
                     && incoming_tier_id.is_some()
                     && cur
@@ -2297,6 +2324,7 @@ mod tests {
                 display_name: None,
                 project_id: None,
                 tier_checked_at: None,
+                tier_id_checked: false,
                 preferred_track: GrantTrack::Unified,
                 grants,
                 telemetry: None,
@@ -2497,6 +2525,220 @@ mod tests {
         merge_duplicate_profile(&mut s6, inc6);
         let q6 = s6.quota.as_ref().unwrap();
         assert_eq!(q6.subscription_tier_id.as_deref(), Some("g1-plus-tier"));
+
+        // Case 7: `else` arm (`cur.last_updated >= inc_q.last_updated`) matching name inherits tier_id,
+        // while mismatched name refuses to inherit stale tier_id
+        let mut s7 = make_profile(
+            "s7",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Antigravity Starter Quota".to_string()),
+                subscription_tier_id: None,
+                last_updated: 300,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        let inc7 = make_profile(
+            "inc7",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Antigravity Starter Quota".to_string()),
+                subscription_tier_id: Some("g1-plus-tier".to_string()),
+                last_updated: 200,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        merge_duplicate_profile(&mut s7, inc7);
+        assert_eq!(
+            s7.quota.as_ref().unwrap().subscription_tier_id.as_deref(),
+            Some("g1-plus-tier")
+        );
+
+        // Case 8: mismatched tier names on BOTH `if` and `else` arms must NOT inherit older tier_id
+        let mut s8_if = make_profile(
+            "s8-if",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Antigravity Starter Quota".to_string()),
+                subscription_tier_id: Some("g1-plus-tier".to_string()),
+                last_updated: 100,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        let inc8_if = make_profile(
+            "inc8-if",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Google AI Pro".to_string()),
+                subscription_tier_id: None,
+                last_updated: 200,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        merge_duplicate_profile(&mut s8_if, inc8_if);
+        assert_eq!(
+            s8_if.quota.as_ref().unwrap().subscription_tier.as_deref(),
+            Some("Google AI Pro")
+        );
+        assert_eq!(s8_if.quota.as_ref().unwrap().subscription_tier_id, None);
+
+        let mut s8_else = make_profile(
+            "s8-else",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Google AI Pro".to_string()),
+                subscription_tier_id: None,
+                last_updated: 300,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        let inc8_else = make_profile(
+            "inc8-else",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Antigravity Starter Quota".to_string()),
+                subscription_tier_id: Some("g1-plus-tier".to_string()),
+                last_updated: 200,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        merge_duplicate_profile(&mut s8_else, inc8_else);
+        assert_eq!(
+            s8_else.quota.as_ref().unwrap().subscription_tier.as_deref(),
+            Some("Google AI Pro")
+        );
+        assert_eq!(s8_else.quota.as_ref().unwrap().subscription_tier_id, None);
+
+        // Case 9: ID-only newer snapshot MUST NOT inherit mismatched older subscription_tier
+        // (both `if` and `else` arms), while matching ID DOES inherit its display name
+        let mut s9_if = make_profile(
+            "s9-if",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Google AI Ultra".to_string()),
+                subscription_tier_id: Some("g1-ultra-tier".to_string()),
+                last_updated: 100,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        let inc9_if = make_profile(
+            "inc9-if",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: None,
+                subscription_tier_id: Some("free-tier".to_string()),
+                last_updated: 200,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        merge_duplicate_profile(&mut s9_if, inc9_if);
+        let q9_if = s9_if.quota.as_ref().unwrap();
+        assert_eq!(q9_if.subscription_tier, None);
+        assert_eq!(q9_if.subscription_tier_id.as_deref(), Some("free-tier"));
+
+        let mut s9_else = make_profile(
+            "s9-else",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: None,
+                subscription_tier_id: Some("free-tier".to_string()),
+                last_updated: 300,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        let inc9_else = make_profile(
+            "inc9-else",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Google AI Ultra".to_string()),
+                subscription_tier_id: Some("g1-ultra-tier".to_string()),
+                last_updated: 200,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        merge_duplicate_profile(&mut s9_else, inc9_else);
+        let q9_else = s9_else.quota.as_ref().unwrap();
+        assert_eq!(q9_else.subscription_tier, None);
+        assert_eq!(q9_else.subscription_tier_id.as_deref(), Some("free-tier"));
+
+        let mut s9_match = make_profile(
+            "s9-match",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: Some("Antigravity Starter Quota".to_string()),
+                subscription_tier_id: Some("g1-plus-tier".to_string()),
+                last_updated: 100,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        let inc9_match = make_profile(
+            "inc9-match",
+            Some(QuotaSnapshot {
+                groups: Vec::new(),
+                models: Vec::new(),
+                subscription_tier: None,
+                subscription_tier_id: Some("g1-plus-tier".to_string()),
+                last_updated: 200,
+                is_forbidden: false,
+                forbidden_reason: None,
+            }),
+            false,
+            false,
+        );
+        merge_duplicate_profile(&mut s9_match, inc9_match);
+        let q9_match = s9_match.quota.as_ref().unwrap();
+        assert_eq!(
+            q9_match.subscription_tier.as_deref(),
+            Some("Antigravity Starter Quota")
+        );
+        assert_eq!(
+            q9_match.subscription_tier_id.as_deref(),
+            Some("g1-plus-tier")
+        );
     }
 
     #[test]
@@ -2549,6 +2791,7 @@ mod tests {
             display_name: None,
             project_id: None,
             tier_checked_at: None,
+            tier_id_checked: false,
             preferred_track: GrantTrack::Standard,
             grants: grants_a,
             telemetry: None,
@@ -2756,6 +2999,7 @@ mod tests {
             display_name: None,
             project_id: None,
             tier_checked_at: None,
+            tier_id_checked: false,
             preferred_track: GrantTrack::Unified,
             grants: grants_c,
             telemetry: None,

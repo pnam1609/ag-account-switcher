@@ -1353,6 +1353,85 @@ async function runSuiteA() {
     });
     assert.equal(downgradedCards[0].tierId, 'free-tier');
     assert.equal(helpers.formatTierBadge(downgradedCards[0].tierName, downgradedCards[0].tierId)?.label, 'Free');
+
+    // Live Hub ID-only downgrade ({ id: 'free-tier' }) MUST NOT inherit stale vault 'Google AI Pro'
+    const idOnlyDowngradedCards = cardBuilder.buildAccountCardsFromRust({
+      activeEmailRaw: 'id.downgrade@gmail.com',
+      localData: {
+        userStatus: {
+          email: 'id.downgrade@gmail.com',
+          userTier: { id: 'free-tier' },
+        },
+      },
+      localDataAt: 1_700_000_000_000,
+      list: {
+        clients: { ide: { running: true }, classic: { running: false }, agy: { running: false } },
+        accounts: [
+          {
+            id: 'acc-id-down',
+            email: 'id.downgrade@gmail.com',
+            channels: ['standard'],
+            has_device_profile: false,
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            active_on: ['ide'],
+            last_used: 100,
+            quota: {
+              subscription_tier: 'Google AI Pro',
+              subscription_tier_id: 'g1-pro-tier',
+              last_updated: 1_700_000_000,
+              is_forbidden: false,
+              groups: [],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(idOnlyDowngradedCards[0].tierId, 'free-tier');
+    assert.equal(idOnlyDowngradedCards[0].tierName, null);
+    assert.equal(
+      helpers.formatTierBadge(idOnlyDowngradedCards[0].tierName, idOnlyDowngradedCards[0].tierId)?.label,
+      'Free',
+    );
+
+    // Whitespace-only live Hub userTier ({ id: '   ', name: '   ' }) MUST fall back to vault Plus tier
+    const wsHubCards = cardBuilder.buildAccountCardsFromRust({
+      activeEmailRaw: 'ws.plus@gmail.com',
+      localData: {
+        userStatus: {
+          email: 'ws.plus@gmail.com',
+          userTier: { id: '   ', name: '   ' },
+        },
+      },
+      localDataAt: 1_700_000_000_000,
+      list: {
+        clients: { ide: { running: true }, classic: { running: false }, agy: { running: false } },
+        accounts: [
+          {
+            id: 'acc-ws-plus',
+            email: 'ws.plus@gmail.com',
+            channels: ['standard'],
+            has_device_profile: false,
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            active_on: ['ide'],
+            last_used: 100,
+            quota: {
+              subscription_tier: 'Antigravity Starter Quota',
+              subscription_tier_id: 'g1-plus-tier',
+              last_updated: 1_700_000_000,
+              is_forbidden: false,
+              groups: [],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(wsHubCards[0].tierId, 'g1-plus-tier');
+    assert.equal(wsHubCards[0].tierName, 'Antigravity Starter Quota');
+    assert.equal(helpers.formatTierBadge(wsHubCards[0].tierName, wsHubCards[0].tierId)?.label, 'Plus');
   });
 
   await test('Pure Services (activityAggregator.ts): 24h/7d/30d/all ranges, exact cost & cache-savings math, model dedupe & 20-thread cap', () => {
@@ -1640,6 +1719,31 @@ async function runSuiteA() {
     assert.ok(proDarkSvg.includes('#E09158'), 'Healthy Claude 5h must use v2.3 warm orange (#E09158)');
     assert.ok(proDarkSvg.includes('fill="#1B283A" stroke="#2C486B"') && proDarkSvg.includes('>Pro<'), 'Pro tier pill must use v2.3 pastel blue palette');
 
+    // Status Bar Hover SVG parity for Google AI Plus (`g1-plus-tier`), live Hub ID-only downgrade & whitespace userTier
+    const plusHoverState = structuredClone(healthyClaudePro);
+    plusHoverState.accounts[0].quota.subscription_tier = 'Antigravity Starter Quota';
+    plusHoverState.accounts[0].quota.subscription_tier_id = 'g1-plus-tier';
+    sb.setLocalData(null);
+    sb.update(plusHoverState, 5);
+    assert.ok(decodeTooltipSvg(item.tooltip.value).includes('>Plus<'), 'Status Bar hover SVG must render Plus from persisted subscription_tier_id');
+
+    // Whitespace live Hub userTier preserves vault Plus tier in Status Bar hover
+    sb.setLocalData({
+      userStatus: { email: plusHoverState.accounts[0].email, userTier: { id: '   ', name: '   ' } },
+    });
+    assert.ok(decodeTooltipSvg(item.tooltip.value).includes('>Plus<'), 'Whitespace live Hub userTier must not wipe vault Plus tier in hover SVG');
+
+    // Live Hub ID-only downgrade ({ id: 'free-tier' }) over stale Pro vault must render Free in Status Bar hover
+    sb.setLocalData({
+      userStatus: { email: healthyClaudePro.accounts[0].email, userTier: { id: 'free-tier' } },
+    });
+    sb.update(healthyClaudePro, 5);
+    const downgradedHoverSvg = decodeTooltipSvg(item.tooltip.value);
+    assert.ok(downgradedHoverSvg.includes('>Free<') && !downgradedHoverSvg.includes('>Pro<'), 'Live Hub ID-only free-tier downgrade must not inherit stale vault Pro in hover SVG');
+    // Restore clean Pro state without live override for subsequent assertions
+    sb.setLocalData(null);
+    sb.update(healthyClaudePro, 5);
+
     // Low Gemini (4% <= threshold 5) with healthy Claude -> warningBackground + Gemini 5h: 4% · 7d: 62%
     const lowGeminiState = structuredClone(healthyClaudePro);
     lowGeminiState.accounts[0].quota.gemini_pct = 4;
@@ -1792,6 +1896,82 @@ async function runSuiteA() {
     assert.ok(
       ctx.createdQuickPicks.every((qp) => qp.disposed && qp.hidden),
       'Every QuickPick instance must be hidden and disposed on close',
+    );
+
+    // 5. QuickPick subscription_tier_id & live Hub localData parity (standby Plus, active quota:null + live Plus, live ID-only downgrade)
+    const tierQpList = {
+      clients: { ide: { running: true }, classic: { running: false }, agy: { running: false } },
+      accounts: [
+        {
+          id: 'qp-active-fresh',
+          email: 'active.plus@gmail.com',
+          channels: ['standard'],
+          has_device_profile: false,
+          disabled: false,
+          banned: false,
+          validation_blocked: false,
+          active_on: ['ide'],
+          last_used: 200,
+          quota: null,
+        },
+        {
+          id: 'qp-standby-plus',
+          email: 'standby.plus@gmail.com',
+          channels: ['standard'],
+          has_device_profile: false,
+          disabled: false,
+          banned: false,
+          validation_blocked: false,
+          active_on: [],
+          last_used: 150,
+          quota: {
+            subscription_tier: 'Antigravity Starter Quota',
+            subscription_tier_id: 'g1-plus-tier',
+            gemini_pct: 90,
+            claude_pct: 80,
+            last_updated: 1_700_000_000,
+            is_forbidden: false,
+            groups: [],
+          },
+        },
+      ],
+    };
+    const tierQpItems = quickPick
+      .buildAccountQuickPickItems(tierQpList, 5, {
+        localData: {
+          userStatus: {
+            email: 'active.plus@gmail.com',
+            userTier: { id: 'g1-plus-tier', name: 'Antigravity Starter Quota' },
+          },
+        },
+      })
+      .filter((i) => i.account);
+    assert.equal(tierQpItems[0].description, 'Plus', 'Active quota:null account must pick up live Hub g1-plus-tier in QuickPick');
+    assert.ok(tierQpItems[1].description.startsWith('Plus ·'), 'Standby g1-plus-tier account must render Plus in QuickPick');
+
+    const staleProQpList = structuredClone(tierQpList);
+    staleProQpList.accounts[0].quota = {
+      subscription_tier: 'Google AI Pro',
+      subscription_tier_id: 'g1-pro-tier',
+      gemini_pct: 70,
+      claude_pct: 70,
+      last_updated: 1_700_000_000,
+      is_forbidden: false,
+      groups: [],
+    };
+    const downgradedQpItems = quickPick
+      .buildAccountQuickPickItems(staleProQpList, 5, {
+        localData: {
+          userStatus: {
+            email: 'active.plus@gmail.com',
+            userTier: { id: 'free-tier' },
+          },
+        },
+      })
+      .filter((i) => i.account);
+    assert.ok(
+      downgradedQpItems[0].description.startsWith('Free ·'),
+      'QuickPick must honor live Hub ID-only downgrade without inheriting stale vault Google AI Pro',
     );
   });
 
@@ -3928,6 +4108,63 @@ async function runSuiteA() {
       for (const id of manifestCmdIds) {
         assert.ok(ctx.registeredCommands.has(id), `Missing registered command handler for ${id}`);
       }
+
+      // 3.0. Command Palette `resolveOrPickAccount` tier parity: standby `g1-plus-tier` + active live Hub `g1-plus-tier`
+      const origFakeAccounts = fakeAccounts;
+      const origShowQp = ctx.mockVscode.window.showQuickPick;
+      let capturedPickerItems = [];
+      fakeCtrl.getLastLocalData = () => ({
+        userStatus: {
+          email: 'live.active.plus@gmail.com',
+          userTier: { id: 'g1-plus-tier', name: 'Antigravity Starter Quota' },
+        },
+      });
+      fakeAccounts = [
+        {
+          id: 'cmd-live-plus',
+          email: 'live.active.plus@gmail.com',
+          channels: ['standard'],
+          has_device_profile: false,
+          disabled: false,
+          banned: false,
+          validation_blocked: false,
+          active_on: ['ide'],
+          last_used: 200,
+          quota: null,
+        },
+        {
+          id: 'cmd-standby-plus',
+          email: 'standby.plus@gmail.com',
+          channels: ['standard'],
+          has_device_profile: false,
+          disabled: false,
+          banned: false,
+          validation_blocked: false,
+          active_on: [],
+          last_used: 100,
+          quota: {
+            subscription_tier: 'Antigravity Starter Quota',
+            subscription_tier_id: 'g1-plus-tier',
+            last_updated: 1_700_000_000,
+            is_forbidden: false,
+            groups: [],
+          },
+        },
+      ];
+      ctx.mockVscode.window.showQuickPick = async (items) => {
+        capturedPickerItems = items;
+        return undefined;
+      };
+      try {
+        await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.copyAccountToken');
+      } finally {
+        ctx.mockVscode.window.showQuickPick = origShowQp;
+        fakeAccounts = origFakeAccounts;
+        delete fakeCtrl.getLastLocalData;
+      }
+      assert.equal(capturedPickerItems.length, 2);
+      assert.equal(capturedPickerItems[0].description, 'Plus · Active', 'Command Palette picker must use live Hub userTier for active quota:null account');
+      assert.equal(capturedPickerItems[1].description, 'Plus · Standby', 'Command Palette picker must use subscription_tier_id for standby Plus account');
 
       // 3a. `addAccountByToken`: verify validateInput rejects empty & ya29.* access tokens, and handles EMAIL_REQUIRED prompt
       let tokenPrompts = 0;

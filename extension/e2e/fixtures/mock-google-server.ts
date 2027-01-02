@@ -18,6 +18,8 @@ export interface MockGoogleAccountSeed {
   email: string;
   name: string;
   tier: string;
+  tierId?: string;
+  emptyPaidTier?: boolean;
   projectId: string;
   gemini5h: number;
   gemini7d: number;
@@ -144,6 +146,9 @@ export class MockGoogleCloudServer {
     patch: Partial<
       Pick<
         MockGoogleAccountSeed,
+        | 'tier'
+        | 'tierId'
+        | 'emptyPaidTier'
         | 'gemini5h'
         | 'gemini7d'
         | 'claude5h'
@@ -381,8 +386,16 @@ export class MockGoogleCloudServer {
       res.end(
         JSON.stringify({
           cloudaicompanionProject: authedAcc.projectId,
-          paidTier: { name: authedAcc.tier },
-          currentTier: { name: authedAcc.tier },
+          paidTier: authedAcc.emptyPaidTier
+            ? {}
+            : {
+                ...(authedAcc.tierId ? { id: authedAcc.tierId } : {}),
+                name: authedAcc.tier,
+              },
+          currentTier: {
+            ...(authedAcc.tierId ? { id: authedAcc.tierId } : {}),
+            name: authedAcc.tier,
+          },
         }),
       );
       return;

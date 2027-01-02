@@ -2142,6 +2142,7 @@ mod tests {
             display_name: None,
             project_id: None,
             tier_checked_at: None,
+            tier_id_checked: false,
             preferred_track: track,
             grants,
             telemetry: None,
