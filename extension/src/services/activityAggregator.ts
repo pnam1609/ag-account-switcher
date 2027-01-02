@@ -116,7 +116,14 @@ export function resolvePricingRate(
   if (lower.includes('checkpoint')) return ZERO_RATE;
 
   // 1. Explicit user `antigravitySwitcher.modelPricing` overrides ALWAYS win over remote LiteLLM catalog
-  const directKey = [modelId.toLowerCase(), displayName.toLowerCase()].find((k) => rates[k] !== undefined);
+  const modelIdLower = modelId.toLowerCase();
+  const displayLower = displayName.toLowerCase();
+  const directKey = [
+    modelIdLower,
+    displayLower,
+    modelIdLower.replace(/(\d+)-(\d+)(?!-)/, '$1.$2'),
+    displayLower.replace(/\s+/g, '-'),
+  ].find((k) => rates[k] !== undefined);
   const familyKey = matchPricingFamilyKey(lower);
   if (directKey && (!DEFAULT_RATES[directKey] || explicitUserKeys?.has(directKey))) {
     return rates[directKey];

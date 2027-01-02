@@ -385,6 +385,13 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
       textNeedle: string,
       buttonLabel: string,
     ) => {
+      // Dismiss any lingering Status Bar hover tooltip (.monaco-hover) so it cannot intercept
+      // pointer events on notification toast buttons rendered directly above the Status Bar.
+      await page.mouse.move(10, 10);
+      await expect(page.locator('.context-view .monaco-hover').first())
+        .toBeHidden({ timeout: 3_000 })
+        .catch(() => undefined);
+
       const btn = page
         .locator('.notification-list-item')
         .filter({ hasText: textNeedle })
@@ -396,6 +403,10 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
       }
       if (!(await btn.isVisible().catch(() => false))) {
         await page.locator('#status\\.notifications').click().catch(() => undefined);
+        await page.mouse.move(10, 10);
+        await expect(page.locator('.context-view .monaco-hover').first())
+          .toBeHidden({ timeout: 3_000 })
+          .catch(() => undefined);
       }
       await expect(btn).toBeVisible();
       return btn;
@@ -451,6 +462,7 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     wb.clearOpenedUrls();
     const verifyStatusBar = page.locator('.statusbar-item').filter({ hasText: 'Verify' }).first();
     await verifyStatusBar.click();
+    await page.mouse.move(10, 10);
     const qpWidget = page.locator('.quick-input-widget');
     await expect(qpWidget).toBeVisible();
     const alphaQpRow = qpWidget
@@ -513,6 +525,7 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     // QuickPick click on suspended Alpha opens `alphaAppealUrl`
     wb.clearOpenedUrls();
     await page.locator('.statusbar-item').filter({ hasText: 'Suspended' }).first().click();
+    await page.mouse.move(10, 10);
     await expect(qpWidget).toBeVisible();
     const alphaAppealRow = qpWidget
       .locator('.quick-input-list .monaco-list-row')

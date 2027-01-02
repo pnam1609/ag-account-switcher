@@ -15,6 +15,7 @@ import {
   clampPct,
   escHtml,
   formatCountdown,
+  isBucketDepleted,
   isBucketLow,
   normalizeTier,
   pickQuotaPools,
@@ -91,8 +92,18 @@ function renderControlPod(
   const thresholdOpen = openAsMenu === 'threshold';
   const poolOpen = openAsMenu === 'pool';
 
-  const thresholdOptsHtml = THRESHOLD_OPTIONS.map((v) => {
-    const selected = autoSwitch.threshold === v;
+  const currentThreshold =
+    typeof autoSwitch.threshold === 'number' && Number.isFinite(autoSwitch.threshold)
+      ? Math.max(0, Math.min(50, Math.round(autoSwitch.threshold)))
+      : 5;
+  const effectiveThresholds: number[] = THRESHOLD_OPTIONS.includes(
+    currentThreshold as (typeof THRESHOLD_OPTIONS)[number],
+  )
+    ? [...THRESHOLD_OPTIONS]
+    : [...THRESHOLD_OPTIONS, currentThreshold].sort((a, b) => a - b);
+
+  const thresholdOptsHtml = effectiveThresholds.map((v) => {
+    const selected = currentThreshold === v;
     return (
       `<button type="button" role="option" class="as-menu-opt tabular-nums${selected ? ' is-selected' : ''}" ` +
       `aria-selected="${selected ? 'true' : 'false'}" data-action="select-as-threshold" data-value="${v}">` +
@@ -147,7 +158,9 @@ function renderWindowMeterRow(
 ): string {
   if (!bucket) return '';
   const pct = clampPct(bucket.percentage);
-  const low = kind === '5h' && isBucketLow(bucket, threshold);
+  const depleted = pct <= 0;
+  const low = !depleted && pct <= threshold;
+  const severityCls = depleted ? ' is-depleted' : low ? ' is-low' : '';
   const countdown = formatCountdown(bucket.resetTime);
   const resetDisplay = countdown || '—';
   const resetHint = countdown ? ` (resets in ${countdown})` : '';
@@ -159,10 +172,10 @@ function renderWindowMeterRow(
     `<div class="meter-row" title="${escHtml(tooltip)}">` +
     `<span class="meter-win tabular-nums">${ICON_CLOCK}<span>${kind}</span></span>` +
     `<div class="meter-track ${trackKindCls}" role="progressbar" aria-label="${escHtml(poolName)} ${kind} quota" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">` +
-    `<div class="bar-fill ${barKindCls} w-${pct}${low ? ' is-low' : ''}"></div>` +
+    `<div class="bar-fill ${barKindCls} w-${pct}${severityCls}"></div>` +
     `</div>` +
-    `<span class="meter-pct tabular-nums${low ? ' is-low' : ''}${kind === '7d' ? ' is-secondary' : ''}">${pct}%</span>` +
-    `<span class="meter-reset tabular-nums${low ? ' is-low' : ''}">${escHtml(resetDisplay)}</span>` +
+    `<span class="meter-pct tabular-nums${severityCls}${kind === '7d' ? ' is-secondary' : ''}">${pct}%</span>` +
+    `<span class="meter-reset tabular-nums${severityCls}">${escHtml(resetDisplay)}</span>` +
     `</div>`
   );
 }
@@ -193,7 +206,10 @@ function renderClaudeCompactFold(
 ): string {
   const fivePct = group.fiveHour ? clampPct(group.fiveHour.percentage) : null;
   const weekPct = group.weekly ? clampPct(group.weekly.percentage) : null;
-  const low = isBucketLow(group.fiveHour, threshold);
+  const depleted = isBucketDepleted(group.fiveHour) || isBucketDepleted(group.weekly);
+  const low =
+    !depleted && (isBucketLow(group.fiveHour, threshold) || isBucketLow(group.weekly, threshold));
+  const severityCls = depleted ? ' is-depleted' : low ? ' is-low' : '';
   const summaryParts: string[] = [];
   if (fivePct !== null) summaryParts.push(`5h ${fivePct}%`);
   if (weekPct !== null) summaryParts.push(`7d ${weekPct}%`);
@@ -207,7 +223,7 @@ function renderClaudeCompactFold(
     `<details class="claude-compact-fold pool-claude" data-fold="claude"${isOpen ? ' open' : ''}>` +
     `<summary class="claude-fold-summary">` +
     `<span class="fold-left">${ICON_CHEVRON_RIGHT}<span class="fold-name">Claude</span></span>` +
-    `<span class="fold-meta tabular-nums${low ? ' is-low' : ''}">${escHtml(summaryText)}</span>` +
+    `<span class="fold-meta tabular-nums${severityCls}">${escHtml(summaryText)}</span>` +
     `</summary>` +
     `<div class="claude-fold-body">${bodyRows}</div>` +
     `</details>`
@@ -258,8 +274,8 @@ function resolveBlockedPresentation(card: AccountCard): BlockedCardPresentation 
   return {
     fullText,
     shortText,
-    buttonLabel: 'Verify',
-    buttonAria: `Verify ${card.email}`,
+    buttonLabel: 'Re-auth',
+    buttonAria: `Re-authenticate ${card.email}`,
     buttonTitle: `Re-authenticate ${card.email}`,
   };
 }
@@ -377,9 +393,22 @@ function renderStandbyCard(
   }
 
   const { gemini, claude } = pickQuotaPools(card.quotaGroups);
-  const gLow = isBucketLow(gemini?.fiveHour, threshold);
-  const cLow = isBucketLow(claude?.fiveHour, threshold);
-  const anyLow = gLow || cLow;
+  const anyDepleted =
+    isBucketDepleted(gemini?.fiveHour) ||
+    isBucketDepleted(gemini?.weekly) ||
+    isBucketDepleted(claude?.fiveHour) ||
+    isBucketDepleted(claude?.weekly);
+  const anyLow =
+    !anyDepleted &&
+    (isBucketLow(gemini?.fiveHour, threshold) ||
+      isBucketLow(gemini?.weekly, threshold) ||
+      isBucketLow(claude?.fiveHour, threshold) ||
+      isBucketLow(claude?.weekly, threshold));
+  const leadSeverityHtml = anyDepleted
+    ? `<span class="lead-ico is-error" title="Quota depleted">${ICON_ERROR}</span>`
+    : anyLow
+      ? `<span class="lead-ico is-warn" title="Low quota">${ICON_WARN}</span>`
+      : '';
 
   let actionsHtml = '';
   if (safeTrackingId) {
@@ -420,11 +449,11 @@ function renderStandbyCard(
   }
 
   return (
-    `<article class="standby-card${isExpanded ? ' is-expanded' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}">` +
+    `<article class="standby-card${isExpanded ? ' is-expanded' : ''}${card.isPendingTarget ? ' is-pending' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}">` +
     `<div class="standby-top">` +
     `<button type="button" class="standby-toggle-btn" data-action="toggle-standby-expand" data-id="${safeId}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="${extraId}" title="${isExpanded ? 'Hide Claude 5h/7d quotas' : 'Show Claude 5h/7d quotas'}">` +
     `<span class="standby-chev">${ICON_CHEVRON_RIGHT}</span>` +
-    (anyLow ? `<span class="lead-ico is-warn" title="Low quota">${ICON_WARN}</span>` : '') +
+    leadSeverityHtml +
     `<span class="acct-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
     stateTag +
     `</button>` +
