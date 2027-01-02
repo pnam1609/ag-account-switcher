@@ -68,6 +68,7 @@ export type WebviewToExtensionMessage =
   | { patch: Partial<AutoSwitchConfigView>; type: 'updateAutoSwitch' }
   | { accountId: string; type: 'reauthAccount' }
   | { accountId: string; type: 'switchAccount' }
+  | { type: 'importBackup' }
   | { type: 'addAccountByToken' }
   | { type: 'addAccount' }
   | { type: 'captureCurrent' }

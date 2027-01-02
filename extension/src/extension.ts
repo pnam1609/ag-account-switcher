@@ -41,6 +41,9 @@ export function activate(context: vscode.ExtensionContext): void {
       onAddAccountByToken: async () => {
         await vscode.commands.executeCommand('antigravitySwitcher.addAccountByToken');
       },
+      onImportBackup: async () => {
+        await vscode.commands.executeCommand('antigravitySwitcher.importBackup');
+      },
       onSwitchAccount: async (accountId) => {
         const account = controller.findAccount(accountId);
         if (account) await controller.runSwitch(account, false);

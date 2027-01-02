@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Native VS Code First-Run Onboarding Walkthrough (`contributes.walkthroughs`):**
+  - Added a 3-step *Get Started with AG Account Switcher* walkthrough (`agSwitcher.welcome`) in VS Code's native Welcome editor covering account connection (`Capture Current`, `Google OAuth`, `Import Backup…`), proactive `5h`/`7d` Auto-Switch setup, and zero-interrupt IDE, Desktop (`AG App`), and `agy` CLI resume, backed by 100% `var(--vscode-*)` theme-adaptive SVG illustrations under `extension/media/walkthrough/`.
+- **Empty-State `Import Backup…` Shortcut:**
+  - Added an inline **Import Backup…** link alongside **Add by Token…** in the Empty State (`importBackup` webview action -> `antigravitySwitcher.importBackup`), allowing fresh installs to restore an existing archive directly from the sidebar.
+
+### Changed
+
+- **Marketplace Metadata, Localization (`package.nls.json`) & Command Category Clarity:**
+  - Updated Marketplace categories to `AI`, `Chat`, and `Visualization`, refreshed the 10 search keywords, front-loaded display name and description copy, added GitHub Sponsors metadata (`sponsor` / `.github/FUNDING.yml`), and wired 100% of manifest user-facing strings (`displayName`, `description`, views, commands, walkthroughs, and settings) through `extension/package.nls.json`.
+  - Renamed Command Palette command category from `"Antigravity"` to **`"AG Switcher"`** (`AG Switcher: …`) to avoid confusion with built-in Antigravity commands.
+- **Refined Empty State & Slim `240px` View Title Header:**
+  - Hid the **Auto-Switch** Control Pod when zero accounts are configured, promoted **Add Account (Google OAuth)** as the primary Empty State CTA with **Capture Current Account** as secondary CTA, and added a subtle non-bloating hover/ARIA hint when Auto-Switch is enabled with only 1 account.
+  - Slimmed inline `view/title` toolbar icons to **`+`** (`Add Account (Google OAuth)`) and **`↻`** (`Refresh Quotas & Status`) while moving **Add Account by Token…** and **Capture Current Active Account** cleanly into the `⋯` overflow menu so `"AG ACCOUNT SWITCHER"` stays readable at `240px`.
+
 ### Fixed
 
 - **Wave 2 Extension Host, Refresh Concurrency, Pool Parity & UI/Webview Hardening:**

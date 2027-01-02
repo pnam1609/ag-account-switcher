@@ -7,12 +7,12 @@ Tailored to **AG Account Switcher (`ag-account-switcher`)** from official `micro
 ## 1. Activity Bar, Sidebar & View Toolbar
 
 - **Single View Container:** `antigravitySwitcher` on the Activity Bar with **1 WebviewView** (`antigravitySwitcher.accountsView` — `AG Account Switcher`, matching the container title to avoid redundant header text and housing the 2-Tab `Accounts` | `Activity` switcher). Do not fragment into multiple View Containers or duplicate native action toolbars inside the Webview DOM.
-- **Single-View Toolbar Consolidation:** When a View Container holds only 1 View, VS Code promotes that View's `navigation` actions directly into the Sidebar title toolbar. Keep `navigation` actions to **`<= 4` compact icons** (`+` Add OAuth, `🔑` Add by Token, `☁↓` Capture Current, `↻` Refresh) and fold secondary utilities (`Export Backup…`, `Import Backup…`, `Open Activity & Cost Explorer`, `Open Settings`) into the `⋯` overflow menu.
+- **Single-View Toolbar Consolidation:** When a View Container holds only 1 View, VS Code promotes that View's `navigation` actions directly into the Sidebar title toolbar. Pin strictly **`2` inline icons** (`+` Add Account OAuth `navigation@1`, `↻` Refresh `navigation@2`) so the `"AG ACCOUNT SWITCHER"` view title is never crushed at `240px`, and fold `Add Account by Token…` (`1_accounts@1`), `Capture Current Active Account` (`1_accounts@2`), `Open Activity & Cost Explorer`, `Export Backup…`, `Import Backup…`, and `Open Settings` cleanly into the `⋯` overflow menu.
 - **View Icons:** Always define a monochrome 24×24 SVG icon (`media/icon.svg` using `currentColor`) for the Activity Bar View Container alongside the `512×512` (`>= 256×256` Retina) PNG Marketplace icon (`media/icon.png`).
 - **Sidebar Webview & Empty-State Hygiene:**
   - Keep `retainContextWhenHidden: false` paired with `vscode.getState()` / `vscode.setState()` for instant frame-1 rehydration and zero background RAM when collapsed.
   - Show view-scoped progress via `vscode.window.withProgress({ location: { viewId: 'antigravitySwitcher.accountsView' } }, ...)` or discreet Status Bar `$(sync~spin)` instead of global notification spam.
-  - When the vault is empty (`accounts.length === 0`), present **1 primary CTA** (`Capture Current Account`) and clean secondary actions (`Add Account (Google OAuth)`, `Add Account by Token`, keeping `Import Account Backup…` inside the `view/title` `⋯` menu).
+  - When the vault is empty (`accounts.length === 0`), hide the `Auto-Switch` Control Pod and present **1 primary CTA** (`Add Account (Google OAuth)`), **1 secondary CTA** (`Capture Current Account`), and a subtle utility link row (`Add by Token… · Import Backup…`).
 
 ---
 
@@ -41,7 +41,7 @@ Tailored to **AG Account Switcher (`ag-account-switcher`)** from official `micro
   - `description` = Title Case tier + compact telemetry (`Ultra · G 93% / 43% · C 100%`); `detail` = `$(clock) Gemini 5h: ... · 7d: ...` (+ `Active (IDE, Desktop, agy)` when active, omitting internal OAuth channel noise).
   - Multi-step flows (e.g., Channel Picker -> Remote/SSH manual callback `InputBox`): include step progress (`1/2`, `2/2`) in `title` and keep `<= 3` steps (never build a complex wizard in QuickPick).
 - **Command Palette (`contributes.commands`):**
-  - Use the `"category": "Antigravity"` field on every user-facing command instead of manually prepending `"Antigravity: "` to `title`.
+  - Use the `"category": "%command.category%"` (`"AG Switcher"`) field on every user-facing command instead of manually prepending `"AG Switcher: "` to `title` (avoiding upstream brand impersonation).
   - Keep `removeAccount`, `copyAccountToken`, and `addAccountChannel` visible in Command Palette so invoking them without context opens an interactive account picker / channel picker (no `commandPalette` `"when": "false"` hiding needed).
   - Never use emojis in command titles; never overwrite built-in VS Code keybindings.
 

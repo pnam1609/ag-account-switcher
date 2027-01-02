@@ -14,12 +14,14 @@ Covers `extension/src/ui/*`, `extension/src/webview/**`, `extension/media/{sideb
   2. **4-Theme, Live Churn & High Contrast Accessibility:** `0` hardcoded `#hex`/`rgb()` colors, `0` `@property` Blink cache triggers, and `0` inline `style=` attributes; High Contrast removes all `box-shadow`, zeroes out `.tier-pill.tier-*` backgrounds, and renders `1px solid var(--vscode-contrastBorder)`; 20-transition rapid 4-theme churn (`body.ag-theme-recalc` CSP-safe layout flush) renders exact theme tokens with `0` stale `ComputedStyle` values; real CDP keyboard `Tab` `:focus-visible` (`--vscode-focusBorder`) visually beats pointer `:hover`.
   3. **Dynamic Collection Caps & Zero XSS:** Sidebar models cap at `<= 4` (`+N`), sidebar threads cap at `<= 3` (`+N`), Explorer threads cap at `<= 20`, `window.__xss === undefined`, and `ag-icons.woff` (`U+EA01`) + StatusBar `304px` hover SVG decode with crisp pixels (`isTrusted === false`).
 
-## `TC-UIX-002` — 10× Rapid Snapshot Re-Render Stability & `vscode.getState()` Frame-1 Rehydration (Chaos Tour 6.2)
-- **Tier:** `[AI-AUTO]` (Real Headless Chromium CDP) · **OS:** Windows, Linux
-- **Automated In:** `extension/test/run-qa.mjs` (`10x Rapid Snapshot Re-renders` & `vscode.getState() Frame-1 Rehydration`)
+## `TC-UIX-002` — Empty-State Ergonomics, 10× Rapid Snapshot Re-Render Stability & `vscode.getState()` Frame-1 Rehydration (Chaos Tour 6.2)
+- **Tier:** `[AI-AUTO]` (Real Headless Chromium CDP + Real-VS-Code Playwright E2E) · **OS:** Windows, Linux
+- **Automated In:** `extension/test/run-qa.mjs` (`Empty States (0 accounts & 0 activity)...`, `10x Rapid Snapshot Re-renders`, `vscode.getState() Frame-1 Rehydration`) & `extension/e2e/specs/01-onboarding-and-vault.e2e.ts`
 - **Trigger:**
-  1. Open a standby account `<details>` disclosure, focus an interactive control via keyboard, and dispatch `10` rapid back-to-back `snapshot` updates.
-  2. Destroy and reload the Webview iframe (simulating `retainContextWhenHidden: false` sidebar hide/show) with pre-persisted `vscode.getState()` and zero host `postMessage` traffic.
+  1. Render `accountCards: []` at `240px` across all 4 VS Code themes (`Dark`, `Light`, `HC Dark`, `HC Light`), click every empty-state CTA (`add-account`, `capture-current`, `add-account-by-token`, `import-backup`), and verify single-account (`cards.length === 1`) Auto-Switch enabled state.
+  2. Open a standby account `<details>` disclosure, focus an interactive control via keyboard, and dispatch `10` rapid back-to-back `snapshot` updates.
+  3. Destroy and reload the Webview iframe (simulating `retainContextWhenHidden: false` sidebar hide/show) with pre-persisted `vscode.getState()` and zero host `postMessage` traffic.
 - **Expected Invariants:**
-  1. Expanded `<details>` state and keyboard focus bookmark survive all `10` re-renders with `0` duplicate event listeners.
-  2. Frame 1 paints the cached active tab, accounts, and activity range synchronously from `vscode.getState()` with `0` console errors or uncaught page exceptions.
+  1. When `cards.length === 0`, the `Auto-Switch` Control Pod is NOT rendered above the empty state; **`Add Account (Google OAuth)`** is primary (`.btn-primary`), **`Capture Current Account`** is secondary (`.btn-quiet`), and **`Add by Token… · Import Backup…`** render as subtle utility links posting `addAccountByToken` / `importBackup` with `0` horizontal overflow at `240px` across all 4 themes. When `cards.length === 1` with `autoSwitchEnabled: true`, the Control Pod stays a single `.pod-row` (`data-single-account="true"`) with a non-bloating hover/`aria-label` hint.
+  2. Expanded `<details>` state and keyboard focus bookmark survive all `10` re-renders with `0` duplicate event listeners.
+  3. Frame 1 paints the cached active tab, accounts, and activity range synchronously from `vscode.getState()` with `0` console errors or uncaught page exceptions.

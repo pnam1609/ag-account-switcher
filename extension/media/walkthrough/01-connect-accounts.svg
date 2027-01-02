@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 240" width="420" height="240" role="img" aria-label="Connect Antigravity accounts into the local encrypted vault">
+  <style>
+    .bg { fill: var(--vscode-sideBar-background); }
+    .card { fill: var(--vscode-editorWidget-background); stroke: var(--vscode-contrastBorder, var(--vscode-panel-border)); stroke-width: 1; }
+    .card-active { fill: var(--vscode-editor-background); stroke: var(--vscode-contrastBorder, var(--vscode-testing-iconPassed)); stroke-width: 1.25; }
+    .pill { fill: var(--vscode-input-background); stroke: var(--vscode-contrastBorder, var(--vscode-widget-border)); stroke-width: 1; }
+    .btn-primary { fill: var(--vscode-button-background); stroke: var(--vscode-contrastBorder, var(--vscode-button-background)); stroke-width: 1; }
+    .fg { fill: var(--vscode-foreground); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); }
+    .muted { fill: var(--vscode-descriptionForeground); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); }
+    .btn-fg { fill: var(--vscode-button-foreground); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); }
+    .mono { fill: var(--vscode-descriptionForeground); font-family: var(--vscode-editor-font-family, ui-monospace, monospace); }
+    .accent { stroke: var(--vscode-charts-blue, var(--vscode-textLink-foreground)); fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .dot-ok { fill: var(--vscode-testing-iconPassed, var(--vscode-charts-green)); }
+    .bar-gem { fill: var(--vscode-charts-blue, var(--vscode-textLink-foreground)); }
+    .bar-cla { fill: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground)); }
+  </style>
+
+  <rect class="bg" x="0" y="0" width="420" height="240" rx="10" />
+
+  <!-- Left: Account Sources -->
+  <rect class="card" x="20" y="26" width="142" height="54" rx="8" />
+  <circle class="dot-ok" cx="36" cy="46" r="4" />
+  <text class="fg" x="48" y="50" font-size="11.5" font-weight="600">Google OAuth</text>
+  <text class="muted" x="32" y="67" font-size="10">PKCE S256 + Remote/SSH</text>
+
+  <rect class="card" x="20" y="92" width="142" height="54" rx="8" />
+  <rect class="bar-gem" x="32" y="108" width="8" height="8" rx="2" />
+  <text class="fg" x="48" y="116" font-size="11.5" font-weight="600">Capture Current</text>
+  <text class="muted" x="32" y="133" font-size="10">IDE, Desktop &amp; Keyring</text>
+
+  <rect class="card" x="20" y="158" width="142" height="54" rx="8" />
+  <rect class="bar-cla" x="32" y="174" width="8" height="8" rx="2" />
+  <text class="fg" x="48" y="182" font-size="11.5" font-weight="600">Backup / Token</text>
+  <text class="muted" x="32" y="199" font-size="10">stdin-only · 0 argv leaks</text>
+
+  <!-- Connectors -->
+  <path class="accent" d="M166 53 H196 V120 H218" />
+  <path class="accent" d="M166 119 H218" />
+  <path class="accent" d="M166 185 H196 V120 H218" />
+  <path class="accent" d="M213 115 L219 120 L213 125" />
+
+  <!-- Right: Local Encrypted Vault -->
+  <rect class="card-active" x="226" y="34" width="174" height="172" rx="10" />
+  <text class="fg" x="242" y="58" font-size="12" font-weight="600">Local Encrypted Vault</text>
+  <text class="mono" x="242" y="75" font-size="9.5">~/.antigravity-switcher/</text>
+
+  <rect class="pill" x="242" y="88" width="142" height="24" rx="5" />
+  <circle class="dot-ok" cx="254" cy="100" r="3.5" />
+  <text class="fg" x="264" y="104" font-size="10.5">primary@studio.dev</text>
+
+  <rect class="pill" x="242" y="119" width="142" height="24" rx="5" />
+  <circle class="bar-gem" cx="254" cy="131" r="3.5" />
+  <text class="fg" x="264" y="135" font-size="10.5">standby@studio.dev</text>
+
+  <rect class="btn-primary" x="242" y="158" width="142" height="28" rx="6" />
+  <text class="btn-fg" x="313" y="176" font-size="10.5" font-weight="600" text-anchor="middle">HKDF + AES-256-GCM</text>
+</svg>

@@ -85,12 +85,20 @@ function renderCardMenuControl(
 function renderControlPod(
   autoSwitch: AutoSwitchConfigView,
   openAsMenu: AutoSwitchMenuKind | null,
+  accountCount: number,
 ): string {
   const activePoolLabel =
     POOL_OPTIONS.find((p) => p.value === autoSwitch.pool)?.label ?? 'Any';
 
   const thresholdOpen = openAsMenu === 'threshold';
   const poolOpen = openAsMenu === 'pool';
+  const isSingleAccountEnabled = accountCount === 1 && Boolean(autoSwitch.enabled);
+  const singleAccountTitleAttr = isSingleAccountEnabled
+    ? ` title="Add a standby account so Auto-Switch can rotate on low quota"`
+    : '';
+  const toggleAriaLabel = isSingleAccountEnabled
+    ? 'Enable Auto-Switch (add another account to enable rotation)'
+    : 'Enable Auto-Switch';
 
   const currentThreshold =
     typeof autoSwitch.threshold === 'number' && Number.isFinite(autoSwitch.threshold)
@@ -125,10 +133,10 @@ function renderControlPod(
   }).join('');
 
   return (
-    `<section class="control-pod" aria-label="Auto-Switch Settings">` +
+    `<section class="control-pod" aria-label="Auto-Switch Settings" data-single-account="${accountCount === 1 ? 'true' : 'false'}">` +
     `<div class="pod-row">` +
-    `<div class="pod-left">` +
-    `<button type="button" role="switch" aria-checked="${autoSwitch.enabled ? 'true' : 'false'}" aria-label="Enable Auto-Switch" class="sw-toggle" data-action="toggle-autoswitch"></button>` +
+    `<div class="pod-left"${singleAccountTitleAttr}>` +
+    `<button type="button" role="switch" aria-checked="${autoSwitch.enabled ? 'true' : 'false'}" aria-label="${toggleAriaLabel}" class="sw-toggle" data-action="toggle-autoswitch"${singleAccountTitleAttr}></button>` +
     `<span class="pod-label">Auto-Switch</span>` +
     `</div>` +
     `<div class="pod-as-chips">` +
@@ -470,11 +478,15 @@ function renderEmptyState(): string {
     `<section class="empty-state" aria-label="No accounts configured">` +
     `<div class="em-emblem">${ICON_ORBIT}</div>` +
     `<h2 class="em-title">No Accounts Configured</h2>` +
-    `<p class="em-desc">Capture your signed-in Antigravity account or add accounts to monitor quotas and switch without interrupting chats.</p>` +
-    `<button type="button" class="btn-primary em-cta" data-action="capture-current">Capture Current Account</button>` +
+    `<p class="em-desc">Sign in with Google or capture a local Antigravity session to monitor quotas and switch without interrupting chats.</p>` +
+    `<button type="button" class="btn-primary em-cta" data-action="add-account">Add Account (Google OAuth)</button>` +
     `<div class="em-secondary-group">` +
-    `<button type="button" class="btn-quiet" data-action="add-account">Add Account (Google OAuth)</button>` +
-    `<button type="button" class="btn-quiet" data-action="add-account-by-token">Add Account by Token…</button>` +
+    `<button type="button" class="btn-quiet" data-action="capture-current">Capture Current Account</button>` +
+    `</div>` +
+    `<div class="em-utility-links">` +
+    `<button type="button" class="em-link-btn" data-action="add-account-by-token" aria-label="Add Account by Token…">Add by Token…</button>` +
+    `<span class="em-link-sep" aria-hidden="true">·</span>` +
+    `<button type="button" class="em-link-btn" data-action="import-backup" aria-label="Import Account Backup…">Import Backup…</button>` +
     `</div>` +
     `</section>`
   );
@@ -489,39 +501,39 @@ export function renderAccountsTab(
   const activeCard = cards.find((c) => c.isActive) ?? null;
   const standbyCards = activeCard ? cards.filter((c) => c !== activeCard) : cards;
 
-  const parts: string[] = [];
-  parts.push(renderControlPod(snapshot.autoSwitch, opts.openAsMenu));
-
   if (cards.length === 0) {
-    parts.push(renderEmptyState());
-  } else {
-    if (activeCard) {
-      parts.push(
-        renderHeroCard(activeCard, threshold, opts.claudeFoldOpen, opts.openCardMenuId),
-      );
-    }
+    return renderEmptyState();
+  }
 
-    if (standbyCards.length > 0) {
-      const standbyRows = standbyCards
-        .map((card) =>
-          renderStandbyCard(
-            card,
-            threshold,
-            opts.expandedStandbyIds.has(card.id),
-            opts.openCardMenuId,
-          ),
-        )
-        .join('');
+  const parts: string[] = [];
+  parts.push(renderControlPod(snapshot.autoSwitch, opts.openAsMenu, cards.length));
 
-      parts.push(
-        `<section class="standby-section" aria-label="Standby accounts">` +
-        `<div class="section-hdr">` +
-        `<span class="section-title tabular-nums">STANDBY · ${standbyCards.length}</span>` +
-        `</div>` +
-        `<div class="standby-list">${standbyRows}</div>` +
-        `</section>`,
-      );
-    }
+  if (activeCard) {
+    parts.push(
+      renderHeroCard(activeCard, threshold, opts.claudeFoldOpen, opts.openCardMenuId),
+    );
+  }
+
+  if (standbyCards.length > 0) {
+    const standbyRows = standbyCards
+      .map((card) =>
+        renderStandbyCard(
+          card,
+          threshold,
+          opts.expandedStandbyIds.has(card.id),
+          opts.openCardMenuId,
+        ),
+      )
+      .join('');
+
+    parts.push(
+      `<section class="standby-section" aria-label="Standby accounts">` +
+      `<div class="section-hdr">` +
+      `<span class="section-title tabular-nums">STANDBY · ${standbyCards.length}</span>` +
+      `</div>` +
+      `<div class="standby-list">${standbyRows}</div>` +
+      `</section>`,
+    );
   }
 
   return parts.join('');

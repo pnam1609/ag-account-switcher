@@ -1232,6 +1232,41 @@ body.ag-theme-recalc {
   border-color: var(--ag-border-strong);
 }
 
+.em-utility-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 4px;
+  margin-top: 10px;
+  max-width: 100%;
+}
+
+.em-link-btn {
+  appearance: none;
+  padding: 2px 5px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-textLink-foreground, var(--ag-fg-muted));
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.em-link-btn:not(:disabled):hover {
+  background: var(--ag-hover);
+  color: var(--vscode-textLink-activeForeground, var(--ag-fg-primary));
+  text-decoration: underline;
+}
+
+.em-link-sep {
+  color: var(--ag-fg-muted);
+  font-size: 10.5px;
+  user-select: none;
+}
+
 /* ─── Activity View (Sidebar Tab 2 & Shared Explorer Primitives) ─── */
 
 .activity-range-bar {
@@ -1892,6 +1927,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light)
     .pill-btn,
     .btn-primary,
     .btn-quiet,
+    .em-link-btn,
     .range-chip,
     .overflow-link-btn,
     .explorer-cta,

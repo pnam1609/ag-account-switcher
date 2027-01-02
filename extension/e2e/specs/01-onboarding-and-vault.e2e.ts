@@ -4,15 +4,17 @@ import { DEFAULT_MOCK_ACCOUNTS } from '../fixtures/mock-google-server';
 import { e2e, expect, type PortableProfileSeed } from '../fixtures/vscode-harness';
 
 e2e.describe('01 — Onboarding, HKDF Vault, Dirty Stress Layout & Tombstone Hygiene', () => {
-  e2e('renders empty-state welcome card in Sidebar iframe and Sign In in Workbench Status Bar', async ({
+  e2e('renders empty-state welcome card (without Control Pod), wires Import Backup…, and shows Sign In in Status Bar', async ({
     wb,
     page,
     sidebar,
   }) => {
     await expect(sidebar.locator('.empty-state h2.em-title')).toHaveText('No Accounts Configured');
-    await expect(sidebar.locator('.empty-state [data-action="capture-current"]')).toBeVisible();
-    await expect(sidebar.locator('.empty-state [data-action="add-account"]')).toBeVisible();
+    await expect(sidebar.locator('section.control-pod')).toHaveCount(0);
+    await expect(sidebar.locator('.empty-state button.btn-primary[data-action="add-account"]')).toBeVisible();
+    await expect(sidebar.locator('.empty-state button.btn-quiet[data-action="capture-current"]')).toBeVisible();
     await expect(sidebar.locator('.empty-state [data-action="add-account-by-token"]')).toBeVisible();
+    await expect(sidebar.locator('.empty-state [data-action="import-backup"]')).toBeVisible();
 
     const statusBarItem = page.locator('.statusbar-item').filter({ hasText: 'Sign In' }).first();
     await expect(statusBarItem).toBeVisible();
@@ -26,6 +28,73 @@ e2e.describe('01 — Onboarding, HKDF Vault, Dirty Stress Layout & Tombstone Hyg
     });
     expect(hasHorizontalOverflow).toBe(false);
     await wb.saveEvidenceScreenshot('01-empty-welcome-state');
+
+    // Verify Empty-State `Import Backup…` button wires end-to-end (`webview -> SidebarProvider -> antigravitySwitcher.importBackup`)
+    const alpha = DEFAULT_MOCK_ACCOUNTS[0];
+    const seedBackupPath = path.join(wb.sandboxRoot, 'empty-state-restore.json');
+    fs.writeFileSync(
+      seedBackupPath,
+      JSON.stringify({
+        magic: 'ag-account-switcher-archive-v2',
+        exported_at: Math.floor(Date.now() / 1000),
+        profiles: [
+          {
+            id: 'acc-empty-import-01',
+            email: alpha.email,
+            display_name: alpha.name,
+            preferred_track: 'unified',
+            grants: {
+              unified: {
+                access_token: 'ya29.empty_state_import_seed',
+                refresh_token: alpha.refreshToken,
+                expires_in: 3600,
+                expires_at: Math.floor(Date.now() / 1000) + 3600,
+                token_type: 'Bearer',
+              },
+            },
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            created_at: Math.floor(Date.now() / 1000),
+            last_used: Math.floor(Date.now() / 1000),
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    await sidebar.locator('.empty-state [data-action="import-backup"]').click();
+    const widget = page.locator('.quick-input-widget');
+    const dialogInput = widget.locator('input.input');
+    await expect(dialogInput).toBeVisible({ timeout: 10_000 });
+    await expect
+      .poll(async () => (await dialogInput.inputValue()).trim().length, { timeout: 5_000 })
+      .toBeGreaterThan(0);
+    await dialogInput.fill(seedBackupPath);
+    await expect(dialogInput).toHaveValue(seedBackupPath);
+    const okBtn = widget
+      .locator('.quick-input-action .monaco-button')
+      .filter({ hasText: /^OK$/ })
+      .first();
+    if (await okBtn.isVisible().catch(() => false)) {
+      await okBtn.click();
+    } else {
+      await dialogInput.press('Enter');
+    }
+    const closedFirstTry = await widget
+      .waitFor({ state: 'hidden', timeout: 2_500 })
+      .then(() => true)
+      .catch(() => false);
+    if (!closedFirstTry && (await dialogInput.isVisible().catch(() => false))) {
+      await dialogInput.fill(seedBackupPath);
+      await dialogInput.press('Enter');
+    }
+    await expect(widget).toBeHidden({ timeout: 8_000 });
+
+    // Importing 1 account transitions cleanly out of Empty State -> reveals Control Pod (`data-single-account="true"`) + account card
+    await expect(sidebar.locator('.empty-state')).toHaveCount(0);
+    await expect(sidebar.locator('section.control-pod')).toHaveAttribute('data-single-account', 'true');
+    await expect(sidebar.locator('[data-account-id="acc-empty-import-01"]')).toBeVisible();
   });
 
   e2e('adds account via real VS Code QuickInput, rejecting ya29 access_token and hydrating Hero + Status Bar', async ({

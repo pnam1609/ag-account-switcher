@@ -25,12 +25,12 @@ Practical solutions for common setup, credential store, and switching questions 
 ## 2. Account States, OAuth Sign-In & Switching Behavior
 
 ### Remote-SSH / Browser Cannot Reach `127.0.0.1` Callback During OAuth Login
-1. Run **`Antigravity: Add Account (Google OAuth)`** (`+` icon in the sidebar header).
+1. Run **`AG Switcher: Add Account (Google OAuth)`** (`+` icon in the sidebar header).
 2. Complete Google sign-in in your local browser. If your editor runs on a remote machine without port forwarding and the final `http://127.0.0.1:<port>/oauth-callback?code=...&state=...` page shows *"Unable to connect"*, copy the **entire URL** from your browser's address bar and paste it into the VS Code prompt box (or use **`Add Account by Token…`**).
 
 ### Account Card Shows `Session expired · Re-authentication required` (`[Verify]`)
 - Google returned an `invalid_grant` (`401`) or `VALIDATION_REQUIRED` (`403`) challenge for that account.
-- Click **`[Verify]`** on the standby card (or right-click -> **Switch / Re-authenticate**) to complete a fresh OAuth browser handshake; Auto-Switch automatically skips blocked or suspended accounts until re-verified.
+- Click **`[Verify]`** on the standby card (or open the **`[⋯]`** card menu / QuickPick) to complete a fresh OAuth browser handshake; Auto-Switch automatically skips blocked or suspended accounts until re-verified.
 
 ### Why Do Idle Windows Switch Without `"Reconnecting..."` While Active AI Windows Briefly Reconnect?
 **AG Account Switcher** evaluates every open VS Code / Antigravity IDE window independently (**Per-Window Adaptive Switch**):

@@ -2,7 +2,7 @@
   <img src="./extension/media/icon.png" width="96" height="96" alt="AG Account Switcher Logo" />
 </p>
 
-<h1 align="center">AG Account Switcher — Auto-Switch for Antigravity</h1>
+<h1 align="center">Antigravity Account Switcher (AG) — Zero-Interrupt Auto-Switch &amp; Quota</h1>
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <em>100% Open Source (MIT) · Local Encrypted Vault (HKDF + AES-256-GCM) · Zero Cloud Servers · <code>0 MB</code> Idle Rust Sidecar</em>
+  <em>Zero Local API Proxy · Safe Native Local Auth · 100% Open Source (MIT) · Local Encrypted Vault (HKDF + AES-256-GCM) · <code>0 MB</code> Idle Rust Sidecar</em>
 </p>
 
 <p align="center">
@@ -41,6 +41,7 @@ Most account switchers handle credential swapping by forcing a window reload or 
 | **Switching while IDE is idle** | Restarts the extension or language server | **Instant in-place switch (`< 300ms`, 0 restarts)** |
 | **Desktop (`AG App`), `agy` CLI & WSL2** | IDE-only or requires manual restarts | **Zero-interrupt sync + auto-resume** across IDE, Desktop, CLI & WSL2 |
 | **Stopped apps** | May unexpectedly launch closed apps | **Silent credential update** — stopped apps stay closed |
+| **API proxy & Google ToS safety** | Routes traffic through a local reverse proxy / MITM | **Zero Local API Proxy · Safe Native Local Auth** — updates official local client credentials directly |
 | **Token storage & footprint** | Plaintext JSON or background daemon | **HKDF + AES-256-GCM local vault + OS Keyring**, `0 MB` idle Rust core |
 
 ---
@@ -52,6 +53,12 @@ No Rust or build tools are required to use **AG Account Switcher** — prebuilt 
 - **VS Code:** Install from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=pnam1609.ag-account-switcher)
 - **Antigravity IDE / VSCodium / Forks:** Install from the [Open VSX Registry](https://open-vsx.org/extension/pnam1609/ag-account-switcher)
 - **Offline `.vsix`:** Download platform-specific or Universal packages from [GitHub Releases](https://github.com/pnam1609/ag-account-switcher/releases)
+
+### 3-Step Quick Start
+
+1. **Connect accounts:** Open **AG Account Switcher** in the Activity Bar (or the native **Get Started with AG Account Switcher** walkthrough) and click **Add Account (Google OAuth)** or **Capture Current Account** (you can also use **Add by Token…** or **Import Backup…**).
+2. **Switch mid-chat in 1 click:** Click **`⇄`** on any standby card or click the Status Bar quota item (`5h: 94% · 7d: 88%`). Idle windows switch silently (`< 300ms`); active AI turns hot-reconnect in `1–2s` and auto-resume without closing windows or terminals.
+3. **Enable Auto-Switch:** Toggle **Auto-Switch** in the Control Pod to rotate automatically on `5h`/`7d` low quota (`0–50%`, monitoring `Any`, `Gemini`, or `Claude`).
 
 ---
 
@@ -180,6 +187,13 @@ node scripts/verify-pre-push.mjs --full
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Development setup, engineering & MIT licensing standards, and PR checklist |
 | [SECURITY.md](./SECURITY.md) | Vulnerability reporting policy and complete threat model |
 | [CHANGELOG.md](./CHANGELOG.md) | Release history following *Keep a Changelog* |
+
+---
+
+## Feedback & Community
+
+Enjoying zero-interrupt switching? Support the project with a [GitHub Star](https://github.com/pnam1609/ag-account-switcher), or leave a review on the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=pnam1609.ag-account-switcher&ssr=false#review-details) or [Open VSX Registry](https://open-vsx.org/extension/pnam1609/ag-account-switcher/reviews).  
+Questions, workflow tips, or feature ideas? Join [GitHub Discussions](https://github.com/pnam1609/ag-account-switcher/discussions).
 
 ---
 

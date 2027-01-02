@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 240" width="420" height="240" role="img" aria-label="Proactive Auto-Switch on 5h and 7d quota thresholds">
+  <style>
+    .bg { fill: var(--vscode-sideBar-background); }
+    .card { fill: var(--vscode-editorWidget-background); stroke: var(--vscode-contrastBorder, var(--vscode-panel-border)); stroke-width: 1; }
+    .card-active { fill: var(--vscode-editor-background); stroke: var(--vscode-contrastBorder, var(--vscode-testing-iconPassed)); stroke-width: 1.25; }
+    .chip { fill: var(--vscode-input-background); stroke: var(--vscode-contrastBorder, var(--vscode-widget-border)); stroke-width: 1; }
+    .toggle-on { fill: var(--vscode-button-background); stroke: var(--vscode-contrastBorder, var(--vscode-button-background)); stroke-width: 1; }
+    .knob { fill: var(--vscode-button-foreground); }
+    .track { fill: var(--vscode-input-background); stroke: var(--vscode-contrastBorder, var(--vscode-panel-border)); stroke-width: 0.75; }
+    .bar-warn { fill: var(--vscode-editorWarning-foreground); }
+    .bar-gem { fill: var(--vscode-charts-blue, var(--vscode-textLink-foreground)); }
+    .bar-cla { fill: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground)); }
+    .fg { fill: var(--vscode-foreground); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); }
+    .muted { fill: var(--vscode-descriptionForeground); font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif); }
+    .warn-fg { fill: var(--vscode-editorWarning-foreground); font-family: var(--vscode-editor-font-family, ui-monospace, monospace); }
+    .mono { fill: var(--vscode-foreground); font-family: var(--vscode-editor-font-family, ui-monospace, monospace); }
+    .arrow { stroke: var(--vscode-testing-iconPassed, var(--vscode-charts-green)); fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    .dot-ok { fill: var(--vscode-testing-iconPassed, var(--vscode-charts-green)); }
+  </style>
+
+  <rect class="bg" x="0" y="0" width="420" height="240" rx="10" />
+
+  <!-- Top: Single-Row Auto-Switch Control Pod -->
+  <rect class="card" x="28" y="20" width="364" height="40" rx="8" />
+  <rect class="toggle-on" x="42" y="32" width="28" height="16" rx="8" />
+  <circle class="knob" cx="62" cy="40" r="5.5" />
+  <text class="fg" x="80" y="44" font-size="12" font-weight="600">Auto-Switch</text>
+
+  <rect class="chip" x="242" y="29" width="66" height="22" rx="5" />
+  <text class="mono" x="275" y="44" font-size="10.5" text-anchor="middle">&#x2264; 5%</text>
+
+  <rect class="chip" x="316" y="29" width="62" height="22" rx="5" />
+  <text class="fg" x="347" y="44" font-size="10.5" text-anchor="middle">Any</text>
+
+  <!-- Left Card: Low Quota Account -->
+  <rect class="card" x="28" y="82" width="156" height="128" rx="8" />
+  <text class="fg" x="42" y="104" font-size="11" font-weight="600">account-1@dev</text>
+  <text class="muted" x="42" y="124" font-size="10">Gemini 5h</text>
+  <rect class="track" x="42" y="131" width="100" height="5" rx="2.5" />
+  <rect class="bar-warn" x="42" y="131" width="8" height="5" rx="2.5" />
+  <text class="warn-fg" x="150" y="137" font-size="10" font-weight="600">4%</text>
+
+  <text class="muted" x="42" y="159" font-size="10">Claude 5h</text>
+  <rect class="track" x="42" y="166" width="100" height="5" rx="2.5" />
+  <rect class="bar-cla" x="42" y="166" width="76" height="5" rx="2.5" />
+  <text class="mono" x="148" y="172" font-size="10">76%</text>
+
+  <text class="warn-fg" x="42" y="196" font-size="9.5">Below &#x2264; 5% threshold</text>
+
+  <!-- Center Arrow -->
+  <path class="arrow" d="M192 146 H226" />
+  <path class="arrow" d="M220 140 L227 146 L220 152" />
+  <text class="muted" x="210" y="134" font-size="9" text-anchor="middle">Auto</text>
+
+  <!-- Right Card: Healthy Standby Promoted -->
+  <rect class="card-active" x="236" y="82" width="156" height="128" rx="8" />
+  <circle class="dot-ok" cx="249" cy="100" r="3.5" />
+  <text class="fg" x="259" y="104" font-size="11" font-weight="600">account-2@dev</text>
+
+  <text class="muted" x="250" y="124" font-size="10">Gemini 5h</text>
+  <rect class="track" x="250" y="131" width="96" height="5" rx="2.5" />
+  <rect class="bar-gem" x="250" y="131" width="92" height="5" rx="2.5" />
+  <text class="mono" x="352" y="137" font-size="10">96%</text>
+
+  <text class="muted" x="250" y="159" font-size="10">Claude 5h</text>
+  <rect class="track" x="250" y="166" width="96" height="5" rx="2.5" />
+  <rect class="bar-cla" x="250" y="166" width="88" height="5" rx="2.5" />
+  <text class="mono" x="352" y="172" font-size="10">91%</text>
+
+  <text class="muted" x="250" y="196" font-size="9.5">60s cooldown · 0 drops</text>
+</svg>
