@@ -39,15 +39,16 @@ function run(cmd, args, cwd) {
 }
 
 // 1. Build Rust core
-const cargoArgs = isDebug ? ['build'] : ['build', '--release'];
+const cargoArgs = isDebug ? ['build', '--locked'] : ['build', '--release', '--locked'];
 run('cargo', cargoArgs, coreDir);
 
-// 2. Stage compiled Rust binary into extension/bin/
+// 2. Stage compiled Rust binary into a clean extension/bin/ directory
 const builtBinary = path.join(coreDir, 'target', profile, exeName);
 if (!fs.existsSync(builtBinary)) {
   throw new Error(`Expected built binary not found: ${builtBinary}`);
 }
 const binDir = path.join(extDir, 'bin');
+fs.rmSync(binDir, { recursive: true, force: true, maxRetries: 3 });
 fs.mkdirSync(binDir, { recursive: true });
 const stagedBinary = path.join(binDir, exeName);
 fs.copyFileSync(builtBinary, stagedBinary);
@@ -62,7 +63,7 @@ run('npm', compileArgs, extDir);
 
 // 4. Optional platform-specific .vsix packaging
 if (shouldPackage) {
-  const pkgArgs = ['--yes', '@vscode/vsce@4.1.1', 'package', '--no-dependencies'];
+  const pkgArgs = ['--no-install', 'vsce', 'package', '--no-dependencies'];
   if (vsceTarget) {
     pkgArgs.push('--target', vsceTarget);
   }

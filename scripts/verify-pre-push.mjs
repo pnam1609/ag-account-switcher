@@ -171,10 +171,10 @@ console.log(
 // 3. Rust Core Gate + Binary Staging
 if (coreTouched || !fs.existsSync(stagedBinary)) {
   run('cargo', ['fmt', '--check'], coreDir);
-  run('cargo', ['clippy', '--all-targets', '--', '-D', 'warnings'], coreDir);
-  run('cargo', ['test'], coreDir);
+  run('cargo', ['clippy', '--locked', '--all-targets', '--', '-D', 'warnings'], coreDir);
+  run('cargo', ['test', '--locked'], coreDir);
 
-  run('cargo', ['build'], coreDir);
+  run('cargo', ['build', '--locked'], coreDir);
   const builtDebug = path.join(coreDir, 'target', 'debug', exeName);
   const builtRelease = path.join(coreDir, 'target', 'release', exeName);
   const sourceBinary = fs.existsSync(builtDebug) ? builtDebug : builtRelease;

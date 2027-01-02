@@ -30,13 +30,13 @@
  */
 
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as vm from 'node:vm';
 import * as esbuild from 'esbuild';
 
@@ -4631,20 +4631,99 @@ async function runSuiteA() {
       `Every contributed antigravitySwitcher.* setting must declare "scope": "application" (violations: ${nonApplicationScopes.join(', ')})`,
     );
 
+    assert.equal(
+      pkg.devDependencies?.['@vscode/vsce'],
+      '4.1.1',
+      'extension/package.json must pin exact "@vscode/vsce": "4.1.1" in devDependencies',
+    );
+    assert.equal(
+      pkg.devDependencies?.ovsx,
+      '1.5.0',
+      'extension/package.json must pin exact "ovsx": "1.5.0" in devDependencies',
+    );
+
     const vscodeignoreLines = fs
       .readFileSync(path.join(extDir, '.vscodeignore'), 'utf8')
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => l.length > 0 && !l.startsWith('#'));
-    const distIncludeIdx = vscodeignoreLines.indexOf('!dist/**');
+    assert.equal(
+      vscodeignoreLines[0],
+      '**',
+      '.vscodeignore must start with default-deny "**"',
+    );
+    for (const requiredAllow of [
+      '!package.json',
+      '!package.nls*.json',
+      '!README.md',
+      '!CHANGELOG.md',
+      '!LICENSE',
+      '!dist/**/*.js',
+      '!bin/**',
+      '!media/**',
+    ]) {
+      assert.ok(
+        vscodeignoreLines.includes(requiredAllow),
+        `.vscodeignore must explicitly allowlist ${requiredAllow}`,
+      );
+    }
+    assert.equal(
+      vscodeignoreLines.includes('!dist/**'),
+      false,
+      '.vscodeignore must use !dist/**/*.js instead of !dist/** (vsce OR-negates all ! lines, so !dist/** leaks dist/*.map)',
+    );
+    const distIncludeIdx = vscodeignoreLines.indexOf('!dist/**/*.js');
     const mapExcludeIndices = vscodeignoreLines
       .map((line, idx) => (line === '**/*.map' || line === 'dist/**/*.map' ? idx : -1))
       .filter((idx) => idx >= 0);
-    assert.ok(distIncludeIdx >= 0, '.vscodeignore must re-include !dist/**');
+    assert.ok(distIncludeIdx >= 0, '.vscodeignore must re-include !dist/**/*.js');
     assert.ok(
       mapExcludeIndices.some((idx) => idx > distIncludeIdx),
-      '.vscodeignore must exclude sourcemaps after !dist/** so dist/**/*.map never ships in VSIX',
+      '.vscodeignore must exclude sourcemaps after !dist/**/*.js so dist/**/*.map never ships in VSIX',
     );
+    assert.ok(
+      !vscodeignoreLines.some((line) => /^!(?:src|test|e2e|node_modules)\b/.test(line)),
+      '.vscodeignore must never allowlist src/, test/, e2e/, or node_modules/',
+    );
+
+    // Live vsce ls verification: ensure default-deny .vscodeignore packages ONLY runtime files
+    const vsceCliEntry = path.join(extDir, 'node_modules', '@vscode', 'vsce', 'vsce');
+    assert.ok(fs.existsSync(vsceCliEntry), 'Lockfile-pinned @vscode/vsce CLI must be installed in extension/node_modules');
+    if (fs.existsSync(path.join(extDir, 'dist', 'extension.js'))) {
+      const vsceFiles = execFileSync(process.execPath, [vsceCliEntry, 'ls', '--no-dependencies'], {
+        cwd: extDir,
+        encoding: 'utf8',
+      })
+        .split(/\r?\n/)
+        .map((l) => l.trim().replace(/\\/g, '/'))
+        .filter(Boolean);
+      for (const expectedRuntimeFile of [
+        'package.json',
+        'package.nls.json',
+        'README.md',
+        'CHANGELOG.md',
+        'LICENSE',
+        'dist/extension.js',
+        'dist/webview.js',
+        'media/icon.png',
+        'media/icon.svg',
+        'media/ag-icons.woff',
+      ]) {
+        assert.ok(
+          vsceFiles.includes(expectedRuntimeFile),
+          `vsce ls --no-dependencies must include ${expectedRuntimeFile} (got: ${vsceFiles.join(', ')})`,
+        );
+      }
+      const leakedFiles = vsceFiles.filter(
+        (f) =>
+          f.endsWith('.map') ||
+          f.endsWith('.ts') ||
+          f.endsWith('.vsix') ||
+          /^\.env/.test(f) ||
+          /^(?:src|test|e2e|node_modules|\.vscode|\.vscode-test|test-results|playwright-report)\//.test(f),
+      );
+      assert.deepEqual(leakedFiles, [], `vsce ls --no-dependencies leaked excluded files: ${leakedFiles.join(', ')}`);
+    }
 
     assert.equal(
       pkg.scripts?.['test:e2e:headed'],
@@ -4975,12 +5054,43 @@ async function runSuiteA() {
       `Untrusted GitHub expression interpolated in workflow run: block: ${injectionViolations.join(', ')}`,
     );
 
-    // 1c. Decoupled Release (GitHub Release only) & Publish Marketplaces (VS Code + Open VSX) workflow contract
+    // 1c. Decoupled Release (GitHub Release + SLSA Provenance + CLI Archives) & Publish Marketplaces (VS Code + Open VSX) workflow contract
+    const ciWfRaw = fs.readFileSync(path.join(workflowsDir, 'ci.yml'), 'utf8');
     const releaseWfPath = path.join(workflowsDir, 'release-vsix.yml');
     const releaseWfRaw = fs.readFileSync(releaseWfPath, 'utf8');
+    const buildLocalRaw = fs.readFileSync(path.join(repoRoot, 'scripts', 'build-local.mjs'), 'utf8');
+
+    assert.equal(
+      /npx\s+--yes\b/.test(releaseWfRaw),
+      false,
+      'release-vsix.yml must NEVER invoke live `npx --yes` downloads (use lockfile-pinned `npx --no-install`)',
+    );
+    assert.equal(
+      /'--yes'|"--yes"|npx\s+--yes\b/.test(buildLocalRaw),
+      false,
+      'scripts/build-local.mjs must NEVER invoke live `npx --yes` downloads (use `--no-install`)',
+    );
+    assert.ok(
+      buildLocalRaw.includes("'--no-install'") &&
+        buildLocalRaw.includes("'--locked'") &&
+        buildLocalRaw.includes('rmSync(binDir'),
+      'scripts/build-local.mjs must use --locked cargo builds, clean extension/bin before staging, and package with --no-install vsce',
+    );
+
+    const releaseTopPermissions = releaseWfRaw.slice(0, releaseWfRaw.indexOf('\njobs:'));
+    assert.equal(
+      /\bid-token:\s*write\b|\battestations:\s*write\b/.test(releaseTopPermissions),
+      false,
+      'release-vsix.yml must NOT grant id-token: write or attestations: write at workflow top level',
+    );
+
     const validateTagSection = releaseWfRaw.slice(
       releaseWfRaw.indexOf('  validate-tag:'),
       releaseWfRaw.indexOf('  build-platform-vsix:'),
+    );
+    assert.ok(
+      validateTagSection.includes('core/Cargo.lock'),
+      'release-vsix.yml validate-tag must verify core/Cargo.lock matches package.json & core/Cargo.toml',
     );
     assert.ok(
       validateTagSection.includes('cmp -s CHANGELOG.md extension/CHANGELOG.md'),
@@ -5053,18 +5163,199 @@ async function runSuiteA() {
       releaseWfRaw.indexOf('  build-macos-vsix:'),
       releaseWfRaw.indexOf('  build-universal-vsix:'),
     );
+    const buildUniversalSection = releaseWfRaw.slice(
+      releaseWfRaw.indexOf('  build-universal-vsix:'),
+      releaseWfRaw.indexOf('  github-release:'),
+    );
+    const githubReleaseSection = releaseWfRaw.slice(releaseWfRaw.indexOf('  github-release:'));
     assert.ok(
-      buildPlatformSection.includes('needs: validate-tag'),
-      'build-platform-vsix must depend on validate-tag',
+      buildPlatformSection.includes('needs: validate-tag') &&
+        buildPlatformSection.includes('rm -rf extension/bin') &&
+        buildPlatformSection.includes('npx --no-install vsce "${VSCE_ARGS[@]}"'),
+      'build-platform-vsix must depend on validate-tag, clean extension/bin before staging, and package with npx --no-install vsce',
     );
     assert.ok(
-      buildMacSection.includes('needs: validate-tag'),
-      'build-macos-vsix must depend on validate-tag',
+      buildMacSection.includes('needs: validate-tag') &&
+        buildMacSection.includes('rm -rf extension/bin') &&
+        buildMacSection.includes('npx --no-install vsce "${VSCE_ARGS[@]}"'),
+      'build-macos-vsix must depend on validate-tag, clean extension/bin before staging, and package with npx --no-install vsce',
     );
+    assert.ok(
+      buildUniversalSection.includes('rm -rf extension/bin') &&
+        buildUniversalSection.includes('npx --no-install vsce "${VSCE_ARGS[@]}"'),
+      'build-universal-vsix must clean extension/bin before assembling universal targets and package with npx --no-install vsce',
+    );
+    assert.ok(
+      githubReleaseSection.includes('id-token: write') &&
+        githubReleaseSection.includes('attestations: write') &&
+        /uses:\s*actions\/attest-build-provenance@[0-9a-f]{40}\b/.test(githubReleaseSection),
+      'github-release must scope id-token/attestations write permissions and invoke SHA-pinned actions/attest-build-provenance',
+    );
+    assert.ok(
+      githubReleaseSection.includes('ag-switcher-cli-${target}-${RELEASE_VER}.zip') &&
+        githubReleaseSection.includes('ag-switcher-cli-${target}-${RELEASE_VER}.tar.gz') &&
+        githubReleaseSection.includes('sha256sum *.vsix ag-switcher-cli-*'),
+      'github-release must package 6 standalone CLI archives (.zip/.tar.gz) and include them in SHA256SUMS.txt',
+    );
+
+    // Every cargo clippy / test / build command in CI & release workflows must enforce --locked
+    for (const [wfName, wfText] of [
+      ['ci.yml', ciWfRaw],
+      ['release-vsix.yml', releaseWfRaw],
+    ]) {
+      const unlockedCargoMatches = [];
+      for (const line of wfText.split(/\r?\n/)) {
+        const code = line.replace(/#.*$/, '');
+        if (/^\s*(?:-\s*)?name\s*:/.test(code)) continue;
+        if (/\bcargo\s+(?:clippy|test|build)\b/.test(code) && !/\bcargo\s+(?:clippy|test|build)\b[^\r\n]*--locked\b/.test(code)) {
+          unlockedCargoMatches.push(code.trim());
+        }
+      }
+      assert.deepEqual(
+        unlockedCargoMatches,
+        [],
+        `${wfName} contains cargo clippy/test/build command without --locked: ${unlockedCargoMatches.join(' | ')}`,
+      );
+    }
+
+    // 1d. Rust core footprint, toolchain, cargo-deny policy, Dependabot cooldown & release.mjs Cargo.lock sync
+    const cargoTomlRaw = fs.readFileSync(path.join(repoRoot, 'core', 'Cargo.toml'), 'utf8');
+    const releaseProfileSection = cargoTomlRaw.slice(cargoTomlRaw.indexOf('[profile.release]'));
+    assert.ok(
+      /^\s*panic\s*=\s*"abort"/m.test(releaseProfileSection),
+      'core/Cargo.toml [profile.release] must set panic = "abort"',
+    );
+    assert.ok(
+      /^\s*sysinfo\s*=\s*\{[^}\n]*default-features\s*=\s*false[^}\n]*features\s*=\s*\["system"\]/m.test(cargoTomlRaw),
+      'core/Cargo.toml must trim sysinfo to default-features = false, features = ["system"]',
+    );
+    assert.ok(
+      /^\s*tokio\s*=\s*\{[^}\n]*"rt"/.test(cargoTomlRaw.match(/^\s*tokio\s*=.*$/m)?.[0] || '') &&
+        !cargoTomlRaw.includes('rt-multi-thread'),
+      'core/Cargo.toml must use tokio "rt" (current_thread) instead of "rt-multi-thread"',
+    );
+    const coreMainRaw = fs.readFileSync(path.join(repoRoot, 'core', 'src', 'main.rs'), 'utf8');
+    assert.ok(
+      coreMainRaw.includes('Builder::new_current_thread()') && !coreMainRaw.includes('new_multi_thread'),
+      'core/src/main.rs must configure tokio::runtime::Builder::new_current_thread()',
+    );
+
+    const rustToolchainPath = path.join(repoRoot, 'rust-toolchain.toml');
+    assert.ok(existsExactCase(rustToolchainPath), 'rust-toolchain.toml must exist at repo root');
+    const rustToolchainRaw = fs.readFileSync(rustToolchainPath, 'utf8');
+    assert.ok(
+      rustToolchainRaw.includes('channel = "stable"') &&
+        rustToolchainRaw.includes('"rustfmt"') &&
+        rustToolchainRaw.includes('"clippy"'),
+      'rust-toolchain.toml must declare channel = "stable" with rustfmt and clippy components',
+    );
+
+    const dependabotPath = path.join(repoRoot, '.github', 'dependabot.yml');
+    assert.ok(existsExactCase(dependabotPath), '.github/dependabot.yml must exist');
+    const dependabotRaw = fs.readFileSync(dependabotPath, 'utf8');
+    for (const expectedSnippet of [
+      'package-ecosystem: "cargo"',
+      'directory: "/core"',
+      'package-ecosystem: "npm"',
+      'directory: "/extension"',
+      'package-ecosystem: "github-actions"',
+      'directory: "/"',
+      'target-branch: "develop"',
+      'default-days: 5',
+    ]) {
+      assert.ok(
+        dependabotRaw.includes(expectedSnippet),
+        `.github/dependabot.yml must contain ${expectedSnippet}`,
+      );
+    }
+
+    const denyTomlPath = path.join(repoRoot, 'core', 'deny.toml');
+    assert.ok(existsExactCase(denyTomlPath), 'core/deny.toml must exist');
+    const denyTomlRaw = fs.readFileSync(denyTomlPath, 'utf8');
+    for (const expectedDenyRule of [
+      'wildcards = "deny"',
+      'unknown-registry = "deny"',
+      'unknown-git = "deny"',
+      '"https://github.com/rust-lang/crates.io-index"',
+      '"MIT"',
+      '"Apache-2.0"',
+      '"CDLA-Permissive-2.0"',
+    ]) {
+      assert.ok(denyTomlRaw.includes(expectedDenyRule), `core/deny.toml must contain ${expectedDenyRule}`);
+    }
+    const cargoLockRaw = fs.readFileSync(path.join(repoRoot, 'core', 'Cargo.lock'), 'utf8');
+    const nonCratesIoSources = cargoLockRaw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('source = ') && l !== 'source = "registry+https://github.com/rust-lang/crates.io-index"');
+    assert.deepEqual(
+      nonCratesIoSources,
+      [],
+      `core/Cargo.lock must contain strictly crates.io sources (found: ${nonCratesIoSources.join(', ')})`,
+    );
+
+    const { syncCargoLockPackageVersion } = await import(
+      pathToFileURL(path.join(repoRoot, 'scripts', 'release.mjs')).href
+    );
+    const sampleLockLf = [
+      'version = 4',
+      '',
+      '[[package]]',
+      'name = "aes-gcm"',
+      'version = "0.10.3"',
+      '',
+      '[[package]]',
+      'name = "ag-switcher-core"',
+      'version = "1.1.0"',
+      'dependencies = ["serde"]',
+      '',
+      '[[package]]',
+      'name = "serde"',
+      'version = "1.0.230"',
+      '',
+    ].join('\n');
+    const syncedLf = syncCargoLockPackageVersion(sampleLockLf, 'ag-switcher-core', '1.2.3-beta.1');
+    assert.ok(syncedLf.includes('name = "ag-switcher-core"\nversion = "1.2.3-beta.1"\n'));
+    assert.ok(syncedLf.includes('name = "aes-gcm"\nversion = "0.10.3"\n'), 'Other package versions must stay untouched');
+    assert.ok(syncedLf.includes('name = "serde"\nversion = "1.0.230"\n'), 'Following package versions must stay untouched');
+    assert.equal(syncedLf.includes('\r\n'), false, 'LF Cargo.lock must preserve LF line endings');
+
+    const sampleLockCrlf = sampleLockLf.replace(/\n/g, '\r\n');
+    const syncedCrlf = syncCargoLockPackageVersion(sampleLockCrlf, 'ag-switcher-core', '2.0.0');
+    assert.ok(syncedCrlf.includes('name = "ag-switcher-core"\r\nversion = "2.0.0"\r\n'));
+
+    assert.throws(
+      () => syncCargoLockPackageVersion(sampleLockLf, 'missing-crate', '1.2.0'),
+      /Expected exactly 1/,
+      'syncCargoLockPackageVersion must throw when target crate is missing',
+    );
+    assert.throws(
+      () => syncCargoLockPackageVersion(`${sampleLockLf}\n[[package]]\nname = "ag-switcher-core"\nversion = "1.1.0"\n`, 'ag-switcher-core', '1.2.0'),
+      /Expected exactly 1/,
+      'syncCargoLockPackageVersion must throw when target crate appears twice',
+    );
+    assert.throws(
+      () => syncCargoLockPackageVersion(sampleLockLf, 'ag-switcher-core', 'not-a-semver'),
+      /Invalid SemVer/,
+      'syncCargoLockPackageVersion must reject invalid SemVer strings',
+    );
+
+    const realSynced = syncCargoLockPackageVersion(cargoLockRaw, 'ag-switcher-core', '9.9.9-rc.1');
+    const origLines = cargoLockRaw.split(/\r?\n/);
+    const nextLines = realSynced.split(/\r?\n/);
+    assert.equal(nextLines.length, origLines.length, 'Real Cargo.lock sync must not add or drop lines');
+    const changedIndices = origLines.map((l, idx) => (l !== nextLines[idx] ? idx : -1)).filter((idx) => idx >= 0);
+    assert.equal(changedIndices.length, 1, 'Real Cargo.lock sync must change strictly 1 version line');
+    assert.equal(nextLines[changedIndices[0]].trim(), 'version = "9.9.9-rc.1"');
 
     const publishWfPath = path.join(workflowsDir, 'publish-marketplaces.yml');
     assert.ok(existsExactCase(publishWfPath), 'publish-marketplaces.yml workflow must exist');
     const publishWfRaw = fs.readFileSync(publishWfPath, 'utf8');
+    assert.equal(
+      /npx\s+--yes\b/.test(publishWfRaw),
+      false,
+      'publish-marketplaces.yml must NEVER invoke live `npx --yes` downloads (use lockfile-pinned `npx --prefix extension --no-install`)',
+    );
     assert.ok(
       publishWfRaw.includes('workflow_run:') && publishWfRaw.includes('Build & Release Multi-OS VSIX'),
       'publish-marketplaces.yml must trigger automatically via workflow_run after Build & Release Multi-OS VSIX',
@@ -5087,25 +5378,51 @@ async function runSuiteA() {
       publishWfRaw.indexOf('  publish-openvsx:'),
     );
     const publishOvsxSection = publishWfRaw.slice(publishWfRaw.indexOf('  publish-openvsx:'));
+    for (const [jobName, section] of [
+      ['publish-vscode', publishVscodeSection],
+      ['publish-openvsx', publishOvsxSection],
+    ]) {
+      assert.ok(
+        section.includes('ref: ${{ needs.resolve-release.outputs.tag }}'),
+        `${jobName} must checkout the immutable release tag via actions/checkout`,
+      );
+      const installStepMatch =
+        /- name: Install lockfile-pinned Marketplace CLIs[\s\S]*?(?=\n      - name:|$)/.exec(section);
+      assert.ok(
+        installStepMatch &&
+          installStepMatch[0].includes('working-directory: extension') &&
+          installStepMatch[0].includes('npm ci --ignore-scripts'),
+        `${jobName} must install lockfile-pinned CLIs in extension via npm ci --ignore-scripts`,
+      );
+      assert.equal(
+        /VSCE_PAT|OVSX_PAT/.test(installStepMatch[0]),
+        false,
+        `${jobName} npm ci step must NOT expose VSCE_PAT or OVSX_PAT in env:`,
+      );
+    }
     assert.ok(
-      publishVscodeSection.includes('sha256sum -c SHA256SUMS.txt') &&
-        publishOvsxSection.includes('sha256sum -c SHA256SUMS.txt') &&
+      publishVscodeSection.includes('sha256sum -c SHA256SUMS.txt --ignore-missing') &&
+        publishOvsxSection.includes('sha256sum -c SHA256SUMS.txt --ignore-missing') &&
         publishVscodeSection.includes('release-assets/SHA256SUMS.txt') &&
         publishOvsxSection.includes('release-assets/SHA256SUMS.txt'),
-      'both publish-vscode and publish-openvsx jobs must verify SHA256SUMS.txt and confirm every selected VSIX is checksummed',
+      'both publish-vscode and publish-openvsx jobs must verify SHA256SUMS.txt (--ignore-missing for CLI archives) and confirm every selected VSIX is checksummed',
     );
     assert.ok(
-      publishVscodeSection.includes('npx --yes "${VSCE_CLI}" publish --no-dependencies --skip-duplicate --packagePath "${VSIXS[@]}"') &&
+      publishVscodeSection.includes(
+        'npx --prefix extension --no-install vsce publish --no-dependencies --skip-duplicate --packagePath "${VSIXS[@]}"',
+      ) &&
         !publishVscodeSection.includes('publish --no-dependencies --skip-duplicate --pre-release') &&
         publishVscodeSection.includes('if [[ "${RELEASE_TAG}" == *-* ]]; then'),
-      'publish-vscode must invoke pinned VSCE_CLI with --skip-duplicate without forwarding mutable GitHub isPrerelease as --pre-release and must reject hyphenated SemVer tags cleanly',
+      'publish-vscode must invoke lockfile-pinned vsce with --skip-duplicate without forwarding mutable GitHub isPrerelease as --pre-release and must reject hyphenated SemVer tags cleanly',
     );
     assert.ok(
       publishOvsxSection.includes('for vsix in "${VSIXS[@]}"; do') &&
-        publishOvsxSection.includes('npx --yes "${OVSX_CLI}" publish --skip-duplicate --packagePath "${vsix}"') &&
+        publishOvsxSection.includes(
+          'npx --prefix extension --no-install ovsx publish --skip-duplicate --packagePath "${vsix}"',
+        ) &&
         !publishOvsxSection.includes('ovsx publish --skip-duplicate --packagePath "${VSIXS[@]}"') &&
         !publishOvsxSection.includes('"${OVSX_CLI}" publish --skip-duplicate --packagePath "${VSIXS[@]}"'),
-      'publish-openvsx must publish each target VSIX sequentially to avoid ovsx Promise.allSettled upload races',
+      'publish-openvsx must publish each target VSIX sequentially via lockfile-pinned ovsx to avoid Promise.allSettled upload races',
     );
     assert.ok(
       publishOvsxSection.includes('gsub("[\\r\\n]+"; " ")'),

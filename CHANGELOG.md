@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Standalone 6-Platform CLI Release Archives & Sigstore SLSA Build Provenance:**
+  - GitHub Releases now include prebuilt standalone CLI archives (`ag-switcher-cli-<target>-<version>.zip` for Windows and `.tar.gz` for macOS/Linux) alongside the 6 platform-specific `.vsix` bundles and Universal `.vsix`, all covered by `SHA256SUMS.txt`.
+  - Added cryptographic Sigstore / SLSA Build L3 provenance attestations (`actions/attest-build-provenance`) on tagged releases so users can verify downloaded `.vsix` bundles, CLI archives, and `SHA256SUMS.txt` via `gh attestation verify <file> --owner pnam1609`.
 - **Configurable Pool-Aware Status Bar (`antigravitySwitcher.statusBarPool`) & Hover Burn-Rate Pace Indicator:**
   - Added `antigravitySwitcher.statusBarPool` (`"auto"`, `"gemini"`, `"claude"`, `"both"`, `"iconOnly"`, default `"auto"`): `"auto"` follows `autoSwitchPool` and automatically surfaces low/depleted Claude (`C 5h: xx% · 7d: xx%`) with warning/error backgrounds when monitoring `"any"`; `"both"` displays a compact dual-pool `G xx% · C xx%` readout; `"iconOnly"` shows only the custom logo with pool-driven alert state.
   - Added a calm, single-line burn-rate pace indicator (`~Xm left at current pace`) inside the read-only 4-theme Status Bar Hover Tooltip whenever an active `5h` pool is projected to exhaust before its rolling reset window (`elapsed >= 5m`).
@@ -26,6 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Smaller, Faster-Starting Rust Core Sidecar:**
+  - Enabled `panic = "abort"` in `[profile.release]`, trimmed `sysinfo` to `default-features = false, features = ["system"]` (dropping unused disk/network/component/rayon threads), and switched the short-lived CLI Tokio runtime to `current_thread`, reducing compiled sidecar size and cold-start overhead.
 - **Pool-Aware QuickPick Ranking & Active-Account Enter No-Op:**
   - Updated `Antigravity: Switch Account…` QuickPick standby sorting to follow `autoSwitchPool` (`"claude"` ranks by Claude `5h → 7d → Gemini 5h`; `"any"` ranks by `min(Gemini 5h, Claude 5h) → Gemini 5h`; `"gemini"` ranks by Gemini `5h → 7d → Claude 5h`), surfaced Claude reset countdowns alongside Gemini timers, and made pressing Enter on an already-active healthy account close QuickPick cleanly without re-running a switch.
 
@@ -43,6 +48,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Wave 3 Application-Scoped Settings & Claude/GPT Pool Parity:**
   - Marked all 10 `antigravitySwitcher.*` settings with `"scope": "application"` in `extension/package.json` so untrusted or repository `.vscode/settings.json` files cannot silently enable Auto-Switch, CLI shared-server edits, or diagnostic mode, nor shadow Sidebar Control Pod / Footer updates.
   - Aligned Rust `QuotaGroup::belongs_to_claude_pool` (`core/src/domain/mod.rs`) with `haiku` and `gpt` keywords so `"GPT-OSS"` and `"Haiku Models"` groups match model-level fallback and UI classification.
+
+### Security
+
+- **Locked Supply-Chain Packaging, Default-Deny `.vscodeignore` & Zero-`argv` PAT Publishing:**
+  - Eliminated live `npx --yes` network downloads from CI/release packaging and publishing by pinning `@vscode/vsce` (`4.1.1`) and `ovsx` (`1.5.0`) in `extension/package.json` / `extension/package-lock.json` (`npm ci --ignore-scripts` + `npx --no-install`), enforcing `--locked` across all Cargo CI/release builds and `Cargo.lock` version sync in `scripts/release.mjs`, and passing `VSCE_PAT` / `OVSX_PAT` strictly via environment variables (zero `--pat` / `-p` CLI `argv` flags).
+  - Hardened `extension/.vscodeignore` to a strict default-deny allowlist (`**`), cleaned `extension/bin/` prior to every binary staging step, and added `rust-toolchain.toml`, `core/deny.toml`, and `.github/dependabot.yml` (5-day dependency cooldown across Cargo, npm, and GitHub Actions).
 
 ## [1.1.0] - 2027-01-02
 

@@ -1006,3 +1006,96 @@ fn cli_flag_parsing_prevents_flag_swallowing_validates_bounds_and_creates_sandbo
         assert_eq!(bad_env["error"]["code"], "INVALID_ARGS");
     }
 }
+
+#[test]
+fn cli_current_thread_runtime_spawn_blocking_and_sysinfo_system_complete_cleanly() {
+    let tmp = tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("rt_vault");
+    let vault = Vault::open_at(vault_dir.clone()).expect("open vault");
+    let (acc, _) = vault
+        .upsert_grant(
+            Some("rt-user@example.com"),
+            Some("Runtime Check".to_string()),
+            None,
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: "ya29.rt_access_secret".to_string(),
+                refresh_token: "1//0g_rt_refresh_secret".to_string(),
+                expires_in: 3600,
+                expires_at: 1_950_000_000,
+                token_type: "Bearer".to_string(),
+                id_token: None,
+            },
+            None,
+            false,
+        )
+        .expect("seed rt account")
+        .expect("created");
+
+    // 1. `status --passive` exercises `sysinfo` (`features = ["system"]` only) process scanning.
+    let status_out = run_cli(&vault_dir, &["--json", "status", "--passive"], None);
+    assert!(
+        status_out.status.success(),
+        "status --passive failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_env = parse_single_json_envelope(&status_out);
+    assert_eq!(status_env["ok"], true);
+    assert!(status_env["data"]["ide"].is_object());
+
+    // 2. `hub-status` exercises `current_thread` Tokio runtime + `spawn_blocking(discover_live_hubs)`.
+    let hub_out = run_cli(&vault_dir, &["--json", "hub-status"], None);
+    assert!(
+        hub_out.status.success(),
+        "hub-status failed: {}",
+        String::from_utf8_lossy(&hub_out.stderr)
+    );
+    let hub_env = parse_single_json_envelope(&hub_out);
+    assert_eq!(hub_env["ok"], true);
+    assert!(hub_env["data"]["hubs"].is_array());
+
+    // 3. `switch` in isolated sandbox exercises chained `spawn_blocking` tasks + `shutdown_background()`
+    //    even while the parent holds an open `stdin` pipe.
+    let isolated_gemini = vault_dir.join("__isolated_gemini");
+    let isolated_sandbox = vault_dir.join("__sandbox");
+    let mut child = Command::new(core_bin())
+        .args(["--json", "switch", "--id", &acc.id])
+        .env("AG_SWITCHER_VAULT_DIR", &vault_dir)
+        .env("AG_SWITCHER_GEMINI_DIR", &isolated_gemini)
+        .env("AG_SWITCHER_SANDBOX_ROOT", &isolated_sandbox)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn switch");
+    // Keep `_open_stdin` alive until after child exits to prove `shutdown_background()` does not hang.
+    let _open_stdin = child.stdin.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ag-switcher-core switch hung on current_thread runtime while stdin was open"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut s) = child.stdout.take() {
+        let _ = s.read_to_string(&mut stdout);
+    }
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_string(&mut stderr);
+    }
+    assert!(
+        status.success(),
+        "switch failed (stderr: {}, stdout: {})",
+        stderr,
+        stdout
+    );
+    let switch_env: Value = serde_json::from_str(stdout.trim()).expect("valid switch JSON");
+    assert_eq!(switch_env["ok"], true);
+    assert_eq!(switch_env["data"]["email"], "rt-user@example.com");
+}
