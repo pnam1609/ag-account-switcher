@@ -267,12 +267,12 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     expect(mergedUnified?.channels).toEqual(expect.arrayContaining(['unified', 'standard']));
   });
 
-  e2e('drives exportBackup & importBackup through VS Code simpleDialog QuickInput, tests modal Remove Cancel vs Remove on active account, and rejects corrupt archives', async ({
+  e2e('drives passphrase-encrypted exportBackup & importBackup through VS Code QuickInput, verifies zero plaintext tokens & wrong-passphrase safety, tests modal Remove Cancel vs Delete, and preserves legacy v2 restore', async ({
     wb,
     page,
     sidebar,
   }) => {
-    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
+    const [alpha, beta, gamma] = DEFAULT_MOCK_ACCOUNTS;
     await wb.seedAccounts(
       [
         {
@@ -295,7 +295,7 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
       alpha.email,
     );
 
-    const submitSimpleFileDialog = async (targetPath: string) => {
+    const submitSimpleFileDialog = async (targetPath: string, expectClose = true) => {
       const widget = page.locator('.quick-input-widget');
       const input = widget.locator('input.input');
       await expect(input).toBeVisible({ timeout: 10_000 });
@@ -314,23 +314,57 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
       } else {
         await input.press('Enter');
       }
-      const closedFirstTry = await widget
-        .waitFor({ state: 'hidden', timeout: 2_500 })
-        .then(() => true)
-        .catch(() => false);
-      if (!closedFirstTry && (await input.isVisible().catch(() => false))) {
-        await input.fill(targetPath);
-        await input.press('Enter');
+      if (expectClose) {
+        const closedFirstTry = await widget
+          .waitFor({ state: 'hidden', timeout: 2_500 })
+          .then(() => true)
+          .catch(() => false);
+        if (!closedFirstTry && (await input.isVisible().catch(() => false))) {
+          await input.fill(targetPath);
+          await input.press('Enter');
+        }
+        await expect(widget).toBeHidden({ timeout: 8_000 });
       }
-      await expect(widget).toBeHidden({ timeout: 8_000 });
     };
 
-    // 1. Real `antigravitySwitcher.exportBackup` via VS Code's `files.simpleDialog.enable` QuickInput
+    const widget = page.locator('.quick-input-widget');
+    const quickInput = widget.locator('input.input');
+    const quickTitle = widget.locator('.quick-input-title');
+    const quickMsg = widget.locator('.quick-input-message');
+
+    // 1. Real `antigravitySwitcher.exportBackup` via VS Code SimpleFileDialog + Argon2id passphrase InputBoxes
     const exportedPath = path.join(wb.sandboxRoot, 'ui-command-backup.json');
+    const backupPass = 'E2E-Argon2id-Passphrase!2027';
     const exportPromise = wb.executeCommand('antigravitySwitcher.exportBackup');
-    await submitSimpleFileDialog(exportedPath);
+    await submitSimpleFileDialog(exportedPath, false);
+
+    // 1a. Live validateInput rejects < 8 character passphrases before allowing Enter
+    await expect(quickTitle).toContainText('Encrypt Account Backup', { timeout: 10_000 });
+    await quickInput.fill('short7!');
+    await expect(quickMsg).toContainText('at least 8 characters');
+    await quickInput.press('Enter');
+    await expect(quickTitle).toContainText('Encrypt Account Backup');
+
+    // 1b. Enter strong passphrase -> Confirm Backup Passphrase rejects mismatch, then accepts match
+    await quickInput.fill(backupPass);
+    await quickInput.press('Enter');
+
+    await expect(quickTitle).toContainText('Confirm Backup Passphrase', { timeout: 10_000 });
+    await quickInput.fill('DifferentPassphrase!');
+    await expect(quickMsg).toContainText('Passphrases do not match');
+    await quickInput.fill(backupPass);
+    await quickInput.press('Enter');
     await exportPromise;
+
     expect(fs.existsSync(exportedPath)).toBe(true);
+    const exportedRaw = fs.readFileSync(exportedPath, 'utf8');
+    expect(exportedRaw).toContain('ag-account-switcher-archive-v3-encrypted');
+    expect(exportedRaw).toContain('agsv3p:');
+    expect(exportedRaw).not.toContain(alpha.refreshToken);
+    expect(exportedRaw).not.toContain(beta.refreshToken);
+    expect(exportedRaw).not.toContain('1//');
+    expect(exportedRaw).not.toContain('ya29.');
+    expect(exportedRaw).not.toContain(alpha.email);
 
     // 2. Modal `removeAccount` on ACTIVE account: names fallback Beta, Cancel keeps Alpha, 'Delete' deletes Alpha & auto-switches to Beta
     const cancelRemovePromise = wb.executeCommand('antigravitySwitcher.removeAccount', {
@@ -355,7 +389,7 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     await expect(sidebar.locator('[data-account-id="acc-alpha"]')).toHaveCount(0);
     await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
 
-    // 3. Corrupt archive via real `antigravitySwitcher.importBackup` -> surfaces clean error without losing Beta
+    // 3. Corrupt archive via real `antigravitySwitcher.importBackup` -> surfaces clean error with ZERO passphrase prompt & without losing Beta
     const corruptPath = path.join(wb.sandboxRoot, 'corrupt-backup.json');
     fs.writeFileSync(corruptPath, '{"magic":"invalid-archive"}', 'utf8');
     const badImportPromise = wb.executeCommand('antigravitySwitcher.importBackup');
@@ -363,11 +397,79 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     await badImportPromise;
     await expect(sidebar.locator('[data-account-id="acc-beta"]')).toHaveCount(1);
 
-    // 4. Valid restore via real `antigravitySwitcher.importBackup` -> restores Alpha cleanly
-    const goodImportPromise = wb.executeCommand('antigravitySwitcher.importBackup');
-    await submitSimpleFileDialog(exportedPath);
-    await goodImportPromise;
-    await expect(sidebar.locator('[data-account-id]')).toHaveCount(2);
+    // 4. Wrong passphrase on encrypted `v3` backup -> surfaces clean error toast WITHOUT corrupting vault or losing Beta,
+    //    then clicking the toast's real 'Try Again' CTA reopens 'Decrypt Account Backup' directly and restores Alpha cleanly!
+    await wb.executeCommand('notifications.clearAll').catch(() => undefined);
+    const wrongPassImportPromise = wb.executeCommand('antigravitySwitcher.importBackup');
+    await submitSimpleFileDialog(exportedPath, false);
+    await expect(quickTitle).toContainText('Decrypt Account Backup', { timeout: 10_000 });
+    await quickInput.fill('Wrong-Passphrase-999!');
+    await quickInput.press('Enter');
+    await wrongPassImportPromise;
+
+    const wrongPassToast = page
+      .locator('.notification-list-item, .notifications-toasts .notification-toast')
+      .filter({ hasText: 'Incorrect backup passphrase' })
+      .first();
+    if (!(await wrongPassToast.isVisible().catch(() => false))) {
+      await wb.executeCommand('notifications.showList').catch(() => undefined);
+    }
+    await expect(wrongPassToast).toBeVisible({ timeout: 10_000 });
+    await expect(sidebar.locator('[data-account-id]')).toHaveCount(1);
+    await expect(sidebar.locator('[data-account-id="acc-beta"]')).toHaveCount(1);
+
+    // 5. Closed-loop recovery: click 'Try Again' on the wrong-passphrase toast -> reopens 'Decrypt Account Backup' directly (no file picker!) -> restores Alpha
+    const tryAgainBtn = wrongPassToast
+      .locator('a.monaco-button, .monaco-button')
+      .filter({ hasText: 'Try Again' })
+      .first();
+    await expect(tryAgainBtn).toBeVisible({ timeout: 5_000 });
+    await tryAgainBtn.click();
+
+    await expect(quickTitle).toContainText('Decrypt Account Backup', { timeout: 10_000 });
+    await quickInput.fill(backupPass);
+    await quickInput.press('Enter');
+    await expect(sidebar.locator('[data-account-id]')).toHaveCount(2, { timeout: 15_000 });
+    await expect(sidebar.locator('#app')).toContainText(alpha.email);
+
+    // 6. Legacy `ag-account-switcher-archive-v2` archive imports seamlessly with ZERO passphrase prompt!
+    const nowSec = Math.floor(Date.now() / 1000);
+    const legacyV2Path = path.join(wb.sandboxRoot, 'legacy-v2-backup.json');
+    fs.writeFileSync(
+      legacyV2Path,
+      JSON.stringify({
+        magic: 'ag-account-switcher-archive-v2',
+        exported_at: nowSec,
+        profiles: [
+          {
+            id: 'acc-gamma-legacy-v2',
+            email: gamma.email,
+            display_name: gamma.name,
+            preferred_track: 'unified',
+            grants: {
+              unified: {
+                access_token: 'ya29.legacy_v2_gamma_at',
+                refresh_token: gamma.refreshToken,
+                expires_in: 3600,
+                expires_at: nowSec + 3600,
+                token_type: 'Bearer',
+              },
+            },
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            created_at: nowSec - 600,
+            last_used: nowSec - 60,
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const legacyImportPromise = wb.executeCommand('antigravitySwitcher.importBackup');
+    await submitSimpleFileDialog(legacyV2Path);
+    await legacyImportPromise;
+    await expect(sidebar.locator('[data-account-id]')).toHaveCount(3);
+    await expect(sidebar.locator('#app')).toContainText(gamma.email);
   });
 
   e2e('syncs Footer Auto-refresh selector & non-preset settings (600s / 35%), rehydrates vscode.getState() across sidebar hide/re-open, and detects live external credential changes', async ({
@@ -526,8 +628,17 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     );
 
     // 1. Open native VS Code Settings UI and uncheck `cliAutoEnableSharedServer`
+    let verifiedOpenSettingsOnce = false;
     const openSharedServerCheckbox = async () => {
-      await wb.executeCommand('antigravitySwitcher.openSettings');
+      if (!verifiedOpenSettingsOnce) {
+        await wb.executeCommand('antigravitySwitcher.openSettings');
+        await expect(page.locator('.settings-editor')).toBeVisible();
+        verifiedOpenSettingsOnce = true;
+      }
+      await wb.executeCommand(
+        'workbench.action.openSettings',
+        'antigravitySwitcher.cliAutoEnableSharedServer',
+      );
       const settingsEditor = page.locator('.settings-editor');
       await expect(settingsEditor).toBeVisible();
       const sharedServerRow = settingsEditor

@@ -4,6 +4,10 @@ use crate::domain::{
     token_digest_hex, AccountProfile, GrantTrack, OAuthGrant, QuotaSnapshot, TelemetryIds,
     VaultManifest,
 };
+use cipher::{
+    BackupPassphrase, PortableCipherError, PortableEncryptedArchiveV3, ARCHIVE_MAGIC_V3_ENCRYPTED,
+    MACHINE_SEED_FILENAME,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -11,6 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const DEFAULT_DIR_NAME: &str = ".antigravity-switcher";
 const MANIFEST_FILENAME: &str = "index.json";
@@ -21,7 +26,7 @@ const TOMBSTONE_CAP: usize = 200;
 const LOCK_WAIT_BUDGET: Duration = Duration::from_secs(3);
 const STALE_LOCK_AGE: Duration = Duration::from_secs(15);
 
-const ARCHIVE_MAGIC: &str = "ag-account-switcher-archive-v2";
+const ARCHIVE_MAGIC_V2: &str = "ag-account-switcher-archive-v2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveSummary {
@@ -35,10 +40,58 @@ pub struct ArchiveSummary {
 pub struct ArchiveExportReport {
     pub path: String,
     pub count: usize,
+    pub encrypted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveError {
+    WeakPassphrase(String),
+    PassphraseRequired(String),
+    InvalidPassphrase(String),
+    IoOrFormat(String),
+}
+
+impl ArchiveError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::WeakPassphrase(m)
+            | Self::PassphraseRequired(m)
+            | Self::InvalidPassphrase(m)
+            | Self::IoOrFormat(m) => m,
+        }
+    }
+}
+
+impl std::fmt::Display for ArchiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl From<PortableCipherError> for ArchiveError {
+    fn from(err: PortableCipherError) -> Self {
+        match err {
+            PortableCipherError::WeakPassphrase(m) => Self::WeakPassphrase(m),
+            PortableCipherError::PassphraseRequired(m) => Self::PassphraseRequired(m),
+            PortableCipherError::AuthenticationFailed(m) => Self::InvalidPassphrase(m),
+            PortableCipherError::InvalidFormat(m) => Self::IoOrFormat(m),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ArchiveMagicPeek {
+    magic: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct PortableArchive {
+struct PortableArchivePayload {
+    exported_at: i64,
+    profiles: Vec<AccountProfile>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PortableArchiveV2 {
     magic: String,
     exported_at: i64,
     profiles: Vec<AccountProfile>,
@@ -59,9 +112,118 @@ impl Drop for AdvisoryLock {
     }
 }
 
+fn acquire_advisory_lock_at(
+    base_dir: &Path,
+    wait_budget: Duration,
+    stale_age: Duration,
+) -> Result<AdvisoryLock, String> {
+    let lock_file = base_dir.join(ADVISORY_LOCK_FILENAME);
+    let deadline = Instant::now() + wait_budget;
+    let owner_token = format!("{}:{}", std::process::id(), Uuid::new_v4().simple());
+
+    loop {
+        let mut open_opts = OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        match open_opts.open(&lock_file) {
+            Ok(mut file) => {
+                if let Err(e) = file
+                    .write_all(owner_token.as_bytes())
+                    .and_then(|()| file.flush())
+                {
+                    drop(file);
+                    let _ = fs::remove_file(&lock_file);
+                    return Err(format!(
+                        "Unable to write owner token to vault lock {:?}: {}",
+                        lock_file, e
+                    ));
+                }
+                return Ok(AdvisoryLock {
+                    lock_file,
+                    owner_token,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let is_stale = fs::metadata(&lock_file)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age >= stale_age);
+                if is_stale {
+                    let _ = fs::remove_file(&lock_file);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "Timed out waiting for active vault lock {:?}",
+                        lock_file
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                return Err(format!("Unable to open vault lock {:?}: {}", lock_file, e));
+            }
+        }
+    }
+}
+
+fn read_existing_machine_seed(seed_path: &Path) -> Result<Option<Zeroizing<String>>, String> {
+    let raw = match fs::read_to_string(seed_path) {
+        Ok(contents) => Zeroizing::new(contents),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "Refusing to overwrite unreadable vault machine seed {:?}: {}",
+                seed_path, err
+            ));
+        }
+    };
+    let trimmed = raw.trim();
+    if trimmed.len() < 32 || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "Refusing to overwrite corrupted or invalid vault machine seed {:?}",
+            seed_path
+        ));
+    }
+    Ok(Some(Zeroizing::new(trimmed.to_string())))
+}
+
+fn load_or_create_machine_seed(base_dir: &Path) -> Result<Zeroizing<String>, String> {
+    let seed_path = base_dir.join(MACHINE_SEED_FILENAME);
+    if let Some(existing) = read_existing_machine_seed(&seed_path)? {
+        return Ok(existing);
+    }
+
+    let _guard = acquire_advisory_lock_at(base_dir, LOCK_WAIT_BUDGET, STALE_LOCK_AGE)?;
+    if let Some(existing) = read_existing_machine_seed(&seed_path)? {
+        return Ok(existing);
+    }
+
+    let generated = cipher::generate_random_machine_seed_hex();
+    write_atomic_private(&seed_path, generated.as_bytes())?;
+    Ok(generated)
+}
+
 /// Encrypted local account vault backed by `~/.antigravity-switcher/` (or `AG_SWITCHER_VAULT_DIR`).
 pub struct Vault {
     base_dir: PathBuf,
+    key_seed: Zeroizing<String>,
+    is_fallback_seed: bool,
+}
+
+impl std::fmt::Debug for Vault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Vault")
+            .field("base_dir", &self.base_dir)
+            .field("key_seed", &"[REDACTED]")
+            .field("is_fallback_seed", &self.is_fallback_seed)
+            .finish()
+    }
 }
 
 impl Vault {
@@ -79,9 +241,32 @@ impl Vault {
     }
 
     pub fn open_at(base_dir: PathBuf) -> Result<Self, String> {
+        Self::open_at_with_machine_uid(base_dir, cipher::resolve_live_machine_uid())
+    }
+
+    /// Open a vault at `base_dir` with an explicit hardware UID (`Some(uid)`) or simulated
+    /// missing/headless hardware UID (`None` -> reads or creates `<base_dir>/.machine-seed`).
+    pub fn open_at_with_machine_uid(
+        base_dir: PathBuf,
+        hw_uid: Option<String>,
+    ) -> Result<Self, String> {
         fs::create_dir_all(base_dir.join(PROFILES_DIRNAME))
             .map_err(|e| format!("Failed creating vault directory {:?}: {}", base_dir, e))?;
-        Ok(Self { base_dir })
+        match hw_uid {
+            Some(uid) if !uid.trim().is_empty() => Ok(Self {
+                base_dir,
+                key_seed: Zeroizing::new(uid),
+                is_fallback_seed: false,
+            }),
+            _ => {
+                let seed = load_or_create_machine_seed(&base_dir)?;
+                Ok(Self {
+                    base_dir,
+                    key_seed: seed,
+                    is_fallback_seed: true,
+                })
+            }
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -109,59 +294,7 @@ impl Vault {
         wait_budget: Duration,
         stale_age: Duration,
     ) -> Result<AdvisoryLock, String> {
-        let lock_file = self.base_dir.join(ADVISORY_LOCK_FILENAME);
-        let deadline = Instant::now() + wait_budget;
-        let owner_token = format!("{}:{}", std::process::id(), Uuid::new_v4().simple());
-
-        loop {
-            let mut open_opts = OpenOptions::new();
-            open_opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                open_opts.mode(0o600);
-            }
-            match open_opts.open(&lock_file) {
-                Ok(mut file) => {
-                    if let Err(e) = file
-                        .write_all(owner_token.as_bytes())
-                        .and_then(|()| file.flush())
-                    {
-                        drop(file);
-                        let _ = fs::remove_file(&lock_file);
-                        return Err(format!(
-                            "Unable to write owner token to vault lock {:?}: {}",
-                            lock_file, e
-                        ));
-                    }
-                    return Ok(AdvisoryLock {
-                        lock_file,
-                        owner_token,
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let is_stale = fs::metadata(&lock_file)
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| SystemTime::now().duration_since(t).ok())
-                        .is_some_and(|age| age >= stale_age);
-                    if is_stale {
-                        let _ = fs::remove_file(&lock_file);
-                        continue;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(format!(
-                            "Timed out waiting for active vault lock {:?}",
-                            lock_file
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(e) => {
-                    return Err(format!("Unable to open vault lock {:?}: {}", lock_file, e));
-                }
-            }
-        }
+        acquire_advisory_lock_at(&self.base_dir, wait_budget, stale_age)
     }
 
     fn load_manifest_with_status(&self) -> Result<(VaultManifest, bool), String> {
@@ -251,7 +384,7 @@ impl Vault {
         let path = self.profile_file_path(profile_id)?;
         let raw = fs::read_to_string(&path)
             .map_err(|e| format!("Unable to read account '{}': {}", profile_id, e))?;
-        parse_and_unseal_account_record(profile_id, &raw)
+        parse_and_unseal_account_record(profile_id, &raw, &self.key_seed, self.is_fallback_seed)
     }
 
     fn discover_disk_profile_ids(&self) -> Vec<String> {
@@ -391,7 +524,7 @@ impl Vault {
             if dirty_survivor_ids.contains(&profile.id) {
                 let path = self.profile_file_path(&profile.id)?;
                 let mut sealed_copy = profile.clone();
-                seal_profile_grants(&mut sealed_copy)?;
+                seal_profile_grants(&mut sealed_copy, &self.key_seed)?;
                 let bytes = serde_json::to_vec_pretty(&sealed_copy)
                     .map_err(|e| format!("Failed serializing account '{}': {}", profile.id, e))?;
                 write_atomic_private(&path, &bytes)?;
@@ -434,7 +567,7 @@ impl Vault {
         let digests = profile.all_token_digests();
 
         let mut sealed_copy = profile.clone();
-        seal_profile_grants(&mut sealed_copy)?;
+        seal_profile_grants(&mut sealed_copy, &self.key_seed)?;
         let bytes = serde_json::to_vec_pretty(&sealed_copy)
             .map_err(|e| format!("Failed serializing account '{}': {}", profile.id, e))?;
         write_atomic_private(&path, &bytes)?;
@@ -473,6 +606,10 @@ impl Vault {
         }
         self.save_account_under_lock(profile)?;
         Ok(true)
+    }
+
+    pub fn last_active_account_id(&self) -> Option<String> {
+        self.load_manifest().ok().and_then(|m| m.last_active_id)
     }
 
     pub fn set_last_active_account(&self, profile_id: &str) -> Result<(), String> {
@@ -681,39 +818,90 @@ impl Vault {
         }
     }
 
-    pub fn export_archive(&self, destination: &Path) -> Result<ArchiveExportReport, String> {
-        let profiles = self.list_accounts()?;
-        let archive = PortableArchive {
-            magic: ARCHIVE_MAGIC.to_string(),
+    pub fn export_archive(
+        &self,
+        destination: &Path,
+        passphrase: &BackupPassphrase,
+    ) -> Result<ArchiveExportReport, ArchiveError> {
+        cipher::validate_backup_passphrase(passphrase.as_str())?;
+
+        let profiles = self.list_accounts().map_err(ArchiveError::IoOrFormat)?;
+        let count = profiles.len();
+        let payload = PortableArchivePayload {
             exported_at: chrono::Utc::now().timestamp(),
-            profiles: profiles.clone(),
+            profiles,
         };
+        let plaintext_json = Zeroizing::new(serde_json::to_vec(&payload).map_err(|e| {
+            ArchiveError::IoOrFormat(format!("Failed encoding backup payload: {}", e))
+        })?);
+        let encrypted = cipher::seal_portable_payload(&plaintext_json, passphrase)?;
+        drop(plaintext_json);
+
         if let Some(parent) = destination.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed creating backup folder {:?}: {}", parent, e))?;
+                fs::create_dir_all(parent).map_err(|e| {
+                    ArchiveError::IoOrFormat(format!(
+                        "Failed creating backup folder {:?}: {}",
+                        parent, e
+                    ))
+                })?;
             }
         }
-        let bytes = serde_json::to_vec_pretty(&archive)
-            .map_err(|e| format!("Failed encoding backup archive: {}", e))?;
-        write_atomic_private(destination, &bytes)?;
+        let bytes = serde_json::to_vec_pretty(&encrypted).map_err(|e| {
+            ArchiveError::IoOrFormat(format!("Failed encoding encrypted backup archive: {}", e))
+        })?;
+        write_atomic_private(destination, &bytes).map_err(ArchiveError::IoOrFormat)?;
         Ok(ArchiveExportReport {
             path: destination.to_string_lossy().to_string(),
-            count: profiles.len(),
+            count,
+            encrypted: true,
         })
     }
 
-    pub fn import_archive(&self, source: &Path) -> Result<ArchiveSummary, String> {
-        let raw = fs::read_to_string(source)
-            .map_err(|e| format!("Failed reading backup {:?}: {}", source, e))?;
-        let parsed: PortableArchive = serde_json::from_str(&raw)
-            .map_err(|e| format!("Invalid backup archive {:?}: {}", source, e))?;
-        if parsed.magic != ARCHIVE_MAGIC {
-            return Err(format!(
-                "Unsupported backup format '{}' (expected '{}')",
-                parsed.magic, ARCHIVE_MAGIC
-            ));
-        }
+    pub fn import_archive(
+        &self,
+        source: &Path,
+        passphrase: Option<&BackupPassphrase>,
+    ) -> Result<ArchiveSummary, ArchiveError> {
+        let raw = fs::read_to_string(source).map_err(|e| {
+            ArchiveError::IoOrFormat(format!("Failed reading backup {:?}: {}", source, e))
+        })?;
+        let peek: ArchiveMagicPeek = serde_json::from_str(&raw).map_err(|e| {
+            ArchiveError::IoOrFormat(format!("Invalid backup archive {:?}: {}", source, e))
+        })?;
+
+        let incoming_profiles: Vec<AccountProfile> = match peek.magic.as_str() {
+            ARCHIVE_MAGIC_V3_ENCRYPTED => {
+                let encrypted: PortableEncryptedArchiveV3 =
+                    serde_json::from_str(&raw).map_err(|e| {
+                        ArchiveError::IoOrFormat(format!(
+                            "Invalid encrypted backup archive {:?}: {}",
+                            source, e
+                        ))
+                    })?;
+                let decrypted_json = cipher::open_portable_payload(&encrypted, passphrase)?;
+                let payload: PortableArchivePayload = serde_json::from_slice(&decrypted_json)
+                    .map_err(|e| {
+                        ArchiveError::IoOrFormat(format!(
+                            "Decrypted backup payload is invalid JSON: {}",
+                            e
+                        ))
+                    })?;
+                payload.profiles
+            }
+            ARCHIVE_MAGIC_V2 => {
+                let parsed: PortableArchiveV2 = serde_json::from_str(&raw).map_err(|e| {
+                    ArchiveError::IoOrFormat(format!("Invalid backup archive {:?}: {}", source, e))
+                })?;
+                parsed.profiles
+            }
+            other => {
+                return Err(ArchiveError::IoOrFormat(format!(
+                    "Unsupported backup format '{}' (expected '{}' or '{}')",
+                    other, ARCHIVE_MAGIC_V3_ENCRYPTED, ARCHIVE_MAGIC_V2
+                )));
+            }
+        };
 
         let mut summary = ArchiveSummary {
             imported: 0,
@@ -724,14 +912,15 @@ impl Vault {
 
         // Validate and unseal any ciphertext envelopes up front BEFORE taking `.vault.lock` or
         // mutating disk state so foreign-machine `agsv3:` payloads fail fast and atomically.
-        let mut ready_profiles = Vec::with_capacity(parsed.profiles.len());
-        for mut incoming in parsed.profiles {
+        let mut ready_profiles = Vec::with_capacity(incoming_profiles.len());
+        for mut incoming in incoming_profiles {
             incoming.email = incoming.email.trim().to_string();
             if !incoming.email.contains('@') || incoming.grants.is_empty() {
                 summary.skipped += 1;
                 continue;
             }
-            unseal_imported_profile_grants(&mut incoming)?;
+            unseal_imported_profile_grants(&mut incoming, &self.key_seed, self.is_fallback_seed)
+                .map_err(ArchiveError::IoOrFormat)?;
             if incoming.grants.is_empty() {
                 summary.skipped += 1;
                 continue;
@@ -743,8 +932,12 @@ impl Vault {
             return Ok(summary);
         }
 
-        let _guard = self.acquire_advisory_lock()?;
-        let mut current = self.list_or_reconcile_under_lock()?;
+        let _guard = self
+            .acquire_advisory_lock()
+            .map_err(ArchiveError::IoOrFormat)?;
+        let mut current = self
+            .list_or_reconcile_under_lock()
+            .map_err(ArchiveError::IoOrFormat)?;
         for mut incoming in ready_profiles {
             if let Some(existing_idx) = current
                 .iter()
@@ -781,7 +974,8 @@ impl Vault {
                     q.is_forbidden = false;
                     q.forbidden_reason = None;
                 }
-                self.save_account_under_lock(&merged)?;
+                self.save_account_under_lock(&merged)
+                    .map_err(ArchiveError::IoOrFormat)?;
                 current[existing_idx] = merged;
                 summary.merged += 1;
             } else {
@@ -809,7 +1003,8 @@ impl Vault {
                         q.forbidden_reason = None;
                     }
                 }
-                self.save_account_under_lock(&incoming)?;
+                self.save_account_under_lock(&incoming)
+                    .map_err(ArchiveError::IoOrFormat)?;
                 current.push(incoming);
                 summary.imported += 1;
             }
@@ -904,6 +1099,8 @@ fn resolve_legacy_track(raw_key: &str, is_gcp_tos: bool, email: &str) -> GrantTr
 fn parse_and_unseal_account_record(
     expected_id: &str,
     raw: &str,
+    primary_seed: &str,
+    allow_legacy_static_fallback: bool,
 ) -> Result<(AccountProfile, bool), String> {
     if let Ok(mut v2_profile) = serde_json::from_str::<AccountProfile>(raw) {
         ensure_safe_identifier(&v2_profile.id, "account_id")?;
@@ -913,9 +1110,10 @@ fn parse_and_unseal_account_record(
                 expected_id, v2_profile.id
             ));
         }
-        let had_legacy_cipher = raw.contains("ags_enc_v2_");
-        unseal_profile_grants(&mut v2_profile)?;
-        return Ok((v2_profile, had_legacy_cipher));
+        let had_legacy_v1_cipher = raw.contains("ags_enc_v2_");
+        let migrated_seed =
+            unseal_profile_grants(&mut v2_profile, primary_seed, allow_legacy_static_fallback)?;
+        return Ok((v2_profile, had_legacy_v1_cipher || migrated_seed));
     }
 
     let legacy: LegacyV1AccountRecord = serde_json::from_str(raw)
@@ -941,14 +1139,30 @@ fn parse_and_unseal_account_record(
 
     let mut grants: BTreeMap<GrantTrack, OAuthGrant> = BTreeMap::new();
     for (ch_key, ch_val) in legacy.token.channel_tokens {
-        let rt = cipher::open_secret(&ch_val.refresh_token, &id)?;
+        let (rt, _) = cipher::open_secret_with_seed(
+            &ch_val.refresh_token,
+            &id,
+            primary_seed,
+            allow_legacy_static_fallback,
+        )?;
         if rt.trim().is_empty() {
             continue;
         }
-        let at = cipher::open_secret(&ch_val.access_token, &id).unwrap_or_default();
+        let at = cipher::open_secret_with_seed(
+            &ch_val.access_token,
+            &id,
+            primary_seed,
+            allow_legacy_static_fallback,
+        )
+        .map(|(s, _)| s)
+        .unwrap_or_default();
         let id_tok = ch_val
             .id_token
-            .and_then(|s| cipher::open_secret(&s, &id).ok())
+            .and_then(|s| {
+                cipher::open_secret_with_seed(&s, &id, primary_seed, allow_legacy_static_fallback)
+                    .ok()
+                    .map(|(pt, _)| pt)
+            })
             .filter(|s| !s.trim().is_empty());
         let track = resolve_legacy_track(&ch_key, ch_val.is_gcp_tos, &resolved_email);
         grants.insert(
@@ -973,13 +1187,29 @@ fn parse_and_unseal_account_record(
         legacy.token.is_gcp_tos,
         &resolved_email,
     );
-    let primary_rt = cipher::open_secret(&legacy.token.refresh_token, &id)?;
+    let (primary_rt, _) = cipher::open_secret_with_seed(
+        &legacy.token.refresh_token,
+        &id,
+        primary_seed,
+        allow_legacy_static_fallback,
+    )?;
     if !primary_rt.trim().is_empty() {
-        let primary_at = cipher::open_secret(&legacy.token.access_token, &id).unwrap_or_default();
+        let primary_at = cipher::open_secret_with_seed(
+            &legacy.token.access_token,
+            &id,
+            primary_seed,
+            allow_legacy_static_fallback,
+        )
+        .map(|(s, _)| s)
+        .unwrap_or_default();
         let primary_id_tok = legacy
             .token
             .id_token
-            .and_then(|s| cipher::open_secret(&s, &id).ok())
+            .and_then(|s| {
+                cipher::open_secret_with_seed(&s, &id, primary_seed, allow_legacy_static_fallback)
+                    .ok()
+                    .map(|(pt, _)| pt)
+            })
             .filter(|s| !s.trim().is_empty());
         let replace_primary = match grants.get(&primary_track) {
             None => true,
@@ -1236,35 +1466,72 @@ fn ensure_safe_aux_filename(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn seal_profile_grants(profile: &mut AccountProfile) -> Result<(), String> {
+fn seal_profile_grants(profile: &mut AccountProfile, primary_seed: &str) -> Result<(), String> {
     let ctx = profile.id.clone();
     for grant in profile.grants.values_mut() {
-        grant.access_token = cipher::seal_secret(&grant.access_token, &ctx)?;
-        grant.refresh_token = cipher::seal_secret(&grant.refresh_token, &ctx)?;
+        grant.access_token =
+            cipher::seal_secret_with_seed(&grant.access_token, &ctx, primary_seed)?;
+        grant.refresh_token =
+            cipher::seal_secret_with_seed(&grant.refresh_token, &ctx, primary_seed)?;
         if let Some(ref id_tok) = grant.id_token {
-            grant.id_token = Some(cipher::seal_secret(id_tok, &ctx)?);
+            grant.id_token = Some(cipher::seal_secret_with_seed(id_tok, &ctx, primary_seed)?);
         }
     }
     Ok(())
 }
 
-fn unseal_profile_grants(profile: &mut AccountProfile) -> Result<(), String> {
+fn unseal_profile_grants(
+    profile: &mut AccountProfile,
+    primary_seed: &str,
+    allow_legacy_static_fallback: bool,
+) -> Result<bool, String> {
     let ctx = profile.id.clone();
+    let mut migrated_any = false;
     for grant in profile.grants.values_mut() {
-        grant.access_token = cipher::open_secret(&grant.access_token, &ctx)?;
-        grant.refresh_token = cipher::open_secret(&grant.refresh_token, &ctx)?;
+        let (at, m_at) = cipher::open_secret_with_seed(
+            &grant.access_token,
+            &ctx,
+            primary_seed,
+            allow_legacy_static_fallback,
+        )?;
+        let (rt, m_rt) = cipher::open_secret_with_seed(
+            &grant.refresh_token,
+            &ctx,
+            primary_seed,
+            allow_legacy_static_fallback,
+        )?;
+        grant.access_token = at;
+        grant.refresh_token = rt;
+        migrated_any |= m_at || m_rt;
         if let Some(ref id_tok) = grant.id_token {
-            grant.id_token = Some(cipher::open_secret(id_tok, &ctx)?);
+            let (id_pt, m_id) = cipher::open_secret_with_seed(
+                id_tok,
+                &ctx,
+                primary_seed,
+                allow_legacy_static_fallback,
+            )?;
+            grant.id_token = Some(id_pt);
+            migrated_any |= m_id;
         }
     }
-    Ok(())
+    Ok(migrated_any)
 }
 
-fn unseal_imported_profile_grants(profile: &mut AccountProfile) -> Result<(), String> {
+fn unseal_imported_profile_grants(
+    profile: &mut AccountProfile,
+    primary_seed: &str,
+    allow_legacy_static_fallback: bool,
+) -> Result<(), String> {
     let ctx = profile.id.clone();
     for (track, grant) in &mut profile.grants {
         if cipher::is_cipher_envelope(&grant.refresh_token) {
-            grant.refresh_token = cipher::open_secret(&grant.refresh_token, &ctx).map_err(|e| {
+            let (rt, _) = cipher::open_secret_with_seed(
+                &grant.refresh_token,
+                &ctx,
+                primary_seed,
+                allow_legacy_static_fallback,
+            )
+            .map_err(|e| {
                 format!(
                     "Cannot decrypt sealed {} refresh_token for '{}' (encrypted on another machine or corrupted): {}",
                     track.as_label(),
@@ -1272,9 +1539,16 @@ fn unseal_imported_profile_grants(profile: &mut AccountProfile) -> Result<(), St
                     e
                 )
             })?;
+            grant.refresh_token = rt;
         }
         if cipher::is_cipher_envelope(&grant.access_token) {
-            grant.access_token = cipher::open_secret(&grant.access_token, &ctx).map_err(|e| {
+            let (at, _) = cipher::open_secret_with_seed(
+                &grant.access_token,
+                &ctx,
+                primary_seed,
+                allow_legacy_static_fallback,
+            )
+            .map_err(|e| {
                 format!(
                     "Cannot decrypt sealed {} access_token for '{}' (encrypted on another machine or corrupted): {}",
                     track.as_label(),
@@ -1282,10 +1556,17 @@ fn unseal_imported_profile_grants(profile: &mut AccountProfile) -> Result<(), St
                     e
                 )
             })?;
+            grant.access_token = at;
         }
         if let Some(ref id_tok) = grant.id_token {
             if cipher::is_cipher_envelope(id_tok) {
-                let unsealed_id = cipher::open_secret(id_tok, &ctx).map_err(|e| {
+                let (unsealed_id, _) = cipher::open_secret_with_seed(
+                    id_tok,
+                    &ctx,
+                    primary_seed,
+                    allow_legacy_static_fallback,
+                )
+                .map_err(|e| {
                     format!(
                         "Cannot decrypt sealed {} id_token for '{}' (encrypted on another machine or corrupted): {}",
                         track.as_label(),
@@ -1738,8 +2019,18 @@ mod tests {
             .unwrap();
 
         let backup_path = dir.path().join("portable-backup.json");
-        let exported = vault.export_archive(&backup_path).unwrap();
+        let backup_pass = BackupPassphrase::new("StrongPortablePassphrase!2027".to_string());
+        let exported = vault.export_archive(&backup_path, &backup_pass).unwrap();
         assert_eq!(exported.count, 2);
+        assert!(exported.encrypted);
+
+        // Exported v3 archive on disk MUST contain ZERO raw refresh/access tokens
+        let exported_raw = fs::read_to_string(&backup_path).unwrap();
+        assert!(exported_raw.contains(ARCHIVE_MAGIC_V3_ENCRYPTED));
+        assert!(exported_raw.contains("agsv3p:"));
+        assert!(!exported_raw.contains("1//0g_alice_valid_rt"));
+        assert!(!exported_raw.contains("1//0g_bob_deleted_rt"));
+        assert!(!exported_raw.contains("ya29.sample_access"));
 
         // Delete Bob -> Bob's token digest is tombstoned against passive auto-capture
         assert!(vault.remove_account(&bob_deleted.id).unwrap());
@@ -1757,7 +2048,7 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // 1. Archive containing a foreign-machine `agsv3:` ciphertext MUST fail with an explicit
+        // 1. Legacy v2 archive containing a foreign-machine `agsv3:` ciphertext MUST fail with an explicit
         // error and NEVER overwrite Alice's valid account with undecryptable ciphertext!
         let foreign_ct = cipher::seal_with_custom_hw_for_test(
             "1//0g_foreign_machine_rt",
@@ -1766,7 +2057,7 @@ mod tests {
         );
         let bad_archive_path = dir.path().join("foreign-sealed-backup.json");
         let bad_archive = serde_json::json!({
-            "magic": ARCHIVE_MAGIC,
+            "magic": ARCHIVE_MAGIC_V2,
             "exported_at": 1_798_000_000,
             "profiles": [{
                 "id": alice.id,
@@ -1791,8 +2082,10 @@ mod tests {
         )
         .unwrap();
 
-        let err = vault.import_archive(&bad_archive_path).unwrap_err();
-        assert!(err.contains("Cannot decrypt sealed unified refresh_token for 'alice@example.com'"));
+        let err = vault.import_archive(&bad_archive_path, None).unwrap_err();
+        assert!(err
+            .message()
+            .contains("Cannot decrypt sealed unified refresh_token for 'alice@example.com'"));
         assert_eq!(
             vault
                 .load_account(&alice.id)
@@ -1804,8 +2097,10 @@ mod tests {
             "Failed import must leave Alice's existing vault record completely intact"
         );
 
-        // 2. Valid portable backup import succeeds under a single lock and clears Bob's tombstone!
-        let summary = vault.import_archive(&backup_path).unwrap();
+        // 2. Valid encrypted v3 portable backup import succeeds under a single lock and clears Bob's tombstone!
+        let summary = vault
+            .import_archive(&backup_path, Some(&backup_pass))
+            .unwrap();
         assert_eq!(summary.imported, 1);
         assert_eq!(summary.merged, 1);
         assert_eq!(summary.skipped, 0);
@@ -2203,7 +2498,7 @@ mod tests {
 
         let archive_path = dir.path().join("norm-archive.json");
         let archive = serde_json::json!({
-            "magic": ARCHIVE_MAGIC,
+            "magic": ARCHIVE_MAGIC_V2,
             "exported_at": 1_900_000_000,
             "profiles": [
                 {
@@ -2261,7 +2556,7 @@ mod tests {
         });
         fs::write(&archive_path, serde_json::to_vec_pretty(&archive).unwrap()).unwrap();
 
-        let summary = vault.import_archive(&archive_path).unwrap();
+        let summary = vault.import_archive(&archive_path, None).unwrap();
         assert_eq!(summary.merged, 1);
         assert_eq!(summary.imported, 1);
 
@@ -2397,5 +2692,370 @@ mod tests {
         fs::write(&manifest_path, b"{corrupt-v2").unwrap();
         let _ = vault.list_accounts().unwrap();
         assert_eq!(fs::read(&corrupt_backup_path).unwrap(), b"{corrupt-v1");
+    }
+
+    #[test]
+    fn encrypted_v3_backup_is_portable_across_machines_rejects_bad_passphrase_and_tampered_aad() {
+        let dir_a = TempDir::new().unwrap();
+        let dir_b = TempDir::new().unwrap();
+
+        let vault_a = Vault::open_at_with_machine_uid(
+            dir_a.path().to_path_buf(),
+            Some("machine-seed-A".into()),
+        )
+        .unwrap();
+        let vault_b = Vault::open_at_with_machine_uid(
+            dir_b.path().to_path_buf(),
+            Some("machine-seed-B".into()),
+        )
+        .unwrap();
+
+        // Seed Machine A with secret OAuth grants
+        let (acc_a, _) = vault_a
+            .upsert_grant(
+                Some("portable.alice@example.com"),
+                Some("Alice Portable".into()),
+                Some("proj-a".into()),
+                GrantTrack::Unified,
+                OAuthGrant {
+                    access_token: "ya29.a0PORTABLE_ACCESS_SECRET_999".into(),
+                    refresh_token: "1//0gPORTABLE_REFRESH_SECRET_999".into(),
+                    expires_in: 3600,
+                    expires_at: 1_950_000_000,
+                    token_type: "Bearer".into(),
+                    id_token: Some("eyJhbGciOiJSUzI1NiJ9.payload.sig".into()),
+                },
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+
+        // Seed Machine B with an existing untouched account
+        let (existing_b, _) = vault_b
+            .upsert_grant(
+                Some("existing.bob@example.com"),
+                Some("Bob Existing".into()),
+                None,
+                GrantTrack::Standard,
+                sample_grant("1//0gEXISTING_BOB_SECRET"),
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+
+        let backup_path = dir_a.path().join("cross-machine-v3.json");
+
+        // 1. Weak passphrase (< 8 chars) rejected cleanly with ZERO files written
+        let weak_pass = BackupPassphrase::new("short7!".to_string());
+        assert!(matches!(
+            vault_a.export_archive(&backup_path, &weak_pass),
+            Err(ArchiveError::WeakPassphrase(_))
+        ));
+        assert!(!backup_path.exists());
+
+        // 2. Export on Machine A with strong passphrase (including intentional spaces)
+        let strong_pass = BackupPassphrase::new("  Cross Machine Pass! 2027  ".to_string());
+        let report = vault_a.export_archive(&backup_path, &strong_pass).unwrap();
+        assert_eq!(report.count, 1);
+        assert!(report.encrypted);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Exported file must contain ZERO plaintext tokens or email
+        let raw_backup = fs::read_to_string(&backup_path).unwrap();
+        for forbidden in [
+            "1//0gPORTABLE_REFRESH_SECRET_999",
+            "ya29.a0PORTABLE_ACCESS_SECRET_999",
+            "1//",
+            "ya29.",
+            "eyJhbGci",
+            "portable.alice@example.com",
+        ] {
+            assert!(
+                !raw_backup.contains(forbidden),
+                "Encrypted backup leaked '{}' on disk!",
+                forbidden
+            );
+        }
+
+        // 3. Import on Machine B without passphrase -> PassphraseRequired, Vault B untouched
+        assert!(matches!(
+            vault_b.import_archive(&backup_path, None),
+            Err(ArchiveError::PassphraseRequired(_))
+        ));
+        assert_eq!(vault_b.list_accounts().unwrap().len(), 1);
+
+        // 4. Import on Machine B with trimmed/wrong passphrase -> InvalidPassphrase, Vault B untouched
+        let trimmed_wrong = BackupPassphrase::new("Cross Machine Pass! 2027".to_string());
+        assert!(matches!(
+            vault_b.import_archive(&backup_path, Some(&trimmed_wrong)),
+            Err(ArchiveError::InvalidPassphrase(_))
+        ));
+        assert_eq!(vault_b.list_accounts().unwrap().len(), 1);
+        assert_eq!(
+            vault_b
+                .load_account(&existing_b.id)
+                .unwrap()
+                .grant(GrantTrack::Standard)
+                .unwrap()
+                .refresh_token,
+            "1//0gEXISTING_BOB_SECRET"
+        );
+
+        // 5. Tamper with KDF metadata (`m_cost`) on disk -> InvalidPassphrase (AAD/KDF auth fails)
+        let mut tampered_doc: serde_json::Value = serde_json::from_str(&raw_backup).unwrap();
+        tampered_doc["m_cost"] = serde_json::json!(65_535);
+        let tampered_path = dir_b.path().join("tampered-v3.json");
+        fs::write(
+            &tampered_path,
+            serde_json::to_vec_pretty(&tampered_doc).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            vault_b.import_archive(&tampered_path, Some(&strong_pass)),
+            Err(ArchiveError::InvalidPassphrase(_))
+        ));
+        assert_eq!(vault_b.list_accounts().unwrap().len(), 1);
+
+        // 6. Import on Machine B with exact passphrase -> succeeds & re-seals to Machine B's local `agsv3:`!
+        let summary = vault_b
+            .import_archive(&backup_path, Some(&strong_pass))
+            .unwrap();
+        assert_eq!(summary.imported, 1);
+        assert_eq!(summary.merged, 0);
+        assert_eq!(summary.skipped, 0);
+
+        let restored = vault_b.load_account(&acc_a.id).unwrap();
+        assert_eq!(restored.email, "portable.alice@example.com");
+        assert_eq!(
+            restored.grant(GrantTrack::Unified).unwrap().refresh_token,
+            "1//0gPORTABLE_REFRESH_SECRET_999"
+        );
+        assert_eq!(
+            restored.grant(GrantTrack::Unified).unwrap().access_token,
+            "ya29.a0PORTABLE_ACCESS_SECRET_999"
+        );
+        assert_eq!(
+            restored
+                .grant(GrantTrack::Unified)
+                .unwrap()
+                .id_token
+                .as_deref(),
+            Some("eyJhbGciOiJSUzI1NiJ9.payload.sig")
+        );
+
+        // Machine B's account file on disk is sealed with Machine B's seed (cannot be opened by Machine A!)
+        let machine_b_disk = fs::read_to_string(
+            dir_b
+                .path()
+                .join("accounts")
+                .join(format!("{}.json", acc_a.id)),
+        )
+        .unwrap();
+        assert!(machine_b_disk.contains("agsv3:"));
+        assert!(!machine_b_disk.contains("1//0gPORTABLE_REFRESH_SECRET_999"));
+        let disk_profile: AccountProfile = serde_json::from_str(&machine_b_disk).unwrap();
+        let sealed_rt = &disk_profile.grants[&GrantTrack::Unified].refresh_token;
+        assert!(
+            cipher::open_secret_with_seed(sealed_rt, &acc_a.id, "machine-seed-A", false).is_err(),
+            "Re-sealed Machine B account must be bound to Machine B's key, not Machine A's"
+        );
+    }
+
+    #[test]
+    fn headless_container_empty_machine_uid_generates_unique_per_vault_seed_and_migrates_legacy_static(
+    ) {
+        let dir_1 = TempDir::new().unwrap();
+        let dir_2 = TempDir::new().unwrap();
+
+        // Pre-seed dir_1 with an account encrypted under legacy `"ag-local-workstation-seed"`
+        fs::create_dir_all(dir_1.path().join("accounts")).unwrap();
+        let legacy_rt = cipher::seal_secret_with_seed(
+            "1//0gLEGACY_CONTAINER_RT",
+            "legacy-container-acc",
+            cipher::LEGACY_STATIC_WORKSTATION_SEED,
+        )
+        .unwrap();
+        let legacy_at = cipher::seal_secret_with_seed(
+            "ya29.legacy_container_at",
+            "legacy-container-acc",
+            cipher::LEGACY_STATIC_WORKSTATION_SEED,
+        )
+        .unwrap();
+        let legacy_profile = serde_json::json!({
+            "id": "legacy-container-acc",
+            "email": "container@example.com",
+            "preferred_track": "unified",
+            "grants": {
+                "unified": {
+                    "access_token": legacy_at,
+                    "refresh_token": legacy_rt,
+                    "expires_in": 3600,
+                    "expires_at": 1_950_000_000,
+                    "token_type": "Bearer"
+                }
+            },
+            "created_at": 1_800_000_000,
+            "last_used": 1_800_000_000
+        });
+        fs::write(
+            dir_1
+                .path()
+                .join("accounts")
+                .join("legacy-container-acc.json"),
+            serde_json::to_vec_pretty(&legacy_profile).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir_1.path().join("index.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": 2,
+                "version": 2,
+                "profile_ids": ["legacy-container-acc"],
+                "tombstone_digests": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Open both vaults simulating unavailable / whitespace-only machine_uid
+        let vault_1 = Vault::open_at_with_machine_uid(dir_1.path().to_path_buf(), None).unwrap();
+        let vault_2 =
+            Vault::open_at_with_machine_uid(dir_2.path().to_path_buf(), Some("   \n".into()))
+                .unwrap();
+        assert!(vault_2.list_accounts().unwrap().is_empty());
+
+        // Each vault created its own distinct 64-hex `.machine-seed` (`0600` on Unix)
+        let seed_file_1 = dir_1.path().join(MACHINE_SEED_FILENAME);
+        let seed_file_2 = dir_2.path().join(MACHINE_SEED_FILENAME);
+        assert!(seed_file_1.is_file());
+        assert!(seed_file_2.is_file());
+        let seed_1 = fs::read_to_string(&seed_file_1).unwrap();
+        let seed_2 = fs::read_to_string(&seed_file_2).unwrap();
+        assert_eq!(seed_1.len(), 64);
+        assert_eq!(seed_2.len(), 64);
+        assert_ne!(
+            seed_1, seed_2,
+            "Independent container vaults must never share a seed"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&seed_file_1).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&seed_file_2).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Vault Debug formatting MUST redact key_seed
+        let vault_dbg = format!("{:?}", vault_1);
+        assert!(!vault_dbg.contains(&seed_1));
+        assert!(vault_dbg.contains("[REDACTED]"));
+
+        // Seamless read + automatic migration on `list_accounts()`
+        let migrated_accounts = vault_1.list_accounts().unwrap();
+        assert_eq!(migrated_accounts.len(), 1);
+        assert_eq!(
+            migrated_accounts[0]
+                .grant(GrantTrack::Unified)
+                .unwrap()
+                .refresh_token,
+            "1//0gLEGACY_CONTAINER_RT"
+        );
+
+        // Disk record is now re-sealed with `seed_1` (NO LONGER decryptable by static seed or `seed_2`)
+        let re_sealed_raw = fs::read_to_string(
+            dir_1
+                .path()
+                .join("accounts")
+                .join("legacy-container-acc.json"),
+        )
+        .unwrap();
+        let disk_prof: AccountProfile = serde_json::from_str(&re_sealed_raw).unwrap();
+        let new_ct = &disk_prof.grants[&GrantTrack::Unified].refresh_token;
+        assert_ne!(new_ct, &legacy_rt);
+        assert!(cipher::open_secret_with_seed(
+            new_ct,
+            "legacy-container-acc",
+            cipher::LEGACY_STATIC_WORKSTATION_SEED,
+            false
+        )
+        .is_err());
+        assert!(
+            cipher::open_secret_with_seed(new_ct, "legacy-container-acc", &seed_2, true).is_err()
+        );
+        assert_eq!(
+            cipher::open_secret_with_seed(new_ct, "legacy-container-acc", &seed_1, false)
+                .unwrap()
+                .0,
+            "1//0gLEGACY_CONTAINER_RT"
+        );
+
+        // Re-opening vault_1 reuses the persisted `.machine-seed` stably
+        let vault_1_reopened =
+            Vault::open_at_with_machine_uid(dir_1.path().to_path_buf(), None).unwrap();
+        assert_eq!(
+            vault_1_reopened
+                .load_account("legacy-container-acc")
+                .unwrap()
+                .grant(GrantTrack::Unified)
+                .unwrap()
+                .refresh_token,
+            "1//0gLEGACY_CONTAINER_RT"
+        );
+    }
+
+    #[test]
+    fn corrupt_or_unreadable_machine_seed_fails_closed_without_overwriting() {
+        // 1. Short/corrupted existing `.machine-seed` MUST fail closed and remain untouched on disk
+        let dir_short = TempDir::new().unwrap();
+        let seed_short = dir_short.path().join(MACHINE_SEED_FILENAME);
+        fs::write(&seed_short, b"truncated-seed").unwrap();
+        let err_short = Vault::open_at_with_machine_uid(dir_short.path().to_path_buf(), None)
+            .expect_err("Corrupt short .machine-seed must fail closed");
+        assert!(err_short.contains("Refusing to overwrite corrupted or invalid vault machine seed"));
+        assert_eq!(
+            fs::read(&seed_short).unwrap(),
+            b"truncated-seed",
+            "Corrupt .machine-seed must NEVER be overwritten with a new random key"
+        );
+
+        // 2. Empty existing `.machine-seed` MUST fail closed and remain untouched
+        let dir_empty = TempDir::new().unwrap();
+        let seed_empty = dir_empty.path().join(MACHINE_SEED_FILENAME);
+        fs::write(&seed_empty, b"").unwrap();
+        let err_empty = Vault::open_at_with_machine_uid(dir_empty.path().to_path_buf(), None)
+            .expect_err("Empty .machine-seed must fail closed");
+        assert!(err_empty.contains("Refusing to overwrite corrupted or invalid vault machine seed"));
+        assert_eq!(fs::read(&seed_empty).unwrap(), b"");
+
+        // 3. Non-UTF-8 binary / I/O error (`InvalidData`) on existing `.machine-seed` MUST fail closed without overwriting
+        let dir_bin = TempDir::new().unwrap();
+        let seed_bin = dir_bin.path().join(MACHINE_SEED_FILENAME);
+        let invalid_utf8: &[u8] = &[0xff, 0xfe, 0x00, 0x80, 0xaa];
+        fs::write(&seed_bin, invalid_utf8).unwrap();
+        let err_bin = Vault::open_at_with_machine_uid(dir_bin.path().to_path_buf(), None)
+            .expect_err("Unreadable non-UTF-8 .machine-seed must fail closed");
+        assert!(err_bin.contains("Refusing to overwrite unreadable vault machine seed"));
+        assert_eq!(fs::read(&seed_bin).unwrap(), invalid_utf8);
+
+        // 4. Directory occupying `.machine-seed` path fails closed as unreadable (non-NotFound)
+        let dir_is_dir = TempDir::new().unwrap();
+        let seed_dir = dir_is_dir.path().join(MACHINE_SEED_FILENAME);
+        fs::create_dir(&seed_dir).unwrap();
+        let err_dir = Vault::open_at_with_machine_uid(dir_is_dir.path().to_path_buf(), None)
+            .expect_err("Directory at .machine-seed must fail closed");
+        assert!(err_dir.contains("Refusing to overwrite unreadable vault machine seed"));
+        assert!(seed_dir.is_dir());
     }
 }

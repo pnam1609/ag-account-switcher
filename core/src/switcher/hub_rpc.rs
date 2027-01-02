@@ -1,10 +1,10 @@
 use crate::domain::AccountProfile;
 use crate::protocol::{ClientSwitchOutcome, HubInfo, HubStatusResponse, RunningCascadeInfo};
 use crate::switcher::cascade_resume;
-use crate::targets::keyring_store::{
-    write_gemini_fallback_files, write_standard_slot, write_unified_slot,
+use crate::targets::keyring_store::sync_shared_host_credentials;
+use crate::targets::runtime_probe::{
+    self, HubHostKind, ProcessEntriesSnapshot, ProcessEntrySnapshot,
 };
-use crate::targets::runtime_probe::{self, HubHostKind, ProcessEntrySnapshot};
 use crate::vault::Vault;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::Pid;
 use uuid::Uuid;
 
 const LS_SERVICE_PATH: &str = "/exa.language_server_pb.LanguageServerService";
@@ -241,16 +241,20 @@ pub fn group_pending_hubs_by_host_with_siblings_from_entries(
     // their hub has not spawned yet, excluding generic `NodeService` utility processes
     // (PtyHost, FileWatcher, SharedProcess) that do not represent separate editor windows.
     for entry in entries {
-        if !runtime_probe::is_supported_ide_host_executable(&entry.name, &entry.exe_path) {
+        let is_remote_ext = runtime_probe::is_remote_ide_extension_host_entry(entry);
+        if !is_remote_ext
+            && !runtime_probe::is_supported_ide_host_executable(&entry.name, &entry.exe_path)
+        {
             continue;
         }
-        let is_ext_host = entry.args.iter().any(|a| {
-            let lower = a.to_ascii_lowercase();
-            lower == "--type=extensionhost"
-                || (lower.contains("extensionhost")
-                    && !lower.starts_with("--add-dir")
-                    && !lower.starts_with("--workspace"))
-        });
+        let is_ext_host = is_remote_ext
+            || entry.args.iter().any(|a| {
+                let lower = a.to_ascii_lowercase();
+                lower == "--type=extensionhost"
+                    || (lower.contains("extensionhost")
+                        && !lower.starts_with("--add-dir")
+                        && !lower.starts_with("--workspace"))
+            });
         if is_ext_host {
             if let (Some((root_pid, win_pid)), HubHostKind::IdeWindow) =
                 runtime_probe::classify_hub_host_from_entries(entries, entry.pid)
@@ -417,53 +421,17 @@ fn is_newer_hub_entry(
     }
 }
 
-/// Discover all live `agy --hub` instances by reading `~/.gemini/antigravity/daemon/hub_*.json`
-/// and verifying each PID against a single `sysinfo` snapshot (zero PowerShell / zero netstat).
-pub fn discover_live_hubs() -> Vec<DiscoveredHub> {
-    let Some(dir) = daemon_dir() else {
-        return Vec::new();
-    };
-    discover_live_hubs_in_dir(&dir)
+struct ParsedHubCandidate {
+    fname: String,
+    mtime: Option<SystemTime>,
+    doc: HubDiscoveryFile,
 }
 
-pub fn discover_live_hubs_in_dir(dir: &Path) -> Vec<DiscoveredHub> {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        ProcessRefreshKind::new()
-            .with_exe(UpdateKind::OnlyIfNotSet)
-            .with_cmd(UpdateKind::OnlyIfNotSet),
-    );
-    let is_sandboxed = crate::sandbox::is_sandboxed();
-    discover_live_hubs_in_dir_with_resolver(dir, |pid| {
-        let proc_ = sys.process(Pid::from_u32(pid))?;
-        let proc_name = proc_.name().to_string_lossy();
-        let cmd: Vec<String> = proc_
-            .cmd()
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        if !is_verified_hub_process(&proc_name, &cmd, is_sandboxed) {
-            return None;
-        }
-        let ppid = proc_.parent().map(|p| p.as_u32());
-        let workspace_dir = extract_workspace_dir(proc_.cmd());
-        Some((ppid, workspace_dir))
-    })
-}
-
-fn discover_live_hubs_in_dir_with_resolver<F>(
-    dir: &Path,
-    mut resolve_live_proc: F,
-) -> Vec<DiscoveredHub>
-where
-    F: FnMut(u32) -> Option<(Option<u32>, Option<String>)>,
-{
+fn read_hub_discovery_candidates(dir: &Path) -> Vec<ParsedHubCandidate> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-
-    let mut by_pid: HashMap<u32, (Option<SystemTime>, String, DiscoveredHub)> = HashMap::new();
+    let mut candidates = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let fname = entry.file_name();
@@ -483,14 +451,84 @@ where
         {
             continue;
         }
+        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+        candidates.push(ParsedHubCandidate {
+            fname: fname_str,
+            mtime,
+            doc,
+        });
+    }
+    candidates
+}
+
+/// Discover all live `agy --hub` instances by reading `~/.gemini/antigravity/daemon/hub_*.json`
+/// and verifying only the parsed candidate PIDs via targeted `ProcessesToUpdate::Some`
+/// (zero full-OS scans, zero PowerShell / zero netstat).
+pub fn discover_live_hubs() -> Vec<DiscoveredHub> {
+    let Some(dir) = daemon_dir() else {
+        return Vec::new();
+    };
+    discover_live_hubs_in_dir(&dir)
+}
+
+pub fn discover_live_hubs_in_dir(dir: &Path) -> Vec<DiscoveredHub> {
+    let candidates = read_hub_discovery_candidates(dir);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidate_pids: Vec<u32> = candidates.iter().map(|c| c.doc.pid).collect();
+    candidate_pids.sort_unstable();
+    candidate_pids.dedup();
+    let sys = runtime_probe::refresh_targeted_pids(&candidate_pids);
+    let is_sandboxed = crate::sandbox::is_sandboxed();
+
+    resolve_live_hub_candidates(candidates, |pid| {
+        let proc_ = sys.process(Pid::from_u32(pid))?;
+        let proc_name = proc_.name().to_string_lossy();
+        let cmd: Vec<String> = proc_
+            .cmd()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        if !is_verified_hub_process(&proc_name, &cmd, is_sandboxed) {
+            return None;
+        }
+        let ppid = proc_.parent().map(|p| p.as_u32());
+        let workspace_dir = extract_workspace_dir(proc_.cmd());
+        Some((ppid, workspace_dir))
+    })
+}
+
+#[cfg(test)]
+fn discover_live_hubs_in_dir_with_resolver<F>(
+    dir: &Path,
+    resolve_live_proc: F,
+) -> Vec<DiscoveredHub>
+where
+    F: FnMut(u32) -> Option<(Option<u32>, Option<String>)>,
+{
+    let candidates = read_hub_discovery_candidates(dir);
+    resolve_live_hub_candidates(candidates, resolve_live_proc)
+}
+
+fn resolve_live_hub_candidates<F>(
+    candidates: Vec<ParsedHubCandidate>,
+    mut resolve_live_proc: F,
+) -> Vec<DiscoveredHub>
+where
+    F: FnMut(u32) -> Option<(Option<u32>, Option<String>)>,
+{
+    let mut by_pid: HashMap<u32, (Option<SystemTime>, String, DiscoveredHub)> = HashMap::new();
+    for cand in candidates {
+        let doc = cand.doc;
         let Some((ppid, workspace_dir)) = resolve_live_proc(doc.pid) else {
             continue;
         };
 
-        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
         let should_replace = match by_pid.get(&doc.pid) {
             Some((prev_mtime, prev_name, _)) => {
-                is_newer_hub_entry(mtime, &fname_str, *prev_mtime, prev_name)
+                is_newer_hub_entry(cand.mtime, &cand.fname, *prev_mtime, prev_name)
             }
             None => true,
         };
@@ -498,8 +536,8 @@ where
             by_pid.insert(
                 doc.pid,
                 (
-                    mtime,
-                    fname_str,
+                    cand.mtime,
+                    cand.fname,
                     DiscoveredHub {
                         pid: doc.pid,
                         ppid,
@@ -800,18 +838,26 @@ pub trait HubReconnectOps: Send + Sync {
 struct ProductionHubReconnectOps {
     vault_root: PathBuf,
     profile: AccountProfile,
+    preflight_snapshot: Option<Arc<ProcessEntriesSnapshot>>,
+    expected_hub_pids: Vec<u32>,
 }
 
 impl HubReconnectOps for ProductionHubReconnectOps {
     fn capture_process_entries(&self) -> Vec<ProcessEntrySnapshot> {
+        if let Some(ref snap) = self.preflight_snapshot {
+            if self
+                .expected_hub_pids
+                .iter()
+                .all(|&pid| snap.find(pid).is_some())
+            {
+                return snap.entries().to_vec();
+            }
+        }
         runtime_probe::capture_process_entries_snapshot()
     }
 
     fn write_credentials(&self) -> Result<(), String> {
-        write_unified_slot(&self.profile, true)?;
-        write_standard_slot(&self.profile)?;
-        write_gemini_fallback_files(&self.profile)?;
-        Ok(())
+        sync_shared_host_credentials(&self.profile)
     }
 
     fn terminate_hub_pid(&self, pid: u32) {
@@ -888,9 +934,21 @@ pub async fn hot_reconnect_hubs(
     live_hubs: &[DiscoveredHub],
     initiator_host_pid: Option<u32>,
 ) -> Result<HubAdoptionReport, String> {
+    hot_reconnect_hubs_with_snapshot(vault, profile, live_hubs, initiator_host_pid, None).await
+}
+
+pub async fn hot_reconnect_hubs_with_snapshot(
+    vault: &Vault,
+    profile: &AccountProfile,
+    live_hubs: &[DiscoveredHub],
+    initiator_host_pid: Option<u32>,
+    preflight_snapshot: Option<Arc<ProcessEntriesSnapshot>>,
+) -> Result<HubAdoptionReport, String> {
     let ops: Arc<dyn HubReconnectOps> = Arc::new(ProductionHubReconnectOps {
         vault_root: vault.root().to_path_buf(),
         profile: profile.clone(),
+        preflight_snapshot,
+        expected_hub_pids: live_hubs.iter().map(|h| h.pid).collect(),
     });
     hot_reconnect_hub_list_with_timeout(
         live_hubs,
@@ -1284,12 +1342,13 @@ pub async fn hot_reconnect_hub_list_with_timeout(
     .map_err(|e| format!("Hub recycle worker join error: {}", e))?;
 
     let desktop_outcome = if recycled_desktop_hub_count > 0 {
+        let restart_signal = if cfg!(windows) { "exit 42" } else { "SIGTERM" };
         Some(ClientSwitchOutcome {
             target: "classic".to_string(),
             mode: "hub_reconnected".to_string(),
             detail: format!(
-                "Hot-restarted {} Antigravity Desktop language_server(s) (exit 42, preserved {} active thread(s)) on {} without closing AG App.",
-                recycled_desktop_hub_count, preserved_desktop_cascades, target_email
+                "Hot-restarted {} Antigravity Desktop language_server(s) ({}, preserved {} active thread(s)) on {} without closing AG App.",
+                recycled_desktop_hub_count, restart_signal, preserved_desktop_cascades, target_email
             ),
         })
     } else if in_place_desktop_hubs > 0 {
@@ -3161,5 +3220,185 @@ mod tests {
         assert_eq!(hubs_b.len(), 1);
         assert_eq!(hubs_b[0].http_port, 59999);
         assert_eq!(hubs_b[0].csrf_token, "csrf-high");
+    }
+
+    #[test]
+    fn discover_live_hubs_in_dir_uses_targeted_pid_refresh_and_skips_empty_or_dead_dirs() {
+        let tmp = TempDir::new().unwrap();
+        assert!(discover_live_hubs_in_dir(tmp.path()).is_empty());
+
+        // Dead / non-existent candidate PID is filtered cleanly without full-OS scan
+        fs::write(
+            tmp.path().join("hub_54321.json"),
+            r#"{"pid":4294967294,"httpPort":54321,"csrfToken":"csrf-dead"}"#,
+        )
+        .unwrap();
+        assert!(discover_live_hubs_in_dir(tmp.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_ssh_and_antigravity_server_windows_isolate_case1_case2_and_scope_peer_signals()
+    {
+        let cid_win1 = "remote-1111-2222-3333-444455556661";
+        let cid_win3 = "remote-1111-2222-3333-444455556663";
+        let (port_1, counters_1) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), Some(cid_win1)).await;
+        let (port_2, counters_2) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), None).await;
+        let (port_3, counters_3) =
+            spawn_mock_hub_with_adopt("old@gmail.com", Some("new@gmail.com"), Some(cid_win3)).await;
+
+        let entries = vec![
+            // Shared Remote-SSH multiplexer (`server-main.js` — MUST NOT become window_host_pid!)
+            ProcessEntrySnapshot {
+                pid: 100,
+                ppid: Some(1),
+                name: "node".into(),
+                exe_path: PathBuf::from(
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/node",
+                ),
+                args: vec![
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/out/server-main.js"
+                        .into(),
+                ],
+            },
+            // Remote Window 1 (Initiator, Case 1 active)
+            ProcessEntrySnapshot {
+                pid: 201,
+                ppid: Some(100),
+                name: "node".into(),
+                exe_path: PathBuf::from(
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/node",
+                ),
+                args: vec![
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/out/bootstrap-fork"
+                        .into(),
+                    "--type=extensionHost".into(),
+                ],
+            },
+            ProcessEntrySnapshot {
+                pid: 301,
+                ppid: Some(201),
+                name: "agy".into(),
+                exe_path: PathBuf::from("/home/dev/.vscode-server/extensions/google/bin/agy"),
+                args: vec!["--hub".into()],
+            },
+            // Remote Window 2 (Peer, Case 2 idle — shares multiplexer 100!)
+            ProcessEntrySnapshot {
+                pid: 202,
+                ppid: Some(100),
+                name: "node".into(),
+                exe_path: PathBuf::from(
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/node",
+                ),
+                args: vec![
+                    "/home/dev/.vscode-server/cli/servers/Stable-abc/server/out/bootstrap-fork"
+                        .into(),
+                    "--type=extensionHost".into(),
+                ],
+            },
+            ProcessEntrySnapshot {
+                pid: 302,
+                ppid: Some(202),
+                name: "agy".into(),
+                exe_path: PathBuf::from("/home/dev/.vscode-server/extensions/google/bin/agy"),
+                args: vec!["--hub".into()],
+            },
+            // Remote Window 3 (`~/.antigravity-server`, Peer, Case 1 active)
+            ProcessEntrySnapshot {
+                pid: 203,
+                ppid: Some(1),
+                name: "node".into(),
+                exe_path: PathBuf::from("/home/dev/.antigravity-server/bin/rev1/node"),
+                args: vec![
+                    "/home/dev/.antigravity-server/bin/rev1/out/bootstrap-fork".into(),
+                    "--type=extensionHost".into(),
+                ],
+            },
+            ProcessEntrySnapshot {
+                pid: 303,
+                ppid: Some(203),
+                name: "agy".into(),
+                exe_path: PathBuf::from("/home/dev/.antigravity-server/extensions/google/bin/agy"),
+                args: vec!["--hub".into()],
+            },
+        ];
+
+        let hubs = vec![
+            DiscoveredHub {
+                pid: 301,
+                ppid: Some(201),
+                http_port: port_1,
+                https_port: 0,
+                csrf_token: "csrf-r1".into(),
+                ls_version: Some("1.6.9".into()),
+                workspace_dir: None,
+            },
+            DiscoveredHub {
+                pid: 302,
+                ppid: Some(202),
+                http_port: port_2,
+                https_port: 0,
+                csrf_token: "csrf-r2".into(),
+                ls_version: Some("1.6.9".into()),
+                workspace_dir: None,
+            },
+            DiscoveredHub {
+                pid: 303,
+                ppid: Some(203),
+                http_port: port_3,
+                https_port: 0,
+                csrf_token: "csrf-r3".into(),
+                ls_version: Some("1.6.9".into()),
+                workspace_dir: None,
+            },
+        ];
+
+        let ops = Arc::new(RecordingReconnectOps {
+            entries,
+            ..Default::default()
+        });
+
+        let report = hot_reconnect_hub_list_with_timeout(
+            &hubs,
+            "new@gmail.com",
+            Some(201),
+            Duration::from_millis(250),
+            ops.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.outcome.mode, "hub_reconnected");
+        assert!(report.initiator_reconnect_required);
+
+        // Idle Remote Window 2 (302) adopted in-place via GetAuthStatus with 0 hub kills!
+        assert_eq!(counters_2.auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters_1.auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(counters_3.auth_calls.load(Ordering::SeqCst), 0);
+
+        let killed = ops.terminated_pids.lock().unwrap().clone();
+        assert_eq!(killed, vec![301, 303]);
+
+        // `.reconnect-peers.json` MUST scope strictly to Case 1 remote Extension Host PIDs (201, 203),
+        // NEVER leaking multiplexer PID 100 or idle Window 2 PID 202!
+        let notifications = ops.peer_notifications.lock().unwrap().clone();
+        assert_eq!(notifications.len(), 2);
+        assert_eq!(notifications[0], (vec![201], vec![201, 301]));
+        assert_eq!(notifications[1], (vec![203], vec![203, 303]));
+        for (roots, tree) in &notifications {
+            assert!(!roots.contains(&100) && !tree.contains(&100));
+            assert!(!roots.contains(&202) && !tree.contains(&202));
+        }
+
+        // Staggered checkpoints isolate cid_win1 vs cid_win3 cleanly
+        let checkpoints = ops.staggered_checkpoints.lock().unwrap().clone();
+        assert_eq!(
+            checkpoints,
+            vec![
+                (vec![cid_win1.to_string()], vec![cid_win3.to_string()]),
+                (vec![cid_win3.to_string()], vec![cid_win1.to_string()]),
+            ]
+        );
     }
 }

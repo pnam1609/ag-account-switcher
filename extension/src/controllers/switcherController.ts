@@ -44,9 +44,9 @@ import {
 import { ActivityExplorerPanel } from '../ui/activityExplorerPanel';
 import { SidebarProvider } from '../ui/sidebarProvider';
 import { pickPrimaryActiveAccount, SwitcherStatusBar } from '../ui/statusBar';
-import { appendSafeLog } from '../utils/logger';
+import { appendSafeLog, getRecentDiagnosticLogs } from '../utils/logger';
 import { openExternalUrl, writeClipboardText } from '../utils/sandboxEnv';
-import { redactSecrets } from '../utils/redact';
+import { redactDiagnosticReport, redactSecrets } from '../utils/redact';
 import { ConfigStore } from './configStore';
 
 function scoreAccountPct(value: number | undefined): number {
@@ -179,6 +179,7 @@ export class SwitcherController implements vscode.Disposable {
     public readonly output: vscode.OutputChannel,
   ) {
     this.statusBar.setAutoSwitchConfig(this.config.getAutoSwitchConfig());
+    this.statusBar.setStatusBarPool(this.config.getStatusBarPool());
 
     this.externalWatcher = new ExternalSyncWatcher(
       core,
@@ -222,6 +223,7 @@ export class SwitcherController implements vscode.Disposable {
       activeEmailRaw: activeEmail,
       switchingAccountId: this.switchingAccountId,
       pendingEmailRaw: this.pendingSwitchEmail,
+      accountLabels: this.config.getAccountLabels(),
     });
     return {
       accountCards,
@@ -1096,6 +1098,12 @@ export class SwitcherController implements vscode.Disposable {
       }
       void this.evaluateImmediateAutoSwitchPolicy();
     }
+    if (e.affectsConfiguration('antigravitySwitcher.statusBarPool')) {
+      this.statusBar.setStatusBarPool(this.config.getStatusBarPool());
+    }
+    if (e.affectsConfiguration('antigravitySwitcher.accountLabels')) {
+      this.pushSnapshots(true);
+    }
     if (e.affectsConfiguration('antigravitySwitcher.modelPricing')) {
       this.activityService.updateUserPricing(this.config.getModelPricing());
       if (this.lastActivity) {
@@ -1167,9 +1175,106 @@ export class SwitcherController implements vscode.Disposable {
   public handleCommandError(prefix: string, err: unknown): void {
     this.logError(prefix, err);
     const msg = redactSecrets(errorMessage(err));
-    void vscode.window.showErrorMessage(`${prefix}: ${msg}`, 'Show Output').then((btn) => {
-      if (btn === 'Show Output') this.output.show(true);
+    void Promise.resolve(
+      vscode.window.showErrorMessage(`${prefix}: ${msg}`, 'Copy Diagnostics', 'Show Output'),
+    ).then((btn) => {
+      if (btn === 'Copy Diagnostics') {
+        void vscode.commands.executeCommand('antigravitySwitcher.copyDiagnostics');
+      } else if (btn === 'Show Output') {
+        this.output.show(true);
+      }
     });
+  }
+
+  public async buildDiagnosticReport(extensionVersion = 'unknown'): Promise<string> {
+    const [pingRes, listRes, hubRes] = await Promise.all([
+      typeof this.core.ping === 'function'
+        ? this.core.ping(false).catch(() => null)
+        : Promise.resolve(null),
+      this.lastList
+        ? Promise.resolve(this.lastList)
+        : typeof this.core.list === 'function'
+          ? this.core.list().catch(() => null)
+          : Promise.resolve(null),
+      this.lastHubStatus
+        ? Promise.resolve(this.lastHubStatus)
+        : typeof this.core.hubStatus === 'function'
+          ? this.core.hubStatus(this.config.getWorkspaceDir()).catch(() => null)
+          : Promise.resolve(null),
+    ]);
+
+    const accounts = listRes?.accounts ?? [];
+    const totalAccounts = accounts.length;
+    const blockedAccounts = accounts.filter((a) =>
+      Boolean(a.disabled || a.banned || a.validation_blocked || a.quota?.is_forbidden),
+    ).length;
+    const healthyAccounts = Math.max(0, totalAccounts - blockedAccounts);
+
+    const clients = listRes?.clients;
+    const runningClients: string[] = [];
+    if (clients?.ide?.running) runningClients.push('ide');
+    if (clients?.classic?.running) runningClients.push('desktop');
+    if (clients?.agy?.running) runningClients.push('agy');
+
+    const hubCount = hubRes?.hubs?.length ?? 0;
+    const runningCascades = hubRes?.running_cascades?.length ?? 0;
+    const autoCfg = this.config.getAutoSwitchConfig();
+    const statusBarPool = this.config.getStatusBarPool();
+    const pollSeconds = Math.round(this.config.getPollIntervalMs() / 1000);
+    const syncWsl = this.config.getSyncWsl();
+    const cliSharedServer = this.config.getCliAutoEnableSharedServer();
+    const remoteName = vscode.env.remoteName || 'local';
+    const hostVersion = typeof vscode.version === 'string' && vscode.version ? vscode.version : 'unknown';
+    const coreSummary = pingRes
+      ? `v${pingRes.version} (${pingRes.os}/${pingRes.arch})`
+      : 'unavailable';
+
+    const recentLogs = getRecentDiagnosticLogs(40);
+    const logBlock =
+      recentLogs.length > 0 ? recentLogs.join('\n') : '(no recent diagnostic log entries)';
+
+    const rawReport = [
+      '### AG Account Switcher — Redacted Diagnostic Report',
+      '',
+      '- **OS / Arch:** `' + `${process.platform} (${process.arch}) · ${os.release()}` + '`',
+      '- **Host Editor:** `' + `${vscode.env.appName} ${hostVersion}` + '`',
+      '- **Remote:** `' + remoteName + '`',
+      '- **Extension / Core:** `' + `v${extensionVersion}` + '` / `' + coreSummary + '`',
+      '- **Vault Accounts (anonymized):** `total=' +
+        totalAccounts +
+        ', healthy=' +
+        healthyAccounts +
+        ', blocked=' +
+        blockedAccounts +
+        '`',
+      '- **Live Clients & Hubs:** `runningClients=' +
+        runningClients.length +
+        ' (' +
+        (runningClients.length > 0 ? runningClients.join(', ') : 'none') +
+        '), hubs=' +
+        hubCount +
+        ', runningCascades=' +
+        runningCascades +
+        '`',
+      '- **Active Settings:** `' +
+        `autoSwitchEnabled=${autoCfg.enabled}, autoSwitchPool=${autoCfg.pool}, statusBarPool=${statusBarPool}, quotaAlertThreshold=${autoCfg.threshold}, pollIntervalSeconds=${pollSeconds}, syncWsl=${syncWsl}, cliAutoEnableSharedServer=${cliSharedServer}` +
+        '`',
+      '',
+      '#### Recent Logs (last ' + recentLogs.length + ' lines, redacted)',
+      '```text',
+      logBlock,
+      '```',
+    ].join('\n');
+
+    const workspaceDirs = (vscode.workspace.workspaceFolders ?? [])
+      .map((f) => f.uri.fsPath)
+      .filter(Boolean);
+    const primaryWs = this.config.getWorkspaceDir();
+    if (primaryWs && !workspaceDirs.includes(primaryWs)) {
+      workspaceDirs.push(primaryWs);
+    }
+
+    return redactDiagnosticReport(rawReport, { workspaceDirs });
   }
 
   private schedulePolling(): void {

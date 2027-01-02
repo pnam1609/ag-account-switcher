@@ -21,7 +21,7 @@ Works across **VS Code, Antigravity IDE, Antigravity Desktop (`AG App`), and `ag
 | **Desktop (`AG App`), `agy` CLI & WSL2** | IDE-only or requires manual restarts | **Zero-interrupt sync + auto-resume** across IDE, Desktop, CLI & WSL2 |
 | **Stopped apps** | May unexpectedly launch closed apps | **Silent credential update** — stopped apps stay closed |
 | **API proxy & Google ToS safety** | Routes traffic through a local reverse proxy / MITM | **Zero Local API Proxy · Safe Native Local Auth** — updates official local client credentials directly |
-| **Token storage & footprint** | Plaintext JSON or background daemon | **HKDF + AES-256-GCM local vault + OS Keyring**, `0 MB` idle Rust core |
+| **Token storage & backups** | Plaintext JSON or background daemon | **HKDF + AES-256-GCM local vault, Argon2id encrypted portable backups & OS Keyring**, `0 MB` idle Rust core |
 
 ---
 
@@ -30,10 +30,10 @@ Works across **VS Code, Antigravity IDE, Antigravity Desktop (`AG App`), and `ag
 ### 1. Connect Your Accounts
 - Open the **AG Account Switcher** icon in the Activity Bar (or follow the native **Get Started with AG Account Switcher** walkthrough in VS Code's Welcome editor).
 - Click **Add Account (Google OAuth)** to sign in with Google, or click **Capture Current Account** to import your already signed-in Antigravity IDE / Desktop / Keyring session into the encrypted local vault (`~/.antigravity-switcher/`).
-- You can also import a refresh token (**Add by Token…**) or restore an archive (**Import Backup…**).
+- You can also import a refresh token (**Add by Token…**) or restore an encrypted/legacy backup archive (**Import Backup…**).
 
 ### 2. Switch in 1 Click or Enable Auto-Switch
-- Click **`⇄`** on any standby account card — or click the Status Bar item (`5h: 94% · 7d: 88%`) to open QuickPick. Idle editor windows adopt the new account silently in-place (`0` restarts); windows running an active AI task reconnect in `1–2s` and continue the turn automatically without touching your terminals.
+- Click **`⇄`** on any standby account card, click the Status Bar item (`5h: 94% · 7d: 88%`) to open QuickPick, or press **`Ctrl+Alt+Shift+A`** (`Cmd+Alt+Shift+A` on macOS) to rotate instantly to your healthiest standby account. Idle editor windows adopt the new account silently in-place (`0` restarts); windows running an active AI task reconnect in `1–2s` and continue the turn automatically without touching your terminals.
 - Toggle **Auto-Switch** in the Control Pod to rotate automatically when quota drops to `≤ 5%` (configurable in Settings).
 
 ### 3. Keep `agy` CLI Sessions Zero-Interrupt (Automatic)
@@ -59,25 +59,25 @@ Works across **VS Code, Antigravity IDE, Antigravity Desktop (`AG App`), and `ag
 ## Key Features
 
 - **Zero-Interrupt Switching & Active-Chat Auto-Resume (IDE, `AG App` & `agy` CLI)**:
-  - **VS Code & Antigravity IDE:** Switches accounts across all open windows without closing editors or interrupting terminals, tasks, or debug sessions. Idle windows switch silently in-place (`< 300ms`, `0` restarts), while active AI threads hot-reconnect in `1–2s` and continue streaming on the new account.
-  - **Antigravity Desktop (`AG App`) & `agy` CLI:** Open Desktop (`v2.42+`) windows and shared-server `agy` CLI sessions stay open and auto-resume active turns — while stopped apps receive silent credential updates without launching.
+  - **VS Code, Antigravity IDE & Remote-SSH / Dev Containers / Codespaces:** Switches accounts across all open local and remote windows without closing editors or interrupting terminals, tasks, or debug sessions. Idle windows switch silently in-place (`< 300ms`, `0` restarts), while active AI threads hot-reconnect in `1–2s` and continue streaming on the new account.
+  - **Antigravity Desktop (`AG App`) & `agy` CLI:** Open Desktop (`v2.42+`) windows and shared-server / `remote-control` `agy` CLI sessions stay open and auto-resume active turns — while stopped apps receive silent credential updates without launching.
 
   <details>
   <summary>How Zero-Interrupt Switching Works Under the Hood</summary>
 
   - **Idle instances (`Case 2`):** Switched silently in-place via `GetAuthStatus` (`0` hub kills, `0` extension restarts).
   - **Active-thread IDE windows (`Case 1`):** Recycles only that window's child `agy --hub` daemon, stamps staggered resume checkpoints via `cascade_resume.rs` across `agyhub_summaries_proto.pb` & `conversation_summaries.db`, and triggers `antigravity.reconnect` at `0ms` backoff.
-  - **Antigravity Desktop (`AG App` `v2.42+`):** Hot-restarts active child `language_server` instances using self-restart exit code `42` (`0ms` respawn, `0` crash-counter increments) with staggered resume checkpoints so `AG App` continues right inside `/c/<id>`.
-  - **`agy` CLI (`Shared Server`):** Hot-switches `agy server` daemons (`cli-server.json`) with checkpoints across `jetbox_summaries_proto.pb` & `conversation_summaries.db` so open terminal TUIs reconnect and keep streaming.
+  - **Antigravity Desktop (`AG App` `v2.42+`):** Hot-restarts active child `language_server` instances using self-restart exit code `42` on Windows (`0ms` respawn, `0` crash-counter increments) or graceful `SIGTERM` on macOS/Linux with staggered resume checkpoints so `AG App` continues right inside `/c/<id>`.
+  - **`agy` CLI (`Shared Server` & `remote-control`):** Hot-switches `agy server` / `agy remote-control` daemons (`cli-server.json`) with checkpoints across `jetbox_summaries_proto.pb` & `conversation_summaries.db` so open terminal TUIs reconnect and keep streaming.
   </details>
 
 - **Proactive Auto-Switch on Low Quota**: Rotates automatically to your healthiest standby account when remaining `5h` quota drops to or below your threshold (`0–50%`, monitoring `any`, `gemini`, or `claude`). Seamlessly continues active IDE, `AG App`, and shared-server `agy` CLI turns while failing closed on unmanaged standalone `agy --no-server` sessions (with a 60s cooldown).
-- **Minimalist 2-Tab Sidebar (`Accounts` & `Activity`)**: Distraction-free UI built exclusively with VS Code semantic & chart tokens (`Dark Modern`, `Light Modern`, `High Contrast Dark`, `High Contrast Light` — Gemini sky blue, Claude warm orange, right-aligned pastel tier pills, compact `[⋯]` card overflow menus for `Add OAuth Channel` (`Unified 2.40+ · Enterprise`), `Copy Refresh Token` & `Delete Account`, and a slim 2-icon header toolbar) responsive down to `240px`.
+- **Minimalist 2-Tab Sidebar (`Accounts` & `Activity`)**: Distraction-free UI built exclusively with VS Code semantic & chart tokens (`Dark Modern`, `Light Modern`, `High Contrast Dark`, `High Contrast Light` — Gemini sky blue, Claude warm orange, right-aligned pastel tier pills, optional short **Account Labels** + `6+` standby inline filter, compact `[⋯]` card overflow menus for `Add OAuth Channel` (`Unified 2.40+ · Enterprise`), `Set Label…`, `Copy Refresh Token` & `Delete Account`, and a slim 2-icon header toolbar) responsive down to `240px`.
 
 ![AG Account Switcher — 2-Tab Minimal Sidebar (Dark & Light Themes)](https://raw.githubusercontent.com/pnam1609/ag-account-switcher/main/docs/images/marketplace-hero-2tab.png)
 
-- **Glanceable Status Bar & Hover Tooltip**: Compact email-free Status Bar showing the custom app logo and Gemini `5h · 7d` quota (`5h: 94% · 7d: 88%`), with a streamlined read-only hover card displaying active email, tier badge, 4-theme `5h`/`7d` progress bars for **Gemini** and **Claude / 3P**, reset countdowns, and live runtime summary.
-- **Activity & Cost Explorer**: Track token consumption, cache hit ratio, daily rhythm charts, model-family breakdown, and estimated spend over `24h`, `7d`, `30d`, or `All`.
+- **Pool-Aware Status Bar, Burn-Rate Hover & 1-Keystroke Failover**: Compact email-free Status Bar configurable via `antigravitySwitcher.statusBarPool` (`auto`, `gemini`, `claude`, `both`, or `iconOnly`), automatically surfacing low/depleted Claude when monitoring `"any"`, paired with a 4-theme read-only hover card with **Gemini** & **Claude / 3P** `5h`/`7d` bars, reset timers, and burn-rate exhaustion ETA (`~42m left at current pace`). Rotate instantly with `Ctrl+Alt+Shift+A` (`Cmd+Alt+Shift+A` on macOS) or collect zero-secret bug reports via **`Report Issue (Redacted Diagnostics)…`**.
+- **Activity & Cost Explorer**: Track token consumption, cache hit ratio, daily rhythm charts, model-family breakdown, CSV/JSON export, and estimated spend over `24h`, `7d`, `30d`, or `All`.
 
 ![Activity & Cost Explorer Panel](https://raw.githubusercontent.com/pnam1609/ag-account-switcher/main/docs/images/marketplace-activity-explorer.png)
 
@@ -89,8 +89,10 @@ All commands are available from the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift
 
 | Command ID | Title | Description |
 | :--- | :--- | :--- |
-| `antigravitySwitcher.openQuickPick` | AG Switcher: Switch Account… | Opens the native QuickPick switcher from the Status Bar or Command Palette |
+| `antigravitySwitcher.openQuickPick` | AG Switcher: Switch Account… | Opens the pool-aware native QuickPick switcher from the Status Bar or Command Palette |
 | `antigravitySwitcher.switchAccount` | AG Switcher: Switch Account (Zero-Interrupt) | Syncs credentials across all clients (`VS Code / Antigravity IDE`, `Antigravity Desktop`, `agy CLI`, and `WSL`) and reconnects running hubs in-place |
+| `antigravitySwitcher.switchNextHealthy` | AG Switcher: Switch to Next Healthy Account | Rotates in 1 keystroke (`Ctrl+Alt+Shift+A` / `Cmd+Alt+Shift+A`) to the healthiest standby account for your monitored quota pool |
+| `antigravitySwitcher.setAccountLabel` | AG Switcher: Set Account Label… | Assigns or clears a short display alias (`<= 24` chars) for an account across Sidebar cards and QuickPick |
 | `antigravitySwitcher.addAccountOAuth` | AG Switcher: Add Account (Google OAuth) | Starts browser OAuth login with Remote/SSH manual callback URL paste support |
 | `antigravitySwitcher.addAccountByToken` | AG Switcher: Add Account by Token… | Imports an account from a refresh token or credential JSON (transmitted via `stdin`) |
 | `antigravitySwitcher.copyAccountToken` | AG Switcher: Copy Account Refresh Token | Copies an account's OAuth refresh token directly to the OS clipboard via the Rust core (`stdin`) with zero IPC exposure |
@@ -99,9 +101,11 @@ All commands are available from the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift
 | `antigravitySwitcher.refreshAll` | AG Switcher: Refresh Quotas & Status | Refreshes `5h`/`7d` quota windows and active client status |
 | `antigravitySwitcher.removeAccount` | AG Switcher: Remove Account | Deletes an account from the encrypted vault and suppresses auto-resurrection |
 | `antigravitySwitcher.openActivityExplorer` | AG Switcher: Open Activity & Cost Explorer | Opens the full-width Activity & Cost Explorer editor tab |
-| `antigravitySwitcher.exportBackup` | AG Switcher: Export Account Backup… | Exports vault accounts to a backup file |
-| `antigravitySwitcher.importBackup` | AG Switcher: Import Account Backup… | Restores accounts from a previously exported backup |
+| `antigravitySwitcher.exportBackup` | AG Switcher: Export Account Backup… | Exports vault accounts to an Argon2id + AES-256-GCM passphrase-encrypted portable backup file |
+| `antigravitySwitcher.importBackup` | AG Switcher: Import Account Backup… | Restores accounts from an encrypted (`v3`) or legacy (`v2`) backup file |
 | `antigravitySwitcher.openSettings` | AG Switcher: Open Switcher Settings | Opens VS Code Settings filtered to `antigravitySwitcher` |
+| `antigravitySwitcher.copyDiagnostics` | AG Switcher: Copy Redacted Diagnostic Report | Copies a zero-secret, PII-redacted Markdown diagnostic report (versions, anonymized counts, settings, last 40 redacted logs) to the clipboard |
+| `antigravitySwitcher.reportIssue` | AG Switcher: Report Issue (Redacted Diagnostics)… | Copies redacted diagnostics and opens VS Code's Issue Reporter (or prefilled GitHub Bug Report URL on custom forks) |
 
 ---
 
@@ -114,6 +118,8 @@ Configure behavior natively in VS Code Settings (`Settings` → search `antigrav
 | `antigravitySwitcher.quotaAlertThreshold` | `5` | Low-quota threshold (`0–50%`) for warning badges, toasts, and Auto-Switch triggers |
 | `antigravitySwitcher.autoSwitchEnabled` | `false` | Automatically rotate to the highest-quota healthy account when quota drops to or below threshold |
 | `antigravitySwitcher.autoSwitchPool` | `"any"` | Quota pool monitored by Auto-Switch: `"any"` (lowest of Gemini & Claude `5h`), `"gemini"`, or `"claude"` |
+| `antigravitySwitcher.statusBarPool` | `"auto"` | Status Bar quota display format: `"auto"` (tracks `autoSwitchPool` & surfaces low/depleted Claude under `"any"`), `"gemini"`, `"claude"`, `"both"` (`G xx% · C xx%`), or `"iconOnly"` |
+| `antigravitySwitcher.accountLabels` | `{}` | Optional short account aliases (`<= 24` chars) keyed by lowercase email address for Sidebar cards and QuickPick |
 | `antigravitySwitcher.pollIntervalSeconds` | `60` | Background quota and hub status refresh interval (`30–3600` seconds) |
 | `antigravitySwitcher.syncWsl` | `true` | On Windows, automatically synchronize credentials into running WSL distributions during switch |
 | `antigravitySwitcher.cliAutoEnableSharedServer` | `true` | Automatically configure `"sharedServer": "auto-start"` in `~/.gemini/antigravity-cli/settings.json` (only when unset) so open `agy` CLI terminal sessions switch and auto-resume active turns with zero interruption |
@@ -127,7 +133,7 @@ Configure behavior natively in VS Code Settings (`Settings` → search `antigrav
 ## Security & Privacy
 
 - **Zero Local API Proxy · Safe Native Local Auth:** Updates official local client credential stores directly — never intercepts or proxies API traffic.
-- **Encrypted Local Vault:** All OAuth tokens are encrypted at rest using **HKDF-SHA256 + AES-256-GCM (with profile-bound AAD)** inside `~/.antigravity-switcher/` (`0600` atomic writes on Unix + cross-process advisory locking).
+- **Encrypted Local Vault & Portable Backups:** All OAuth tokens are encrypted at rest using **HKDF-SHA256 + AES-256-GCM (with profile-bound AAD)** inside `~/.antigravity-switcher/` (`0600` atomic writes on Unix + cross-process advisory locking + unique per-vault `.machine-seed` in containers/VMs), and `Export Account Backup…` protects cross-machine backup files with **Argon2id + AES-256-GCM** passphrase encryption (zero plaintext tokens on disk).
 - **OS Keyring Integration:** Local client credentials use native OS keyrings (Windows Credential Manager, macOS Keychain, Linux `secret-tool`).
 - **Zero Secret Leakage:** Raw OAuth tokens are never passed in process `argv`, never emitted in JSON IPC responses, never logged, and never sent to Webviews.
 - **Strict Webview Isolation:** Webviews enforce a strict cryptographic `nonce` CSP with zero `'unsafe-inline'`.

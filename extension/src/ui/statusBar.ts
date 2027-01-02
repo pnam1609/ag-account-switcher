@@ -4,8 +4,10 @@ import type {
   AccountView,
   ActiveClientsStatus,
   AutoSwitchConfigView,
+  AutoSwitchPoolMode,
   ListResponse,
   LocalQuotaData,
+  StatusBarPoolMode,
 } from '../core/types';
 import { pickGeminiQuotaGroup } from '../shared/helpers';
 import {
@@ -39,6 +41,7 @@ export class SwitcherStatusBar implements vscode.Disposable {
   private lastPreferredTarget?: ClientTargetKey;
   private lastLocalData: LocalQuotaData | null = null;
   private autoSwitchConfig: AutoSwitchConfigView | null = null;
+  private statusBarPool: StatusBarPoolMode = 'auto';
   private loadingLabel: string | null = null;
 
   constructor() {
@@ -72,6 +75,13 @@ export class SwitcherStatusBar implements vscode.Disposable {
 
   public setAutoSwitchConfig(config: AutoSwitchConfigView | null): void {
     this.autoSwitchConfig = config;
+    if (this.lastState) {
+      this.render();
+    }
+  }
+
+  public setStatusBarPool(mode: StatusBarPoolMode): void {
+    this.statusBarPool = mode;
     if (this.lastState) {
       this.render();
     }
@@ -163,26 +173,30 @@ export class SwitcherStatusBar implements vscode.Disposable {
       return;
     }
 
-    // Status Bar always displays Gemini 5h & 7d by default (email omitted), and its background
-    // reflects Gemini 5h (plus blocked/forbidden states) so "5h: 94%" never turns amber confusingly.
     const groups = resolveEffectiveQuotaGroups(active, this.lastLocalData);
     const gemini = pickGeminiQuotaGroup(groups);
+    const claude = groups.find((g) => /claude|gpt|3p/i.test(g.shortName));
     const gemini5h = gemini?.fiveHour?.percentage ?? active.quota?.gemini_pct ?? undefined;
     const gemini7d = gemini?.weekly?.percentage ?? undefined;
+    const claude5h = claude?.fiveHour?.percentage ?? active.quota?.claude_pct ?? undefined;
+    const claude7d = claude?.weekly?.percentage ?? undefined;
 
-    const metricSegments: string[] = [];
-    if (gemini5h != null) metricSegments.push(`5h: ${gemini5h}%`);
-    if (gemini7d != null) metricSegments.push(`7d: ${gemini7d}%`);
-    const metricText =
-      metricSegments.length > 0
-        ? metricSegments.join(` ${MIDDLE_DOT} `)
-        : `5h: — ${MIDDLE_DOT} 7d: —`;
+    const autoPool: AutoSwitchPoolMode = this.autoSwitchConfig?.pool ?? 'any';
+    const { text, alertPct } = formatStatusBarQuotaDisplay({
+      mode: this.statusBarPool,
+      autoPool,
+      alertThreshold,
+      gemini5h,
+      gemini7d,
+      claude5h,
+      claude7d,
+    });
 
-    this.item.text = `${LOGO_ICON} ${metricText}`;
+    this.item.text = text;
 
-    if (gemini5h != null && gemini5h <= 0) {
+    if (alertPct != null && alertPct <= 0) {
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
-    } else if (gemini5h != null && gemini5h <= alertThreshold) {
+    } else if (alertPct != null && alertPct <= alertThreshold) {
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     } else {
       this.item.backgroundColor = undefined;
@@ -200,6 +214,98 @@ export class SwitcherStatusBar implements vscode.Disposable {
     this.themeListener?.dispose();
     this.item.dispose();
   }
+}
+
+function minDefined(a?: number, b?: number): number | undefined {
+  if (a != null && b != null) return Math.min(a, b);
+  return a ?? b;
+}
+
+function formatPoolMetricSegments(
+  fiveHour: number | undefined,
+  weekly: number | undefined,
+  prefix = '',
+): string {
+  const segs: string[] = [];
+  if (fiveHour != null) segs.push(`5h: ${fiveHour}%`);
+  if (weekly != null) segs.push(`7d: ${weekly}%`);
+  const body =
+    segs.length > 0 ? segs.join(` ${MIDDLE_DOT} `) : `5h: — ${MIDDLE_DOT} 7d: —`;
+  return prefix ? `${prefix} ${body}` : body;
+}
+
+function formatStatusBarQuotaDisplay(input: {
+  mode: StatusBarPoolMode;
+  autoPool: AutoSwitchPoolMode;
+  alertThreshold: number;
+  gemini5h?: number;
+  gemini7d?: number;
+  claude5h?: number;
+  claude7d?: number;
+}): { text: string; alertPct?: number } {
+  const { mode, autoPool, alertThreshold, gemini5h, gemini7d, claude5h, claude7d } = input;
+
+  if (mode === 'iconOnly') {
+    const alertPct =
+      autoPool === 'gemini'
+        ? gemini5h
+        : autoPool === 'claude'
+          ? claude5h
+          : minDefined(gemini5h, claude5h);
+    return { text: LOGO_ICON, alertPct };
+  }
+
+  if (mode === 'gemini') {
+    return {
+      text: `${LOGO_ICON} ${formatPoolMetricSegments(gemini5h, gemini7d)}`,
+      alertPct: gemini5h,
+    };
+  }
+
+  if (mode === 'claude') {
+    return {
+      text: `${LOGO_ICON} ${formatPoolMetricSegments(claude5h, claude7d, 'C')}`,
+      alertPct: claude5h,
+    };
+  }
+
+  if (mode === 'both') {
+    const gPart = gemini5h != null ? `G ${gemini5h}%` : 'G —';
+    const cPart = claude5h != null ? `C ${claude5h}%` : 'C —';
+    return {
+      text: `${LOGO_ICON} ${gPart} ${MIDDLE_DOT} ${cPart}`,
+      alertPct: minDefined(gemini5h, claude5h),
+    };
+  }
+
+  // Default `"auto"` mode: tracks `autoSwitchPool`
+  if (autoPool === 'gemini') {
+    return {
+      text: `${LOGO_ICON} ${formatPoolMetricSegments(gemini5h, gemini7d)}`,
+      alertPct: gemini5h,
+    };
+  }
+
+  if (autoPool === 'claude') {
+    return {
+      text: `${LOGO_ICON} ${formatPoolMetricSegments(claude5h, claude7d, 'C')}`,
+      alertPct: claude5h,
+    };
+  }
+
+  // `autoPool === 'any'`: surface Claude when strictly lower and low/depleted (or when Gemini is absent)
+  const claudeIsBottleneck =
+    claude5h != null &&
+    (gemini5h == null ||
+      (claude5h < gemini5h && (claude5h <= alertThreshold || claude5h <= 0)));
+  const text = claudeIsBottleneck
+    ? `${LOGO_ICON} ${formatPoolMetricSegments(claude5h, claude7d, 'C')}`
+    : `${LOGO_ICON} ${formatPoolMetricSegments(gemini5h, gemini7d)}`;
+
+  return {
+    text,
+    alertPct: minDefined(gemini5h, claude5h),
+  };
 }
 
 function getClientPriorityOrder(

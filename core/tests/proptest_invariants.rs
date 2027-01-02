@@ -23,7 +23,11 @@ use ag_switcher_core::targets::keyring_store::{
     build_standard_slot_wire, build_unified_slot_wire, parse_stored_grant_wire,
 };
 use ag_switcher_core::utils::redact::redact_secrets;
-use ag_switcher_core::vault::cipher::{is_sealed, open_secret, seal_secret};
+use ag_switcher_core::vault::cipher::{
+    is_sealed, open_portable_payload_fast_for_test, open_secret,
+    seal_portable_payload_fast_for_test, seal_secret, BackupPassphrase, PortableCipherError,
+    PORTABLE_CIPHER_HEADER,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use proptest::prelude::*;
 use prost::Message;
@@ -118,19 +122,64 @@ proptest! {
         let twice = redact_secrets(&once);
         prop_assert_eq!(twice, once, "redact_secrets must be idempotent on arbitrary input: {:?}", arbitrary);
 
-        // 2. Extended secret families (camelCase, escaped JSON, 1%2f%2f, code=4/ & code=4%2f)
+        // 2. Extended secret families (camelCase, escaped JSON, 1%2f%2f, code=4/ & code=4%2f, passphrase)
         let enc_rt = format!("1%2F%2F{}", enc_tail);
         let raw_code = format!("4/{}", code_tail);
         let enc_code = format!("4%2f{}", code_tail);
         let payload = format!(
-            r#"{{\"refreshToken\":\"{}\",\"csrfToken\":\"{}\"}} {} code={} code={} clientSecret={}"#,
-            camel_val, camel_val, enc_rt, raw_code, enc_code, camel_val
+            r#"{{\"refreshToken\":\"{}\",\"csrfToken\":\"{}\",\"passphrase\":\"{}\"}} {} code={} code={} clientSecret={}"#,
+            camel_val, camel_val, camel_val, enc_rt, raw_code, enc_code, camel_val
         );
         let cleaned = redact_secrets(&payload);
         prop_assert!(!cleaned.contains(&camel_val), "Leaked camelCase/escaped value: {}", cleaned);
         prop_assert!(!cleaned.contains(&enc_tail), "Leaked 1%2F%2F refresh token: {}", cleaned);
         prop_assert!(!cleaned.contains(&code_tail), "Leaked OAuth code: {}", cleaned);
         prop_assert_eq!(redact_secrets(&cleaned), cleaned, "Extended redaction must be idempotent");
+    }
+
+    #[test]
+    fn prop_portable_argon2id_archive_roundtrip_aad_binding_and_wrong_passphrase_rejection(
+        payload in "[A-Za-z0-9_./:+={}\"\\-,\\[\\] ]{1,256}|🔥開発[A-Za-z0-9]{4,40}فريق",
+        pass_a in "[A-Za-z0-9 !@#$%^&*_-]{8,32}|mậtkhẩu[0-9]{2,8}",
+        pass_b in "[A-Za-z0-9 !@#$%^&*_-]{8,32}|mậtkhẩu[0-9]{2,8}",
+    ) {
+        let bp_a = BackupPassphrase::new(pass_a.clone());
+        let bp_b = BackupPassphrase::new(pass_b.clone());
+
+        let enc_1 = seal_portable_payload_fast_for_test(payload.as_bytes(), &bp_a)
+            .expect("seal portable archive 1");
+        let enc_2 = seal_portable_payload_fast_for_test(payload.as_bytes(), &bp_a)
+            .expect("seal portable archive 2");
+
+        prop_assert!(enc_1.ciphertext.starts_with(PORTABLE_CIPHER_HEADER));
+        prop_assert_ne!(&enc_1.salt, &enc_2.salt, "Fresh OsRng salt required per export");
+        prop_assert_ne!(&enc_1.ciphertext, &enc_2.ciphertext, "Fresh OsRng nonce required per export");
+
+        let opened = open_portable_payload_fast_for_test(&enc_1, Some(&bp_a))
+            .expect("matching passphrase decrypts");
+        prop_assert_eq!(opened.as_slice(), payload.as_bytes());
+
+        // Missing passphrase MUST return PassphraseRequired
+        prop_assert!(matches!(
+            open_portable_payload_fast_for_test(&enc_1, None),
+            Err(PortableCipherError::PassphraseRequired(_))
+        ));
+
+        // Different passphrase MUST fail AEAD auth
+        if pass_a != pass_b {
+            prop_assert!(matches!(
+                open_portable_payload_fast_for_test(&enc_1, Some(&bp_b)),
+                Err(PortableCipherError::AuthenticationFailed(_))
+            ));
+        }
+
+        // Swapping salt header across two valid archives MUST fail AEAD auth
+        let mut tampered = enc_1.clone();
+        tampered.salt = enc_2.salt;
+        prop_assert!(matches!(
+            open_portable_payload_fast_for_test(&tampered, Some(&bp_a)),
+            Err(PortableCipherError::AuthenticationFailed(_))
+        ));
     }
 
     #[test]

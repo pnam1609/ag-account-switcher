@@ -96,6 +96,18 @@
         "icon": "$(arrow-swap)"
       },
       {
+        "command": "antigravitySwitcher.switchNextHealthy",
+        "category": "%command.category%",
+        "title": "%command.switchNextHealthy.title%",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "antigravitySwitcher.setAccountLabel",
+        "category": "%command.category%",
+        "title": "%command.setAccountLabel.title%",
+        "icon": "$(tag)"
+      },
+      {
         "command": "antigravitySwitcher.addAccountOAuth",
         "category": "%command.category%",
         "title": "%command.addAccountOAuth.title%",
@@ -156,9 +168,33 @@
         "command": "antigravitySwitcher.openSettings",
         "category": "%command.category%",
         "title": "%command.openSettings.title%"
+      },
+      {
+        "command": "antigravitySwitcher.copyDiagnostics",
+        "category": "%command.category%",
+        "title": "%command.copyDiagnostics.title%",
+        "icon": "$(output)"
+      },
+      {
+        "command": "antigravitySwitcher.reportIssue",
+        "category": "%command.category%",
+        "title": "%command.reportIssue.title%",
+        "icon": "$(bug)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "antigravitySwitcher.switchNextHealthy",
+        "key": "ctrl+alt+shift+a",
+        "mac": "cmd+alt+shift+a"
       }
     ],
     "menus": {
+      "issue/reporter": [
+        {
+          "command": "antigravitySwitcher.reportIssue"
+        }
+      ],
       "view/title": [
         {
           "command": "antigravitySwitcher.addAccountOAuth",
@@ -280,6 +316,28 @@
           "default": "any",
           "description": "%config.autoSwitchPool.description%"
         },
+        "antigravitySwitcher.statusBarPool": {
+          "type": "string",
+          "scope": "application",
+          "enum": [
+            "auto",
+            "gemini",
+            "claude",
+            "both",
+            "iconOnly"
+          ],
+          "default": "auto",
+          "description": "%config.statusBarPool.description%"
+        },
+        "antigravitySwitcher.accountLabels": {
+          "type": "object",
+          "scope": "application",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "%config.accountLabels.description%"
+        },
         "antigravitySwitcher.pollIntervalSeconds": {
           "type": "number",
           "scope": "application",
@@ -390,7 +448,9 @@
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.90.0",
     "@vscode/test-electron": "^2.5.2",
+    "@vscode/vsce": "4.1.1",
     "esbuild": "^0.24.2",
+    "ovsx": "1.5.0",
     "typescript": "^5.7.2"
   }
 }

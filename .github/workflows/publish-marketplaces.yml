@@ -32,10 +32,6 @@ concurrency:
   group: publish-marketplaces-${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || inputs.tag || 'latest' }}
   cancel-in-progress: false
 
-env:
-  VSCE_CLI: "@vscode/vsce@4.1.1"
-  OVSX_CLI: "ovsx@1.5.0"
-
 jobs:
   resolve-release:
     name: Resolve GitHub Release Tag
@@ -115,11 +111,21 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve-release.outputs.tag }}
+
       - name: Setup Node.js 22
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           package-manager-cache: false
+
+      - name: Install lockfile-pinned Marketplace CLIs
+        working-directory: extension
+        shell: bash
+        run: npm ci --ignore-scripts
 
       - name: Download release VSIXs & verify SHA256SUMS.txt
         shell: bash
@@ -136,7 +142,7 @@ jobs:
             --pattern 'SHA256SUMS.txt'
           (
             cd release-assets
-            sha256sum -c SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt --ignore-missing
             ls -lh *.vsix
           )
 
@@ -183,7 +189,7 @@ jobs:
           for attempt in 1 2 3; do
             echo "VS Code Marketplace publish attempt ${attempt}/3 for ${RELEASE_TAG} (${#VSIXS[@]} platform VSIXs)..."
             set +e
-            npx --yes "${VSCE_CLI}" publish --no-dependencies --skip-duplicate --packagePath "${VSIXS[@]}" 2>&1 | tee "${LOG_FILE}"
+            npx --prefix extension --no-install vsce publish --no-dependencies --skip-duplicate --packagePath "${VSIXS[@]}" 2>&1 | tee "${LOG_FILE}"
             STATUS=${PIPESTATUS[0]}
             set -e
 
@@ -221,11 +227,21 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve-release.outputs.tag }}
+
       - name: Setup Node.js 22
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           package-manager-cache: false
+
+      - name: Install lockfile-pinned Marketplace CLIs
+        working-directory: extension
+        shell: bash
+        run: npm ci --ignore-scripts
 
       - name: Check Open VSX registry maintenance notice
         shell: bash
@@ -255,7 +271,7 @@ jobs:
             --pattern 'SHA256SUMS.txt'
           (
             cd release-assets
-            sha256sum -c SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt --ignore-missing
             ls -lh *.vsix
           )
 
@@ -299,7 +315,7 @@ jobs:
             for attempt in 1 2 3; do
               echo "Open VSX publish attempt ${attempt}/3 for ${RELEASE_TAG}: ${vsix}..."
               set +e
-              npx --yes "${OVSX_CLI}" publish --skip-duplicate --packagePath "${vsix}" 2>&1 | tee "${LOG_FILE}"
+              npx --prefix extension --no-install ovsx publish --skip-duplicate --packagePath "${vsix}" 2>&1 | tee "${LOG_FILE}"
               STATUS=${PIPESTATUS[0]}
               set -e
 

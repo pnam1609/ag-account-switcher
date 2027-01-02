@@ -101,7 +101,10 @@ e2e.describe('11 — Zero-Interrupt AG App (DesktopApp Exit-42) & agy CLI Shared
       expect(afterActiveDesktop.exitHistory![0].exitCode).toBe(42);
       expect(afterActiveDesktop.exitHistory![0].exitSignal).toBeNull();
     } else {
-      expect(afterActiveDesktop.exitHistory![0].exitSignal).toBe('SIGKILL');
+      // Unix sends SIGTERM first (bounded 400ms grace before SIGKILL fallback), so
+      // `fake-agy-hub.mjs` traps SIGTERM cleanly (cleanup + exit 0) instead of raw SIGKILL.
+      expect(afterActiveDesktop.exitHistory![0].exitCode).toBe(0);
+      expect(afterActiveDesktop.exitHistory![0].exitSignal).toBeNull();
     }
 
     // DesktopApp MUST be excluded from IDE `.reconnect-peers.json` and trigger 0 IDE reconnects

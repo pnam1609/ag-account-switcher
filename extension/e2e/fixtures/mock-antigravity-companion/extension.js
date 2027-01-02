@@ -158,6 +158,8 @@ async function resetExtensionSettings(overrides = {}) {
     autoSwitchEnabled: false,
     quotaAlertThreshold: 10,
     autoSwitchPool: 'any',
+    statusBarPool: 'auto',
+    accountLabels: {},
     pollIntervalSeconds: 60,
     syncWsl: true,
     cliAutoEnableSharedServer: true,
