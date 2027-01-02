@@ -25,7 +25,7 @@ fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let json_mode = raw_args.iter().any(|a| a == "--json");
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {

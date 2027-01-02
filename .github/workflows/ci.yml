@@ -99,11 +99,11 @@ jobs:
 
       - name: Lint (cargo clippy -D warnings)
         working-directory: core
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run Rust test suite
         working-directory: core
-        run: cargo test
+        run: cargo test --locked
 
       - name: Verify headless Linux file-fallback & 0600 permissions without D-Bus
         if: runner.os == 'Linux'
@@ -112,7 +112,7 @@ jobs:
         run: |
           set -euo pipefail
           env -u DBUS_SESSION_BUS_ADDRESS -u DISPLAY -u WAYLAND_DISPLAY \
-            cargo test --test vscdb_and_keyring_targets --test cli_contract
+            cargo test --locked --test vscdb_and_keyring_targets --test cli_contract
 
       - name: Setup Node.js 22 (macOS Suite A & Real-VS-Code E2E)
         if: runner.os == 'macOS'
@@ -152,7 +152,7 @@ jobs:
           # shellcheck disable=SC2086
           security list-keychains -d user -s "${TEMP_KC}" ${ORIG_KCS}
 
-          (cd core && cargo test --lib targets::keyring_store)
+          (cd core && cargo test --locked --lib targets::keyring_store)
 
           mkdir -p extension/bin
           cp core/target/debug/ag-switcher-core extension/bin/ag-switcher-core
@@ -241,7 +241,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd core && cargo build --release)
+          (cd core && cargo build --locked --release)
+          rm -rf extension/bin
           mkdir -p extension/bin
           if [ "${RUNNER_OS}" = "Windows" ]; then
             cp core/target/release/ag-switcher-core.exe extension/bin/ag-switcher-core.exe
