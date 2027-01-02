@@ -5926,21 +5926,408 @@ async function runSuiteA() {
     const dependabotPath = path.join(repoRoot, '.github', 'dependabot.yml');
     assert.ok(existsExactCase(dependabotPath), '.github/dependabot.yml must exist');
     const dependabotRaw = fs.readFileSync(dependabotPath, 'utf8');
-    for (const expectedSnippet of [
-      'package-ecosystem: "cargo"',
-      'directory: "/core"',
-      'package-ecosystem: "npm"',
-      'directory: "/extension"',
-      'package-ecosystem: "github-actions"',
-      'directory: "/"',
-      'target-branch: "develop"',
-      'default-days: 5',
-    ]) {
-      assert.ok(
-        dependabotRaw.includes(expectedSnippet),
-        `.github/dependabot.yml must contain ${expectedSnippet}`,
+
+    const parseDependabotYaml = (raw) => {
+      const stripInlineComment = (str) => {
+        let inSingle = false;
+        let inDouble = false;
+        let escaped = false;
+        for (let i = 0; i < str.length; i++) {
+          const ch = str[i];
+          if (inDouble) {
+            if (escaped) {
+              escaped = false;
+            } else if (ch === '\\') {
+              escaped = true;
+            } else if (ch === '"') {
+              inDouble = false;
+            }
+            continue;
+          }
+          if (ch === "'") {
+            inSingle = !inSingle;
+          } else if (ch === '"' && !inSingle) {
+            inDouble = true;
+          } else if (ch === '#' && !inSingle && (i === 0 || /\s/.test(str[i - 1]))) {
+            return str.slice(0, i).trimEnd();
+          }
+        }
+        return str.trimEnd();
+      };
+
+      const parseScalar = (rawVal, lineNo) => {
+        const val = rawVal.trim();
+        if (val.length === 0) {
+          throw new Error(`.github/dependabot.yml:${lineNo}: unexpected empty scalar value`);
+        }
+        if (val.startsWith('[')) {
+          if (!val.endsWith(']')) {
+            throw new Error(`.github/dependabot.yml:${lineNo}: unclosed YAML flow sequence: ${val}`);
+          }
+          const inner = val.slice(1, -1).trim();
+          if (inner.length === 0) return [];
+          const items = [];
+          let cur = '';
+          let inSingle = false;
+          let inDouble = false;
+          let escaped = false;
+          for (let i = 0; i < inner.length; i++) {
+            const ch = inner[i];
+            if (inDouble) {
+              cur += ch;
+              if (escaped) {
+                escaped = false;
+              } else if (ch === '\\') {
+                escaped = true;
+              } else if (ch === '"') {
+                inDouble = false;
+              }
+              continue;
+            }
+            if (ch === "'") {
+              inSingle = !inSingle;
+              cur += ch;
+            } else if (ch === '"' && !inSingle) {
+              inDouble = true;
+              cur += ch;
+            } else if (ch === ',' && !inSingle) {
+              items.push(parseScalar(cur, lineNo));
+              cur = '';
+            } else {
+              cur += ch;
+            }
+          }
+          if (inSingle || inDouble) {
+            throw new Error(`.github/dependabot.yml:${lineNo}: unterminated quote in flow sequence: ${val}`);
+          }
+          items.push(parseScalar(cur, lineNo));
+          return items;
+        }
+        if (val.startsWith('"')) {
+          if (val.length < 2 || !val.endsWith('"')) {
+            throw new Error(`.github/dependabot.yml:${lineNo}: unterminated double-quoted string: ${val}`);
+          }
+          return JSON.parse(val);
+        }
+        if (val.startsWith("'")) {
+          if (val.length < 2 || !val.endsWith("'")) {
+            throw new Error(`.github/dependabot.yml:${lineNo}: unterminated single-quoted string: ${val}`);
+          }
+          return val.slice(1, -1).replace(/''/g, "'");
+        }
+        if (/^-?\d+$/.test(val)) {
+          return Number.parseInt(val, 10);
+        }
+        if (val === 'true') return true;
+        if (val === 'false') return false;
+        return val;
+      };
+
+      const parseKeyVal = (text, lineNo) => {
+        const match = /^([A-Za-z0-9_-]+)\s*:(?:\s*(.*))?$/.exec(text);
+        if (!match) {
+          throw new Error(`.github/dependabot.yml:${lineNo}: malformed YAML mapping entry: ${text}`);
+        }
+        return { key: match[1], rawVal: (match[2] ?? '').trim() };
+      };
+
+      const setUniqueKey = (obj, key, val, lineNo) => {
+        if (Object.prototype.hasOwnProperty.call(obj, key)) {
+          throw new Error(`.github/dependabot.yml:${lineNo}: duplicate YAML key "${key}"`);
+        }
+        obj[key] = val;
+      };
+
+      const doc = {};
+      let inUpdates = false;
+      let currentUpdate = null;
+      let currentSection = null;
+      let currentIgnoreItem = null;
+      let currentIgnoreListKey = null;
+
+      const lines = raw.split(/\r?\n/);
+      for (let idx = 0; idx < lines.length; idx++) {
+        const lineNo = idx + 1;
+        const original = lines[idx];
+        const leadingWs = /^([ \t]*)/.exec(original)[1];
+        if (leadingWs.includes('\t')) {
+          throw new Error(`.github/dependabot.yml:${lineNo}: tabs are forbidden in YAML indentation`);
+        }
+        const cleaned = stripInlineComment(original);
+        if (cleaned.trim().length === 0) continue;
+
+        const indent = leadingWs.length;
+        const trimmed = cleaned.trim();
+
+        if (indent === 0) {
+          currentUpdate = null;
+          currentSection = null;
+          currentIgnoreItem = null;
+          currentIgnoreListKey = null;
+          const { key, rawVal } = parseKeyVal(trimmed, lineNo);
+          if (key === 'updates' && rawVal === '') {
+            setUniqueKey(doc, 'updates', [], lineNo);
+            inUpdates = true;
+          } else {
+            inUpdates = false;
+            setUniqueKey(doc, key, parseScalar(rawVal, lineNo), lineNo);
+          }
+          continue;
+        }
+
+        if (!inUpdates) {
+          throw new Error(`.github/dependabot.yml:${lineNo}: unexpected indented line outside updates: ${trimmed}`);
+        }
+
+        if (indent === 2 && trimmed.startsWith('- ')) {
+          currentUpdate = {};
+          currentSection = null;
+          currentIgnoreItem = null;
+          currentIgnoreListKey = null;
+          doc.updates.push(currentUpdate);
+          const { key, rawVal } = parseKeyVal(trimmed.slice(2).trim(), lineNo);
+          setUniqueKey(currentUpdate, key, parseScalar(rawVal, lineNo), lineNo);
+          continue;
+        }
+
+        if (!currentUpdate) {
+          throw new Error(`.github/dependabot.yml:${lineNo}: indented entry without parent update item`);
+        }
+
+        if (indent === 4) {
+          currentSection = null;
+          currentIgnoreItem = null;
+          currentIgnoreListKey = null;
+          const { key, rawVal } = parseKeyVal(trimmed, lineNo);
+          if (rawVal === '') {
+            if (key === 'labels') {
+              const arr = [];
+              setUniqueKey(currentUpdate, key, arr, lineNo);
+              currentSection = { kind: 'string-list', key, target: arr };
+            } else if (key === 'ignore') {
+              const arr = [];
+              setUniqueKey(currentUpdate, key, arr, lineNo);
+              currentSection = { kind: 'ignore-list', key, target: arr };
+            } else {
+              const obj = {};
+              setUniqueKey(currentUpdate, key, obj, lineNo);
+              currentSection = { kind: 'map', key, target: obj };
+            }
+          } else {
+            setUniqueKey(currentUpdate, key, parseScalar(rawVal, lineNo), lineNo);
+          }
+          continue;
+        }
+
+        if (indent === 6 && currentSection) {
+          currentIgnoreListKey = null;
+          if (currentSection.kind === 'map') {
+            const { key, rawVal } = parseKeyVal(trimmed, lineNo);
+            setUniqueKey(currentSection.target, key, parseScalar(rawVal, lineNo), lineNo);
+            continue;
+          }
+          if (currentSection.kind === 'string-list') {
+            if (!trimmed.startsWith('- ')) {
+              throw new Error(`.github/dependabot.yml:${lineNo}: expected list item under "${currentSection.key}"`);
+            }
+            currentSection.target.push(parseScalar(trimmed.slice(2), lineNo));
+            continue;
+          }
+          if (currentSection.kind === 'ignore-list') {
+            if (!trimmed.startsWith('- ')) {
+              throw new Error(`.github/dependabot.yml:${lineNo}: expected ignore list item starting with "- "`);
+            }
+            currentIgnoreItem = {};
+            currentSection.target.push(currentIgnoreItem);
+            const { key, rawVal } = parseKeyVal(trimmed.slice(2).trim(), lineNo);
+            if (rawVal === '') {
+              const arr = [];
+              setUniqueKey(currentIgnoreItem, key, arr, lineNo);
+              currentIgnoreListKey = key;
+            } else {
+              setUniqueKey(currentIgnoreItem, key, parseScalar(rawVal, lineNo), lineNo);
+            }
+            continue;
+          }
+        }
+
+        if (indent === 8 && currentSection?.kind === 'ignore-list' && currentIgnoreItem) {
+          if (trimmed.startsWith('- ')) {
+            if (!currentIgnoreListKey || !Array.isArray(currentIgnoreItem[currentIgnoreListKey])) {
+              throw new Error(`.github/dependabot.yml:${lineNo}: unexpected sequence item inside ignore entry`);
+            }
+            currentIgnoreItem[currentIgnoreListKey].push(parseScalar(trimmed.slice(2), lineNo));
+            continue;
+          }
+          currentIgnoreListKey = null;
+          const { key, rawVal } = parseKeyVal(trimmed, lineNo);
+          if (rawVal === '') {
+            const arr = [];
+            setUniqueKey(currentIgnoreItem, key, arr, lineNo);
+            currentIgnoreListKey = key;
+          } else {
+            setUniqueKey(currentIgnoreItem, key, parseScalar(rawVal, lineNo), lineNo);
+          }
+          continue;
+        }
+
+        if (indent === 10 && currentSection?.kind === 'ignore-list' && currentIgnoreItem && currentIgnoreListKey) {
+          if (!trimmed.startsWith('- ')) {
+            throw new Error(
+              `.github/dependabot.yml:${lineNo}: expected sequence item under ignore.${currentIgnoreListKey}`,
+            );
+          }
+          currentIgnoreItem[currentIgnoreListKey].push(parseScalar(trimmed.slice(2), lineNo));
+          continue;
+        }
+
+        throw new Error(`.github/dependabot.yml:${lineNo}: unexpected YAML indentation (${indent}): ${trimmed}`);
+      }
+      return doc;
+    };
+
+    // Negative parser contract checks (ensure malformed YAML cannot pass silently)
+    assert.throws(
+      () => parseDependabotYaml('version: 2\nupdates:\n\t- package-ecosystem: "npm"\n'),
+      /tabs are forbidden/,
+      'Dependabot YAML parser must reject tab indentation',
+    );
+    assert.throws(
+      () =>
+        parseDependabotYaml(
+          'version: 2\nupdates:\n  - package-ecosystem: "cargo"\n    ignore:\n      - dependency-name: "hkdf"\n        versions: [">= 0.13.0"\n',
+        ),
+      /unclosed YAML flow sequence/,
+      'Dependabot YAML parser must reject unclosed flow sequences',
+    );
+    assert.throws(
+      () =>
+        parseDependabotYaml(
+          'version: 2\nupdates:\n  - package-ecosystem: "npm"\n    target-branch: "develop"\n    target-branch: "main"\n',
+        ),
+      /duplicate YAML key/,
+      'Dependabot YAML parser must reject duplicate keys',
+    );
+
+    const dependabotDoc = parseDependabotYaml(dependabotRaw);
+    assert.equal(dependabotDoc.version, 2, '.github/dependabot.yml must declare version: 2');
+    assert.ok(
+      Array.isArray(dependabotDoc.updates) && dependabotDoc.updates.length >= 3,
+      '.github/dependabot.yml must configure updates for cargo, npm, and github-actions',
+    );
+
+    const updatesByEcosystem = new Map();
+    const validUpdateTypes = new Set([
+      'version-update:semver-major',
+      'version-update:semver-minor',
+      'version-update:semver-patch',
+    ]);
+    for (const entry of dependabotDoc.updates) {
+      const eco = entry['package-ecosystem'];
+      assert.ok(typeof eco === 'string' && eco.length > 0, '.github/dependabot.yml update entry must set package-ecosystem');
+      assert.equal(
+        updatesByEcosystem.has(eco),
+        false,
+        `.github/dependabot.yml must not declare duplicate package-ecosystem "${eco}"`,
       );
+      updatesByEcosystem.set(eco, entry);
+      assert.equal(
+        entry['target-branch'],
+        'develop',
+        `.github/dependabot.yml (${eco}) must set target-branch: "develop"`,
+      );
+      assert.equal(
+        entry.cooldown?.['default-days'],
+        5,
+        `.github/dependabot.yml (${eco}) must configure cooldown.default-days: 5`,
+      );
+      assert.equal(
+        entry.schedule?.interval,
+        'weekly',
+        `.github/dependabot.yml (${eco}) must configure schedule.interval: "weekly"`,
+      );
+      if (entry.ignore !== undefined) {
+        const validIgnoreKeys = new Set(['dependency-name', 'versions', 'update-types']);
+        assert.ok(Array.isArray(entry.ignore), `.github/dependabot.yml (${eco}) ignore must be a list`);
+        for (const rule of entry.ignore) {
+          for (const ruleKey of Object.keys(rule)) {
+            assert.ok(
+              validIgnoreKeys.has(ruleKey),
+              `.github/dependabot.yml (${eco}) ignore rule contains unsupported key "${ruleKey}"`,
+            );
+          }
+          assert.ok(
+            typeof rule['dependency-name'] === 'string' && rule['dependency-name'].length > 0,
+            `.github/dependabot.yml (${eco}) ignore rule must specify dependency-name`,
+          );
+          const hasVersions = Array.isArray(rule.versions) && rule.versions.length > 0;
+          const hasUpdateTypes = Array.isArray(rule['update-types']) && rule['update-types'].length > 0;
+          assert.ok(
+            hasVersions || hasUpdateTypes,
+            `.github/dependabot.yml (${eco}) ignore rule for "${rule['dependency-name']}" must specify versions or update-types`,
+          );
+          if (hasVersions) {
+            for (const ver of rule.versions) {
+              assert.ok(
+                typeof ver === 'string' && ver.trim().length > 0,
+                `.github/dependabot.yml (${eco}) ignore rule for "${rule['dependency-name']}" must use non-empty string versions`,
+              );
+            }
+          }
+          if (hasUpdateTypes) {
+            for (const ut of rule['update-types']) {
+              assert.ok(
+                validUpdateTypes.has(ut),
+                `.github/dependabot.yml (${eco}) ignore rule for "${rule['dependency-name']}" uses unsupported update-type "${ut}"`,
+              );
+            }
+          }
+        }
+      }
     }
+
+    const cargoUpdate = updatesByEcosystem.get('cargo');
+    const npmUpdate = updatesByEcosystem.get('npm');
+    const actionsUpdate = updatesByEcosystem.get('github-actions');
+    assert.ok(cargoUpdate && cargoUpdate.directory === '/core', '.github/dependabot.yml must configure cargo at /core');
+    assert.ok(npmUpdate && npmUpdate.directory === '/extension', '.github/dependabot.yml must configure npm at /extension');
+    assert.ok(
+      actionsUpdate && actionsUpdate.directory === '/',
+      '.github/dependabot.yml must configure github-actions at /',
+    );
+
+    const findIgnoreRule = (updateEntry, depName) =>
+      (updateEntry.ignore || []).find((rule) => rule['dependency-name'] === depName);
+
+    const hkdfIgnore = findIgnoreRule(cargoUpdate, 'hkdf');
+    assert.ok(
+      hkdfIgnore && Array.isArray(hkdfIgnore.versions) && hkdfIgnore.versions.includes('>= 0.13.0'),
+      '.github/dependabot.yml (cargo) must ignore hkdf versions >= 0.13.0 (RustCrypto digest 0.11 incompatibility)',
+    );
+    const sha2Ignore = findIgnoreRule(cargoUpdate, 'sha2');
+    assert.ok(
+      sha2Ignore && Array.isArray(sha2Ignore.versions) && sha2Ignore.versions.includes('>= 0.11.0'),
+      '.github/dependabot.yml (cargo) must ignore sha2 versions >= 0.11.0 (RustCrypto digest 0.11 incompatibility)',
+    );
+
+    const typesNodeIgnore = findIgnoreRule(npmUpdate, '@types/node');
+    assert.ok(
+      typesNodeIgnore &&
+        ((Array.isArray(typesNodeIgnore['update-types']) &&
+          typesNodeIgnore['update-types'].includes('version-update:semver-major')) ||
+          (Array.isArray(typesNodeIgnore.versions) && typesNodeIgnore.versions.includes('>= 23.0.0'))),
+      '.github/dependabot.yml (npm) must ignore @types/node major updates (semver-major or >= 23.0.0) to match Node 22 runtime',
+    );
+    const testElectronIgnore = findIgnoreRule(npmUpdate, '@vscode/test-electron');
+    assert.ok(
+      testElectronIgnore && Array.isArray(testElectronIgnore.versions) && testElectronIgnore.versions.includes('>= 4.0.0'),
+      '.github/dependabot.yml (npm) must ignore @vscode/test-electron versions >= 4.0.0 (requires Node >= 24.5)',
+    );
+    const typescriptIgnore = findIgnoreRule(npmUpdate, 'typescript');
+    assert.ok(
+      typescriptIgnore && Array.isArray(typescriptIgnore.versions) && typescriptIgnore.versions.includes('>= 7.0.0'),
+      '.github/dependabot.yml (npm) must ignore typescript versions >= 7.0.0 (requires tsconfig migration)',
+    );
 
     const denyTomlPath = path.join(repoRoot, 'core', 'deny.toml');
     assert.ok(existsExactCase(denyTomlPath), 'core/deny.toml must exist');
