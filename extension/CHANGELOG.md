@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Passphrase-Encrypted Cross-Machine Portable Backups (`Argon2id` + `AES-256-GCM`):**
+  - Upgraded `Antigravity: Export Account Backup…` (`export-backup`) to encrypt the entire backup archive (`ag-account-switcher-archive-v3-encrypted` / `agsv3p:`) using **Argon2id** (`64 MiB`, `t=3`, `p=1`, fresh 16-byte `OsRng` salt) + **AES-256-GCM** (fresh 12-byte nonce and canonical KDF-header AAD) with atomic `0600` file permissions — eliminating plaintext OAuth tokens in backup files while enabling safe cross-machine restore.
+  - Added native VS Code password InputBox prompts (passphrase + confirmation on export, minimum `8` characters; passphrase prompt with **Try Again** retry on encrypted import) delivering passphrases strictly over `stdin` (`{"passphrase":"..."}`, zero secrets in CLI `argv`, zeroized in Rust memory), while preserving seamless zero-prompt restore for legacy `ag-account-switcher-archive-v2` backups.
 - **Remote-SSH, Dev Containers & GitHub Codespaces Multi-Window Hot-Reconnect & `agy remote-control` (`v1.6.0+`) Parity:**
   - Classified headless Linux remote Extension Host `node` processes (`~/.vscode-server`, `~/.antigravity-server`, `~/.cursor-server`, `~/.windsurf-server`, `~/.vscodium-server`, `/vscode/vscode-server` with `--type=extensionHost` or `bootstrap-fork`, excluding `ptyHost` / `fileWatcher` / shared `server-main.js`) as independent per-window `HubHostKind::IdeWindow` hosts (`window_host_pid` scoped strictly to each remote Extension Host PID), enabling isolated `Case 1` / `Case 2` switching and scoped `.reconnect-peers.json` peer hot-reconnect across multiple Remote-SSH / DevContainer windows.
   - Added full `agy remote-control` (`v1.6.0+`) managed daemon parity across Host and WSL2 `/proc` guards (`start|run|serve` daemons and `stop|status|restart` management commands no longer falsely abort `--auto` switches while `--no-server` and interactive standalone sessions remain fail-closed) and preserved `remote-control start` respawn mode across `Case 1` CLI daemon restarts.
@@ -60,6 +63,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- **Per-Vault Container/VM Seed Fallback & Backup Passphrase Hygiene:**
+  - Replaced the shared static fallback seed when `machine_uid` is empty or unavailable in containers/VMs with an atomically created per-vault 32-byte random `.machine-seed` (`0600` on Unix) under `.vault.lock`, with transparent read-and-re-seal migration for existing container profiles.
+  - Explicitly rejected `--passphrase` flags on CLI `argv`, enforced safe Argon2id parameter bounds (`19 MiB–256 MiB`) and transactional pre-lock decryption validation on import, and extended Rust + TypeScript secret redaction parity to cover `passphrase` key-value pairs.
 - **Locked Supply-Chain Packaging, Default-Deny `.vscodeignore` & Zero-`argv` PAT Publishing:**
   - Eliminated live `npx --yes` network downloads from CI/release packaging and publishing by pinning `@vscode/vsce` (`4.1.1`) and `ovsx` (`1.5.0`) in `extension/package.json` / `extension/package-lock.json` (`npm ci --ignore-scripts` + `npx --no-install`), enforcing `--locked` across all Cargo CI/release builds and `Cargo.lock` version sync in `scripts/release.mjs`, and passing `VSCE_PAT` / `OVSX_PAT` strictly via environment variables (zero `--pat` / `-p` CLI `argv` flags).
   - Hardened `extension/.vscodeignore` to a strict default-deny allowlist (`**`), cleaned `extension/bin/` prior to every binary staging step, and added `rust-toolchain.toml`, `core/deny.toml`, and `.github/dependabot.yml` (5-day dependency cooldown across Cargo, npm, and GitHub Actions).

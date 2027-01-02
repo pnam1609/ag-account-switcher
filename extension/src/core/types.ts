@@ -414,6 +414,12 @@ export interface QuotaRefreshReport {
   results: Array<QuotaRefreshItem>;
 }
 
+export interface BackupExportReport {
+  encrypted?: boolean;
+  count: number;
+  path: string;
+}
+
 export interface ImportSummary {
   warnings: Array<string>;
   skipped: number;

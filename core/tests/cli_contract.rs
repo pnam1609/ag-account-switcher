@@ -130,19 +130,38 @@ fn cli_ping_list_backup_remove_and_redacted_account_views() {
     assert_eq!(rec_json["ok"], true);
     assert_eq!(rec_json["data"]["should_switch"], false);
 
-    // 4. `export-backup --json --out <path>` -> `remove --json --id <id>` -> `import-backup --json --in <path>`
+    // 4. `export-backup --json --out <path>` (passphrase via stdin) -> `remove --json --id <id>` -> `import-backup --json --in <path>`
     let backup_file = tmp.path().join("backups").join("portable-vault.json");
     let backup_str = backup_file.to_string_lossy().into_owned();
+    let pass_stdin = r#"{"passphrase":"StrongBackupPassphrase!2027"}"#;
     let exp_out = run_cli(
         &vault_dir,
         &["--json", "export-backup", "--out", &backup_str],
-        None,
+        Some(pass_stdin),
     );
-    assert!(exp_out.status.success());
+    assert!(
+        exp_out.status.success(),
+        "export-backup failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&exp_out.stdout),
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
     let exp_json = parse_single_json_envelope(&exp_out);
     assert_eq!(exp_json["ok"], true);
     assert_eq!(exp_json["data"]["count"], 1);
+    assert_eq!(exp_json["data"]["encrypted"], true);
     assert!(backup_file.is_file());
+
+    // ZERO plaintext tokens in exported encrypted backup file on disk
+    let backup_raw = std::fs::read_to_string(&backup_file).expect("read backup file");
+    assert!(backup_raw.contains("ag-account-switcher-archive-v3-encrypted"));
+    assert!(backup_raw.contains("agsv3p:"));
+    assert!(
+        !backup_raw.contains(raw_refresh_a)
+            && !backup_raw.contains(raw_access_a)
+            && !backup_raw.contains("1//")
+            && !backup_raw.contains("ya29."),
+        "ZERO-SECRET INVARIANT VIOLATION: export-backup wrote plaintext token to disk!"
+    );
 
     let rem_out = run_cli(&vault_dir, &["--json", "remove", "--id", &acc_a.id], None);
     assert!(rem_out.status.success());
@@ -155,11 +174,23 @@ fn cli_ping_list_backup_remove_and_redacted_account_views() {
         "Tombstone digest must be recorded on remove"
     );
 
+    // Importing v3 encrypted backup without stdin passphrase -> PASSPHRASE_REQUIRED
     let vault_dir_restored = tmp.path().join("restored-vault");
-    let imp_out = run_cli(
+    let imp_missing_pass = run_cli(
         &vault_dir_restored,
         &["--json", "import-backup", "--in", &backup_str],
         None,
+    );
+    assert!(!imp_missing_pass.status.success());
+    let imp_missing_json = parse_single_json_envelope(&imp_missing_pass);
+    assert_eq!(imp_missing_json["ok"], false);
+    assert_eq!(imp_missing_json["error"]["code"], "PASSPHRASE_REQUIRED");
+
+    // Importing v3 encrypted backup with matching passphrase over stdin -> restores cleanly!
+    let imp_out = run_cli(
+        &vault_dir_restored,
+        &["--json", "import-backup", "--in", &backup_str],
+        Some(pass_stdin),
     );
     assert!(imp_out.status.success());
     let imp_json = parse_single_json_envelope(&imp_out);
@@ -1005,6 +1036,207 @@ fn cli_flag_parsing_prevents_flag_swallowing_validates_bounds_and_creates_sandbo
         assert_eq!(bad_env["ok"], false);
         assert_eq!(bad_env["error"]["code"], "INVALID_ARGS");
     }
+}
+
+#[test]
+fn cli_encrypted_backup_passphrase_security_contracts_and_aad_tamper_rejection() {
+    let tmp = tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("enc-backup-cli-vault");
+    let vault = Vault::open_at(vault_dir.clone()).expect("open vault");
+    let (acc, _) = vault
+        .upsert_grant(
+            Some("sec.backup@example.com"),
+            Some("Sec Backup".to_string()),
+            None,
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: "ya29.a0CLI_SECRET_ACCESS_888888".to_string(),
+                refresh_token: "1//0gCLI_SECRET_REFRESH_888888".to_string(),
+                expires_in: 3600,
+                expires_at: 1_950_000_000,
+                token_type: "Bearer".to_string(),
+                id_token: None,
+            },
+            None,
+            false,
+        )
+        .expect("seed")
+        .expect("created");
+
+    let backup_path = tmp.path().join("sec-backup.json");
+    let backup_str = backup_path.to_string_lossy().into_owned();
+
+    // 1. CLI `--passphrase` / `--passphrase=` rejected on BOTH export-backup and import-backup with zero secret echo
+    let secret_probe = "MySuperSecretCliArgvPassphrase99";
+    let eq_flag = format!("--passphrase={}", secret_probe);
+    for args in [
+        vec![
+            "--json",
+            "export-backup",
+            "--out",
+            &backup_str,
+            "--passphrase",
+            secret_probe,
+        ],
+        vec!["--json", "export-backup", "--out", &backup_str, &eq_flag],
+        vec![
+            "--json",
+            "import-backup",
+            "--in",
+            &backup_str,
+            "--passphrase",
+            secret_probe,
+        ],
+        vec!["--json", "import-backup", "--in", &backup_str, &eq_flag],
+    ] {
+        let out = run_cli(&vault_dir, &args, None);
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(secret_probe));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(secret_probe));
+        let env = parse_single_json_envelope(&out);
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"]["code"], "INVALID_ARGS");
+    }
+
+    // 2. Weak (< 8 chars) and missing passphrase rejected with WEAK_PASSPHRASE and zero file written
+    for bad_stdin in [
+        None,
+        Some(r#"{"passphrase":""}"#),
+        Some(r#"{"passphrase":"1234567"}"#),
+    ] {
+        let out = run_cli(
+            &vault_dir,
+            &["--json", "export-backup", "--out", &backup_str],
+            bad_stdin,
+        );
+        assert!(!out.status.success());
+        let env = parse_single_json_envelope(&out);
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"]["code"], "WEAK_PASSPHRASE");
+        assert!(!backup_path.exists());
+    }
+
+    // 3. Oversized (> 64 KiB) or malformed JSON stdin rejected with INVALID_ARGS without echoing secret
+    let huge_pass = format!(r#"{{"passphrase":"{}"}}"#, "X".repeat(70_000));
+    let out_huge = run_cli(
+        &vault_dir,
+        &["--json", "export-backup", "--out", &backup_str],
+        Some(&huge_pass),
+    );
+    assert!(!out_huge.status.success());
+    assert_eq!(
+        parse_single_json_envelope(&out_huge)["error"]["code"],
+        "INVALID_ARGS"
+    );
+
+    let out_bad_json = run_cli(
+        &vault_dir,
+        &["--json", "export-backup", "--out", &backup_str],
+        Some("{not-valid-json-SecretPass999"),
+    );
+    assert!(!out_bad_json.status.success());
+    assert!(!String::from_utf8_lossy(&out_bad_json.stdout).contains("SecretPass999"));
+    assert_eq!(
+        parse_single_json_envelope(&out_bad_json)["error"]["code"],
+        "INVALID_ARGS"
+    );
+
+    // 4. Valid export with exact 8+ char passphrase
+    let good_stdin = r#"{"passphrase":"CorrectPass!2027"}"#;
+    let exp_ok = run_cli(
+        &vault_dir,
+        &["--json", "export-backup", "--out", &backup_str],
+        Some(good_stdin),
+    );
+    assert!(exp_ok.status.success());
+
+    // 5. Wrong passphrase & tampered KDF AAD both fail with INVALID_PASSPHRASE and leave existing target vault untouched
+    let target_vault_dir = tmp.path().join("target-vault");
+    let target_vault = Vault::open_at(target_vault_dir.clone()).expect("open target vault");
+    let (preexisting, _) = target_vault
+        .upsert_grant(
+            Some("preexisting@example.com"),
+            None,
+            None,
+            GrantTrack::Standard,
+            OAuthGrant {
+                access_token: "ya29.keep_me".to_string(),
+                refresh_token: "1//0gKEEP_ME_INTACT".to_string(),
+                expires_in: 3600,
+                expires_at: 1_950_000_000,
+                token_type: "Bearer".to_string(),
+                id_token: None,
+            },
+            None,
+            false,
+        )
+        .expect("seed target")
+        .expect("created");
+
+    let wrong_out = run_cli(
+        &target_vault_dir,
+        &["--json", "import-backup", "--in", &backup_str],
+        Some(r#"{"passphrase":"WrongPassphrase!2027"}"#),
+    );
+    assert!(!wrong_out.status.success());
+    assert!(!String::from_utf8_lossy(&wrong_out.stdout).contains("WrongPassphrase!2027"));
+    let wrong_env = parse_single_json_envelope(&wrong_out);
+    assert_eq!(wrong_env["ok"], false);
+    assert_eq!(wrong_env["error"]["code"], "INVALID_PASSPHRASE");
+    assert_eq!(target_vault.list_accounts().unwrap().len(), 1);
+
+    // Tamper `m_cost` in archive JSON -> INVALID_PASSPHRASE, target vault still untouched
+    let mut tampered: Value =
+        serde_json::from_str(&std::fs::read_to_string(&backup_path).unwrap()).unwrap();
+    tampered["m_cost"] = serde_json::json!(65_535);
+    let tampered_path = tmp.path().join("tampered-sec-backup.json");
+    std::fs::write(
+        &tampered_path,
+        serde_json::to_vec_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let tampered_str = tampered_path.to_string_lossy().into_owned();
+
+    let tamper_out = run_cli(
+        &target_vault_dir,
+        &["--json", "import-backup", "--in", &tampered_str],
+        Some(good_stdin),
+    );
+    assert!(!tamper_out.status.success());
+    let tamper_env = parse_single_json_envelope(&tamper_out);
+    assert_eq!(tamper_env["ok"], false);
+    assert_eq!(tamper_env["error"]["code"], "INVALID_PASSPHRASE");
+    assert_eq!(target_vault.list_accounts().unwrap().len(), 1);
+    assert_eq!(
+        target_vault
+            .load_account(&preexisting.id)
+            .unwrap()
+            .grant(GrantTrack::Standard)
+            .unwrap()
+            .refresh_token,
+        "1//0gKEEP_ME_INTACT"
+    );
+
+    // 6. Valid passphrase imports into target vault alongside preexisting account
+    let restore_ok = run_cli(
+        &target_vault_dir,
+        &["--json", "import-backup", "--in", &backup_str],
+        Some(good_stdin),
+    );
+    assert!(restore_ok.status.success());
+    let restore_env = parse_single_json_envelope(&restore_ok);
+    assert_eq!(restore_env["ok"], true);
+    assert_eq!(restore_env["data"]["imported"], 1);
+    assert_eq!(target_vault.list_accounts().unwrap().len(), 2);
+    assert_eq!(
+        target_vault
+            .load_account(&acc.id)
+            .unwrap()
+            .grant(GrantTrack::Unified)
+            .unwrap()
+            .refresh_token,
+        "1//0gCLI_SECRET_REFRESH_888888"
+    );
 }
 
 #[test]

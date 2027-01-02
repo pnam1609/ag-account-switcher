@@ -1108,7 +1108,7 @@ async function runSuiteA() {
       'openai=sk-proj-abc123XYZ789',
       'agkey=agk_secret_token_key_001122',
       'Authorization: Bearer super_secret_bearer_token_999',
-      '{"csrf_token":"csrf-secret-999","x-codeium-csrf-token":"cod-secret-888","api_key":"ak_secret_777"}',
+      '{"csrf_token":"csrf-secret-999","x-codeium-csrf-token":"cod-secret-888","api_key":"ak_secret_777","passphrase":"MySecretBackupPassphrase!"}',
       'status=Armed clean IDE restart for active session',
     ].join('\n');
 
@@ -1130,6 +1130,11 @@ async function runSuiteA() {
     assert.ok(!safe.includes('csrf-secret-999'), 'csrf_token value must be masked');
     assert.ok(!safe.includes('cod-secret-888'), 'x-codeium-csrf-token value must be masked');
     assert.ok(!safe.includes('ak_secret_777'), 'api_key value must be masked');
+    assert.ok(!safe.includes('MySecretBackupPassphrase!'), 'passphrase value must be masked');
+    assert.equal(
+      redact.redactSecrets('Backup passphrase must be at least 8 characters.'),
+      'Backup passphrase must be at least 8 characters.',
+    );
     assert.equal(redact.redactSecrets(''), '');
   });
 
@@ -2753,12 +2758,55 @@ async function runSuiteA() {
       );
 
       const exportedPath = path.join(tempBase, 'out-backup.json');
-      const exported = await realClient.exportBackup(exportedPath);
+      const weakExportPath = path.join(tempBase, 'weak-backup.json');
+      await assert.rejects(
+        () => realClient.exportBackup(weakExportPath, 'short7!'),
+        (err) => err instanceof coreClient.CoreError && err.code === 'WEAK_PASSPHRASE',
+      );
+      assert.equal(fs.existsSync(weakExportPath), false, 'Weak passphrase export must write zero files');
+
+      const backupPass = '  StrongSidecarPass!2027  ';
+      const exported = await realClient.exportBackup(exportedPath, backupPass);
       assert.equal(exported.count, 1);
+      assert.equal(exported.encrypted, true);
       assert.ok(fs.existsSync(exportedPath));
+
+      const exportedRaw = fs.readFileSync(exportedPath, 'utf8');
+      assert.ok(exportedRaw.includes('ag-account-switcher-archive-v3-encrypted'));
+      assert.ok(exportedRaw.includes('agsv3p:'));
+      assert.ok(
+        !exportedRaw.includes(rawRefreshSecret) &&
+          !exportedRaw.includes(rawAccessSecret) &&
+          !exportedRaw.includes('1//') &&
+          !exportedRaw.includes('ya29.'),
+        'Encrypted backup on disk must contain ZERO plaintext tokens',
+      );
 
       const removed = await realClient.removeAccount('e2e-prof-01');
       assert.equal(removed.removed, true);
+
+      // Importing encrypted v3 backup without passphrase -> PASSPHRASE_REQUIRED
+      await assert.rejects(
+        () => realClient.importBackup(exportedPath),
+        (err) => err instanceof coreClient.CoreError && err.code === 'PASSPHRASE_REQUIRED',
+      );
+
+      // Importing encrypted v3 backup with wrong passphrase -> INVALID_PASSPHRASE (and zero passphrase leak!)
+      const wrongPass = 'WrongSidecarPass!2027';
+      await assert.rejects(
+        () => realClient.importBackup(exportedPath, wrongPass),
+        (err) =>
+          err instanceof coreClient.CoreError &&
+          err.code === 'INVALID_PASSPHRASE' &&
+          !err.message.includes(wrongPass),
+      );
+
+      // Importing encrypted v3 backup with matching passphrase restores cleanly and clears tombstone
+      const restoredV3 = await realClient.importBackup(exportedPath, backupPass);
+      assert.equal(restoredV3.imported, 1);
+
+      const removedAgain = await realClient.removeAccount('e2e-prof-01');
+      assert.equal(removedAgain.removed, true);
 
       // NDJSON streaming `startOAuthLogin`: immediate PKCE S256 127.0.0.1 auth_url + CSRF mismatch rejection
       let resolveAuthEvt;
@@ -3708,12 +3756,26 @@ async function runSuiteA() {
           classic: { running: false },
           agy: { running: false },
         }),
-        exportBackup: async (p) => {
-          calls.exported.push(p);
-          return { path: p, count: 1 };
+        exportBackup: async (p, passphrase) => {
+          calls.exported.push({ path: p, passphrase });
+          return { path: p, count: 1, encrypted: true };
         },
-        importBackup: async (p) => {
-          calls.imported.push(p);
+        importBackup: async (p, passphrase) => {
+          calls.imported.push({ path: p, passphrase });
+          if (p.endsWith('encrypted-v3.json')) {
+            if (!passphrase) {
+              throw new coreClient.CoreError(
+                'PASSPHRASE_REQUIRED',
+                'This backup archive is encrypted.',
+              );
+            }
+            if (passphrase !== 'ExactPass!2027') {
+              throw new coreClient.CoreError(
+                'INVALID_PASSPHRASE',
+                'Unable to decrypt backup archive.',
+              );
+            }
+          }
           return { imported: 1, merged: 0, skipped: 0, warnings: [] };
         },
       },
@@ -3919,13 +3981,117 @@ async function runSuiteA() {
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.captureCurrent');
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.refreshAll');
 
-      ctx.setNextSaveDialogUri({ fsPath: path.join(os.tmpdir(), 'exp.json') });
-      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.exportBackup');
-      assert.equal(calls.exported.length, 1);
+      const loggedLines = [];
+      fakeCtrl.logError = (prefix, err) => {
+        const raw = err instanceof coreClient.CoreError ? `[${err.code}] ${err.message}` : String(err);
+        loggedLines.push(redact.redactSecrets(`[Error] ${prefix}: ${raw}`));
+      };
+      fakeCtrl.output = { show() {} };
 
+      // Export backup: Escape on 1st or 2nd passphrase box cancels cleanly with zero core.exportBackup call
+      ctx.setNextSaveDialogUri({ fsPath: path.join(os.tmpdir(), 'cancel-exp.json') });
+      ctx.setNextInputBoxResponse(undefined);
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.exportBackup');
+      assert.equal(calls.exported.length, 0, 'Escape on 1st passphrase box must cancel export');
+
+      ctx.setNextSaveDialogUri({ fsPath: path.join(os.tmpdir(), 'mismatch-exp.json') });
+      ctx.setNextInputBoxResponse((opts) => {
+        assert.equal(opts.password, true);
+        assert.ok(opts.validateInput('short7!'), 'Must reject < 8 char passphrase');
+        assert.equal(opts.validateInput('  Pass 8  '), undefined, 'Must accept 8+ char passphrase with spaces');
+        ctx.setNextInputBoxResponse((confirmOpts) => {
+          assert.equal(confirmOpts.password, true);
+          assert.ok(confirmOpts.validateInput('DifferentPass!'), 'Must reject mismatched confirmation');
+          assert.equal(confirmOpts.validateInput('ExactPass!2027'), undefined);
+          return 'DifferentPass!';
+        });
+        return 'ExactPass!2027';
+      });
+      ctx.errorMessages.length = 0;
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.exportBackup');
+      assert.equal(calls.exported.length, 0, 'Mismatched confirmation passphrase must abort export');
+      assert.ok(ctx.errorMessages.some((m) => m.includes('Passphrases do not match')));
+
+      // Export backup: matching passphrase + confirmation pipes exact passphrase to core.exportBackup
+      ctx.setNextSaveDialogUri({ fsPath: path.join(os.tmpdir(), 'exp.json') });
+      ctx.setNextInputBoxResponse(() => {
+        ctx.setNextInputBoxResponse('ExactPass!2027');
+        return 'ExactPass!2027';
+      });
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.exportBackup');
+      assert.deepEqual(calls.exported, [
+        { path: path.join(os.tmpdir(), 'exp.json'), passphrase: 'ExactPass!2027' },
+      ]);
+
+      // Import backup: legacy v2 archive imports with ZERO passphrase prompt
+      let legacyPromptShown = false;
       ctx.setNextOpenDialogUris([{ fsPath: path.join(os.tmpdir(), 'imp.json') }]);
+      ctx.setNextInputBoxResponse(() => {
+        legacyPromptShown = true;
+        return 'should-not-be-called';
+      });
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.importBackup');
-      assert.equal(calls.imported.length, 1);
+      assert.equal(legacyPromptShown, false, 'Legacy v2 import must not prompt for passphrase');
+      assert.deepEqual(calls.imported.at(-1), {
+        path: path.join(os.tmpdir(), 'imp.json'),
+        passphrase: undefined,
+      });
+
+      // Import backup: encrypted v3 with WRONG passphrase -> surfaces clean error & leaks ZERO passphrase in logs/toasts,
+      // then clicking 'Try Again' re-prompts directly and succeeds with the right passphrase!
+      const wrongSecretPass = 'WrongSecretPassphraseProbe_987654!';
+      ctx.errorMessages.length = 0;
+      loggedLines.length = 0;
+      const refreshBeforeRetry = refreshStateCalls;
+      const importsBeforeRetry = calls.imported.length;
+      ctx.setNextOpenDialogUris([{ fsPath: path.join(os.tmpdir(), 'encrypted-v3.json') }]);
+      ctx.setNextErrorResponse((msg, items) => {
+        assert.ok(msg.includes('Incorrect backup passphrase'));
+        assert.ok(items.includes('Try Again'), 'Error toast must offer Try Again CTA');
+        return 'Try Again';
+      });
+      let decryptPromptCount = 0;
+      ctx.setNextInputBoxResponse((opts) => {
+        decryptPromptCount++;
+        assert.equal(opts.password, true);
+        assert.equal(opts.title, 'Decrypt Account Backup');
+        // Queue the 2nd prompt response for the 'Try Again' recovery callback
+        ctx.setNextInputBoxResponse((retryOpts) => {
+          decryptPromptCount++;
+          assert.equal(retryOpts.password, true);
+          assert.equal(retryOpts.title, 'Decrypt Account Backup');
+          return 'ExactPass!2027';
+        });
+        return wrongSecretPass;
+      });
+      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.importBackup');
+      // Drain async `.then(...)` 'Try Again' recovery microtask chain
+      for (let i = 0; i < 10 && refreshStateCalls === refreshBeforeRetry; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(decryptPromptCount, 2, 'Try Again CTA must reopen Decrypt Account Backup prompt');
+      assert.ok(
+        ctx.errorMessages.some((m) => m.includes('Incorrect backup passphrase')),
+        `Expected incorrect passphrase error toast, got: ${JSON.stringify(ctx.errorMessages)}`,
+      );
+      assert.ok(
+        !ctx.errorMessages.join('\n').includes(wrongSecretPass),
+        'Error toast must never leak entered passphrase',
+      );
+      assert.ok(
+        !loggedLines.join('\n').includes(wrongSecretPass),
+        'OutputChannel logger must never leak entered passphrase',
+      );
+      assert.deepEqual(calls.imported.slice(importsBeforeRetry), [
+        { path: path.join(os.tmpdir(), 'encrypted-v3.json'), passphrase: undefined },
+        { path: path.join(os.tmpdir(), 'encrypted-v3.json'), passphrase: wrongSecretPass },
+        { path: path.join(os.tmpdir(), 'encrypted-v3.json'), passphrase: 'ExactPass!2027' },
+      ]);
+      assert.equal(
+        refreshStateCalls,
+        refreshBeforeRetry + 1,
+        'Try Again recovery must refresh state after decrypting',
+      );
 
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.openActivityExplorer');
       assert.equal(calls.explorerOpened, 1);

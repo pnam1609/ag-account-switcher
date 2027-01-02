@@ -96,10 +96,11 @@ While VS Code or Antigravity IDE is running, Electron's Main Process (`BaseStora
 
 ---
 
-## 4. HKDF-AEAD Encrypted Vault & Cross-Process Locking (`vault/mod.rs` & `vault/cipher.rs`)
+## 4. HKDF-AEAD Encrypted Vault, Portable Argon2id Backups & Cross-Process Locking (`vault/mod.rs` & `vault/cipher.rs`)
 
-- **At-Rest Encryption (`agsv3:`):** Every `access_token`, `refresh_token`, and `id_token` in `AccountProfile.grants` is encrypted with **AES-256-GCM** using a fresh 96-bit `OsRng` nonce, an **RFC 5869 HKDF-SHA256** hardware-derived key, and **AAD** binding the ciphertext to `profile.id`.
-- **Bounded Cross-Process Advisory Lock (`.vault.lock`):** Atomic `OpenOptions::create_new(true)` with `3s` wait timeout (preserving live locks `< 15s` old and recovering exclusively orphaned locks `>= 15s` `STALE_LOCK_AGE`), RAII `AdvisoryLock`, single-lock transactional `import-backup` with pre-write `agsv3:` decryption validation, and `0600` atomic temp-file renames.
+- **At-Rest Local Encryption (`agsv3:`):** Every `access_token`, `refresh_token`, and `id_token` in `AccountProfile.grants` is encrypted with **AES-256-GCM** using a fresh 96-bit `OsRng` nonce, an **RFC 5869 HKDF-SHA256** key derived from the local hardware UID (or a per-vault `0600` 32-byte random `.machine-seed` in containers/VMs where `machine_uid` is unavailable, with automatic read migration from legacy static seeds), and **AAD** binding the ciphertext to `profile.id`.
+- **Portable Passphrase-Encrypted Backups (`ag-account-switcher-archive-v3-encrypted` / `agsv3p:`):** `export-backup` requires a user passphrase (`>= 8` chars via `stdin`, wrapped in `zeroize::Zeroizing`), derives a 256-bit key via **Argon2id** (`64 MiB`, `t=3`, `p=1`, fresh 16-byte `OsRng` salt), encrypts the full account archive with **AES-256-GCM** (fresh 12-byte nonce + canonical KDF-header AAD), and writes atomically with `0600` permissions — leaving zero plaintext OAuth tokens on disk while enabling seamless cross-machine restore. `import-backup` decrypts `v3` archives (with `PASSPHRASE_REQUIRED` / `INVALID_PASSPHRASE` structured codes and safe KDF bounds) or imports legacy `v2` archives seamlessly, then re-seals all grants into the local machine's `agsv3:` vault.
+- **Bounded Cross-Process Advisory Lock (`.vault.lock`):** Atomic `OpenOptions::create_new(true)` with `3s` wait timeout (preserving live locks `< 15s` old and recovering exclusively orphaned locks `>= 15s` `STALE_LOCK_AGE`), RAII `AdvisoryLock`, single-lock transactional `import-backup` with pre-lock decryption validation, and `0600` atomic temp-file renames.
 - **Anti-Resurrection Tombstone Digests:** `remove_account` records 16-hex-char SHA-256 digests (`tombstone_digests`, capped at 200) checked inside `.vault.lock` during `quota` saves and `capture --auto`, and cleared automatically when a user explicitly re-adds or re-imports that account.
 
 ---

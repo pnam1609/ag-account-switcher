@@ -38,6 +38,11 @@ Practical solutions for common setup, credential store, and switching questions 
 - Google returned an `invalid_grant` (`401`) or `VALIDATION_REQUIRED` (`403`) challenge for that account.
 - Click **`[Verify]`** on the standby card (or right-click -> **Switch / Re-authenticate**) to complete a fresh OAuth browser handshake; Auto-Switch automatically skips blocked or suspended accounts until re-verified.
 
+### Migrating Accounts Safely Across Machines (`Export Account Backup…` / `Import Account Backup…`)
+- Local vault files inside `~/.antigravity-switcher/accounts/*.json` are hardware-bound (`agsv3:` HKDF + AES-256-GCM) and cannot be copied directly between machines.
+- To migrate or back up accounts safely across Windows, macOS, Linux, or WSL2/containers, run **`Antigravity: Export Account Backup…`** and choose a passphrase (minimum `8` characters; intentional spaces and Unicode are preserved). The exported JSON (`ag-account-switcher-archive-v3-encrypted`) encrypts all OAuth tokens and profile metadata with **Argon2id** (`64 MiB`, `t=3`, `p=1`) + **AES-256-GCM** (with KDF-header AAD), leaving zero plaintext tokens on disk.
+- On the destination machine, run **`Antigravity: Import Account Backup…`** and enter the same passphrase; imported grants are immediately re-sealed to the destination machine's local `agsv3:` key. Legacy `v2` backup archives exported by earlier versions continue to import seamlessly without a passphrase prompt.
+
 ### Why Do Idle Windows Switch Without `"Reconnecting..."` While Active AI Windows Briefly Reconnect?
 **AG Account Switcher** evaluates every open VS Code / Antigravity IDE window independently (**Per-Window Adaptive Switch**):
 - **Idle Window (`Case 2` — no AI turn running):** Calls `GetAuthStatus` directly on that window's live `agy --hub` (`< 300ms`, `0` hub kills, `0` extension restarts). Your editor and terminals remain untouched; clicking back into the idle chat pane later displays the newly active account cleanly.
