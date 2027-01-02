@@ -21,18 +21,24 @@ env:
 
 jobs:
   preflight:
-    name: Check Duplicate Push & E2E Scope
+    name: Check Duplicate Push, Docs Fast-Gate & E2E Scope
     runs-on: ubuntu-latest
     outputs:
       should_run: ${{ steps.check.outputs.should_run }}
+      should_run_code_ci: ${{ steps.check.outputs.should_run_code_ci }}
       should_run_e2e: ${{ steps.check.outputs.should_run_e2e }}
+      docs_only: ${{ steps.check.outputs.docs_only }}
     steps:
-      - name: Determine whether CI & 3-OS Playwright E2E jobs should run
+      - name: Determine whether full 3-OS CI, Docs Fast-Gate, or E2E jobs should run
         id: check
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          FORCED_PUSH: ${{ github.event.forced }}
           REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -43,8 +49,12 @@ jobs:
             if OPEN_PRS="$(gh api "repos/${REPO}/pulls?state=open&head=${OWNER}:develop" --jq 'length')"; then
               if [[ "${OPEN_PRS}" =~ ^[0-9]+$ ]] && [ "${OPEN_PRS}" -gt 0 ]; then
                 echo "Open PR already exists for ${OWNER}:develop (${OPEN_PRS} open) — skipping duplicate branch-push CI jobs."
-                echo "should_run=false" >> "${GITHUB_OUTPUT}"
-                echo "should_run_e2e=false" >> "${GITHUB_OUTPUT}"
+                {
+                  echo "should_run=false"
+                  echo "should_run_code_ci=false"
+                  echo "should_run_e2e=false"
+                  echo "docs_only=false"
+                } >> "${GITHUB_OUTPUT}"
                 exit 0
               fi
             else
@@ -53,25 +63,98 @@ jobs:
           fi
           echo "should_run=true" >> "${GITHUB_OUTPUT}"
 
-          RUN_E2E="true"
-          if [ "${EVENT_NAME}" = "pull_request" ] && [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
-            if CHANGED_FILES="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[].filename')"; then
-              FILE_COUNT="$(printf '%s\n' "${CHANGED_FILES}" | sed '/^$/d' | wc -l | tr -d ' ')"
-              if [ "${FILE_COUNT}" -gt 0 ] && [ "${FILE_COUNT}" -lt 100 ]; then
-                NON_DOC_COUNT="$(printf '%s\n' "${CHANGED_FILES}" | grep -Ev '^(docs/|\.agents/|AGENTS\.md$|README\.md$|SECURITY\.md$|CONTRIBUTING\.md$|LICENSE$)' | sed '/^$/d' | wc -l | tr -d ' ' || true)"
-                if [ "${NON_DOC_COUNT}" = "0" ]; then
-                  echo "Docs/Governance-only PR detected (${FILE_COUNT} file(s)) — skipping 3-OS Electron Playwright E2E."
-                  RUN_E2E="false"
-                fi
+          CLASSIFIER_JS='
+            const fs = require("node:fs");
+            const mode = process.argv[1];
+            const re = /^(?:README\.md|CONTRIBUTING\.md|SECURITY\.md|CHANGELOG\.md|AGENTS\.md|LICENSE|extension\/(?:CHANGELOG\.md|README\.md|LICENSE)|\.agents\/(?:[^/]+\/)*[^/]+\.md|docs\/(?:[^/]+\/)*[^/]+\.(?:md|png|jpg|jpeg|svg|webp|gif)|\.github\/(?:PULL_REQUEST_TEMPLATE\.md|FUNDING\.yml|CODEOWNERS|ISSUE_TEMPLATE\/[^/]+\.(?:yml|yaml|md)))$/;
+            const isDoc = (p) =>
+              typeof p === "string" &&
+              p.length > 0 &&
+              !/[\r\n\0]/.test(p) &&
+              !p.startsWith("/") &&
+              !p.endsWith("/") &&
+              p.split("/").every((s) => s.length > 0 && s !== "." && s !== "..") &&
+              re.test(p);
+            try {
+              const parsed = JSON.parse(fs.readFileSync(0, "utf8"));
+              let items = null;
+              if (mode === "pr-files" && Array.isArray(parsed) && parsed.length > 0 && parsed.length < 100) {
+                items = parsed;
+              } else if (
+                mode === "compare" &&
+                parsed &&
+                (parsed.status === "ahead" || parsed.status === "identical") &&
+                Array.isArray(parsed.files) &&
+                parsed.files.length > 0 &&
+                parsed.files.length < 250
+              ) {
+                items = parsed.files;
+              }
+              const ok =
+                items !== null &&
+                items.every(
+                  (it) =>
+                    it &&
+                    typeof it === "object" &&
+                    isDoc(it.filename) &&
+                    (it.previous_filename == null || isDoc(it.previous_filename)),
+                );
+              process.stdout.write(ok ? "true" : "false");
+            } catch {
+              process.stdout.write("false");
+            }
+          '
+
+          DOCS_ONLY="false"
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ "${BASE_REF}" != "main" ] && [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
+            if PR_FILES_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100")"; then
+              PR_DOCS_ONLY="$(printf '%s' "${PR_FILES_JSON}" | node -e "${CLASSIFIER_JS}" pr-files)"
+              if [ "${PR_DOCS_ONLY}" = "true" ]; then
+                echo "Pure docs/governance PR targeting '${BASE_REF}' detected — running Docs Fast-Gate and skipping 3-OS code & E2E jobs."
+                DOCS_ONLY="true"
               fi
+            else
+              echo "::warning::Could not query changed files for PR #${PR_NUMBER}; running full 3-OS CI as fallback."
+            fi
+          elif [ "${EVENT_NAME}" = "push" ] && [ "${REF_NAME}" = "develop" ] && [ "${FORCED_PUSH}" != "true" ] && [[ "${BEFORE_SHA}" =~ ^[0-9a-f]{40}$ ]] && [[ "${AFTER_SHA}" =~ ^[0-9a-f]{40}$ ]] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+            if CMP_JSON="$(gh api "repos/${REPO}/compare/${BEFORE_SHA}...${AFTER_SHA}")"; then
+              PUSH_DOCS_ONLY="$(printf '%s' "${CMP_JSON}" | node -e "${CLASSIFIER_JS}" compare)"
+              if [ "${PUSH_DOCS_ONLY}" = "true" ]; then
+                echo "Pure docs/governance push on 'develop' detected — running Docs Fast-Gate and skipping 3-OS code & E2E jobs."
+                DOCS_ONLY="true"
+              fi
+            else
+              echo "::warning::Could not query compare diff for ${BEFORE_SHA}...${AFTER_SHA}; running full 3-OS CI as fallback."
             fi
           fi
-          echo "should_run_e2e=${RUN_E2E}" >> "${GITHUB_OUTPUT}"
+
+          if [ "${DOCS_ONLY}" = "true" ]; then
+            {
+              echo "docs_only=true"
+              echo "should_run_code_ci=false"
+              echo "should_run_e2e=false"
+            } >> "${GITHUB_OUTPUT}"
+          else
+            {
+              echo "docs_only=false"
+              echo "should_run_code_ci=true"
+              echo "should_run_e2e=true"
+            } >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout repository (Docs Fast-Gate only)
+        if: steps.check.outputs.docs_only == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify pure-Markdown governance, exact-case links, Dual-Changelog & Dual-License parity
+        if: steps.check.outputs.docs_only == 'true'
+        shell: bash
+        run: node scripts/verify-docs-fast-gate.mjs
 
   rust:
     name: Rust Core (${{ matrix.os }})
     needs: preflight
-    if: needs.preflight.outputs.should_run == 'true'
+    if: needs.preflight.outputs.should_run == 'true' && needs.preflight.outputs.should_run_code_ci == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -194,7 +277,7 @@ jobs:
   extension:
     name: Extension, QA & Playwright E2E (${{ matrix.os }})
     needs: preflight
-    if: needs.preflight.outputs.should_run == 'true'
+    if: needs.preflight.outputs.should_run == 'true' && needs.preflight.outputs.should_run_code_ci == 'true'
     strategy:
       fail-fast: false
       matrix:

@@ -18,6 +18,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { areAllPathsPureDocsOrGovernance, verifyDocsFastGate } from './verify-docs-fast-gate.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -141,32 +142,51 @@ function collectChangedFiles() {
 
 const changedFiles = forceFull ? [] : collectChangedFiles();
 const runAll = forceFull || changedFiles.length === 0;
+const pureDocsOnly = !runAll && areAllPathsPureDocsOrGovernance(changedFiles);
 
 const coreTouched =
-  runAll ||
-  changedFiles.some(
-    (f) =>
-      f.startsWith('core/') ||
-      f.startsWith('scripts/') ||
-      f.startsWith('.github/workflows/'),
-  );
+  !pureDocsOnly &&
+  (runAll ||
+    changedFiles.some(
+      (f) =>
+        f.startsWith('core/') ||
+        f.startsWith('scripts/') ||
+        f.startsWith('.github/workflows/'),
+    ));
 
 const extOrGovernanceTouched =
-  runAll ||
-  coreTouched ||
-  changedFiles.some(
-    (f) =>
-      f.startsWith('extension/') ||
-      f.startsWith('.agents/') ||
-      f === 'AGENTS.md' ||
-      f === 'CHANGELOG.md' ||
-      f.startsWith('docs/'),
-  );
+  !pureDocsOnly &&
+  (runAll ||
+    coreTouched ||
+    changedFiles.some(
+      (f) =>
+        f.startsWith('extension/') ||
+        f.startsWith('.agents/') ||
+        f === 'AGENTS.md' ||
+        f === 'CHANGELOG.md' ||
+        f.startsWith('docs/'),
+    ));
 
 const startMs = Date.now();
 console.log(
-  `[verify-pre-push] Mode: ${runAll ? 'FULL' : `DIFF-AWARE (${changedFiles.length} changed file(s))`}`,
+  `[verify-pre-push] Mode: ${
+    runAll
+      ? 'FULL'
+      : pureDocsOnly
+        ? `DOCS-FAST-GATE (${changedFiles.length} pure docs/governance file(s))`
+        : `DIFF-AWARE (${changedFiles.length} changed file(s))`
+  }`,
 );
+
+if (pureDocsOnly) {
+  const summary = verifyDocsFastGate(repoRoot);
+  console.log(
+    `[verify-pre-push] Verified ${summary.auditedMarkdownFiles} Markdown files, ${summary.skillsCount} skills, Dual-Changelog & Dual-License parity.`,
+  );
+  const elapsedDocsSec = ((Date.now() - startMs) / 1000).toFixed(1);
+  console.log(`\n[verify-pre-push] PASSED in ${elapsedDocsSec}s.`);
+  process.exit(0);
+}
 
 // 3. Rust Core Gate + Binary Staging
 if (coreTouched || !fs.existsSync(stagedBinary)) {
