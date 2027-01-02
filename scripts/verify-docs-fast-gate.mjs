@@ -9,11 +9,15 @@
  *
  * Enforces 100% of documentation & governance invariants checked by Suite A:
  *   1. Zero filesystem symlinks or tracked git symlinks (`120000`) / gitlinks (`160000`).
- *   2. `.agents/` pure-Markdown supply-chain hygiene (`100%` `.md`, `1..8` skills,
+ *   2. Required governance & sponsor files exist with exact casing (`README.md`,
+ *      `CONTRIBUTING.md`, `SECURITY.md`, `AGENTS.md`, `.github/PULL_REQUEST_TEMPLATE.md`,
+ *      `.github/FUNDING.yml` with `pnam1609`).
+ *   3. `.agents/` pure-Markdown supply-chain hygiene (`100%` `.md`, `1..8` skills,
  *      every `SKILL.md <= 150` lines with exact-case `SKILL.md` filename).
- *   3. Exact case-sensitive relative link resolution across all repo & `.agents/`
- *      Markdown documents, plus `extension/README.md` VSIX root-containment check.
- *   4. Dual-Changelog (`CHANGELOG.md` === `extension/CHANGELOG.md` + `## [Unreleased]`),
+ *   4. Exact case-sensitive relative link resolution across all repo & `.agents/`
+ *      Markdown documents (including extensionless & bare relative links outside
+ *      code blocks/spans), plus `extension/README.md` VSIX root-containment check.
+ *   5. Dual-Changelog (`CHANGELOG.md` === `extension/CHANGELOG.md` + `## [Unreleased]`),
  *      Dual-License (`LICENSE` === `extension/LICENSE` + MIT text), and storefront
  *      `extension/README.md` placeholder hygiene.
  */
@@ -30,7 +34,43 @@ export const PURE_DOCS_PATH_PATTERN =
   '^(?:README\\.md|CONTRIBUTING\\.md|SECURITY\\.md|CHANGELOG\\.md|AGENTS\\.md|LICENSE|extension\\/(?:CHANGELOG\\.md|README\\.md|LICENSE)|\\.agents\\/(?:[^/]+\\/)*[^/]+\\.md|docs\\/(?:[^/]+\\/)*[^/]+\\.(?:md|png|jpg|jpeg|svg|webp|gif)|\\.github\\/(?:PULL_REQUEST_TEMPLATE\\.md|FUNDING\\.yml|CODEOWNERS|ISSUE_TEMPLATE\\/[^/]+\\.(?:yml|yaml|md)))$';
 
 const PURE_DOCS_PATH_RE = new RegExp(PURE_DOCS_PATH_PATTERN);
-const MD_RELATIVE_LINK_RE = /\]\((\.[^)#\s]+\.(?:md|yml|yaml|png|jpg|jpeg|svg|webp|gif))(?:#[^)]+)?\)/g;
+const MD_ANY_LINK_RE = /!?\[[^\]]*\]\(([^)#\s]+)(?:#[^)\s]*)?(?:\s+"[^"]*")?\)/g;
+const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+/**
+ * Strip fenced code blocks (3+ backticks or tildes, honoring fence length so
+ * 4-backtick carousels properly enclose 3-backtick inner blocks) and inline
+ * code spans so illustrative snippets inside code examples are not parsed as
+ * live repository links.
+ */
+function stripMarkdownCodeBlocksAndSpans(markdown) {
+  const keptLines = [];
+  let activeFenceChar = '';
+  let activeFenceLen = 0;
+
+  for (const line of markdown.split(/\r?\n/)) {
+    const fenceMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const rest = fenceMatch[2];
+      if (!activeFenceChar) {
+        activeFenceChar = marker[0];
+        activeFenceLen = marker.length;
+        continue;
+      }
+      if (marker[0] === activeFenceChar && marker.length >= activeFenceLen && rest.trim() === '') {
+        activeFenceChar = '';
+        activeFenceLen = 0;
+        continue;
+      }
+    }
+    if (!activeFenceChar) {
+      // Strip inline code spans (`...`, ``...``) on non-fenced prose lines
+      keptLines.push(line.replace(/(`+)[^`]*?\1/g, ''));
+    }
+  }
+  return keptLines.join('\r\n');
+}
 
 /**
  * Return true strictly when `relPath` is a pure documentation, pure-Markdown
@@ -181,8 +221,8 @@ function walkFilesCheckingSymlinks(rootDir, symlinkViolations, repoRoot, filterF
 }
 
 /**
- * Audit `repoRoot` for all documentation, `.agents/`, Dual-Changelog,
- * Dual-License, relative Markdown link, and anti-symlink invariants.
+ * Audit `repoRoot` for all documentation, `.agents/`, sponsor/governance files,
+ * Dual-Changelog, Dual-License, relative Markdown link, and anti-symlink invariants.
  * Throws an `Error` with an actionable diagnostic message if any check fails.
  */
 export function verifyDocsFastGate(repoRoot = defaultRepoRoot, options = {}) {
@@ -249,7 +289,26 @@ export function verifyDocsFastGate(repoRoot = defaultRepoRoot, options = {}) {
     throw new Error(`Forbidden symlinks or gitlinks detected (SUP-002): ${symlinkViolations.join(', ')}`);
   }
 
-  // 2. .agents/ pure-Markdown supply-chain & skill line-cap hygiene (SUP-006)
+  // 2. Required repository governance & sponsor file presence (CQL-005)
+  const requiredGovernanceFiles = [
+    [path.join(root, 'README.md'), 'README.md'],
+    [path.join(root, 'CONTRIBUTING.md'), 'CONTRIBUTING.md'],
+    [path.join(root, 'SECURITY.md'), 'SECURITY.md'],
+    [path.join(root, 'AGENTS.md'), 'AGENTS.md'],
+    [path.join(root, '.github', 'PULL_REQUEST_TEMPLATE.md'), '.github/PULL_REQUEST_TEMPLATE.md'],
+    [path.join(root, '.github', 'FUNDING.yml'), '.github/FUNDING.yml'],
+  ];
+  for (const [reqPath, label] of requiredGovernanceFiles) {
+    if (!existsExactCase(reqPath)) {
+      throw new Error(`${label} must exist with exact casing`);
+    }
+  }
+  const fundingRaw = fs.readFileSync(path.join(root, '.github', 'FUNDING.yml'), 'utf8');
+  if (!fundingRaw.includes('pnam1609')) {
+    throw new Error('.github/FUNDING.yml must configure github sponsor pnam1609');
+  }
+
+  // 3. .agents/ pure-Markdown supply-chain & skill line-cap hygiene (SUP-006)
   const nonMdAgentFiles = allAgentFiles
     .filter((f) => !f.endsWith('.md'))
     .map((f) => path.relative(root, f).replace(/\\/g, '/'));
@@ -285,7 +344,7 @@ export function verifyDocsFastGate(repoRoot = defaultRepoRoot, options = {}) {
     throw new Error(`SKILL.md line cap violations: ${skillSizeViolations.join(', ')}`);
   }
 
-  // 3. Exact case-sensitive relative Markdown link check across docs, .agents, and root/extension docs
+  // 4. Exact case-sensitive relative Markdown link check across docs, .agents, and root/extension docs
   const extReadmePath = path.join(extDir, 'README.md');
   if (!existsExactCase(extReadmePath)) {
     throw new Error('extension/README.md must exist with exact casing');
@@ -305,22 +364,28 @@ export function verifyDocsFastGate(repoRoot = defaultRepoRoot, options = {}) {
     path.join(root, 'SECURITY.md'),
     path.join(root, 'AGENTS.md'),
     path.join(root, '.github', 'PULL_REQUEST_TEMPLATE.md'),
-  ].filter((f) => fs.existsSync(f));
+  ];
 
   const brokenLinks = [];
   const escapedExtReadmeLinks = [];
   for (const mdFile of markdownFilesToAudit) {
-    const content = fs.readFileSync(mdFile, 'utf8');
-    MD_RELATIVE_LINK_RE.lastIndex = 0;
+    const cleanContent = stripMarkdownCodeBlocksAndSpans(fs.readFileSync(mdFile, 'utf8'));
+    MD_ANY_LINK_RE.lastIndex = 0;
     let match;
-    while ((match = MD_RELATIVE_LINK_RE.exec(content)) !== null) {
-      const target = path.resolve(path.dirname(mdFile), match[1]);
+    while ((match = MD_ANY_LINK_RE.exec(cleanContent)) !== null) {
+      const rawTarget = match[1].replace(/^<|>$/g, '');
+      if (!rawTarget || rawTarget.startsWith('#') || URI_SCHEME_RE.test(rawTarget)) {
+        continue;
+      }
+      const target = rawTarget.startsWith('/')
+        ? path.resolve(root, `.${rawTarget}`)
+        : path.resolve(path.dirname(mdFile), rawTarget);
       if (!existsExactCase(target)) {
-        brokenLinks.push(`${path.relative(root, mdFile).replace(/\\/g, '/')} -> ${match[1]}`);
+        brokenLinks.push(`${path.relative(root, mdFile).replace(/\\/g, '/')} -> ${rawTarget}`);
       } else if (mdFile === extReadmePath) {
         const relToExt = path.relative(extDir, target);
-        if (!relToExt || relToExt.startsWith('..') || path.isAbsolute(relToExt)) {
-          escapedExtReadmeLinks.push(`extension/README.md -> ${match[1]}`);
+        if (!relToExt || relToExt.startsWith('..') || path.isAbsolute(relToExt) || rawTarget.startsWith('/')) {
+          escapedExtReadmeLinks.push(`extension/README.md -> ${rawTarget}`);
         }
       }
     }
@@ -334,7 +399,7 @@ export function verifyDocsFastGate(repoRoot = defaultRepoRoot, options = {}) {
     );
   }
 
-  // 4. Dual-Changelog & Dual-License parity (CQL-005)
+  // 5. Dual-Changelog & Dual-License parity (CQL-005)
   const rootChangelogPath = path.join(root, 'CHANGELOG.md');
   const extChangelogPath = path.join(extDir, 'CHANGELOG.md');
   if (!existsExactCase(rootChangelogPath) || !existsExactCase(extChangelogPath)) {

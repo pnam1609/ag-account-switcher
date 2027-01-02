@@ -6268,6 +6268,9 @@ async function runSuiteA() {
       isPureDocsOrGovernancePath,
       verifyDocsFastGate,
     } = await import(pathToFileURL(path.join(repoRoot, 'scripts', 'verify-docs-fast-gate.mjs')).href);
+    const { classifyPrePushScope, collectChangedFiles } = await import(
+      pathToFileURL(path.join(repoRoot, 'scripts', 'verify-pre-push.mjs')).href
+    );
 
     // Verify ci.yml preflight embeds the exact same PURE_DOCS_PATH_PATTERN regex and gates both `rust` and `extension` on `should_run_code_ci`
     assert.ok(
@@ -6299,16 +6302,37 @@ async function runSuiteA() {
       ciWfRaw.includes('run: node scripts/verify-docs-fast-gate.mjs'),
       'ci.yml preflight must execute node scripts/verify-docs-fast-gate.mjs when docs_only == true',
     );
-    const ciRustSection = ciWfRaw.slice(ciWfRaw.indexOf('  rust:'), ciWfRaw.indexOf('  extension:'));
-    const ciExtSection = ciWfRaw.slice(ciWfRaw.indexOf('  extension:'));
     assert.ok(
-      ciRustSection.includes("needs.preflight.outputs.should_run_code_ci == 'true'"),
-      'ci.yml rust job must gate on needs.preflight.outputs.should_run_code_ci == true',
+      ciWfRaw.includes('name: Check Duplicate Push & E2E Scope'),
+      'ci.yml preflight must preserve "Check Duplicate Push & E2E Scope" check-run name',
     );
-    assert.ok(
-      ciExtSection.includes("needs.preflight.outputs.should_run_code_ci == 'true'"),
-      'ci.yml extension job must gate on needs.preflight.outputs.should_run_code_ci == true',
+    const ciWfNoComments = ciWfRaw
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\s*#.*$/, ''))
+      .join('\n');
+    assert.equal(
+      /\$\{\{\s*matrix\.os\s*\}\}/.test(ciWfNoComments),
+      false,
+      'ci.yml must avoid job-level strategy.matrix "${{ matrix.os }}" names so skipped jobs emit exact per-OS Branch Protection check runs',
     );
+    const staticCiJobs = [
+      ['  rust-ubuntu:', 'name: Rust Core (ubuntu-latest)', '  rust-windows:'],
+      ['  rust-windows:', 'name: Rust Core (windows-latest)', '  rust-macos:'],
+      ['  rust-macos:', 'name: Rust Core (macos-15)', '  extension-ubuntu:'],
+      ['  extension-ubuntu:', 'name: Extension, QA & Playwright E2E (ubuntu-latest)', '  extension-windows:'],
+      ['  extension-windows:', 'name: Extension, QA & Playwright E2E (windows-latest)', null],
+    ];
+    for (const [jobKey, expectedName, nextJobKey] of staticCiJobs) {
+      const startIdx = ciWfRaw.indexOf(jobKey);
+      assert.ok(startIdx >= 0, `ci.yml must declare static job ${jobKey.trim()}`);
+      const endIdx = nextJobKey ? ciWfRaw.indexOf(nextJobKey) : ciWfRaw.length;
+      const section = ciWfRaw.slice(startIdx, endIdx);
+      assert.ok(section.includes(expectedName), `ci.yml ${jobKey.trim()} must preserve exact check name "${expectedName}"`);
+      assert.ok(
+        section.includes("needs.preflight.outputs.should_run == 'true' && needs.preflight.outputs.should_run_code_ci == 'true'"),
+        `ci.yml ${jobKey.trim()} must gate on should_run && should_run_code_ci`,
+      );
+    }
 
     for (const allowedDocPath of [
       'README.md',
@@ -6451,6 +6475,10 @@ async function runSuiteA() {
         fs.writeFileSync(path.join(tmpDocsRepo, 'CHANGELOG.md'), changelogText, 'utf8');
         fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'CHANGELOG.md'), changelogText, 'utf8');
         fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Demo\nSee [Guide](./docs/guide.md).\n', 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, 'CONTRIBUTING.md'), '# Contributing\n', 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, 'SECURITY.md'), '# Security\n', 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, '.github', 'PULL_REQUEST_TEMPLATE.md'), '## Summary\n', 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, '.github', 'FUNDING.yml'), 'github: pnam1609\n', 'utf8');
         fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'README.md'), '# Ext\n[License](./LICENSE)\n', 'utf8');
         fs.writeFileSync(path.join(tmpDocsRepo, 'docs', 'guide.md'), '# Guide\n', 'utf8');
         fs.writeFileSync(
@@ -6487,15 +6515,102 @@ async function runSuiteA() {
       );
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /SKILL\.md line cap violations/);
 
-      // Fault 4: Broken or case-mismatched relative link
+      // Fault 4: Broken or case-mismatched relative link (including bare relative path without leading './')
       seedFixture();
-      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Demo\nSee [Guide](./docs/GUIDE.md).\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Demo\nSee [Guide](docs/GUIDE.md).\n', 'utf8');
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
 
-      // Fault 5: extension/README.md relative link escaping outside extension/
+      // Fault 5: extension/README.md relative link escaping outside extension/ (including extensionless ../LICENSE)
       seedFixture();
-      fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'README.md'), '# Ext\n[Guide](../docs/guide.md)\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'README.md'), '# Ext\n[License](../LICENSE)\n', 'utf8');
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
+
+      // Fault 6: .github/FUNDING.yml sponsor tamper & required governance doc deletion
+      seedFixture();
+      fs.writeFileSync(path.join(tmpDocsRepo, '.github', 'FUNDING.yml'), 'github: attacker\n', 'utf8');
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /FUNDING\.yml must configure github sponsor pnam1609/);
+      seedFixture();
+      fs.rmSync(path.join(tmpDocsRepo, 'AGENTS.md'), { force: true });
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /AGENTS\.md must exist with exact casing/);
+
+      // Fault 7: Tracked git symlink (mode 120000) in git index & verify-pre-push.mjs rename + unstaged porcelain handling
+      seedFixture();
+      execFileSync('git', ['init', '-b', 'develop'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'qa@example.com'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'QA'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      fs.mkdirSync(path.join(tmpDocsRepo, 'core', 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDocsRepo, 'core', 'src', 'main.rs'), 'fn main() {}\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'base'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+
+      // 7a: Unstaged modification (`" M README.md"`) must preserve full filename without `.trim()` slicing `" M "` -> `"EADME.md"`
+      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Modified\nSee [Guide](./docs/guide.md).\n', 'utf8');
+      assert.deepEqual(collectChangedFiles(tmpDocsRepo), ['README.md']);
+      assert.equal(classifyPrePushScope(collectChangedFiles(tmpDocsRepo), false).pureDocsOnly, true);
+
+      // 7b: Committed code-to-docs rename (`git mv core/src/main.rs docs/moved.md`) must include BOTH paths and trigger coreTouched
+      execFileSync('git', ['checkout', '-b', 'topic'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['checkout', '--', 'README.md'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['mv', 'core/src/main.rs', 'docs/moved.md'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'rename code to docs'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      const renamePaths = collectChangedFiles(tmpDocsRepo).sort();
+      assert.deepEqual(renamePaths, ['core/src/main.rs', 'docs/moved.md']);
+      const renameScope = classifyPrePushScope(renamePaths, false);
+      assert.equal(renameScope.pureDocsOnly, false);
+      assert.equal(renameScope.coreTouched, true);
+      assert.equal(renameScope.extOrGovernanceTouched, true);
+
+      // 7c: Mixed docs + governance/config (`README.md` + `rust-toolchain.toml` or `.github/dependabot.yml`) never skips all gates
+      const toolchainScope = classifyPrePushScope(['README.md', 'rust-toolchain.toml'], false);
+      assert.equal(toolchainScope.pureDocsOnly, false);
+      assert.equal(toolchainScope.coreTouched, true);
+      assert.equal(toolchainScope.extOrGovernanceTouched, true);
+      const dependabotScope = classifyPrePushScope(['README.md', '.github/dependabot.yml'], false);
+      assert.equal(dependabotScope.pureDocsOnly, false);
+      assert.equal(dependabotScope.extOrGovernanceTouched, true);
+
+      // 7d: Git index mode 120000 symlink detection (`SUP-002`)
+      const blobSha = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+        cwd: tmpDocsRepo,
+        input: '../LICENSE',
+        encoding: 'utf8',
+      }).trim();
+      execFileSync('git', ['update-index', '--add', '--cacheinfo', `120000,${blobSha},docs/evil-link.md`], {
+        cwd: tmpDocsRepo,
+        stdio: 'ignore',
+      });
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Forbidden symlinks or gitlinks detected/);
+
+      // 7e: Boundary checks (99 vs 100 PR files, 249 vs 250 /compare files, Windows backslash path, --classify-github-json CLI)
+      assert.equal(isPureDocsOrGovernancePath('docs\\architecture\\overview.md'), true);
+      assert.equal(
+        isGitHubApiPayloadPureDocs(
+          JSON.stringify(Array.from({ length: 99 }, (_, i) => ({ filename: `docs/p-${i}.md` }))),
+          'pr-files',
+        ),
+        true,
+      );
+      assert.equal(
+        isGitHubApiPayloadPureDocs(
+          JSON.stringify({ status: 'ahead', files: Array.from({ length: 249 }, (_, i) => ({ filename: `docs/f-${i}.md` })) }),
+          'compare',
+        ),
+        true,
+      );
+      assert.equal(
+        isGitHubApiPayloadPureDocs(
+          JSON.stringify({ status: 'ahead', files: Array.from({ length: 250 }, (_, i) => ({ filename: `docs/f-${i}.md` })) }),
+          'compare',
+        ),
+        false,
+      );
+      const cliClassifyRes = spawnSync(
+        process.execPath,
+        [path.join(repoRoot, 'scripts', 'verify-docs-fast-gate.mjs'), '--classify-github-json', 'pr-files'],
+        { input: JSON.stringify([{ filename: 'README.md' }]), encoding: 'utf8' },
+      );
+      assert.equal(cliClassifyRes.status, 0);
+      assert.equal(cliClassifyRes.stdout, 'true');
     } finally {
       fs.rmSync(tmpDocsRepo, { recursive: true, force: true, maxRetries: 3 });
     }
