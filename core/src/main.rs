@@ -816,6 +816,12 @@ fn read_passphrase_from_stdin() -> Result<Option<BackupPassphrase>, String> {
     Ok(parsed.passphrase.map(BackupPassphrase::new))
 }
 
+enum BackupOpError {
+    InvalidArgs(String),
+    Vault(String),
+    Archive(ArchiveError),
+}
+
 async fn handle_export_backup(args: &[&str], json_mode: bool) -> ExitCode {
     if args
         .iter()
@@ -831,25 +837,34 @@ async fn handle_export_backup(args: &[&str], json_mode: bool) -> ExitCode {
         Ok(p) => PathBuf::from(p),
         Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
-    let passphrase = match read_passphrase_from_stdin() {
-        Ok(Some(pass)) => pass,
-        Ok(None) => BackupPassphrase::new(String::new()),
-        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
-    };
-    let vault = match Vault::open_default() {
-        Ok(v) => v,
-        Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
-    };
-    let result = tokio::task::spawn_blocking(move || vault.export_archive(&out_path, &passphrase))
-        .await
-        .map_err(|e| ArchiveError::IoOrFormat(format!("Export task failed: {}", e)))
-        .and_then(|inner| inner);
+    let result = tokio::task::spawn_blocking(move || {
+        let passphrase = match read_passphrase_from_stdin().map_err(BackupOpError::InvalidArgs)? {
+            Some(pass) => pass,
+            None => BackupPassphrase::new(String::new()),
+        };
+        let vault = Vault::open_default().map_err(BackupOpError::Vault)?;
+        vault
+            .export_archive(&out_path, &passphrase)
+            .map_err(BackupOpError::Archive)
+    })
+    .await
+    .map_err(|e| {
+        BackupOpError::Archive(ArchiveError::IoOrFormat(format!(
+            "Export task failed: {}",
+            e
+        )))
+    })
+    .and_then(|inner| inner);
     match result {
         Ok(summary) => emit_ok(json_mode, &summary, |s| {
             format!("Exported {} encrypted account(s) to {}", s.count, s.path)
         }),
-        Err(ArchiveError::WeakPassphrase(msg)) => emit_error(json_mode, "WEAK_PASSPHRASE", &msg),
-        Err(e) => emit_error(json_mode, "EXPORT_FAILED", e.message()),
+        Err(BackupOpError::InvalidArgs(msg)) => emit_error(json_mode, "INVALID_ARGS", &msg),
+        Err(BackupOpError::Vault(msg)) => emit_error(json_mode, "VAULT_ERROR", &msg),
+        Err(BackupOpError::Archive(ArchiveError::WeakPassphrase(msg))) => {
+            emit_error(json_mode, "WEAK_PASSPHRASE", &msg)
+        }
+        Err(BackupOpError::Archive(e)) => emit_error(json_mode, "EXPORT_FAILED", e.message()),
     }
 }
 
@@ -868,19 +883,20 @@ async fn handle_import_backup(args: &[&str], json_mode: bool) -> ExitCode {
         Ok(p) => PathBuf::from(p),
         Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
-    let passphrase_opt = match read_passphrase_from_stdin() {
-        Ok(p) => p,
-        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
-    };
-    let vault = match Vault::open_default() {
-        Ok(v) => v,
-        Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
-    };
     let result = tokio::task::spawn_blocking(move || {
-        vault.import_archive(&in_path, passphrase_opt.as_ref())
+        let passphrase_opt = read_passphrase_from_stdin().map_err(BackupOpError::InvalidArgs)?;
+        let vault = Vault::open_default().map_err(BackupOpError::Vault)?;
+        vault
+            .import_archive(&in_path, passphrase_opt.as_ref())
+            .map_err(BackupOpError::Archive)
     })
     .await
-    .map_err(|e| ArchiveError::IoOrFormat(format!("Import task failed: {}", e)))
+    .map_err(|e| {
+        BackupOpError::Archive(ArchiveError::IoOrFormat(format!(
+            "Import task failed: {}",
+            e
+        )))
+    })
     .and_then(|inner| inner);
     match result {
         Ok(summary) => emit_ok(json_mode, &summary, |s| {
@@ -889,14 +905,18 @@ async fn handle_import_backup(args: &[&str], json_mode: bool) -> ExitCode {
                 s.imported, s.merged, s.skipped
             )
         }),
-        Err(ArchiveError::PassphraseRequired(msg)) => {
+        Err(BackupOpError::InvalidArgs(msg)) => emit_error(json_mode, "INVALID_ARGS", &msg),
+        Err(BackupOpError::Vault(msg)) => emit_error(json_mode, "VAULT_ERROR", &msg),
+        Err(BackupOpError::Archive(ArchiveError::PassphraseRequired(msg))) => {
             emit_error(json_mode, "PASSPHRASE_REQUIRED", &msg)
         }
-        Err(ArchiveError::InvalidPassphrase(msg)) => {
+        Err(BackupOpError::Archive(ArchiveError::InvalidPassphrase(msg))) => {
             emit_error(json_mode, "INVALID_PASSPHRASE", &msg)
         }
-        Err(ArchiveError::WeakPassphrase(msg)) => emit_error(json_mode, "WEAK_PASSPHRASE", &msg),
-        Err(e) => emit_error(json_mode, "IMPORT_FAILED", e.message()),
+        Err(BackupOpError::Archive(ArchiveError::WeakPassphrase(msg))) => {
+            emit_error(json_mode, "WEAK_PASSPHRASE", &msg)
+        }
+        Err(BackupOpError::Archive(e)) => emit_error(json_mode, "IMPORT_FAILED", e.message()),
     }
 }
 

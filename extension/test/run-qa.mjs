@@ -4025,17 +4025,39 @@ async function runSuiteA() {
         passphrase: undefined,
       });
 
-      // Import backup: encrypted v3 with WRONG passphrase -> surfaces clean error & leaks ZERO passphrase in logs/toasts!
+      // Import backup: encrypted v3 with WRONG passphrase -> surfaces clean error & leaks ZERO passphrase in logs/toasts,
+      // then clicking 'Try Again' re-prompts directly and succeeds with the right passphrase!
       const wrongSecretPass = 'WrongSecretPassphraseProbe_987654!';
       ctx.errorMessages.length = 0;
       loggedLines.length = 0;
+      const refreshBeforeRetry = refreshStateCalls;
+      const importsBeforeRetry = calls.imported.length;
       ctx.setNextOpenDialogUris([{ fsPath: path.join(os.tmpdir(), 'encrypted-v3.json') }]);
+      ctx.setNextErrorResponse((msg, items) => {
+        assert.ok(msg.includes('Incorrect backup passphrase'));
+        assert.ok(items.includes('Try Again'), 'Error toast must offer Try Again CTA');
+        return 'Try Again';
+      });
+      let decryptPromptCount = 0;
       ctx.setNextInputBoxResponse((opts) => {
+        decryptPromptCount++;
         assert.equal(opts.password, true);
         assert.equal(opts.title, 'Decrypt Account Backup');
+        // Queue the 2nd prompt response for the 'Try Again' recovery callback
+        ctx.setNextInputBoxResponse((retryOpts) => {
+          decryptPromptCount++;
+          assert.equal(retryOpts.password, true);
+          assert.equal(retryOpts.title, 'Decrypt Account Backup');
+          return 'ExactPass!2027';
+        });
         return wrongSecretPass;
       });
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.importBackup');
+      // Drain async `.then(...)` 'Try Again' recovery microtask chain
+      for (let i = 0; i < 10 && refreshStateCalls === refreshBeforeRetry; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(decryptPromptCount, 2, 'Try Again CTA must reopen Decrypt Account Backup prompt');
       assert.ok(
         ctx.errorMessages.some((m) => m.includes('Incorrect backup passphrase')),
         `Expected incorrect passphrase error toast, got: ${JSON.stringify(ctx.errorMessages)}`,
@@ -4048,15 +4070,16 @@ async function runSuiteA() {
         !loggedLines.join('\n').includes(wrongSecretPass),
         'OutputChannel logger must never leak entered passphrase',
       );
-
-      // Import backup: encrypted v3 with CORRECT passphrase succeeds cleanly
-      ctx.setNextOpenDialogUris([{ fsPath: path.join(os.tmpdir(), 'encrypted-v3.json') }]);
-      ctx.setNextInputBoxResponse('ExactPass!2027');
-      await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.importBackup');
-      assert.deepEqual(calls.imported.at(-1), {
-        path: path.join(os.tmpdir(), 'encrypted-v3.json'),
-        passphrase: 'ExactPass!2027',
-      });
+      assert.deepEqual(calls.imported.slice(importsBeforeRetry), [
+        { path: path.join(os.tmpdir(), 'encrypted-v3.json'), passphrase: undefined },
+        { path: path.join(os.tmpdir(), 'encrypted-v3.json'), passphrase: wrongSecretPass },
+        { path: path.join(os.tmpdir(), 'encrypted-v3.json'), passphrase: 'ExactPass!2027' },
+      ]);
+      assert.equal(
+        refreshStateCalls,
+        refreshBeforeRetry + 1,
+        'Try Again recovery must refresh state after decrypting',
+      );
 
       await ctx.mockVscode.commands.executeCommand('antigravitySwitcher.openActivityExplorer');
       assert.equal(calls.explorerOpened, 1);

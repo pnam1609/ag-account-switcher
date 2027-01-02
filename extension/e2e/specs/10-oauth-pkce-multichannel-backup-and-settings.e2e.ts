@@ -397,7 +397,8 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     await badImportPromise;
     await expect(sidebar.locator('[data-account-id="acc-beta"]')).toHaveCount(1);
 
-    // 4. Wrong passphrase on encrypted `v3` backup -> surfaces clean error toast WITHOUT corrupting vault or losing Beta
+    // 4. Wrong passphrase on encrypted `v3` backup -> surfaces clean error toast WITHOUT corrupting vault or losing Beta,
+    //    then clicking the toast's real 'Try Again' CTA reopens 'Decrypt Account Backup' directly and restores Alpha cleanly!
     await wb.executeCommand('notifications.clearAll').catch(() => undefined);
     const wrongPassImportPromise = wb.executeCommand('antigravitySwitcher.importBackup');
     await submitSimpleFileDialog(exportedPath, false);
@@ -417,14 +418,18 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     await expect(sidebar.locator('[data-account-id]')).toHaveCount(1);
     await expect(sidebar.locator('[data-account-id="acc-beta"]')).toHaveCount(1);
 
-    // 5. Correct passphrase restore via real `antigravitySwitcher.importBackup` -> restores Alpha cleanly
-    const goodImportPromise = wb.executeCommand('antigravitySwitcher.importBackup');
-    await submitSimpleFileDialog(exportedPath, false);
+    // 5. Closed-loop recovery: click 'Try Again' on the wrong-passphrase toast -> reopens 'Decrypt Account Backup' directly (no file picker!) -> restores Alpha
+    const tryAgainBtn = wrongPassToast
+      .locator('a.monaco-button, .monaco-button')
+      .filter({ hasText: 'Try Again' })
+      .first();
+    await expect(tryAgainBtn).toBeVisible({ timeout: 5_000 });
+    await tryAgainBtn.click();
+
     await expect(quickTitle).toContainText('Decrypt Account Backup', { timeout: 10_000 });
     await quickInput.fill(backupPass);
     await quickInput.press('Enter');
-    await goodImportPromise;
-    await expect(sidebar.locator('[data-account-id]')).toHaveCount(2);
+    await expect(sidebar.locator('[data-account-id]')).toHaveCount(2, { timeout: 15_000 });
     await expect(sidebar.locator('#app')).toContainText(alpha.email);
 
     // 6. Legacy `ag-account-switcher-archive-v2` archive imports seamlessly with ZERO passphrase prompt!

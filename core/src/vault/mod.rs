@@ -172,27 +172,35 @@ fn acquire_advisory_lock_at(
     }
 }
 
-fn read_valid_machine_seed(seed_path: &Path) -> Option<Zeroizing<String>> {
-    if !seed_path.is_file() {
-        return None;
-    }
-    let raw = Zeroizing::new(fs::read_to_string(seed_path).ok()?);
+fn read_existing_machine_seed(seed_path: &Path) -> Result<Option<Zeroizing<String>>, String> {
+    let raw = match fs::read_to_string(seed_path) {
+        Ok(contents) => Zeroizing::new(contents),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "Refusing to overwrite unreadable vault machine seed {:?}: {}",
+                seed_path, err
+            ));
+        }
+    };
     let trimmed = raw.trim();
-    if trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_graphic()) {
-        Some(Zeroizing::new(trimmed.to_string()))
-    } else {
-        None
+    if trimmed.len() < 32 || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "Refusing to overwrite corrupted or invalid vault machine seed {:?}",
+            seed_path
+        ));
     }
+    Ok(Some(Zeroizing::new(trimmed.to_string())))
 }
 
 fn load_or_create_machine_seed(base_dir: &Path) -> Result<Zeroizing<String>, String> {
     let seed_path = base_dir.join(MACHINE_SEED_FILENAME);
-    if let Some(existing) = read_valid_machine_seed(&seed_path) {
+    if let Some(existing) = read_existing_machine_seed(&seed_path)? {
         return Ok(existing);
     }
 
     let _guard = acquire_advisory_lock_at(base_dir, LOCK_WAIT_BUDGET, STALE_LOCK_AGE)?;
-    if let Some(existing) = read_valid_machine_seed(&seed_path) {
+    if let Some(existing) = read_existing_machine_seed(&seed_path)? {
         return Ok(existing);
     }
 
@@ -2968,5 +2976,49 @@ mod tests {
                 .refresh_token,
             "1//0gLEGACY_CONTAINER_RT"
         );
+    }
+
+    #[test]
+    fn corrupt_or_unreadable_machine_seed_fails_closed_without_overwriting() {
+        // 1. Short/corrupted existing `.machine-seed` MUST fail closed and remain untouched on disk
+        let dir_short = TempDir::new().unwrap();
+        let seed_short = dir_short.path().join(MACHINE_SEED_FILENAME);
+        fs::write(&seed_short, b"truncated-seed").unwrap();
+        let err_short = Vault::open_at_with_machine_uid(dir_short.path().to_path_buf(), None)
+            .expect_err("Corrupt short .machine-seed must fail closed");
+        assert!(err_short.contains("Refusing to overwrite corrupted or invalid vault machine seed"));
+        assert_eq!(
+            fs::read(&seed_short).unwrap(),
+            b"truncated-seed",
+            "Corrupt .machine-seed must NEVER be overwritten with a new random key"
+        );
+
+        // 2. Empty existing `.machine-seed` MUST fail closed and remain untouched
+        let dir_empty = TempDir::new().unwrap();
+        let seed_empty = dir_empty.path().join(MACHINE_SEED_FILENAME);
+        fs::write(&seed_empty, b"").unwrap();
+        let err_empty = Vault::open_at_with_machine_uid(dir_empty.path().to_path_buf(), None)
+            .expect_err("Empty .machine-seed must fail closed");
+        assert!(err_empty.contains("Refusing to overwrite corrupted or invalid vault machine seed"));
+        assert_eq!(fs::read(&seed_empty).unwrap(), b"");
+
+        // 3. Non-UTF-8 binary / I/O error (`InvalidData`) on existing `.machine-seed` MUST fail closed without overwriting
+        let dir_bin = TempDir::new().unwrap();
+        let seed_bin = dir_bin.path().join(MACHINE_SEED_FILENAME);
+        let invalid_utf8: &[u8] = &[0xff, 0xfe, 0x00, 0x80, 0xaa];
+        fs::write(&seed_bin, invalid_utf8).unwrap();
+        let err_bin = Vault::open_at_with_machine_uid(dir_bin.path().to_path_buf(), None)
+            .expect_err("Unreadable non-UTF-8 .machine-seed must fail closed");
+        assert!(err_bin.contains("Refusing to overwrite unreadable vault machine seed"));
+        assert_eq!(fs::read(&seed_bin).unwrap(), invalid_utf8);
+
+        // 4. Directory occupying `.machine-seed` path fails closed as unreadable (non-NotFound)
+        let dir_is_dir = TempDir::new().unwrap();
+        let seed_dir = dir_is_dir.path().join(MACHINE_SEED_FILENAME);
+        fs::create_dir(&seed_dir).unwrap();
+        let err_dir = Vault::open_at_with_machine_uid(dir_is_dir.path().to_path_buf(), None)
+            .expect_err("Directory at .machine-seed must fail closed");
+        assert!(err_dir.contains("Refusing to overwrite unreadable vault machine seed"));
+        assert!(seed_dir.is_dir());
     }
 }

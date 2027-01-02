@@ -445,7 +445,7 @@ fn validate_portable_archive_structure(
             e
         ))
     })?;
-    if combined.len() <= NONCE_BYTES + GCM_TAG_BYTES {
+    if combined.len() < NONCE_BYTES + GCM_TAG_BYTES {
         return Err(PortableCipherError::InvalidFormat(
             "Truncated encrypted backup ciphertext envelope".to_string(),
         ));
@@ -866,5 +866,37 @@ mod tests {
             open_secret_with_seed(&re_sealed, "prof-1", LEGACY_STATIC_WORKSTATION_SEED, false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn portable_argon2id_empty_plaintext_roundtrips_symmetrically_and_rejects_27_byte_truncation() {
+        let pass = BackupPassphrase::new("EmptyPlaintextPass!2027".to_string());
+
+        // Exact 28-byte boundary (12B nonce + 16B GCM tag, 0B plaintext) roundtrips symmetrically
+        let sealed_empty = seal_portable_payload(b"", &pass).unwrap();
+        let raw_combined = URL_SAFE_NO_PAD
+            .decode(
+                sealed_empty
+                    .ciphertext
+                    .strip_prefix(PORTABLE_CIPHER_HEADER)
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(raw_combined.len(), NONCE_BYTES + GCM_TAG_BYTES);
+
+        let opened_empty = open_portable_payload(&sealed_empty, Some(&pass)).unwrap();
+        assert!(opened_empty.is_empty());
+
+        // 27-byte envelope (`min - 1`) is still rejected as truncated InvalidFormat
+        let mut truncated = sealed_empty.clone();
+        truncated.ciphertext = format!(
+            "{}{}",
+            PORTABLE_CIPHER_HEADER,
+            URL_SAFE_NO_PAD.encode(&raw_combined[..NONCE_BYTES + GCM_TAG_BYTES - 1])
+        );
+        assert!(matches!(
+            open_portable_payload(&truncated, Some(&pass)),
+            Err(PortableCipherError::InvalidFormat(_))
+        ));
     }
 }
