@@ -1,6 +1,6 @@
 //! Failover account selection policy with anti-oscillation hysteresis.
 
-use crate::domain::{fraction_to_pct, AccountProfile, QuotaSnapshot};
+use crate::domain::{fraction_to_pct, is_claude_pool_signature, AccountProfile, QuotaSnapshot};
 use crate::protocol::FallbackRecommendation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,16 +145,8 @@ fn score_profile_for_pool(
                 "{} {}",
                 entry.model_id,
                 entry.display_name.as_deref().unwrap_or_default()
-            )
-            .to_ascii_lowercase();
-            let is_claude_family = sig.contains("claude")
-                || sig.contains("anthropic")
-                || sig.contains("3p")
-                || sig.contains("third")
-                || sig.contains("sonnet")
-                || sig.contains("opus")
-                || sig.contains("haiku")
-                || sig.contains("gpt");
+            );
+            let is_claude_family = is_claude_pool_signature(&sig);
             let (reserve_7d, secondary_5h) = if is_claude_family {
                 (cla_7d.unwrap_or(100), gem_5h.unwrap_or(0))
             } else {
@@ -301,6 +293,7 @@ mod tests {
             email: email.into(),
             display_name: None,
             project_id: None,
+            tier_checked_at: None,
             preferred_track: GrantTrack::Unified,
             grants,
             telemetry: None,

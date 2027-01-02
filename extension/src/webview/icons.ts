@@ -101,6 +101,13 @@ export const ICON_REFRESH =
   '<path d="M13.5 2.75V6.1h-3.35"/>' +
   '</svg>';
 
+export const ICON_DOWNLOAD =
+  '<svg class="ico ico-13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M8 2.5v7.25"/>' +
+  '<path d="M5.25 7.25 8 10l2.75-2.75"/>' +
+  '<path d="M2.75 11.75v1a1 1 0 0 0 1 1h8.5a1 1 0 0 0 1-1v-1"/>' +
+  '</svg>';
+
 export const ICON_ORBIT =
   '<svg class="em-orbit-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
   '<path d="M9.5 6.2C13.83 6.2 13.09 15.49 16.57 18.86C17.78 20.08 16.46 20.44 15.62 19.81C12.35 17.6 12.56 13.69 9.5 13.69C6.44 13.69 6.65 17.6 3.38 19.81C2.54 20.44 1.22 20.08 2.43 18.86C5.91 15.49 5.17 6.2 9.5 6.2Z" fill="currentColor"/>' +

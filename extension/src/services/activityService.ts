@@ -51,7 +51,12 @@ export class ActivityService {
   }
 
   public updateUserPricing(
-    overrides: Record<string, { input?: number; output?: number; cache?: number; reasoning?: number }> | undefined,
+    overrides:
+      | Record<
+          string,
+          { input?: number; output?: number; cache?: number; cacheWrite?: number; reasoning?: number }
+        >
+      | undefined,
   ): void {
     this.rates = { ...DEFAULT_RATES };
     this.explicitRateKeys.clear();
@@ -64,12 +69,14 @@ export class ActivityService {
       const base = this.rates[k] ?? DEFAULT_RATES.sonnet;
       const out = isValidNonNeg(v.output) ? v.output : base.output;
       const cache = isValidNonNeg(v.cache) ? v.cache : base.cache;
+      const cacheWrite = isValidNonNeg(v.cacheWrite) ? v.cacheWrite : v.input * 1.25;
       const reasoning = isValidNonNeg(v.reasoning) ? v.reasoning : out;
       const def = DEFAULT_RATES[k];
       const nextRate: PricingRate = {
         input: v.input,
         output: out,
         cache,
+        cacheWrite,
         reasoning,
       };
       this.rates[k] = nextRate;
@@ -78,6 +85,7 @@ export class ActivityService {
         def.input !== nextRate.input ||
         def.output !== nextRate.output ||
         def.cache !== nextRate.cache ||
+        def.cacheWrite !== nextRate.cacheWrite ||
         (def.reasoning !== undefined && def.reasoning !== nextRate.reasoning)
       ) {
         this.explicitRateKeys.add(k);
@@ -305,7 +313,7 @@ export class ActivityService {
     const add = (turn: TokenTurn) => {
       const key = turn.rid
         ? `r:${turn.rid}`
-        : `${turn.inp}:${turn.out}:${turn.cache}:${turn.reas}:${Math.floor(turn.tsMs / 1000)}`;
+        : `${turn.inp}:${turn.out}:${turn.cache}:${turn.cacheWrite ?? 0}:${turn.reas}:${Math.floor(turn.tsMs / 1000)}`;
       const prev = byKey.get(key);
       if (!prev || (prev.src !== 'm' && turn.src === 'm')) {
         byKey.set(key, prev ? { ...turn, model: turn.model || prev.model, tsMs: turn.tsMs || prev.tsMs } : turn);
@@ -372,9 +380,30 @@ function parseUsageTurn(
   const inp = num(usage.inputTokens ?? usage.input_tokens);
   const out = num(usage.outputTokens ?? usage.output_tokens ?? usage.responseOutputTokens ?? usage.response_output_tokens);
   const cache = num(usage.cacheReadTokens ?? usage.cache_read_tokens);
+  const cacheWrite = num(
+    usage.cacheCreationTokens ??
+      usage.cache_creation_tokens ??
+      usage.cacheCreationInputTokens ??
+      usage.cache_creation_input_tokens ??
+      usage.cacheWriteTokens ??
+      usage.cache_write_tokens,
+  );
   const reas = num(usage.reasoningTokens ?? usage.reasoning_tokens ?? usage.thinkingOutputTokens ?? usage.thinking_output_tokens);
-  if (inp === 0 && out === 0 && cache === 0 && reas === 0) return null;
-  return { rid: str(usage.responseId ?? usage.response_id) || undefined, src, inp, out, cache, reas, model: model || 'Unknown', tsMs };
+  if (inp === 0 && out === 0 && cache === 0 && cacheWrite === 0 && reas === 0) return null;
+  const turn: TokenTurn = {
+    rid: str(usage.responseId ?? usage.response_id) || undefined,
+    src,
+    inp,
+    out,
+    cache,
+    reas,
+    model: model || 'Unknown',
+    tsMs,
+  };
+  if (cacheWrite > 0) {
+    turn.cacheWrite = cacheWrite;
+  }
+  return turn;
 }
 
 async function runPool<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {

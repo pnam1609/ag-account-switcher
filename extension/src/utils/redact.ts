@@ -96,9 +96,11 @@ export function redactSecrets(text: string): string {
 
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const URL_ENCODED_EMAIL_RE = /\b[A-Za-z0-9._%+-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gi;
-const CLI_CSRF_FLAG_RE = /(--?csrf[_-]?token\s+)(?!\[REDACTED\])[^\s"'&;}\]]+/gi;
-const POSIX_HOME_RE = /(\/(?:home|Users)\/)([^/\s"'\\,:;}\]]+)(?=[/\\]|$)/g;
-const WIN_HOME_RE = /([A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/))([^/\\\s"',:;}\]]+)(?=(?:\\\\|\\|\/)|$)/gi;
+const CLI_CSRF_FLAG_RE =
+  /(--?csrf[_-]?token(?:\s+|=))(?:(["'])(?!\[REDACTED\]\2)(?:\\.|(?!\2).)+\2|(?!\[REDACTED\])[^\s"'&;}\]]+)/gi;
+const POSIX_HOME_RE = /(\/(?:home|Users)\/)([^/\s"'\\,:;}\])]+)(?=[/\\\s"',:;}\])]|$)/gm;
+const WIN_HOME_RE =
+  /([A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/))([^/\\\s"',:;}\])]+)(?=(?:\\\\|\\|\/|\s|["',:;}\])])|$)/gim;
 
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -147,7 +149,11 @@ export function redactDiagnosticReport(
 ): string {
   if (!text) return text;
   let sanitized = redactSecrets(text);
-  sanitized = sanitized.replace(CLI_CSRF_FLAG_RE, '$1[REDACTED]');
+  sanitized = sanitized.replace(
+    CLI_CSRF_FLAG_RE,
+    (_match, flag: string, quote: string | undefined) =>
+      quote ? `${flag}${quote}[REDACTED]${quote}` : `${flag}[REDACTED]`,
+  );
 
   const workspaceDirs = (options?.workspaceDirs ?? [])
     .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)

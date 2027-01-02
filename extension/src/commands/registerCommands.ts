@@ -399,7 +399,7 @@ export function registerCommands(
         } catch {
           const prefill = report.slice(0, 4_000);
           await openExternalUrl(
-            `${GITHUB_BUG_REPORT_BASE_URL}&body=${encodeURIComponent(prefill)}`,
+            `${GITHUB_BUG_REPORT_BASE_URL}&logs=${encodeURIComponent(prefill)}`,
           );
         }
       } catch (err) {

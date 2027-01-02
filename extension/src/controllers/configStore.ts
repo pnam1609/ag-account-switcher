@@ -9,7 +9,7 @@ import type { LowQuotaMuteMap } from '../ui/alerts';
 
 export type ModelPricingOverrides = Record<
   string,
-  { input?: number; output?: number; cache?: number; reasoning?: number }
+  { input?: number; output?: number; cache?: number; cacheWrite?: number; reasoning?: number }
 >;
 
 /**

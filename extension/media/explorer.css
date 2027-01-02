@@ -53,9 +53,24 @@ body[data-surface='explorer'] {
   color: var(--ag-fg-muted);
 }
 
+.explorer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.explorer-export-btn,
 .explorer-refresh-btn {
   padding: 6px 10px;
   font-size: 11px;
+}
+
+.explorer-export-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 body[data-surface='explorer'] .kpi-card {
@@ -136,5 +151,14 @@ body[data-surface='explorer'] .vol-well {
 @container ag-surface (max-width: 420px) {
   .explorer-shell {
     padding: 12px 12px 20px;
+  }
+
+  .explorer-hdr {
+    flex-wrap: wrap;
+  }
+
+  .explorer-actions {
+    width: 100%;
+    justify-content: flex-start;
   }
 }

@@ -27,6 +27,15 @@ Covers `core/src/{auth,telemetry,policy}/mod.rs`, `core/src/utils/redact.rs`, `e
   1. Malicious non-`https://*.google.com` or insecure `http://` action URLs are stripped to `None` before IPC/UI, rendering `[Check]` (`Account suspended by Google`) and fallback Warning Toasts with `0` `openExternal` calls.
   2. Clicking blocked rows in QuickPick or `[Verify]`/`[Appeal]` on Hero/Standby cards routes through `verifyOrReauthAccount` with `verifyInFlight` single-flight protection, opens exact Google URLs, preserves `preferredChannel` on OAuth fallback, pivots automatically to OAuth PKCE on `invalid_grant`, and clears stale URLs on recovery.
 
+## `TC-TLM-004` — Tiered Passive Quota Polling, Cross-Window Lease, `24h` Tier Cache, `HTTP 429` Non-Amplification & Elemental Pool Parity
+- **Tier:** `[AI-UNIT-PROPTEST]` + `[AI-E2E-IDE]` · **OS:** Windows, Linux, macOS
+- **Automated In:** `core/tests/telemetry_and_policy.rs::telemetry_passive_cross_window_poll_lease_deduplicates_and_manual_bypasses_lease`, `telemetry_passive_tiered_standby_cadence_and_pre_failover_on_demand_refresh`, `telemetry_24h_load_code_assist_cache_skips_redundant_posts_in_passive_mode`, `telemetry_http_429_retry_after_stops_immediately_without_amplification_and_preserves_cache`, `telemetry_elemental_pools_named_model_preservation_prod_endpoints_dynamic_ua_and_bounded_concurrency`, `core/tests/cli_contract.rs`, and `extension/test/run-qa.mjs`
+- **Trigger:** Exercise `quota --passive` across multi-window lease deduplication (`.quota-poll-lease.json`), tiered standby cadence (active vs. banned/validation-blocked vs. `100%` unused `< 30m` vs. partial `< 15m` vs. pre-failover `active_pct <= threshold`), `24h` `loadCodeAssist` cache hit vs. manual re-probe, `HTTP 429` with `Retry-After` across 3 summary + 3 model endpoints, Elemental model pool classification (`carbon`, `neon`, `helium`, `hydrogen`, `argon`, `orchestrator`, `haiku`, `gpt`), `NamedModel` preservation, bounded concurrency (`<= 3`), and `±15%` jittered timer teardown.
+- **Expected Invariants:**
+  1. Sibling passive polls within `0.8 * pollIntervalSeconds` return cached profiles with `skipped_by_lease = true` and `0` upstream HTTP requests, while explicit manual `quota` bypasses the lease.
+  2. `HTTP 429` stops immediately after `1` upstream request (zero fallback/sandbox amplification), clamps `Retry-After` to `30..=900s` (default `60s`), suppresses passive retries during cooldown, and preserves cached percentages without setting `is_forbidden = true`.
+  3. `retrieveUserQuotaSummary` never wipes `snapshot.models` to empty, and multi-account refreshes stay bounded to `<= 3` concurrent in-flight HTTP calls.
+
 ## `TC-POL-001` — Auto-Switch Failover Safety, Hysteresis, `7d` Reserve & Tier Tie-Break
 - **Tier:** `[AI-AUTO]` (`proptest` 128 cases + boundary unit test) · **OS:** Windows, Linux, macOS
 - **Automated In:** `core/tests/proptest_invariants.rs::prop_failover_policy_safety_and_monotonicity` & `core/tests/telemetry_and_policy.rs::policy_boundaries_exact_threshold_hysteresis_7d_reserve_and_tier_tiebreak`

@@ -894,6 +894,7 @@ mod tests {
                 email: email.to_string(),
                 display_name: None,
                 project_id: None,
+                tier_checked_at: None,
                 preferred_track: GrantTrack::Unified,
                 grants,
                 telemetry: None,

@@ -39,6 +39,8 @@ const POLL_OPTIONS: ReadonlyArray<{ ms: number; label: string }> = [
 const store = createInitialStore();
 const appEl = document.getElementById('app');
 let isRendering = false;
+let pointerDownInProgress = false;
+let isImeComposing = false;
 
 interface FocusBookmark {
   id?: string;
@@ -47,6 +49,7 @@ interface FocusBookmark {
   dataTab?: string;
   dataRange?: string;
   dataValue?: string;
+  dataFormat?: string;
   selectionStart?: number | null;
   selectionEnd?: number | null;
 }
@@ -66,6 +69,7 @@ function captureFocusBookmark(): FocusBookmark | null {
       active.dataset.value !== undefined && active.dataset.value !== ''
         ? active.dataset.value
         : undefined,
+    dataFormat: active.dataset.format || undefined,
     selectionStart: active instanceof HTMLInputElement ? active.selectionStart : undefined,
     selectionEnd: active instanceof HTMLInputElement ? active.selectionEnd : undefined,
   };
@@ -83,6 +87,7 @@ function restoreFocusBookmark(bm: FocusBookmark | null): void {
     if (bm.dataTab) selector += `[data-tab="${CSS.escape(bm.dataTab)}"]`;
     if (bm.dataRange) selector += `[data-range="${CSS.escape(bm.dataRange)}"]`;
     if (bm.dataValue !== undefined) selector += `[data-value="${CSS.escape(bm.dataValue)}"]`;
+    if (bm.dataFormat) selector += `[data-format="${CSS.escape(bm.dataFormat)}"]`;
     target = appEl.querySelector<HTMLElement>(selector);
   }
   if (target && !target.hasAttribute('disabled')) {
@@ -315,7 +320,7 @@ function closeCardMenuInPlace(returnFocus = false): void {
 }
 
 function handleFocusIn(event: FocusEvent): void {
-  if (isRendering) return;
+  if (isRendering || pointerDownInProgress) return;
   const target = event.target;
   if (!(target instanceof Element)) return;
   if (store.openAsMenu) {
@@ -537,6 +542,14 @@ function handleClick(event: MouseEvent): void {
       postToHost({ type: 'openActivityExplorer' });
       break;
     }
+    case 'export-activity': {
+      const format = actionEl.dataset.format;
+      if (format === 'csv' || format === 'json') {
+        postToHost({ type: 'exportActivity', format });
+        announceStatus(`Exporting activity report as ${format.toUpperCase()}…`);
+      }
+      break;
+    }
     case 'refresh': {
       postToHost({ type: 'refresh' });
       announceStatus('Refreshing…');
@@ -551,13 +564,18 @@ function handleClick(event: MouseEvent): void {
   }
 }
 
+function applyStandbyFilterInput(el: HTMLInputElement): void {
+  store.standbyFilter = el.value.slice(0, 80);
+  persistStore(store);
+  renderApp();
+}
+
 function handleInput(event: Event): void {
   const el = event.target;
   if (!(el instanceof HTMLInputElement)) return;
   if (el.dataset.action === 'filter-standby') {
-    store.standbyFilter = el.value.slice(0, 80);
-    persistStore(store);
-    renderApp();
+    if (isImeComposing || (event as InputEvent).isComposing) return;
+    applyStandbyFilterInput(el);
   }
 }
 
@@ -745,11 +763,45 @@ function handleHostMessage(event: MessageEvent): void {
 }
 
 // Attach delegated listeners ONCE (zero listener leaks across re-renders)
+document.addEventListener(
+  'pointerdown',
+  () => {
+    pointerDownInProgress = true;
+  },
+  true,
+);
+document.addEventListener(
+  'pointerup',
+  () => {
+    pointerDownInProgress = false;
+  },
+  true,
+);
+document.addEventListener(
+  'pointercancel',
+  () => {
+    pointerDownInProgress = false;
+  },
+  true,
+);
+window.addEventListener('blur', () => {
+  pointerDownInProgress = false;
+});
 document.addEventListener('click', handleClick);
 document.addEventListener('keydown', handleKeydown);
 document.addEventListener('focusin', handleFocusIn);
 document.addEventListener('contextmenu', (event) => {
   event.preventDefault();
+});
+appEl?.addEventListener('compositionstart', () => {
+  isImeComposing = true;
+});
+appEl?.addEventListener('compositionend', (event) => {
+  isImeComposing = false;
+  const el = event.target;
+  if (el instanceof HTMLInputElement && el.dataset.action === 'filter-standby') {
+    applyStandbyFilterInput(el);
+  }
 });
 appEl?.addEventListener('input', handleInput);
 appEl?.addEventListener('change', handleChange);
