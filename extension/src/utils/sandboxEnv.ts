@@ -29,6 +29,11 @@ function writeAtomicUtf8(targetPath: string, content: string): void {
       return;
     } catch (err) {
       if (attempt === 6) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Best-effort cleanup of orphaned temp file
+        }
         throw err;
       }
     }

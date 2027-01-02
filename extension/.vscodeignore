@@ -11,10 +11,11 @@ playwright.config.*
 .env*
 esbuild.mjs
 eslint.config.mjs
-**/*.ts
-**/*.map
-**/*.vsix
 !dist/**
 !bin/**
 !media/**
 !package.nls.json
+**/*.ts
+**/*.map
+**/*.vsix
+dist/**/*.map

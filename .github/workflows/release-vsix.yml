@@ -466,7 +466,7 @@ jobs:
               *-universal-*.vsix) continue ;;
             esac
             echo "Publishing to VS Code Marketplace: $vsix"
-            npx --yes "${VSCE_CLI}" publish --packagePath "$vsix" --pat "$VSCE_PAT" "${EXTRA_ARGS[@]}"
+            npx --yes "${VSCE_CLI}" publish --packagePath "$vsix" "${EXTRA_ARGS[@]}"
             published=$((published + 1))
           done
           if [ "$published" -ne 6 ]; then
@@ -496,7 +496,7 @@ jobs:
               *-universal-*.vsix) continue ;;
             esac
             echo "Publishing to Open VSX: $vsix"
-            npx --yes "${OVSX_CLI}" publish "$vsix" -p "$OVSX_PAT" "${EXTRA_ARGS[@]}"
+            npx --yes "${OVSX_CLI}" publish "$vsix" "${EXTRA_ARGS[@]}"
             published=$((published + 1))
           done
           if [ "$published" -ne 6 ]; then

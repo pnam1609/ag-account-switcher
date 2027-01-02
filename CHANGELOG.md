@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Wave 2 Extension Host, Refresh Concurrency, Pool Parity & UI/Webview Hardening:**
+  - Hardened sidecar IPC (`coreClient.ts`) with `stdin` `EPIPE` error handling & cleanup on cancel/timeout/overflow, bounded `4 MiB` stdout / `256 KiB` rolling stderr buffers, and accurate `CORE_BUFFER_EXCEEDED` vs `CORE_TIMEOUT` classification; expanded TypeScript secret redaction parity (`redact.ts`), strict boolean config parsing (`readStrictBoolean` failing closed on non-booleans), nullable DTO alignment (`types.ts`), `lsClient.ts` response caps & pre-slice redaction, and `ExternalSyncWatcher` disposal/re-entry/post-await guards.
+  - Eliminated stale-refresh races and overlapping quota storms via centralized `runVaultMutation()` epoch fencing, single-flight coalescing with monotonic snapshot ordering, teardown-safe `isBusy` & ref-counted watcher pausing, ref-counted `beginVaultSuppression()` / `endVaultSuppression(1_500)` vault-event suppression (preventing 65s blind windows under 60s polling), and post-`await` Auto-Switch drift re-validation.
+  - Unified pool & OAuth parity (`THIRD_PARTY_RE` with `third|anthropic|sonnet|opus|haiku`, duplicate-pool `.min()` merging, scalar `gemini_pct`/`claude_pct` + complementary `'any'` live Hub fallbacks, full 6-literal terminal OAuth error matching, path-boundary `pickServerInfo`, multi-window atomic `ActivityService` cache writes, mid-flight `forceScan` queueing, normalized `modelPricing` keys, offline pricing refresh backoff, and absolute backup export default URI).
+  - Hardened 4-theme UI/Webview & alert parity: added error-tinted `.is-blocked` styling on Hero/Standby cards with High Contrast overrides, filtered `'Reset'` out of Hover SVG countdowns, aligned Status Bar/Hover live Hub fallbacks and startup/`Switching…` spinner preservation, added coral `.is-depleted` styling at `0%` across `5h` and `7d`, dismissed popovers on `Tab`/`focusin` without breaking clicks, capped dense volume charts at `240px` with non-colliding axis ticks (`maxTicks = 3` on sidebar), added Explorer parity (`+N more threads`, `lastUpdatedText`, `.is-loading`), SVG email `<clipPath>` & `alt` sanitization, custom non-preset threshold support, per-pool low-quota mute isolation, and `'Re-auth'` labeling for expired/forbidden cards while preserving `'Verify'` for Google verification.
+- **Wave 3 Application-Scoped Settings & Claude/GPT Pool Parity:**
+  - Marked all 10 `antigravitySwitcher.*` settings with `"scope": "application"` in `extension/package.json` so untrusted or repository `.vscode/settings.json` files cannot silently enable Auto-Switch, CLI shared-server edits, or diagnostic mode, nor shadow Sidebar Control Pod / Footer updates.
+  - Aligned Rust `QuotaGroup::belongs_to_claude_pool` (`core/src/domain/mod.rs`) with `haiku` and `gpt` keywords so `"GPT-OSS"` and `"Haiku Models"` groups match model-level fallback and UI classification.
+
 ## [1.1.0] - 2027-01-02
 
 ### Added

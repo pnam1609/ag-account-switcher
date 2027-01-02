@@ -7,7 +7,8 @@ import type {
   SidebarSnapshot,
   WebviewToExtensionMessage,
 } from '../core/types';
-import { isRecord } from '../shared/helpers';
+import { errorMessage, isRecord } from '../shared/helpers';
+import { redactSecrets } from '../utils/redact';
 
 export interface SidebarActions {
   onReady(): Promise<void>;
@@ -153,7 +154,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
 
     webviewView.webview.onDidReceiveMessage(
       (raw: unknown) => {
-        void this.handleMessage(raw);
+        void this.handleMessage(raw).catch((err) => this.logActionError('message', err));
       },
       undefined,
       this.viewDisposables,
@@ -163,7 +164,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       () => {
         if (webviewView.visible) {
           this.postSnapshot(true);
-          void this.actions.onRefresh();
+          void this.actions.onRefresh().catch((err) => this.logActionError('refresh', err));
         }
       },
       undefined,
@@ -204,7 +205,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     if (!this.view || (!force && !this.view.visible)) {
       return;
     }
-    void this.view.webview.postMessage(msg);
+    void Promise.resolve(this.view.webview.postMessage(msg)).catch(() => undefined);
+  }
+
+  private logActionError(context: string, err: unknown): void {
+    this.onLog?.(`[Webview] Unhandled ${context} error: ${redactSecrets(errorMessage(err))}`);
   }
 
   private async handleMessage(raw: unknown): Promise<void> {

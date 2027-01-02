@@ -177,6 +177,10 @@ export function pickQuotaPools(
   return { gemini, claude };
 }
 
+export function isBucketDepleted(bucket: QuotaWindowBucket | undefined): boolean {
+  return bucket !== undefined && clampPct(bucket.percentage) <= 0;
+}
+
 export function isBucketLow(bucket: QuotaWindowBucket | undefined, threshold: number): boolean {
   return bucket !== undefined && clampPct(bucket.percentage) <= threshold;
 }

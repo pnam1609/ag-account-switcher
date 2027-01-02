@@ -25,6 +25,7 @@ const CACHE_FILE = 'activity-cache-v2.json';
 const CACHE_VERSION = 2;
 const LS_CONCURRENCY = 6;
 const MAX_PAGES = 20;
+let cacheWriteSeq = 0;
 
 interface ActivityCacheFile {
   version: number;
@@ -38,6 +39,8 @@ export class ActivityService {
   private rates: Record<string, PricingRate> = { ...DEFAULT_RATES };
   private explicitRateKeys = new Set<string>();
   private refreshInFlight: Promise<void> | null = null;
+  private refreshInFlightForce = false;
+  private pendingForceScan: ServerInfo | null = null;
   private lastSyncError: string | null = null;
 
   constructor(
@@ -55,8 +58,9 @@ export class ActivityService {
     if (!overrides) return;
     const isValidNonNeg = (n: unknown): n is number =>
       typeof n === 'number' && Number.isFinite(n) && n >= 0;
-    for (const [k, v] of Object.entries(overrides)) {
-      if (!v || !isValidNonNeg(v.input)) continue;
+    for (const [rawKey, v] of Object.entries(overrides)) {
+      const k = rawKey.trim().toLowerCase();
+      if (!k || !v || !isValidNonNeg(v.input)) continue;
       const base = this.rates[k] ?? DEFAULT_RATES.sonnet;
       const out = isValidNonNeg(v.output) ? v.output : base.output;
       const cache = isValidNonNeg(v.cache) ? v.cache : base.cache;
@@ -122,28 +126,55 @@ export class ActivityService {
   }
 
   private async saveCache(): Promise<void> {
+    let tmp: string | null = null;
     try {
       await fs.mkdir(this.globalStorageUri.fsPath, { recursive: true });
-      const tmp = `${this.cachePath}.tmp`;
+      tmp = `${this.cachePath}.tmp.${process.pid}.${Date.now()}.${++cacheWriteSeq}`;
       const payload: ActivityCacheFile = { version: CACHE_VERSION, convos: this.convos };
       await fs.writeFile(tmp, JSON.stringify(payload), 'utf8');
       await fs.rename(tmp, this.cachePath);
     } catch (err) {
+      if (tmp) {
+        await fs.unlink(tmp).catch(() => undefined);
+      }
       log.warn('Failed saving activity cache:', err);
     }
   }
 
   private async syncFromSources(serverInfo: ServerInfo, forceScan: boolean): Promise<void> {
     if (this.refreshInFlight) {
+      if (forceScan && !this.refreshInFlightForce) {
+        this.pendingForceScan = serverInfo;
+      }
       await this.refreshInFlight;
       return;
     }
-    this.refreshInFlight = this.runSync(serverInfo, forceScan);
-    try {
-      await this.refreshInFlight;
-    } finally {
-      this.refreshInFlight = null;
-    }
+
+    const runLoop = async (): Promise<void> => {
+      let currentServer: ServerInfo | null = serverInfo;
+      let currentForce = forceScan;
+      while (currentServer) {
+        this.refreshInFlightForce = currentForce;
+        await this.runSync(currentServer, currentForce);
+        if (this.pendingForceScan) {
+          currentServer = this.pendingForceScan;
+          this.pendingForceScan = null;
+          currentForce = true;
+        } else {
+          currentServer = null;
+        }
+      }
+    };
+
+    const job = runLoop().finally(() => {
+      if (this.refreshInFlight === job) {
+        this.refreshInFlight = null;
+        this.refreshInFlightForce = false;
+        this.pendingForceScan = null;
+      }
+    });
+    this.refreshInFlight = job;
+    await job;
   }
 
   private async runSync(serverInfo: ServerInfo, forceScan: boolean): Promise<void> {

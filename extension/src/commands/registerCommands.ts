@@ -1,3 +1,5 @@
+import * as os from 'node:os';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { CoreError } from '../core/coreClient';
 import { hasActiveTokenButNotInVault } from '../core/externalSyncWatcher';
@@ -12,6 +14,8 @@ export function registerCommands(
   extensionId?: string,
 ): vscode.Disposable[] {
   const resolveAccount = (arg: unknown) => ctrl.findAccount(resolveAccountIdFromCommandArg(arg));
+  const runVaultMutation = <T>(fn: () => Promise<T>): Promise<T> =>
+    typeof ctrl.runVaultMutation === 'function' ? ctrl.runVaultMutation(fn) : fn();
 
   const resolveOrPickAccount = async (
     arg: unknown,
@@ -102,11 +106,13 @@ export function registerCommands(
             cancellable: false,
           },
           () =>
-            ctrl.core.addAccountByToken(rawToken.trim(), {
-              channel: 'auto',
-              accountId: account?.id,
-              email,
-            }),
+            runVaultMutation(() =>
+              ctrl.core.addAccountByToken(rawToken.trim(), {
+                channel: 'auto',
+                accountId: account?.id,
+                email,
+              }),
+            ),
         );
 
       try {
@@ -171,7 +177,7 @@ export function registerCommands(
     vscode.commands.registerCommand('antigravitySwitcher.captureCurrent', async () => {
       ctrl.statusBar.setLoading('Capturing local account…');
       try {
-        const res = await ctrl.core.captureCurrent();
+        const res = await runVaultMutation(() => ctrl.core.captureCurrent());
         if (res.captured.length > 0) {
           const names = [...new Set(res.captured.map((c) => c.email))].join(', ');
           void vscode.window.showInformationMessage(
@@ -201,7 +207,7 @@ export function registerCommands(
             hasActiveTokenButNotInVault(st.classic) ||
             hasActiveTokenButNotInVault(st.agy);
           if (hasUncaptured) {
-            await ctrl.core.captureCurrent(true);
+            await runVaultMutation(() => ctrl.core.captureCurrent(true));
           }
         } catch {
           // Proceed with quota refresh
@@ -236,8 +242,9 @@ export function registerCommands(
     }),
 
     vscode.commands.registerCommand('antigravitySwitcher.exportBackup', async () => {
+      const defaultDir = ctrl.config.getWorkspaceDir() || os.homedir();
       const target = await vscode.window.showSaveDialog({
-        defaultUri: vscode.Uri.file('antigravity-accounts-backup.json'),
+        defaultUri: vscode.Uri.file(path.join(defaultDir, 'antigravity-accounts-backup.json')),
         filters: { JSON: ['json'] },
       });
       if (!target) return;
@@ -256,7 +263,7 @@ export function registerCommands(
       });
       if (!picked?.[0]) return;
       try {
-        const summary = await ctrl.core.importBackup(picked[0].fsPath);
+        const summary = await runVaultMutation(() => ctrl.core.importBackup(picked[0].fsPath));
         void vscode.window.showInformationMessage(
           `Restored ${summary.imported} new, merged ${summary.merged} existing account(s) from backup.`,
         );

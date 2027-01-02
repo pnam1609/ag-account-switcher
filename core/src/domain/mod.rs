@@ -159,6 +159,8 @@ impl QuotaGroup {
             || lower.contains("third")
             || lower.contains("sonnet")
             || lower.contains("opus")
+            || lower.contains("haiku")
+            || lower.contains("gpt")
     }
 }
 
@@ -627,5 +629,62 @@ mod tests {
             group_plus_models.summary_percentages(),
             (Some(62), Some(100))
         );
+    }
+
+    #[test]
+    fn quota_group_haiku_and_gpt_belong_to_claude_pool_not_gemini() {
+        let gpt_group = QuotaGroup {
+            display_name: "GPT-OSS".to_string(),
+            buckets: vec![QuotaBucket {
+                bucket_id: "gpt-oss-5h".to_string(),
+                window: "5h".to_string(),
+                remaining_fraction: 0.45,
+                reset_time: None,
+                display_name: None,
+            }],
+        };
+        let haiku_group = QuotaGroup {
+            display_name: "Haiku Models".to_string(),
+            buckets: vec![QuotaBucket {
+                bucket_id: "haiku-5h".to_string(),
+                window: "5h".to_string(),
+                remaining_fraction: 0.72,
+                reset_time: None,
+                display_name: None,
+            }],
+        };
+
+        assert!(gpt_group.belongs_to_claude_pool());
+        assert!(haiku_group.belongs_to_claude_pool());
+
+        let gpt_only = QuotaSnapshot {
+            groups: vec![gpt_group.clone()],
+            models: Vec::new(),
+            subscription_tier: None,
+            last_updated: 1_900_000_000,
+            is_forbidden: false,
+            forbidden_reason: None,
+        };
+        assert_eq!(gpt_only.summary_percentages(), (Some(45), None));
+
+        let haiku_only = QuotaSnapshot {
+            groups: vec![haiku_group.clone()],
+            models: Vec::new(),
+            subscription_tier: None,
+            last_updated: 1_900_000_000,
+            is_forbidden: false,
+            forbidden_reason: None,
+        };
+        assert_eq!(haiku_only.summary_percentages(), (Some(72), None));
+
+        let combined = QuotaSnapshot {
+            groups: vec![gpt_group, haiku_group],
+            models: Vec::new(),
+            subscription_tier: None,
+            last_updated: 1_900_000_000,
+            is_forbidden: false,
+            forbidden_reason: None,
+        };
+        assert_eq!(combined.summary_percentages(), (Some(45), None));
     }
 }

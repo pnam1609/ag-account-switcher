@@ -31,15 +31,20 @@ export function resetDiagCache(): void {
   cachedDiagTs = 0;
 }
 
+export function readStrictBoolean(raw: unknown, fallback: boolean): boolean {
+  return typeof raw === 'boolean' ? raw : fallback;
+}
+
 export function isDiagEnabled(): boolean {
   const now = Date.now();
   if (cachedDiagFlag !== null && now - cachedDiagTs < DIAG_CACHE_TTL_MS) {
     return cachedDiagFlag;
   }
   try {
-    cachedDiagFlag = vscode.workspace
-      .getConfiguration('antigravitySwitcher')
-      .get<boolean>('diagnosticMode', false);
+    cachedDiagFlag = readStrictBoolean(
+      vscode.workspace.getConfiguration('antigravitySwitcher').get<unknown>('diagnosticMode', false),
+      false,
+    );
   } catch {
     cachedDiagFlag = false;
   }

@@ -203,6 +203,7 @@
       "properties": {
         "antigravitySwitcher.quotaAlertThreshold": {
           "type": "number",
+          "scope": "application",
           "default": 5,
           "minimum": 0,
           "maximum": 50,
@@ -210,11 +211,13 @@
         },
         "antigravitySwitcher.autoSwitchEnabled": {
           "type": "boolean",
+          "scope": "application",
           "default": false,
           "description": "Automatically switch to the highest-quota healthy account when remaining quota falls to or below the threshold."
         },
         "antigravitySwitcher.autoSwitchPool": {
           "type": "string",
+          "scope": "application",
           "enum": [
             "any",
             "gemini",
@@ -225,6 +228,7 @@
         },
         "antigravitySwitcher.pollIntervalSeconds": {
           "type": "number",
+          "scope": "application",
           "default": 60,
           "minimum": 30,
           "maximum": 3600,
@@ -232,26 +236,31 @@
         },
         "antigravitySwitcher.syncWsl": {
           "type": "boolean",
+          "scope": "application",
           "default": true,
           "description": "On Windows, automatically synchronize credentials into running WSL distributions during switch."
         },
         "antigravitySwitcher.cliAutoEnableSharedServer": {
           "type": "boolean",
+          "scope": "application",
           "default": true,
           "description": "Automatically configure \"sharedServer\": \"auto-start\" in ~/.gemini/antigravity-cli/settings.json (only when unset) so open agy CLI terminal sessions switch and auto-resume active turns with zero interruption."
         },
         "antigravitySwitcher.autoCaptureOnStartup": {
           "type": "boolean",
+          "scope": "application",
           "default": true,
           "description": "Automatically capture currently signed-in local Antigravity credentials into ~/.antigravity-switcher/ on startup."
         },
         "antigravitySwitcher.liveExternalSync": {
           "type": "boolean",
+          "scope": "application",
           "default": true,
           "description": "Immediately detect and sync account changes performed by external switchers or another editor window."
         },
         "antigravitySwitcher.modelPricing": {
           "type": "object",
+          "scope": "application",
           "description": "Model pricing per 1M tokens for Activity & Cost Explorer estimation. Values: { input, output, cache }.",
           "default": {
             "opus": {
@@ -303,6 +312,7 @@
         },
         "antigravitySwitcher.diagnosticMode": {
           "type": "boolean",
+          "scope": "application",
           "default": false,
           "description": "Enable verbose diagnostic logging in the AG Account Switcher Output Channel."
         }
@@ -318,7 +328,7 @@
     "test:e2e": "node ../scripts/run-e2e-hidden.mjs",
     "test:e2e:live": "node ../scripts/run-e2e-hidden.mjs e2e/specs/06-live-google-free-accounts.e2e.ts",
     "test:e2e:ag-ide": "node ../scripts/run-e2e-hidden.mjs e2e/specs/08-antigravity-ide-host.e2e.ts",
-    "test:e2e:headed": "AG_E2E_HEADED=1 npx playwright test",
+    "test:e2e:headed": "node ../scripts/run-e2e-hidden.mjs --headed",
     "package": "vsce package --no-dependencies"
   },
   "devDependencies": {

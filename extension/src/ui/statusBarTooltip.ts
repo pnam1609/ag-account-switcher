@@ -4,7 +4,9 @@ import type {
   ActiveClientsStatus,
   AutoSwitchConfigView,
   ListResponse,
+  LocalQuotaData,
   QuotaSummaryGroup,
+  QuotaWindowBucket,
 } from '../core/types';
 import { convertRustGroupsToSummary } from '../services/accountCardBuilder';
 import {
@@ -12,12 +14,15 @@ import {
   formatTierBadge,
   pickGeminiQuotaGroup,
   timeLeft,
+  type TierBadgeInfo,
   type TierVariant,
 } from '../shared/helpers';
+import { parseUserTier } from '../utils/lsTypes';
 
 export interface StatusBarTooltipContext {
   autoSwitch?: AutoSwitchConfigView | null;
   themeKind?: vscode.ColorThemeKind;
+  localData?: LocalQuotaData | null;
 }
 
 export interface TierPillColors {
@@ -211,37 +216,150 @@ function sanitizeSvgCountdown(raw: string): string {
   return cleaned.slice(0, 24);
 }
 
-function extractPoolMeters(account: AccountView): PoolMeterData[] {
-  const quota = account.quota;
-  if (!quota) return [];
+function formatTooltipCountdown(resetTime: string | null | undefined): string {
+  const raw = timeLeft(resetTime);
+  if (!raw || raw === 'Reset') return '';
+  return sanitizeSvgCountdown(raw);
+}
 
-  const groups: QuotaSummaryGroup[] = convertRustGroupsToSummary(quota.groups);
+const HUB_GEMINI_FAMILY_RE = /gemini|orchestrator|neon|carbon|helium|hydrogen/i;
+const HUB_INTERNAL_MODEL_RE = /tab_|chat_\d+/i;
+
+function isMatchingHubAccount(account: AccountView, localData?: LocalQuotaData | null): boolean {
+  const hubEmail = localData?.userStatus?.email?.trim().toLowerCase();
+  if (!hubEmail) return false;
+  return hubEmail === account.email.trim().toLowerCase();
+}
+
+function retainLowestHubBucket(
+  existing: QuotaWindowBucket | undefined,
+  candidate: QuotaWindowBucket,
+): QuotaWindowBucket {
+  if (!existing || candidate.percentage < existing.percentage) {
+    return candidate;
+  }
+  return existing;
+}
+
+function extractLiveHubFallbackGroups(localData?: LocalQuotaData | null): QuotaSummaryGroup[] {
+  const modelConfigs = localData?.userStatus?.cascadeModelConfigData?.clientModelConfigs ?? [];
+  let geminiFiveHour: QuotaWindowBucket | undefined;
+  let thirdPartyFiveHour: QuotaWindowBucket | undefined;
+
+  for (const cfg of modelConfigs) {
+    const fraction = cfg.quotaInfo?.remainingFraction;
+    if (fraction === undefined) continue;
+
+    const signature = [cfg.label, cfg.modelId, cfg.modelOrAlias?.model].filter(Boolean).join(' ');
+    if (HUB_INTERNAL_MODEL_RE.test(signature)) continue;
+
+    const percentage = Math.floor(Math.min(100, Math.max(0, fraction * 100 + 1e-6)));
+    const resetTime = cfg.quotaInfo?.resetTime ?? '';
+
+    if (/claude|gpt/i.test(signature)) {
+      thirdPartyFiveHour = retainLowestHubBucket(thirdPartyFiveHour, {
+        bucketId: '3p-5h',
+        window: '5h',
+        percentage,
+        resetTime,
+      });
+    } else if (HUB_GEMINI_FAMILY_RE.test(signature)) {
+      geminiFiveHour = retainLowestHubBucket(geminiFiveHour, {
+        bucketId: 'gemini-5h',
+        window: '5h',
+        percentage,
+        resetTime,
+      });
+    }
+  }
+
+  const pools: QuotaSummaryGroup[] = [];
+  if (geminiFiveHour) {
+    pools.push({ shortName: 'Gemini', name: 'Gemini Models', fiveHour: geminiFiveHour });
+  }
+  if (thirdPartyFiveHour) {
+    pools.push({
+      shortName: 'Claude / 3P',
+      name: 'Claude and GPT models',
+      fiveHour: thirdPartyFiveHour,
+    });
+  }
+  return pools;
+}
+
+/**
+ * Resolves quota summary groups for an account, falling back to live `agy --hub`
+ * telemetry (`localData`) when stored `quota.groups` and scalar `gemini_pct`/`claude_pct`
+ * are absent and `localData.userStatus.email` matches `account.email`.
+ */
+export function resolveEffectiveQuotaGroups(
+  account: AccountView,
+  localData?: LocalQuotaData | null,
+): QuotaSummaryGroup[] {
+  const stored = convertRustGroupsToSummary(account.quota?.groups);
+  if (stored.length > 0) {
+    return stored;
+  }
+  if (account.quota?.gemini_pct != null || account.quota?.claude_pct != null) {
+    return [];
+  }
+  if (!isMatchingHubAccount(account, localData)) {
+    return [];
+  }
+  return extractLiveHubFallbackGroups(localData);
+}
+
+/**
+ * Resolves the effective tier badge for an account, preferring live `agy --hub`
+ * `userTier` when `localData.userStatus.email` matches `account.email`.
+ */
+export function resolveEffectiveTierBadge(
+  account: AccountView,
+  localData?: LocalQuotaData | null,
+): TierBadgeInfo | null {
+  if (isMatchingHubAccount(account, localData)) {
+    const liveTier = parseUserTier(localData?.userStatus?.userTier);
+    const merged = formatTierBadge(
+      liveTier.name || account.quota?.subscription_tier,
+      liveTier.id,
+    );
+    if (merged) return merged;
+  }
+  return formatTierBadge(account.quota?.subscription_tier);
+}
+
+function extractPoolMeters(
+  account: AccountView,
+  localData?: LocalQuotaData | null,
+): PoolMeterData[] {
+  const quota = account.quota;
+  const groups = resolveEffectiveQuotaGroups(account, localData);
   const gemini = pickGeminiQuotaGroup(groups);
   const claude = groups.find((g) => /claude|gpt|3p/i.test(g.shortName));
 
   const pools: PoolMeterData[] = [];
 
-  const g5 = gemini?.fiveHour?.percentage ?? quota.gemini_pct ?? null;
+  const g5 = gemini?.fiveHour?.percentage ?? quota?.gemini_pct ?? null;
   const g7 = gemini?.weekly?.percentage ?? null;
   if (g5 != null || g7 != null) {
     pools.push({
       title: 'Gemini',
       fivePct: g5 != null ? clampPct(g5) : null,
-      fiveReset: sanitizeSvgCountdown(timeLeft(gemini?.fiveHour?.resetTime)),
+      fiveReset: formatTooltipCountdown(gemini?.fiveHour?.resetTime),
       sevenPct: g7 != null ? clampPct(g7) : null,
-      sevenReset: sanitizeSvgCountdown(timeLeft(gemini?.weekly?.resetTime)),
+      sevenReset: formatTooltipCountdown(gemini?.weekly?.resetTime),
     });
   }
 
-  const c5 = claude?.fiveHour?.percentage ?? quota.claude_pct ?? null;
+  const c5 = claude?.fiveHour?.percentage ?? quota?.claude_pct ?? null;
   const c7 = claude?.weekly?.percentage ?? null;
   if (c5 != null || c7 != null) {
     pools.push({
       title: 'Claude / 3P',
       fivePct: c5 != null ? clampPct(c5) : null,
-      fiveReset: sanitizeSvgCountdown(timeLeft(claude?.fiveHour?.resetTime)),
+      fiveReset: formatTooltipCountdown(claude?.fiveHour?.resetTime),
       sevenPct: c7 != null ? clampPct(c7) : null,
-      sevenReset: sanitizeSvgCountdown(timeLeft(claude?.weekly?.resetTime)),
+      sevenReset: formatTooltipCountdown(claude?.weekly?.resetTime),
     });
   }
 
@@ -321,12 +439,18 @@ export function buildUnifiedHoverCardSvg(opts: UnifiedCardOptions): {
   const pillColors = resolveTierPillColors(palette, opts.tierVariant);
   const pillW = Math.max(36, Math.round(tierText.length * 6.0 + 16));
   const pillX = rightX - pillW;
+  const emailX = leftX + 12;
+  const emailClipW = Math.max(40, pillX - emailX - 8);
   const maxEmailChars = Math.max(12, Math.floor((innerW - 12 - pillW - 12) / 6.7));
   const emailDisplay = sanitizeSvgText(opts.email, maxEmailChars);
+  const altEmailSafe = sanitizeSvgText(opts.email, 120);
 
+  svgParts.push(
+    `<defs><clipPath id="ag-email-clip"><rect x="${emailX}" y="${padTop}" width="${emailClipW}" height="18"/></clipPath></defs>`,
+  );
   svgParts.push(`<circle cx="${leftX + 3}" cy="${padTop + 9}" r="3" fill="${opts.dotColor}"/>`);
   svgParts.push(
-    `<text x="${leftX + 12}" y="${padTop + 13}" fill="${palette.fgPrimary}" font-family="${UI_FONT}" font-size="12" font-weight="600">${escHtml(emailDisplay)}</text>`,
+    `<text x="${emailX}" y="${padTop + 13}" clip-path="url(#ag-email-clip)" fill="${palette.fgPrimary}" font-family="${UI_FONT}" font-size="12" font-weight="600">${escHtml(emailDisplay)}</text>`,
   );
   svgParts.push(
     `<rect x="${pillX}" y="${padTop}" width="${pillW}" height="18" rx="4" fill="${pillColors.bg}" stroke="${pillColors.border}" stroke-width="1"/>`,
@@ -334,7 +458,7 @@ export function buildUnifiedHoverCardSvg(opts: UnifiedCardOptions): {
   svgParts.push(
     `<text x="${pillX + pillW / 2}" y="${padTop + 12.5}" text-anchor="middle" fill="${pillColors.fg}" font-family="${UI_FONT}" font-size="10" font-weight="500">${escHtml(tierText)}</text>`,
   );
-  altParts.push(`${opts.email} (${tierText})`);
+  altParts.push(`${altEmailSafe} (${tierText})`);
 
   // Divider 1 (12px below HeaderRow, 12px above body)
   let y = padTop + 18 + 12;
@@ -554,7 +678,7 @@ export function buildStreamlinedTooltip(
   ctx?: StatusBarTooltipContext,
 ): vscode.MarkdownString {
   const palette = resolveTooltipPalette(ctx?.themeKind);
-  const tierBadge = formatTierBadge(account.quota?.subscription_tier);
+  const tierBadge = resolveEffectiveTierBadge(account, ctx?.localData);
   const tierLabel = tierBadge?.label || 'Free';
   const tierVariant = tierBadge?.variant ?? 'free';
   const isForbidden = Boolean(account.quota?.is_forbidden);
@@ -580,7 +704,7 @@ export function buildStreamlinedTooltip(
       color: palette.err,
     };
   } else {
-    pools = extractPoolMeters(account);
+    pools = extractPoolMeters(account, ctx?.localData);
   }
 
   const card = buildUnifiedHoverCardSvg({

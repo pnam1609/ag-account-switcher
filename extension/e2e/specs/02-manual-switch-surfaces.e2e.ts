@@ -116,7 +116,7 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
     page,
     sidebar,
   }) => {
-    const [alpha] = DEFAULT_MOCK_ACCOUNTS;
+    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
     await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
 
     // 1. Verify default Cut/Copy/Paste context menu suppression lives on <body>, NOT account cards,
@@ -159,6 +159,17 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
     ).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(qpWidget).toBeHidden();
+
+    // 3. Open Standby Gamma `[⋯]` card menu and immediately click Standby Beta's `[⇄]` swap button
+    //    in 1 click: DOM-preserving close must dismiss the menu without swallowing the switch click.
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-gamma"] [data-action="toggle-card-menu"]')
+      .click();
+    await expect(sidebar.locator('#card-menu-acc-gamma')).toBeVisible();
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="switch-account"]')
+      .click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
   });
 
   e2e('synchronizes all clients together including sandboxed WSL credentials when active', async ({

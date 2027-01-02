@@ -47,6 +47,31 @@ e2e.describe('05 — Activity Tab, Cost Explorer Panel, 4-Theme Parity & Real We
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
     );
     expect(overflowPx).toBeLessThanOrEqual(1);
+
+    // Narrow Sidebar to 240px on Activity `30d` range -> zero horizontal overflow & non-colliding `.vol-lbl` ticks
+    await wb.setSidebarWidth(240);
+    try {
+      const narrowMetrics = await sidebar.evaluate(() => {
+        const scrollWidth = document.documentElement.scrollWidth;
+        const clientWidth = document.documentElement.clientWidth;
+        const ticks = Array.from(document.querySelectorAll<HTMLElement>('.vol-lbl'))
+          .filter((el) => (el.textContent || '').trim().length > 0)
+          .map((el) => {
+            const rect = el.getBoundingClientRect();
+            return { left: rect.left, right: rect.right, text: (el.textContent || '').trim() };
+          })
+          .sort((a, b) => a.left - b.left);
+        return { scrollWidth, clientWidth, ticks };
+      });
+      expect(narrowMetrics.scrollWidth).toBeLessThanOrEqual(narrowMetrics.clientWidth);
+      expect(narrowMetrics.ticks.length).toBeGreaterThanOrEqual(2);
+      expect(narrowMetrics.ticks.length).toBeLessThanOrEqual(3);
+      for (let i = 1; i < narrowMetrics.ticks.length; i++) {
+        expect(narrowMetrics.ticks[i - 1].right).toBeLessThanOrEqual(narrowMetrics.ticks[i].left);
+      }
+    } finally {
+      await wb.setSidebarWidth(320);
+    }
   });
 
   e2e('mounts full-width Activity & Cost Explorer editor tab and updates Est. Cost live on modelPricing change', async ({

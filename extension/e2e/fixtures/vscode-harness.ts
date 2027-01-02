@@ -17,6 +17,10 @@ import { MockGoogleCloudServer } from './mock-google-server';
 
 export const EXT_ROOT_DIR = path.resolve(__dirname, '..', '..');
 export const REPO_ROOT_DIR = path.resolve(EXT_ROOT_DIR, '..');
+const EXT_PACKAGE_JSON = JSON.parse(
+  fs.readFileSync(path.join(EXT_ROOT_DIR, 'package.json'), 'utf8'),
+) as { publisher: string; name: string };
+export const EXT_STORAGE_ID = `${EXT_PACKAGE_JSON.publisher}.${EXT_PACKAGE_JSON.name}`;
 const COMPANION_EXT_DIR = path.join(__dirname, 'mock-antigravity-companion');
 
 function loadLocalE2eEnvFile(): void {
@@ -350,7 +354,7 @@ export class WorkbenchTestController {
         this.session.userDataDir,
         'User',
         'globalStorage',
-        'antigravity-Tools.ag-account-switcher',
+        EXT_STORAGE_ID,
         'activity-cache-v2.json',
       ),
     );
