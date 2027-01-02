@@ -70,24 +70,36 @@ Compare each hash with the matching entry in `SHA256SUMS.txt`.
 
 ---
 
-## 4. Automated CI/CD Release Pipeline
+## 4. Automated CI/CD Release & Marketplace Publishing Pipelines
 
-The release pipeline is defined in [`.github/workflows/release-vsix.yml`](../../.github/workflows/release-vsix.yml) and triggers on:
+Building/releasing artifacts on GitHub and publishing to external marketplaces are cleanly decoupled into **two independent workflows** so a marketplace outage or expired token never breaks a GitHub Release or forces a 6-OS rebuild:
+
+### Workflow 1 — Build & Create GitHub Release ([`.github/workflows/release-vsix.yml`](../../.github/workflows/release-vsix.yml))
+Triggers on:
 - Pushing a SemVer tag matching `v*` (e.g. `v1.0.0`, `v1.1.0`), or
-- Manual `workflow_dispatch` (builds all 7 VSIXs + `SHA256SUMS.txt` as downloadable artifacts without publishing; supports `verify_tokens` and `skip_build: true` to test rotated marketplace tokens in ~15 seconds without building).
+- Manual `workflow_dispatch` (dry-run build producing all 7 VSIXs + `SHA256SUMS.txt` as workflow artifacts without creating a GitHub Release or triggering marketplace publishing).
 
-### Pipeline Stages
-1. **`validate-tag` (Fail-Fast Version & Token Preflight):** Verifies that the Git tag, `extension/package.json`, and `core/Cargo.toml` share the exact same SemVer version, then validates **`VSCE_PAT`** (`@vscode/vsce verify-pat`) and **`OVSX_PAT`** (`ovsx verify-pat`) against the publisher namespace **via environment variables** before any 6-platform build starts. Invalid, expired, or unauthorized tokens abort the workflow immediately (~15 seconds) so you can rotate secrets before rebuilding.
-2. **`build-platform-vsix` (4 Windows/Linux jobs) + `build-macos-vsix` (1 shared `macos-15` job for `darwin-arm64` & `darwin-x64`):** Compiles `ag-switcher-core` in release mode (`opt-level = "s"`, `lto = true`, `strip = true`), stages each target binary into `extension/bin/`, runs `npm ci && npm run typecheck && npm run compile -- --production`, packages `--target <vsce_target>`, and uploads both the `.vsix` and the raw binary. Building both macOS architectures sequentially on a single `macos-15` runner halves macOS runner queue demand while sharing Cargo cache.
+#### Stages
+1. **`validate-tag` (Version & Changelog Preflight):** Verifies that the Git tag, `extension/package.json`, and `core/Cargo.toml` share the exact same SemVer version, confirms `CHANGELOG.md` === `extension/CHANGELOG.md`, and checks that `CHANGELOG.md` contains a non-empty `## [<version>]` section before any 6-platform build starts. Does **not** require `VSCE_PAT` or `OVSX_PAT`.
+2. **`build-platform-vsix` (4 Windows/Linux jobs) + `build-macos-vsix` (1 shared `macos-15` job for `darwin-arm64` & `darwin-x64`):** Compiles `ag-switcher-core` in release mode (`opt-level = "s"`, `lto = true`, `strip = true`), stages each target binary into `extension/bin/`, runs `npm ci --ignore-scripts && npm run typecheck && npm run compile -- --production`, packages `--target <vsce_target>` (including `--pre-release` automatically for `-beta`/`-rc` tags), and uploads both the `.vsix` and raw binary.
 3. **`build-universal-vsix`:** Downloads all 6 raw binaries into `extension/bin/<target>/`, bundles the extension, and packages `<name>-universal-<version>.vsix`.
-4. **`release-and-publish`:**
+4. **`github-release` (`Checksums & GitHub Release`):**
    - Downloads all 6 platform `.vsix` packages + the universal `.vsix` into `release-assets/`.
-   - Extracts the matching `## [<version>]` section from `CHANGELOG.md` into `release-assets/RELEASE_NOTES.md` (with automatic fallback to GitHub-generated notes if the section is absent).
-   - Generates `SHA256SUMS.txt` and uploads the complete release bundle (`.vsix` files, `SHA256SUMS.txt`, and `RELEASE_NOTES.md`) as a workflow artifact.
-   - On `refs/tags/v*`:
-     1. Creates a **GitHub Release** populated with the extracted `CHANGELOG.md` notes plus GitHub's `What's Changed` / `Full Changelog` footer, attaching all 7 `.vsix` files and `SHA256SUMS.txt`.
-     2. Publishes all 6 platform-specific `.vsix` files to **VS Code Marketplace** when `VSCE_PAT` is configured.
-     3. Publishes all 6 platform-specific `.vsix` files to **Open VSX** when `OVSX_PAT` is configured.
+   - Extracts the matching `## [<version>]` section from `CHANGELOG.md` into `release-assets/RELEASE_NOTES.md`.
+   - Generates `SHA256SUMS.txt` and uploads the complete `release-bundle` artifact.
+   - On `refs/tags/v*`: creates the **GitHub Release** with extracted changelog notes, attaching all 7 `.vsix` files and `SHA256SUMS.txt`.
+
+### Workflow 2 — Publish Marketplaces ([`.github/workflows/publish-marketplaces.yml`](../../.github/workflows/publish-marketplaces.yml))
+Triggers via:
+- **Automatic (`workflow_run`):** Fires immediately after `Build & Release Multi-OS VSIX` succeeds on a same-repo `v*` tag push.
+- **Manual (`workflow_dispatch`):** Run anytime from **GitHub Actions → Publish Marketplaces → Run workflow** with optional `tag` (e.g. `v1.1.0`; defaults to the latest non-draft GitHub Release) and independent `publish_vscode` / `publish_openvsx` checkboxes.
+
+#### Stages
+1. **`resolve-release`:** Resolves and SemVer-validates the target GitHub Release tag and confirms it is not a draft.
+2. **`publish-vscode` (Independent Job — VS Code Marketplace):** Downloads the `.vsix` assets and `SHA256SUMS.txt` directly from the GitHub Release, verifies `sha256sum -c SHA256SUMS.txt`, and publishes all 6 platform `.vsix` files via `VSCE_PAT` env var with `--skip-duplicate` and 3x transient-error retries (failing immediately on 401/403 auth errors).
+3. **`publish-openvsx` (Independent Job — Open VSX / Antigravity):** Checks Open VSX `/api/-/settings` for active maintenance notices, downloads and verifies `SHA256SUMS.txt` from the GitHub Release, and publishes all 6 platform `.vsix` files via `OVSX_PAT` env var with `--skip-duplicate` and 3x transient-error retries (failing immediately on token, publisher-agreement, or maintenance errors).
+
+> **Zero-Rebuild Recovery:** Because `publish-vscode` and `publish-openvsx` are separate jobs reading directly from the GitHub Release with `--skip-duplicate`, if one registry has an outage (e.g. Eclipse maintenance on Open VSX) or an expired token, simply click **Re-run failed jobs** (or dispatch `Publish Marketplaces` with only that marketplace checked) once resolved — no 6-OS rebuild and no manual local downloads required.
 
 ---
 
@@ -100,7 +112,7 @@ Add these repository secrets under **GitHub → Settings → Secrets and variabl
 | **`VSCE_PAT`** | Visual Studio Code Marketplace | Azure DevOps Personal Access Token with **Organization: All accessible organizations** and **Marketplace → Manage** scope |
 | **`OVSX_PAT`** | Open VSX Registry (Antigravity IDE, VSCodium, Cursor) | Open VSX Personal Access Token created at [open-vsx.org](https://open-vsx.org/user-settings/tokens) for a verified publisher namespace |
 
-> If either secret is omitted, the release workflow skips that marketplace step cleanly with a log notice while still publishing the GitHub Release and checksums.
+> Because `publish-vscode` and `publish-openvsx` are independent jobs in [`.github/workflows/publish-marketplaces.yml`](../../.github/workflows/publish-marketplaces.yml), a missing or expired secret for one marketplace fails only that job while leaving the GitHub Release and the other marketplace unaffected.
 
 ---
 
@@ -131,22 +143,18 @@ This automatically updates `"publisher"`, `"repository"`, `"homepage"`, and `"bu
    git tag -a v1.0.1 -m "Release v1.0.1"
    git push origin main --follow-tags
    ```
-4. [`.github/workflows/release-vsix.yml`](../../.github/workflows/release-vsix.yml) automatically validates that the tag matches `package.json` & `Cargo.toml`, builds all 6 platform targets + Universal `.vsix`, publishes the GitHub Release + `SHA256SUMS.txt`, and pushes the update to **both VS Code Marketplace and Open VSX (Antigravity IDE)** (automatically adding `--pre-release` when the version contains a `-beta`/`-rc` suffix). Users on both IDEs receive the auto-update automatically.
+4. [`.github/workflows/release-vsix.yml`](../../.github/workflows/release-vsix.yml) automatically validates that the tag matches `package.json`, `Cargo.toml`, and `CHANGELOG.md`, builds all 6 platform targets + Universal `.vsix`, and creates the GitHub Release + `SHA256SUMS.txt` (automatically adding `--pre-release` when the version contains a `-beta`/`-rc` suffix). Once the GitHub Release completes, [`.github/workflows/publish-marketplaces.yml`](../../.github/workflows/publish-marketplaces.yml) automatically downloads and verifies `SHA256SUMS.txt` and publishes all 6 platform `.vsix` files to **VS Code Marketplace** and **Open VSX (Antigravity IDE)** in two independent jobs. Users on both IDEs receive the auto-update automatically.
 
 ---
 
 ## 7. Manual Publishing Fallback
 
-If you need to publish prebuilt `.vsix` artifacts downloaded from a workflow run manually:
+Prefer re-running via **GitHub Actions → Publish Marketplaces → Run workflow** (`tag`, `publish_vscode`, `publish_openvsx`). If you need to publish prebuilt `.vsix` artifacts downloaded from a GitHub Release locally:
 
 ```bash
-# VS Code Marketplace (publish all 6 platform-specific VSIXs)
-for vsix in release-assets/*-win32-*.vsix release-assets/*-darwin-*.vsix release-assets/*-linux-*.vsix; do
-  npx --yes @vscode/vsce@4.1.1 publish --packagePath "$vsix" --pat "$VSCE_PAT"
-done
+# VS Code Marketplace (reads VSCE_PAT from environment)
+npx --yes @vscode/vsce@4.1.1 publish --no-dependencies --skip-duplicate --packagePath release-assets/*-win32-*.vsix release-assets/*-darwin-*.vsix release-assets/*-linux-*.vsix
 
-# Open VSX Registry (publish all 6 platform-specific VSIXs)
-for vsix in release-assets/*-win32-*.vsix release-assets/*-darwin-*.vsix release-assets/*-linux-*.vsix; do
-  npx --yes ovsx@1.5.0 publish "$vsix" -p "$OVSX_PAT"
-done
+# Open VSX Registry (reads OVSX_PAT from environment)
+npx --yes ovsx@1.5.0 publish --skip-duplicate --packagePath release-assets/*-win32-*.vsix release-assets/*-darwin-*.vsix release-assets/*-linux-*.vsix
 ```
