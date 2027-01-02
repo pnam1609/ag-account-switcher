@@ -6130,9 +6130,19 @@ async function runSuiteA() {
       `Expected 1..8 local skills, found ${skillDirs.length}: ${skillDirs.join(', ')}`,
     );
 
+    const {
+      PURE_DOCS_PATH_PATTERN,
+      areAllPathsPureDocsOrGovernance,
+      extractMarkdownLinkTargets,
+      isGitHubApiPayloadPureDocs,
+      isPureDocsOrGovernancePath,
+      stripMarkdownCodeBlocksAndSpans,
+      verifyDocsFastGate,
+    } = await import(pathToFileURL(path.join(repoRoot, 'scripts', 'verify-docs-fast-gate.mjs')).href);
+
     const skillSizeViolations = [];
     const brokenAgentLinks = [];
-    const mdLinkRe = /\]\((\.[^)#\s]+\.(?:md|yml|yaml|png|svg))(?:#[^)]+)?\)/g;
+    const uriSchemeRe = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
     for (const skillName of skillDirs) {
       const skillMd = path.join(skillsDir, skillName, 'SKILL.md');
@@ -6147,6 +6157,7 @@ async function runSuiteA() {
       ...allAgentFiles,
       ...walkFiles(path.join(repoRoot, 'docs'), (f) => f.endsWith('.md')),
       path.join(repoRoot, 'README.md'),
+      path.join(extDir, 'README.md'),
       path.join(repoRoot, 'CONTRIBUTING.md'),
       path.join(repoRoot, 'SECURITY.md'),
       path.join(repoRoot, 'AGENTS.md'),
@@ -6154,13 +6165,17 @@ async function runSuiteA() {
     ].filter((f) => fs.existsSync(f));
 
     for (const mdFile of markdownFilesToAudit) {
-      const content = fs.readFileSync(mdFile, 'utf8');
-      mdLinkRe.lastIndex = 0;
-      let m;
-      while ((m = mdLinkRe.exec(content)) !== null) {
-        const target = path.resolve(path.dirname(mdFile), m[1]);
+      const cleanContent = stripMarkdownCodeBlocksAndSpans(fs.readFileSync(mdFile, 'utf8'));
+      for (const extractedTarget of extractMarkdownLinkTargets(cleanContent)) {
+        const rawTarget = extractedTarget.split('?')[0];
+        if (!rawTarget || rawTarget.startsWith('#') || uriSchemeRe.test(rawTarget)) {
+          continue;
+        }
+        const target = rawTarget.startsWith('/')
+          ? path.resolve(repoRoot, `.${rawTarget}`)
+          : path.resolve(path.dirname(mdFile), rawTarget);
         if (!existsExactCase(target)) {
-          brokenAgentLinks.push(`${path.relative(repoRoot, mdFile).replace(/\\/g, '/')} -> ${m[1]}`);
+          brokenAgentLinks.push(`${path.relative(repoRoot, mdFile).replace(/\\/g, '/')} -> ${rawTarget}`);
         }
       }
     }
@@ -6261,13 +6276,6 @@ async function runSuiteA() {
     );
 
     // 5b. Pure-Docs Fast-Gate (`scripts/verify-docs-fast-gate.mjs` & `ci.yml` preflight parity + negative fault tests)
-    const {
-      PURE_DOCS_PATH_PATTERN,
-      areAllPathsPureDocsOrGovernance,
-      isGitHubApiPayloadPureDocs,
-      isPureDocsOrGovernancePath,
-      verifyDocsFastGate,
-    } = await import(pathToFileURL(path.join(repoRoot, 'scripts', 'verify-docs-fast-gate.mjs')).href);
     const { classifyPrePushScope, collectChangedFiles } = await import(
       pathToFileURL(path.join(repoRoot, 'scripts', 'verify-pre-push.mjs')).href
     );
@@ -6515,14 +6523,62 @@ async function runSuiteA() {
       );
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /SKILL\.md line cap violations/);
 
-      // Fault 4: Broken or case-mismatched relative link (including bare relative path without leading './')
+      // Fault 4: Broken or case-mismatched relative links across CommonMark variants
+      //   4a: bare relative path without leading './'
       seedFixture();
       fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Demo\nSee [Guide](docs/GUIDE.md).\n', 'utf8');
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4b: nested clickable badge/image link (`[![Docs](https://...)](./docs/GUIDE.md)`)
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n[![Docs](https://img.shields.io/badge/docs-blue.svg)](./docs/GUIDE.md)\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4c: CommonMark §6.1 multi-backtick spans wrapping odd inner backticks must NOT erase prose links between spans
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\nEscape `` ` `` in Markdown, see [Guide](./docs/GUIDE.md), or `` ` ``.\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4d: CommonMark §4.5 leading 3-backtick inline span (` ```npm test``` `) must NOT open an unclosed fake fence
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n```npm test``` must pass.\n\nSee [Guide](./docs/GUIDE.md).\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4e: CommonMark §6.3 single-quoted link title (`[Guide](./docs/GUIDE.md 'Guide')`)
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        "# Demo\nSee [Guide](./docs/GUIDE.md 'Guide Title').\n",
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4f: Fenced illustrative broken link inside ```markdown ... ``` block is ignored cleanly (matching Suite A)
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n```markdown\n[Illustrative](./docs/nonexistent.md)\n```\nSee [Guide](./docs/guide.md).\n',
+        'utf8',
+      );
+      assert.equal(verifyDocsFastGate(tmpDocsRepo).skillsCount, 1);
 
-      // Fault 5: extension/README.md relative link escaping outside extension/ (including extensionless ../LICENSE)
+      // Fault 5: extension/README.md relative link escaping outside extension/ (extensionless ../LICENSE & nested badge link)
       seedFixture();
       fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'README.md'), '# Ext\n[License](../LICENSE)\n', 'utf8');
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'extension', 'README.md'),
+        '# Ext\n[![License](https://img.shields.io/badge/MIT-blue.svg)](../LICENSE)\n',
+        'utf8',
+      );
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
 
       // Fault 6: .github/FUNDING.yml sponsor tamper & required governance doc deletion

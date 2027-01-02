@@ -34,16 +34,22 @@ export const PURE_DOCS_PATH_PATTERN =
   '^(?:README\\.md|CONTRIBUTING\\.md|SECURITY\\.md|CHANGELOG\\.md|AGENTS\\.md|LICENSE|extension\\/(?:CHANGELOG\\.md|README\\.md|LICENSE)|\\.agents\\/(?:[^/]+\\/)*[^/]+\\.md|docs\\/(?:[^/]+\\/)*[^/]+\\.(?:md|png|jpg|jpeg|svg|webp|gif)|\\.github\\/(?:PULL_REQUEST_TEMPLATE\\.md|FUNDING\\.yml|CODEOWNERS|ISSUE_TEMPLATE\\/[^/]+\\.(?:yml|yaml|md)))$';
 
 const PURE_DOCS_PATH_RE = new RegExp(PURE_DOCS_PATH_PATTERN);
-const MD_ANY_LINK_RE = /!?\[[^\]]*\]\(([^)#\s]+)(?:#[^)\s]*)?(?:\s+"[^"]*")?\)/g;
+const MD_INLINE_IMAGE_RE =
+  /!\[(?:\\.|[^\[\]\\])*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^)#\s]+)(?:#[^)\s]*)?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+const MD_INLINE_LINK_RE =
+  /\[(?:\\.|[^\[\]\\])*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^)#\s]+)(?:#[^)\s]*)?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+const MD_REF_DEF_RE =
+  /^[ \t]{0,3}\[(?!\^)(?:\\.|[^\[\]\\])+\]:[ \t]*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^#\s]+)(?:#[^\s]*)?)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm;
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
 /**
- * Strip fenced code blocks (3+ backticks or tildes, honoring fence length so
- * 4-backtick carousels properly enclose 3-backtick inner blocks) and inline
- * code spans so illustrative snippets inside code examples are not parsed as
- * live repository links.
+ * Strip fenced code blocks (3+ backticks or tildes, honoring CommonMark §4.5
+ * backtick-free backtick-fence info strings and fence length so 4-backtick
+ * carousels properly enclose 3-backtick inner blocks) and CommonMark §6.1
+ * exact-length inline code spans so illustrative snippets inside code examples
+ * are not parsed as live repository links.
  */
-function stripMarkdownCodeBlocksAndSpans(markdown) {
+export function stripMarkdownCodeBlocksAndSpans(markdown) {
   const keptLines = [];
   let activeFenceChar = '';
   let activeFenceLen = 0;
@@ -53,23 +59,56 @@ function stripMarkdownCodeBlocksAndSpans(markdown) {
     if (fenceMatch) {
       const marker = fenceMatch[1];
       const rest = fenceMatch[2];
-      if (!activeFenceChar) {
+      // CommonMark §4.5: info strings for backtick code fences cannot contain backticks
+      // (prevents a prose line starting with ```inline``` from opening a fake unclosed fence).
+      if (!activeFenceChar && (marker[0] !== '`' || !rest.includes('`'))) {
         activeFenceChar = marker[0];
         activeFenceLen = marker.length;
         continue;
       }
-      if (marker[0] === activeFenceChar && marker.length >= activeFenceLen && rest.trim() === '') {
+      if (activeFenceChar && marker[0] === activeFenceChar && marker.length >= activeFenceLen && rest.trim() === '') {
         activeFenceChar = '';
         activeFenceLen = 0;
         continue;
       }
     }
     if (!activeFenceChar) {
-      // Strip inline code spans (`...`, ``...``) on non-fenced prose lines
-      keptLines.push(line.replace(/(`+)[^`]*?\1/g, ''));
+      // CommonMark §6.1: match exact-length backtick runs so multi-backtick spans
+      // wrapping inner backticks (e.g. `` ` ``) never mispair across adjacent prose links.
+      keptLines.push(line.replace(/(?<![`])(`+)(?!`).*?(?<![`])\1(?!`)/g, 'code'));
     }
   }
   return keptLines.join('\r\n');
+}
+
+/**
+ * Extract all Markdown image, inline link (including nested clickable badge/image
+ * links `[![Alt](img)](href)`), and reference-definition targets from stripped
+ * Markdown content.
+ */
+export function extractMarkdownLinkTargets(cleanMarkdown) {
+  const targets = [];
+  const withoutImages = cleanMarkdown.replace(MD_INLINE_IMAGE_RE, (_full, angleTarget, bareTarget) => {
+    const target = String(angleTarget || bareTarget || '').trim();
+    if (target) targets.push(target);
+    return 'img';
+  });
+
+  MD_INLINE_LINK_RE.lastIndex = 0;
+  let linkMatch;
+  while ((linkMatch = MD_INLINE_LINK_RE.exec(withoutImages)) !== null) {
+    const target = String(linkMatch[1] || linkMatch[2] || '').trim();
+    if (target) targets.push(target);
+  }
+
+  MD_REF_DEF_RE.lastIndex = 0;
+  let refMatch;
+  while ((refMatch = MD_REF_DEF_RE.exec(withoutImages)) !== null) {
+    const target = String(refMatch[1] || refMatch[2] || '').trim();
+    if (target) targets.push(target);
+  }
+
+  return targets;
 }
 
 /**
@@ -370,10 +409,8 @@ export function verifyDocsFastGate(repoRoot = defaultRepoRoot, options = {}) {
   const escapedExtReadmeLinks = [];
   for (const mdFile of markdownFilesToAudit) {
     const cleanContent = stripMarkdownCodeBlocksAndSpans(fs.readFileSync(mdFile, 'utf8'));
-    MD_ANY_LINK_RE.lastIndex = 0;
-    let match;
-    while ((match = MD_ANY_LINK_RE.exec(cleanContent)) !== null) {
-      const rawTarget = match[1].replace(/^<|>$/g, '');
+    for (const extractedTarget of extractMarkdownLinkTargets(cleanContent)) {
+      const rawTarget = extractedTarget.split('?')[0];
       if (!rawTarget || rawTarget.startsWith('#') || URI_SCHEME_RE.test(rawTarget)) {
         continue;
       }
