@@ -6260,6 +6260,246 @@ async function runSuiteA() {
       'CHANGELOG.md must contain a "## [Unreleased]" section for upcoming develop changes',
     );
 
+    // 5b. Pure-Docs Fast-Gate (`scripts/verify-docs-fast-gate.mjs` & `ci.yml` preflight parity + negative fault tests)
+    const {
+      PURE_DOCS_PATH_PATTERN,
+      areAllPathsPureDocsOrGovernance,
+      isGitHubApiPayloadPureDocs,
+      isPureDocsOrGovernancePath,
+      verifyDocsFastGate,
+    } = await import(pathToFileURL(path.join(repoRoot, 'scripts', 'verify-docs-fast-gate.mjs')).href);
+
+    // Verify ci.yml preflight embeds the exact same PURE_DOCS_PATH_PATTERN regex and gates both `rust` and `extension` on `should_run_code_ci`
+    assert.ok(
+      ciWfRaw.includes(`const re = /${PURE_DOCS_PATH_PATTERN}/;`),
+      'ci.yml preflight inline classifier must embed the exact PURE_DOCS_PATH_PATTERN regex from scripts/verify-docs-fast-gate.mjs',
+    );
+    const classifierMatch = /CLASSIFIER_JS='([\s\S]*?)'\r?\n\s*DOCS_ONLY=/.exec(ciWfRaw);
+    assert.ok(classifierMatch, 'ci.yml preflight must define single-quoted CLASSIFIER_JS block');
+    const extractedClassifierJs = classifierMatch[1];
+    for (const [mode, payload, expectedOut] of [
+      ['pr-files', JSON.stringify([{ filename: 'README.md' }, { filename: '.agents/rules/skill-routing.md' }]), 'true'],
+      ['pr-files', JSON.stringify([{ filename: 'docs/a.md', previous_filename: 'core/src/main.rs' }]), 'false'],
+      ['pr-files', JSON.stringify([{ filename: '.github/workflows/ci.yml' }]), 'false'],
+      ['compare', JSON.stringify({ status: 'ahead', files: [{ filename: 'CHANGELOG.md' }, { filename: 'extension/CHANGELOG.md' }] }), 'true'],
+      ['compare', JSON.stringify({ status: 'diverged', files: [{ filename: 'README.md' }] }), 'false'],
+    ]) {
+      const clsRes = spawnSync(process.execPath, ['-e', extractedClassifierJs, mode], {
+        input: payload,
+        encoding: 'utf8',
+      });
+      assert.equal(clsRes.status, 0, `ci.yml CLASSIFIER_JS failed with stderr: ${clsRes.stderr}`);
+      assert.equal(clsRes.stdout, expectedOut, `ci.yml CLASSIFIER_JS mismatch for mode=${mode}, payload=${payload}`);
+    }
+    assert.ok(
+      ciWfRaw.includes('[ "${BASE_REF}" != "main" ]'),
+      'ci.yml preflight must never skip 3-OS code/E2E CI on PRs targeting main',
+    );
+    assert.ok(
+      ciWfRaw.includes('run: node scripts/verify-docs-fast-gate.mjs'),
+      'ci.yml preflight must execute node scripts/verify-docs-fast-gate.mjs when docs_only == true',
+    );
+    const ciRustSection = ciWfRaw.slice(ciWfRaw.indexOf('  rust:'), ciWfRaw.indexOf('  extension:'));
+    const ciExtSection = ciWfRaw.slice(ciWfRaw.indexOf('  extension:'));
+    assert.ok(
+      ciRustSection.includes("needs.preflight.outputs.should_run_code_ci == 'true'"),
+      'ci.yml rust job must gate on needs.preflight.outputs.should_run_code_ci == true',
+    );
+    assert.ok(
+      ciExtSection.includes("needs.preflight.outputs.should_run_code_ci == 'true'"),
+      'ci.yml extension job must gate on needs.preflight.outputs.should_run_code_ci == true',
+    );
+
+    for (const allowedDocPath of [
+      'README.md',
+      'CONTRIBUTING.md',
+      'SECURITY.md',
+      'CHANGELOG.md',
+      'AGENTS.md',
+      'LICENSE',
+      'extension/CHANGELOG.md',
+      'extension/README.md',
+      'extension/LICENSE',
+      '.agents/rules/skill-routing.md',
+      '.agents/skills/ag-switcher-pr-review/SKILL.md',
+      '.agents/skills/ag-switcher-pr-review/references/knowledge-rules-catalog.md',
+      'docs/README.md',
+      'docs/architecture/overview.md',
+      'docs/assets/sidebar-preview.png',
+      'docs/diagrams/flow.svg',
+      '.github/PULL_REQUEST_TEMPLATE.md',
+      '.github/FUNDING.yml',
+      '.github/CODEOWNERS',
+      '.github/ISSUE_TEMPLATE/bug_report.yml',
+      '.github/ISSUE_TEMPLATE/config.yml',
+    ]) {
+      assert.equal(
+        isPureDocsOrGovernancePath(allowedDocPath),
+        true,
+        `Expected pure docs/governance path to be allowed: ${allowedDocPath}`,
+      );
+    }
+
+    for (const rejectedPath of [
+      '',
+      '/README.md',
+      'docs/',
+      'docs/../core/src/main.rs',
+      './README.md',
+      'README.md\ncore/src/main.rs',
+      'core/src/main.rs',
+      'core/Cargo.toml',
+      'core/Cargo.lock',
+      'extension/src/extension.ts',
+      'extension/media/sidebar.css',
+      'extension/package.json',
+      'extension/package-lock.json',
+      'extension/.vscodeignore',
+      'extension/test/run-qa.mjs',
+      'extension/e2e/specs/sidebar.e2e.ts',
+      'scripts/verify-docs-fast-gate.mjs',
+      'scripts/release.mjs',
+      '.github/workflows/ci.yml',
+      '.github/workflows/release-vsix.yml',
+      '.github/dependabot.yml',
+      '.github/ISSUE_TEMPLATE/nested/evil.yml',
+      '.agents/skills/evil/hook.sh',
+      '.agents/rules/evil.js',
+      'docs/malicious.html',
+      'docs/script.mjs',
+      '.vscode/tasks.json',
+      'rust-toolchain.toml',
+    ]) {
+      assert.equal(
+        isPureDocsOrGovernancePath(rejectedPath),
+        false,
+        `Expected executable/config/hostile path to require full 3-OS CI: ${rejectedPath}`,
+      );
+    }
+
+    assert.equal(areAllPathsPureDocsOrGovernance([]), false, 'Empty path list must fail closed to full CI');
+    assert.equal(
+      areAllPathsPureDocsOrGovernance(['README.md', 'CHANGELOG.md', 'extension/CHANGELOG.md']),
+      true,
+      'Pure docs multi-file set must pass',
+    );
+    assert.equal(
+      areAllPathsPureDocsOrGovernance(['README.md', 'extension/package.json']),
+      false,
+      'Mixed docs + manifest set must require full 3-OS CI',
+    );
+
+    // GitHub API payload parser tests (PR files array, rename bypass prevention, 100-item pagination cliff, compare status)
+    assert.equal(
+      isGitHubApiPayloadPureDocs(
+        JSON.stringify([{ filename: 'AGENTS.md' }, { filename: '.agents/rules/skill-routing.md' }]),
+        'pr-files',
+      ),
+      true,
+    );
+    assert.equal(
+      isGitHubApiPayloadPureDocs(
+        JSON.stringify([{ filename: 'docs/moved.md', previous_filename: 'core/src/main.rs' }]),
+        'pr-files',
+      ),
+      false,
+      'Renaming a code file to a docs path must NOT bypass 3-OS code CI',
+    );
+    assert.equal(
+      isGitHubApiPayloadPureDocs(
+        JSON.stringify(Array.from({ length: 100 }, (_, i) => ({ filename: `docs/p-${i}.md` }))),
+        'pr-files',
+      ),
+      false,
+      '100-file PR payload at pagination boundary must fail closed to full CI',
+    );
+    assert.equal(
+      isGitHubApiPayloadPureDocs(
+        JSON.stringify({ status: 'ahead', files: [{ filename: 'CHANGELOG.md' }, { filename: 'extension/CHANGELOG.md' }] }),
+        'compare',
+      ),
+      true,
+    );
+    assert.equal(
+      isGitHubApiPayloadPureDocs(
+        JSON.stringify({ status: 'diverged', files: [{ filename: 'README.md' }] }),
+        'compare',
+      ),
+      false,
+      'Diverged compare payload must fail closed to full CI',
+    );
+    assert.equal(isGitHubApiPayloadPureDocs('not-json', 'pr-files'), false);
+
+    // Real repo pass + isolated synthetic temp repo negative fault-injection tests for verifyDocsFastGate
+    const liveDocsSummary = verifyDocsFastGate(repoRoot);
+    assert.ok(liveDocsSummary.skillsCount >= 1 && liveDocsSummary.skillsCount <= 8);
+
+    const tmpDocsRepo = fs.mkdtempSync(path.join(os.tmpdir(), `ag-docs-gate-${process.pid}-`));
+    try {
+      const seedFixture = () => {
+        fs.rmSync(tmpDocsRepo, { recursive: true, force: true });
+        fs.mkdirSync(path.join(tmpDocsRepo, '.agents', 'skills', 'demo-skill'), { recursive: true });
+        fs.mkdirSync(path.join(tmpDocsRepo, '.agents', 'rules'), { recursive: true });
+        fs.mkdirSync(path.join(tmpDocsRepo, 'docs'), { recursive: true });
+        fs.mkdirSync(path.join(tmpDocsRepo, 'extension'), { recursive: true });
+        fs.mkdirSync(path.join(tmpDocsRepo, '.github'), { recursive: true });
+
+        const mitText = 'MIT License\n\nPermission is hereby granted, free of charge, to any person...\n';
+        const changelogText = '# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2026-01-01\n- Initial release.\n';
+        fs.writeFileSync(path.join(tmpDocsRepo, 'LICENSE'), mitText, 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'LICENSE'), mitText, 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, 'CHANGELOG.md'), changelogText, 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'CHANGELOG.md'), changelogText, 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Demo\nSee [Guide](./docs/guide.md).\n', 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'README.md'), '# Ext\n[License](./LICENSE)\n', 'utf8');
+        fs.writeFileSync(path.join(tmpDocsRepo, 'docs', 'guide.md'), '# Guide\n', 'utf8');
+        fs.writeFileSync(
+          path.join(tmpDocsRepo, 'AGENTS.md'),
+          '# Rules\nSee [rule](./.agents/rules/r.md).\n',
+          'utf8',
+        );
+        fs.writeFileSync(path.join(tmpDocsRepo, '.agents', 'rules', 'r.md'), '# Rule\n', 'utf8');
+        fs.writeFileSync(
+          path.join(tmpDocsRepo, '.agents', 'skills', 'demo-skill', 'SKILL.md'),
+          '---\nname: demo-skill\ndescription: demo\n---\n# Skill\n',
+          'utf8',
+        );
+      };
+
+      seedFixture();
+      assert.equal(verifyDocsFastGate(tmpDocsRepo).skillsCount, 1);
+
+      // Fault 1: Dual-Changelog drift
+      fs.appendFileSync(path.join(tmpDocsRepo, 'CHANGELOG.md'), '\n- Extra line\n', 'utf8');
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /CHANGELOG\.md and extension\/CHANGELOG\.md must remain identical/);
+
+      // Fault 2: Non-Markdown file under .agents/ (SUP-006)
+      seedFixture();
+      fs.writeFileSync(path.join(tmpDocsRepo, '.agents', 'evil.sh'), '#!/bin/sh\n', 'utf8');
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Non-Markdown files forbidden under \.agents\//);
+
+      // Fault 3: SKILL.md > 150 lines
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, '.agents', 'skills', 'demo-skill', 'SKILL.md'),
+        Array.from({ length: 151 }, (_, i) => `line ${i + 1}`).join('\n'),
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /SKILL\.md line cap violations/);
+
+      // Fault 4: Broken or case-mismatched relative link
+      seedFixture();
+      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Demo\nSee [Guide](./docs/GUIDE.md).\n', 'utf8');
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+
+      // Fault 5: extension/README.md relative link escaping outside extension/
+      seedFixture();
+      fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'README.md'), '# Ext\n[Guide](../docs/guide.md)\n', 'utf8');
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
+    } finally {
+      fs.rmSync(tmpDocsRepo, { recursive: true, force: true, maxRetries: 3 });
+    }
+
     // 6. Windows Headless Chromium Live Theme-Switch Determinism Gate
     //    Enforces all 4 layers in code so unrelated Rust/Extension PRs never regress Windows CI even when UX skills aren't loaded:
     //    (a) FORBID `@property` in media/*.css (activating Blink PropertyRegistry triggers MatchedPropertiesCache stale non-inherited var() bug!)
