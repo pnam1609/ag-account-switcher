@@ -3,15 +3,6 @@ run-name: ${{ startsWith(github.ref, 'refs/tags/v') && format('Release {0}', git
 
 on:
   workflow_dispatch:
-    inputs:
-      verify_tokens:
-        description: "Verify VSCE_PAT & OVSX_PAT before building"
-        type: boolean
-        default: true
-      skip_build:
-        description: "Only validate version & marketplace tokens (skip 6-OS VSIX build)"
-        type: boolean
-        default: false
   push:
     tags:
       - 'v*'
@@ -28,8 +19,9 @@ env:
 
 jobs:
   validate-tag:
-    name: Validate Release Version & Marketplace Tokens
+    name: Validate Release Version & Changelog
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       is_prerelease: ${{ steps.check.outputs.is_prerelease }}
     steps:
@@ -42,7 +34,7 @@ jobs:
           node-version: 22
           package-manager-cache: false
 
-      - name: Verify tag matches package.json, Cargo.toml & Cargo.lock
+      - name: Verify tag matches package.json, Cargo.toml, Cargo.lock & CHANGELOG.md
         id: check
         shell: bash
         run: |
@@ -67,15 +59,25 @@ jobs:
             process.exit(1);
           ")"
           echo "package.json=${PKG_VER}, Cargo.toml=${CARGO_VER}, Cargo.lock=${CARGO_LOCK_VER}, publisher=${PUBLISHER}"
-          echo "publisher=${PUBLISHER}" >> "$GITHUB_OUTPUT"
           if [ "${PKG_VER}" != "${CARGO_VER}" ] || [ "${PKG_VER}" != "${CARGO_LOCK_VER}" ]; then
             echo "Version mismatch between extension/package.json (${PKG_VER}), core/Cargo.toml (${CARGO_VER}), and core/Cargo.lock (${CARGO_LOCK_VER}). Run: node scripts/release.mjs ${PKG_VER}" >&2
+            exit 1
+          fi
+          if ! cmp -s CHANGELOG.md extension/CHANGELOG.md; then
+            echo "CHANGELOG.md and extension/CHANGELOG.md are out of sync. Run: node scripts/release.mjs ${PKG_VER}" >&2
             exit 1
           fi
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG_VER="${GITHUB_REF#refs/tags/v}"
             if [ "${TAG_VER}" != "${PKG_VER}" ]; then
               echo "Git tag v${TAG_VER} does not match package.json version ${PKG_VER}!" >&2
+              exit 1
+            fi
+            TMP_NOTES="$(mktemp)"
+            trap 'rm -f "${TMP_NOTES}"' EXIT
+            node scripts/extract-release-notes.mjs "${PKG_VER}" --changelog CHANGELOG.md --out "${TMP_NOTES}"
+            if [ ! -s "${TMP_NOTES}" ]; then
+              echo "CHANGELOG.md is missing a non-empty '## [${PKG_VER}]' section for tag v${TAG_VER}." >&2
               exit 1
             fi
           fi
@@ -85,64 +87,10 @@ jobs:
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install lockfile-pinned Marketplace CLIs (vsce & ovsx)
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.verify_tokens != false
-        working-directory: extension
-        shell: bash
-        run: npm ci --ignore-scripts
-
-      - name: Verify marketplace tokens (fail-fast before build)
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.verify_tokens != false
-        working-directory: extension
-        shell: bash
-        env:
-          PUBLISHER: ${{ steps.check.outputs.publisher }}
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
-          SKIP_BUILD: ${{ inputs.skip_build == true }}
-        run: |
-          set -euo pipefail
-          failed=0
-
-          if [ -n "${VSCE_PAT}" ]; then
-            echo "Verifying VSCE_PAT against VS Code Marketplace for publisher '${PUBLISHER}'..."
-            if ! npx --no-install vsce verify-pat "${PUBLISHER}"; then
-              echo "::error::VSCE_PAT is invalid, expired, or lacks Marketplace (Manage) scope for publisher '${PUBLISHER}'. Rotate VSCE_PAT in GitHub Secrets and re-run."
-              failed=1
-            else
-              echo "OK: VSCE_PAT verified for '${PUBLISHER}'."
-            fi
-          elif [ "${SKIP_BUILD}" = "true" ]; then
-            echo "::error::VSCE_PAT secret is empty (skip_build token check requires configured secrets)."
-            failed=1
-          else
-            echo "::warning::VSCE_PAT secret is not configured; VS Code Marketplace publish will be skipped."
-          fi
-
-          if [ -n "${OVSX_PAT}" ]; then
-            echo "Verifying OVSX_PAT against Open VSX (Antigravity Marketplace) for namespace '${PUBLISHER}'..."
-            if ! npx --no-install ovsx verify-pat "${PUBLISHER}"; then
-              echo "::error::OVSX_PAT is invalid, expired, or unauthorized for Open VSX namespace '${PUBLISHER}'. Rotate OVSX_PAT in GitHub Secrets (https://open-vsx.org/user-settings/tokens) and re-run."
-              failed=1
-            else
-              echo "OK: OVSX_PAT verified for '${PUBLISHER}'."
-            fi
-          elif [ "${SKIP_BUILD}" = "true" ]; then
-            echo "::error::OVSX_PAT secret is empty (skip_build token check requires configured secrets)."
-            failed=1
-          else
-            echo "::warning::OVSX_PAT secret is not configured; Open VSX publish will be skipped."
-          fi
-
-          if [ "${failed}" -ne 0 ]; then
-            echo "Marketplace token preflight failed — aborting BEFORE the 6-platform VSIX build." >&2
-            exit 1
-          fi
-
   build-platform-vsix:
     name: Build VSIX (${{ matrix.vsce_target }})
     needs: validate-tag
-    if: github.event_name != 'workflow_dispatch' || inputs.skip_build != true
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -224,7 +172,16 @@ jobs:
       - name: Package platform-specific VSIX (${{ matrix.vsce_target }})
         shell: bash
         working-directory: extension
-        run: npx --no-install vsce package --no-dependencies --target ${{ matrix.vsce_target }}
+        env:
+          IS_PRERELEASE: ${{ needs.validate-tag.outputs.is_prerelease }}
+          VSCE_TARGET: ${{ matrix.vsce_target }}
+        run: |
+          set -euo pipefail
+          VSCE_ARGS=(package --no-dependencies --target "${VSCE_TARGET}")
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            VSCE_ARGS+=(--pre-release)
+          fi
+          npx --no-install vsce "${VSCE_ARGS[@]}"
 
       - name: Upload VSIX artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -241,7 +198,7 @@ jobs:
   build-macos-vsix:
     name: Build VSIX (darwin-arm64 + darwin-x64)
     needs: validate-tag
-    if: github.event_name != 'workflow_dispatch' || inputs.skip_build != true
+    timeout-minutes: 30
     runs-on: macos-15
 
     steps:
@@ -286,6 +243,8 @@ jobs:
 
       - name: Stage & package darwin-arm64 VSIX
         shell: bash
+        env:
+          IS_PRERELEASE: ${{ needs.validate-tag.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           rm -rf extension/bin
@@ -297,7 +256,11 @@ jobs:
             cd extension
             PKG_NAME="$(node -p "require('./package.json').name")"
             PKG_VERSION="$(node -p "require('./package.json').version")"
-            npx --no-install vsce package --no-dependencies --target darwin-arm64 -o "${PKG_NAME}-darwin-arm64-${PKG_VERSION}.vsix"
+            VSCE_ARGS=(package --no-dependencies --target darwin-arm64 -o "${PKG_NAME}-darwin-arm64-${PKG_VERSION}.vsix")
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              VSCE_ARGS+=(--pre-release)
+            fi
+            npx --no-install vsce "${VSCE_ARGS[@]}"
           )
 
       - name: Upload darwin-arm64 VSIX artifact
@@ -314,6 +277,8 @@ jobs:
 
       - name: Stage & package darwin-x64 VSIX
         shell: bash
+        env:
+          IS_PRERELEASE: ${{ needs.validate-tag.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           rm -rf extension/bin
@@ -325,7 +290,11 @@ jobs:
             cd extension
             PKG_NAME="$(node -p "require('./package.json').name")"
             PKG_VERSION="$(node -p "require('./package.json').version")"
-            npx --no-install vsce package --no-dependencies --target darwin-x64 -o "${PKG_NAME}-darwin-x64-${PKG_VERSION}.vsix"
+            VSCE_ARGS=(package --no-dependencies --target darwin-x64 -o "${PKG_NAME}-darwin-x64-${PKG_VERSION}.vsix")
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              VSCE_ARGS+=(--pre-release)
+            fi
+            npx --no-install vsce "${VSCE_ARGS[@]}"
           )
 
       - name: Upload darwin-x64 VSIX artifact
@@ -343,9 +312,10 @@ jobs:
   build-universal-vsix:
     name: Build Universal VSIX (6 Targets)
     needs:
+      - validate-tag
       - build-platform-vsix
       - build-macos-vsix
-    if: github.event_name != 'workflow_dispatch' || inputs.skip_build != true
+    timeout-minutes: 15
     runs-on: ubuntu-latest
 
     steps:
@@ -387,6 +357,8 @@ jobs:
       - name: Build & package universal VSIX
         working-directory: extension
         shell: bash
+        env:
+          IS_PRERELEASE: ${{ needs.validate-tag.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           npm ci --ignore-scripts
@@ -394,7 +366,11 @@ jobs:
           npm run compile -- --production
           PKG_NAME="$(node -p "require('./package.json').name")"
           PKG_VERSION="$(node -p "require('./package.json').version")"
-          npx --no-install vsce package --no-dependencies -o "${PKG_NAME}-universal-${PKG_VERSION}.vsix"
+          VSCE_ARGS=(package --no-dependencies -o "${PKG_NAME}-universal-${PKG_VERSION}.vsix")
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            VSCE_ARGS+=(--pre-release)
+          fi
+          npx --no-install vsce "${VSCE_ARGS[@]}"
 
       - name: Upload universal VSIX artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -402,14 +378,14 @@ jobs:
           name: vsix-universal
           path: extension/*-universal-*.vsix
 
-  release-and-publish:
-    name: Checksums, Provenance, GitHub Release & Marketplaces
+  github-release:
+    name: Checksums, Provenance & GitHub Release
     needs:
       - validate-tag
       - build-platform-vsix
       - build-macos-vsix
       - build-universal-vsix
-    if: github.event_name != 'workflow_dispatch' || inputs.skip_build != true
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -525,73 +501,3 @@ jobs:
             release-assets/*.vsix
             release-assets/ag-switcher-cli-*
             release-assets/SHA256SUMS.txt
-
-      - name: Install lockfile-pinned Marketplace CLIs (vsce & ovsx)
-        if: startsWith(github.ref, 'refs/tags/v')
-        working-directory: extension
-        shell: bash
-        run: npm ci --ignore-scripts
-
-      - name: Publish 6 platform VSIXs to VS Code Marketplace
-        if: startsWith(github.ref, 'refs/tags/v')
-        working-directory: extension
-        shell: bash
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          IS_PRERELEASE: ${{ needs.validate-tag.outputs.is_prerelease }}
-        run: |
-          set -euo pipefail
-          if [ -z "${VSCE_PAT}" ]; then
-            echo "VSCE_PAT secret is not configured; skipping VS Code Marketplace publish."
-            exit 0
-          fi
-          EXTRA_ARGS=()
-          if [ "${IS_PRERELEASE}" = "true" ]; then
-            EXTRA_ARGS+=(--pre-release)
-          fi
-          shopt -s nullglob
-          published=0
-          for vsix in "${GITHUB_WORKSPACE}"/release-assets/*.vsix; do
-            case "$vsix" in
-              *-universal-*.vsix) continue ;;
-            esac
-            echo "Publishing to VS Code Marketplace: $vsix"
-            npx --no-install vsce publish --packagePath "$vsix" "${EXTRA_ARGS[@]}"
-            published=$((published + 1))
-          done
-          if [ "$published" -ne 6 ]; then
-            echo "Expected 6 platform VSIX packages, published ${published}." >&2
-            exit 1
-          fi
-
-      - name: Publish 6 platform VSIXs to Open VSX (Antigravity Marketplace)
-        if: startsWith(github.ref, 'refs/tags/v')
-        working-directory: extension
-        shell: bash
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
-          IS_PRERELEASE: ${{ needs.validate-tag.outputs.is_prerelease }}
-        run: |
-          set -euo pipefail
-          if [ -z "${OVSX_PAT}" ]; then
-            echo "OVSX_PAT secret is not configured; skipping Open VSX publish."
-            exit 0
-          fi
-          EXTRA_ARGS=()
-          if [ "${IS_PRERELEASE}" = "true" ]; then
-            EXTRA_ARGS+=(--pre-release)
-          fi
-          shopt -s nullglob
-          published=0
-          for vsix in "${GITHUB_WORKSPACE}"/release-assets/*.vsix; do
-            case "$vsix" in
-              *-universal-*.vsix) continue ;;
-            esac
-            echo "Publishing to Open VSX: $vsix"
-            npx --no-install ovsx publish "$vsix" "${EXTRA_ARGS[@]}"
-            published=$((published + 1))
-          done
-          if [ "$published" -ne 6 ]; then
-            echo "Expected 6 platform VSIX packages, published ${published}." >&2
-            exit 1
-          fi
