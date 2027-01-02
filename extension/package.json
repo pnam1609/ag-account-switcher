@@ -447,7 +447,7 @@
     "@playwright/test": "^1.66.1",
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.90.0",
-    "@vscode/test-electron": "^2.5.2",
+    "@vscode/test-electron": "^4.0.0",
     "@vscode/vsce": "4.1.1",
     "esbuild": "^0.24.2",
     "ovsx": "1.5.0",
