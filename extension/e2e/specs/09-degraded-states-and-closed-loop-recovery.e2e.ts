@@ -384,16 +384,36 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
     const alphaAppealUrl = 'https://support.google.com/accounts/contact/disabled2?acct=alpha-qp';
     const betaAppealUrl = 'https://support.google.com/accounts/contact/disabled2?acct=beta-standby';
 
+    const dismissStatusBarHover = async () => {
+      // Clicking a Status Bar item focuses `<a class="statusbar-item-label">` inside `.part.statusbar`.
+      // On Windows Electron, closing QuickPick restores focus back to that Status Bar anchor, which
+      // pins a keyboard-focus `.monaco-hover` right over notification toast buttons until blurred.
+      await page.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null;
+        if (el?.closest('.part.statusbar')) {
+          el.blur();
+        }
+      });
+      await page.mouse.move(240, 80);
+      await page.mouse.move(12, 12);
+      await expect(
+        page
+          .locator(
+            '.context-view .monaco-hover, .context-view img[src^="data:image/svg+xml;base64,"]',
+          )
+          .first(),
+      )
+        .toBeHidden({ timeout: 3_000 })
+        .catch(() => undefined);
+    };
+
     const ensureNotificationButtonVisible = async (
       textNeedle: string,
       buttonLabel: string,
     ) => {
-      // Dismiss any lingering Status Bar hover tooltip (.monaco-hover) so it cannot intercept
+      // Dismiss any lingering or focus-pinned Status Bar hover tooltip so it cannot intercept
       // pointer events on notification toast buttons rendered directly above the Status Bar.
-      await page.mouse.move(10, 10);
-      await expect(page.locator('.context-view .monaco-hover').first())
-        .toBeHidden({ timeout: 3_000 })
-        .catch(() => undefined);
+      await dismissStatusBarHover();
 
       const btn = page
         .locator('.notification-list-item')
@@ -406,10 +426,7 @@ e2e.describe('09 — Degraded Account States (S3..S8), 5-Surface Parity & Closed
       }
       if (!(await btn.isVisible().catch(() => false))) {
         await page.locator('#status\\.notifications').click().catch(() => undefined);
-        await page.mouse.move(10, 10);
-        await expect(page.locator('.context-view .monaco-hover').first())
-          .toBeHidden({ timeout: 3_000 })
-          .catch(() => undefined);
+        await dismissStatusBarHover();
       }
       await expect(btn).toBeVisible();
       return btn;
