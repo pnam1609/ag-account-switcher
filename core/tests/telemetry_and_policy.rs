@@ -3056,3 +3056,207 @@ async fn validation_blocked_and_forbidden_403_atomically_replace_or_preserve_tie
         Some("g1-plus-tier")
     );
 }
+
+#[tokio::test]
+async fn legacy_backfill_persists_discovered_tier_id_even_when_summary_hits_429_or_503() {
+    let dir = tempdir().expect("tempdir");
+    let vault = Vault::open_at(dir.path().to_path_buf()).expect("open vault");
+    let now = chrono::Utc::now().timestamp();
+
+    // Account 1: legacy pre-PR-#53 Google AI Plus vault hitting `loadCodeAssist 200` + `summary 429`
+    let (mut acc_429, _) = vault
+        .upsert_grant(
+            Some("backfill.429@gmail.com"),
+            None,
+            Some("proj-plus-429".to_string()),
+            GrantTrack::Standard,
+            fresh_grant("bf429_tok"),
+            None,
+            false,
+        )
+        .expect("upsert 429")
+        .expect("profile 429");
+    acc_429.tier_checked_at = Some(now - 300);
+    acc_429.tier_id_checked = false;
+    acc_429.quota = Some(QuotaSnapshot {
+        groups: vec![QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-5h".to_string(),
+                window: "5h".to_string(),
+                remaining_fraction: 0.90,
+                reset_time: None,
+                display_name: None,
+            }],
+        }],
+        models: Vec::new(),
+        subscription_tier: Some("Antigravity Starter Quota".to_string()),
+        subscription_tier_id: None,
+        last_updated: now - 300,
+        is_forbidden: false,
+        forbidden_reason: None,
+    });
+    vault.save_account(&acc_429).expect("save 429");
+
+    // Account 2: previously Plus account downgraded to `free-tier` hitting `loadCodeAssist 200` + `summary 503` + empty models
+    let (mut acc_503, _) = vault
+        .upsert_grant(
+            Some("downgrade.503@gmail.com"),
+            None,
+            Some("proj-down-503".to_string()),
+            GrantTrack::Standard,
+            fresh_grant("dg503_tok"),
+            None,
+            false,
+        )
+        .expect("upsert 503")
+        .expect("profile 503");
+    acc_503.quota = Some(QuotaSnapshot {
+        groups: Vec::new(),
+        models: Vec::new(),
+        subscription_tier: Some("Antigravity Starter Quota".to_string()),
+        subscription_tier_id: Some("g1-plus-tier".to_string()),
+        last_updated: now - 300,
+        is_forbidden: false,
+        forbidden_reason: None,
+    });
+    vault.save_account(&acc_503).expect("save 503");
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_srv = Arc::clone(&phase);
+    let load_hits_429 = Arc::new(AtomicUsize::new(0));
+    let load_hits_429_srv = Arc::clone(&load_hits_429);
+
+    let base = spawn_cloudcode_mock(move |req| {
+        let cur_phase = phase_srv.load(Ordering::SeqCst);
+        if req.contains("/loadCodeAssist") {
+            if req.contains("bf429_tok") {
+                load_hits_429_srv.fetch_add(1, Ordering::SeqCst);
+                (
+                    200,
+                    r#"{"cloudaicompanionProject":"proj-plus-429","paidTier":{},"currentTier":{"id":"g1-plus-tier","name":"Antigravity Starter Quota"}}"#
+                        .to_string(),
+                )
+            } else {
+                (
+                    200,
+                    r#"{"cloudaicompanionProject":"proj-down-503","paidTier":null,"currentTier":{"id":"free-tier","name":"Antigravity Starter Quota"}}"#
+                        .to_string(),
+                )
+            }
+        } else if req.contains("/retrieveUserQuotaSummary") {
+            if req.contains("bf429_tok") {
+                if cur_phase == 0 {
+                    (
+                        429,
+                        r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}"#.to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.85}]}]}"#
+                            .to_string(),
+                    )
+                }
+            } else {
+                (
+                    503,
+                    r#"{"error":{"code":503,"status":"UNAVAILABLE"}}"#.to_string(),
+                )
+            }
+        } else {
+            (200, r#"{"models":{}}"#.to_string())
+        }
+    })
+    .await;
+
+    let load_url = format!("{}/loadCodeAssist", base);
+    let sum_url = format!("{}/retrieveUserQuotaSummary", base);
+    let mod_url = format!("{}/fetchAvailableModels", base);
+    let load_arr = [load_url.as_str()];
+    let sum_arr = [sum_url.as_str()];
+    let mod_arr = [mod_url.as_str()];
+    let endpoints = CloudCodeEndpoints {
+        load: &load_arr,
+        quota_summary: &sum_arr,
+        available_models: &mod_arr,
+    };
+
+    // Phase 0 (passive reload on acc_429): loadCodeAssist succeeds (g1-plus-tier), summary hits 429
+    let passive_opts = QuotaRefreshOptions {
+        passive: true,
+        poll_interval_secs: 60,
+        active_account_id: Some(acc_429.id.clone()),
+        failover_threshold_pct: 5,
+    };
+    let r_429 = refresh_vault_quotas_with_endpoints_and_options(
+        &vault,
+        Some(&acc_429.id),
+        &endpoints,
+        &passive_opts,
+    )
+    .await
+    .expect("passive 429");
+    assert_eq!(load_hits_429.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        r_429.results[0].subscription_tier_id.as_deref(),
+        Some("g1-plus-tier")
+    );
+    let disk_after_429 = vault.load_account(&acc_429.id).expect("reload after 429");
+    assert!(disk_after_429.tier_id_checked);
+    assert_eq!(
+        disk_after_429
+            .quota
+            .as_ref()
+            .and_then(|q| q.subscription_tier_id.as_deref()),
+        Some("g1-plus-tier"),
+        "Discovered g1-plus-tier must be persisted to disk alongside tier_id_checked=true even on 429"
+    );
+
+    // Phase 1 (cooldown cleared, summary recovers to 200): passive poll skips loadCodeAssist (still 1)
+    // while retaining persisted g1-plus-tier on disk and in IPC result
+    phase.store(1, Ordering::SeqCst);
+    vault.remove_aux_file_locked(".quota-backoff.json");
+    vault.remove_aux_file_locked(".quota-poll-lease.json");
+    let r_rec = refresh_vault_quotas_with_endpoints_and_options(
+        &vault,
+        Some(&acc_429.id),
+        &endpoints,
+        &passive_opts,
+    )
+    .await
+    .expect("passive recovery");
+    assert!(r_rec.results[0].ok);
+    assert_eq!(load_hits_429.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        r_rec.results[0].subscription_tier_id.as_deref(),
+        Some("g1-plus-tier")
+    );
+    let disk_after_rec = vault.load_account(&acc_429.id).expect("reload recovery");
+    assert_eq!(
+        disk_after_rec
+            .quota
+            .as_ref()
+            .and_then(|q| q.subscription_tier_id.as_deref()),
+        Some("g1-plus-tier")
+    );
+
+    // Account 2 (explicit refresh hitting downgrade + 503 empty models): stale g1-plus-tier cleared on disk & IPC
+    let r_503 = refresh_vault_quotas_with_endpoints(&vault, Some(&acc_503.id), &endpoints)
+        .await
+        .expect("refresh 503");
+    assert!(!r_503.results[0].ok);
+    assert_eq!(
+        r_503.results[0].subscription_tier_id.as_deref(),
+        Some("free-tier")
+    );
+    let disk_503 = vault.load_account(&acc_503.id).expect("reload 503");
+    assert_eq!(
+        disk_503
+            .quota
+            .as_ref()
+            .and_then(|q| q.subscription_tier_id.as_deref()),
+        Some("free-tier"),
+        "Downgraded tier_id from loadCodeAssist must persist on disk even when summary returns 503"
+    );
+}

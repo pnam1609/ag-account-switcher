@@ -1100,6 +1100,12 @@ async fn refresh_single_profile(
                 if discovered_proj.is_some() || tier.is_some() || tier_id.is_some() {
                     profile.tier_checked_at = Some(now);
                     profile.tier_id_checked = true;
+                    if tier.is_some() || tier_id.is_some() {
+                        if let Some(ref mut q) = profile.quota {
+                            q.subscription_tier = tier.clone();
+                            q.subscription_tier_id = tier_id.clone();
+                        }
+                    }
                     tier_meta_mutated = true;
                 }
             }
@@ -1198,6 +1204,12 @@ async fn refresh_single_profile(
                             {
                                 profile.tier_checked_at = Some(retry_now);
                                 profile.tier_id_checked = true;
+                                if retry_tier.is_some() || retry_tier_id.is_some() {
+                                    if let Some(ref mut q) = profile.quota {
+                                        q.subscription_tier = retry_tier.clone();
+                                        q.subscription_tier_id = retry_tier_id.clone();
+                                    }
+                                }
                                 tier_meta_mutated = true;
                             }
                             tier = retry_tier;
