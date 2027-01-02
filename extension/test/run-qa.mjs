@@ -6010,8 +6010,8 @@ async function runSuiteA() {
           return JSON.parse(val);
         }
         if (val.startsWith("'")) {
-          if (val.length < 2 || !val.endsWith("'")) {
-            throw new Error(`.github/dependabot.yml:${lineNo}: unterminated single-quoted string: ${val}`);
+          if (!/^'(?:[^']|'')*'$/.test(val)) {
+            throw new Error(`.github/dependabot.yml:${lineNo}: malformed single-quoted string: ${val}`);
           }
           return val.slice(1, -1).replace(/''/g, "'");
         }
@@ -6186,7 +6186,91 @@ async function runSuiteA() {
       return doc;
     };
 
-    // Negative parser contract checks (ensure malformed YAML cannot pass silently)
+    const validateDependabotDoc = (doc) => {
+      assert.equal(doc.version, 2, '.github/dependabot.yml must declare version: 2');
+      assert.ok(Array.isArray(doc.updates) && doc.updates.length > 0, '.github/dependabot.yml must declare updates');
+
+      const updatesByEcosystem = new Map();
+      const validUpdateTypes = new Set([
+        'version-update:semver-major',
+        'version-update:semver-minor',
+        'version-update:semver-patch',
+      ]);
+      const validIgnoreKeys = new Set(['dependency-name', 'versions', 'update-types']);
+      for (const entry of doc.updates) {
+        const eco = entry['package-ecosystem'];
+        assert.ok(typeof eco === 'string' && eco.length > 0, '.github/dependabot.yml update entry must set package-ecosystem');
+        assert.equal(
+          updatesByEcosystem.has(eco),
+          false,
+          `.github/dependabot.yml must not declare duplicate package-ecosystem "${eco}"`,
+        );
+        updatesByEcosystem.set(eco, entry);
+        assert.equal(
+          entry['target-branch'],
+          'develop',
+          `.github/dependabot.yml (${eco}) must set target-branch: "develop"`,
+        );
+        assert.equal(
+          entry.cooldown?.['default-days'],
+          5,
+          `.github/dependabot.yml (${eco}) must configure cooldown.default-days: 5`,
+        );
+        assert.equal(
+          entry.schedule?.interval,
+          'weekly',
+          `.github/dependabot.yml (${eco}) must configure schedule.interval: "weekly"`,
+        );
+        if (entry.ignore !== undefined) {
+          assert.ok(Array.isArray(entry.ignore), `.github/dependabot.yml (${eco}) ignore must be a list`);
+          for (const rule of entry.ignore) {
+            for (const ruleKey of Object.keys(rule)) {
+              assert.ok(
+                validIgnoreKeys.has(ruleKey),
+                `.github/dependabot.yml (${eco}) ignore rule contains unsupported key "${ruleKey}"`,
+              );
+            }
+            assert.ok(
+              typeof rule['dependency-name'] === 'string' && rule['dependency-name'].length > 0,
+              `.github/dependabot.yml (${eco}) ignore rule must specify dependency-name`,
+            );
+            const hasVersions = rule.versions !== undefined;
+            const hasUpdateTypes = rule['update-types'] !== undefined;
+            assert.ok(
+              hasVersions || hasUpdateTypes,
+              `.github/dependabot.yml (${eco}) ignore rule for "${rule['dependency-name']}" must specify versions or update-types`,
+            );
+            if (hasVersions) {
+              assert.ok(
+                Array.isArray(rule.versions) && rule.versions.length > 0,
+                `.github/dependabot.yml (${eco}) ignore rule for "${rule['dependency-name']}" must declare versions as a non-empty list`,
+              );
+              for (const ver of rule.versions) {
+                assert.ok(
+                  typeof ver === 'string' && ver.trim().length > 0,
+                  `.github/dependabot.yml (${eco}) ignore rule for "${rule['dependency-name']}" must use non-empty string versions`,
+                );
+              }
+            }
+            if (hasUpdateTypes) {
+              assert.ok(
+                Array.isArray(rule['update-types']) && rule['update-types'].length > 0,
+                `.github/dependabot.yml (${eco}) ignore rule for "${rule['dependency-name']}" must declare update-types as a non-empty list`,
+              );
+              for (const ut of rule['update-types']) {
+                assert.ok(
+                  validUpdateTypes.has(ut),
+                  `.github/dependabot.yml (${eco}) ignore rule for "${rule['dependency-name']}" uses unsupported update-type "${ut}"`,
+                );
+              }
+            }
+          }
+        }
+      }
+      return updatesByEcosystem;
+    };
+
+    // Negative parser & schema contract checks (ensure malformed YAML or ignore rules cannot pass silently)
     assert.throws(
       () => parseDependabotYaml('version: 2\nupdates:\n\t- package-ecosystem: "npm"\n'),
       /tabs are forbidden/,
@@ -6208,83 +6292,77 @@ async function runSuiteA() {
       /duplicate YAML key/,
       'Dependabot YAML parser must reject duplicate keys',
     );
+    assert.throws(
+      () =>
+        parseDependabotYaml(
+          "version: 2\nupdates:\n  - package-ecosystem: 'npm'\n    ignore:\n      - dependency-name: 'typescript'\n        versions: ['a' 'b']\n",
+        ),
+      /malformed single-quoted string/,
+      'Dependabot YAML parser must reject missing comma in single-quoted flow sequence',
+    );
+    const makeSingleUpdateYaml = (ignoreLines) =>
+      [
+        'version: 2',
+        'updates:',
+        '  - package-ecosystem: "npm"',
+        '    directory: "/extension"',
+        '    target-branch: "develop"',
+        '    schedule:',
+        '      interval: "weekly"',
+        '    cooldown:',
+        '      default-days: 5',
+        '    ignore:',
+        ...ignoreLines,
+      ].join('\n');
+    assert.throws(
+      () =>
+        validateDependabotDoc(
+          parseDependabotYaml(
+            makeSingleUpdateYaml([
+              '      - dependency-name: "@types/node"',
+              '        update-types: ["version-update:semver-major"]',
+              '        versions: ">= 23.0.0"',
+            ]),
+          ),
+        ),
+      /must declare versions as a non-empty list/,
+      'Dependabot schema validator must reject scalar versions paired with valid update-types',
+    );
+    assert.throws(
+      () =>
+        validateDependabotDoc(
+          parseDependabotYaml(
+            makeSingleUpdateYaml([
+              '      - dependency-name: "@vscode/test-electron"',
+              '        versions: [">= 4.0.0"]',
+              '        update-types: "bogus"',
+            ]),
+          ),
+        ),
+      /must declare update-types as a non-empty list/,
+      'Dependabot schema validator must reject scalar update-types paired with valid versions',
+    );
+    assert.throws(
+      () =>
+        validateDependabotDoc(
+          parseDependabotYaml(
+            makeSingleUpdateYaml([
+              '      - dependency-name: "@types/node"',
+              '        update-types: ["version-update:semver-major"]',
+              '        versions: []',
+            ]),
+          ),
+        ),
+      /must declare versions as a non-empty list/,
+      'Dependabot schema validator must reject empty versions list paired with valid update-types',
+    );
 
     const dependabotDoc = parseDependabotYaml(dependabotRaw);
-    assert.equal(dependabotDoc.version, 2, '.github/dependabot.yml must declare version: 2');
     assert.ok(
       Array.isArray(dependabotDoc.updates) && dependabotDoc.updates.length >= 3,
       '.github/dependabot.yml must configure updates for cargo, npm, and github-actions',
     );
-
-    const updatesByEcosystem = new Map();
-    const validUpdateTypes = new Set([
-      'version-update:semver-major',
-      'version-update:semver-minor',
-      'version-update:semver-patch',
-    ]);
-    for (const entry of dependabotDoc.updates) {
-      const eco = entry['package-ecosystem'];
-      assert.ok(typeof eco === 'string' && eco.length > 0, '.github/dependabot.yml update entry must set package-ecosystem');
-      assert.equal(
-        updatesByEcosystem.has(eco),
-        false,
-        `.github/dependabot.yml must not declare duplicate package-ecosystem "${eco}"`,
-      );
-      updatesByEcosystem.set(eco, entry);
-      assert.equal(
-        entry['target-branch'],
-        'develop',
-        `.github/dependabot.yml (${eco}) must set target-branch: "develop"`,
-      );
-      assert.equal(
-        entry.cooldown?.['default-days'],
-        5,
-        `.github/dependabot.yml (${eco}) must configure cooldown.default-days: 5`,
-      );
-      assert.equal(
-        entry.schedule?.interval,
-        'weekly',
-        `.github/dependabot.yml (${eco}) must configure schedule.interval: "weekly"`,
-      );
-      if (entry.ignore !== undefined) {
-        const validIgnoreKeys = new Set(['dependency-name', 'versions', 'update-types']);
-        assert.ok(Array.isArray(entry.ignore), `.github/dependabot.yml (${eco}) ignore must be a list`);
-        for (const rule of entry.ignore) {
-          for (const ruleKey of Object.keys(rule)) {
-            assert.ok(
-              validIgnoreKeys.has(ruleKey),
-              `.github/dependabot.yml (${eco}) ignore rule contains unsupported key "${ruleKey}"`,
-            );
-          }
-          assert.ok(
-            typeof rule['dependency-name'] === 'string' && rule['dependency-name'].length > 0,
-            `.github/dependabot.yml (${eco}) ignore rule must specify dependency-name`,
-          );
-          const hasVersions = Array.isArray(rule.versions) && rule.versions.length > 0;
-          const hasUpdateTypes = Array.isArray(rule['update-types']) && rule['update-types'].length > 0;
-          assert.ok(
-            hasVersions || hasUpdateTypes,
-            `.github/dependabot.yml (${eco}) ignore rule for "${rule['dependency-name']}" must specify versions or update-types`,
-          );
-          if (hasVersions) {
-            for (const ver of rule.versions) {
-              assert.ok(
-                typeof ver === 'string' && ver.trim().length > 0,
-                `.github/dependabot.yml (${eco}) ignore rule for "${rule['dependency-name']}" must use non-empty string versions`,
-              );
-            }
-          }
-          if (hasUpdateTypes) {
-            for (const ut of rule['update-types']) {
-              assert.ok(
-                validUpdateTypes.has(ut),
-                `.github/dependabot.yml (${eco}) ignore rule for "${rule['dependency-name']}" uses unsupported update-type "${ut}"`,
-              );
-            }
-          }
-        }
-      }
-    }
+    const updatesByEcosystem = validateDependabotDoc(dependabotDoc);
 
     const cargoUpdate = updatesByEcosystem.get('cargo');
     const npmUpdate = updatesByEcosystem.get('npm');
@@ -6325,8 +6403,8 @@ async function runSuiteA() {
     );
     const typescriptIgnore = findIgnoreRule(npmUpdate, 'typescript');
     assert.ok(
-      typescriptIgnore && Array.isArray(typescriptIgnore.versions) && typescriptIgnore.versions.includes('>= 7.0.0'),
-      '.github/dependabot.yml (npm) must ignore typescript versions >= 7.0.0 (requires tsconfig migration)',
+      typescriptIgnore && Array.isArray(typescriptIgnore.versions) && typescriptIgnore.versions.includes('>= 6.0.0'),
+      '.github/dependabot.yml (npm) must ignore typescript versions >= 6.0.0 (TypeScript 6.x/7.x default types migration)',
     );
 
     const denyTomlPath = path.join(repoRoot, 'core', 'deny.toml');

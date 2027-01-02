@@ -42,10 +42,11 @@ updates:
       # Remove once CI/release workflows upgrade to Node 24 LTS.
       - dependency-name: "@vscode/test-electron"
         versions: [">= 4.0.0"]
-      # TypeScript 7.x changes default compilerOptions.types discovery and requires an explicit tsconfig migration.
-      # Remove after migrating extension/tsconfig.json and extension/e2e/tsconfig.json to TypeScript 7.
+      # TypeScript 6.x/7.x changes default compilerOptions.types discovery (defaulting to [])
+      # and fails tsc --noEmit until extension/tsconfig.json and extension/e2e/tsconfig.json are explicitly migrated.
+      # Remove after migrating both tsconfigs for TypeScript 6+.
       - dependency-name: "typescript"
-        versions: [">= 7.0.0"]
+        versions: [">= 6.0.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

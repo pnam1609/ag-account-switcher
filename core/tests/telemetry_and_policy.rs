@@ -2863,7 +2863,20 @@ async fn legacy_vault_generic_starter_quota_triggers_one_time_passive_tier_id_ba
     );
     let reloaded_free = vault.load_account(&acc_free_no_id.id).expect("reload free");
     assert!(reloaded_free.tier_id_checked);
-    assert!(!should_probe_code_assist_tier(&reloaded_free, true, now));
+    let free_checked_at = reloaded_free
+        .tier_checked_at
+        .expect("free tier_checked_at populated");
+    let after_poll_now = chrono::Utc::now().timestamp();
+    assert!(
+        free_checked_at >= now && free_checked_at <= after_poll_now + 1,
+        "tier_checked_at ({free_checked_at}) should lie within [{now}, {}]",
+        after_poll_now + 1
+    );
+    assert!(!should_probe_code_assist_tier(
+        &reloaded_free,
+        true,
+        after_poll_now.max(free_checked_at)
+    ));
 
     // Clear cross-window poll lease so Passive poll 2 genuinely evaluates tier caching & standby cadence
     vault.remove_aux_file_locked(".quota-poll-lease.json");
