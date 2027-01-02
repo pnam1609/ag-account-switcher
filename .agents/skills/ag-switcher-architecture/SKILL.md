@@ -50,6 +50,11 @@ Every architectural change must preserve these invariants (load `ag-switcher-rus
 - **Stateless persistence:** use `vscode.getState()` / `vscode.setState()`. **Do NOT enable `retainContextWhenHidden: true`** unless explicitly justified.
 - **Extension-side secrets:** if the extension ever stores a secret directly, use `context.secrets` (`vscode.SecretStorage`) — NEVER `globalState` or `settings.json`.
 
+### 4.3 External Browser Launches, Focus-Return Recovery & Domain Copy (`sandboxEnv.ts`, `switcherController.ts`)
+- **Query-Preserving `vscode.Uri` & Sandbox Shim Fidelity:** Never pass complex percent-encoded nested query URLs (`validation_url` `continue=https%3A%2F%2F...&plt=...`, OAuth `auth_url`, `reportIssue` `&logs=...`) through naked `vscode.Uri.parse(rawUrl)` into `vscode.env.openExternal` (which decodes `%3D`/`%26`/`%2B`/`%2F` and corrupts nested tokens); construct a query-preserving `vscode.Uri` and run that **identical serializer before writing `<sandbox>/slots/<slot>/opened-urls.json`** so sandbox E2E tests verify exact wire URIs.
+- **Focus-Return Auto-Recheck on Passive-Poll-Excluded States:** Whenever an account excluded from passive background polling (`validation_blocked`, `banned`, `quota.is_forbidden`) opens an external verification/appeal browser flow, track the pending verification and auto-recheck on `vscode.window.onDidChangeWindowState` (`focused: true`, with bounded cooldown/expiry) instead of relying solely on an auto-hiding toast button.
+- **Domain Vocabulary (`"active"`):** Reserve `"active"` / `"is now active"` in user-facing notifications and UI strictly for the **currently switched-in Active account** (`active_on.length > 0`), never for a newly verified/unlocked Standby account.
+
 ## 5. On-Demand References (Load Only What You Need)
 
 | Task | Load Reference |
