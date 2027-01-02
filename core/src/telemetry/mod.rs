@@ -811,7 +811,7 @@ pub fn should_probe_code_assist_tier(
     passive: bool,
     now_secs: i64,
 ) -> bool {
-    if !passive {
+    if !passive || profile.validation_blocked || profile.banned {
         return true;
     }
     let has_project = profile
@@ -1811,6 +1811,7 @@ async fn handle_validation_blocked_outcome(
     profile.banned = false;
     profile.validation_url = validation_url.clone();
     profile.appeal_url = None;
+    profile.tier_checked_at = None;
     match profile.quota {
         Some(ref mut q) => {
             q.is_forbidden = true;
@@ -1867,6 +1868,7 @@ async fn handle_suspended_outcome(
     profile.validation_blocked = false;
     profile.validation_url = None;
     profile.appeal_url = appeal_url.clone();
+    profile.tier_checked_at = None;
     profile.quota = Some(QuotaSnapshot {
         groups: Vec::new(),
         models: Vec::new(),
@@ -1986,6 +1988,24 @@ async fn probe_code_assist_tier(
     })
 }
 
+fn is_internal_google_sandbox_endpoint(endpoint: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("sandbox.googleapis.com")
+        || host
+            .to_ascii_lowercase()
+            .ends_with(".sandbox.googleapis.com")
+    {
+        return true;
+    }
+    (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]")
+        && parsed.path().starts_with("/__internal_sandbox__/")
+}
+
 async fn query_grouped_summary(
     http: &reqwest::Client,
     token: &str,
@@ -1996,6 +2016,10 @@ async fn query_grouped_summary(
     let body = json!({ "project": project_id });
     let mut attach_consumer_header = project_id == CONSUMER_DEFAULT_PROJECT;
     let mut last_generic_forbidden: Option<String> = None;
+    let all_endpoints_are_sandbox = !summary_endpoints.is_empty()
+        && summary_endpoints
+            .iter()
+            .all(|ep| is_internal_google_sandbox_endpoint(ep));
 
     for &endpoint in summary_endpoints {
         for pass in 0..2 {
@@ -2032,7 +2056,9 @@ async fn query_grouped_summary(
                     attach_consumer_header = true;
                     continue;
                 }
-                if last_generic_forbidden.is_none() {
+                if (!is_internal_google_sandbox_endpoint(endpoint) || all_endpoints_are_sandbox)
+                    && last_generic_forbidden.is_none()
+                {
                     last_generic_forbidden = Some(err_text);
                 }
                 break;

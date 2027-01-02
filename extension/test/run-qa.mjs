@@ -3708,8 +3708,11 @@ async function runSuiteA() {
     sbBanned.dispose();
 
     // 3. SwitcherController.verifyOrReauthAccount live flow scenarios
-    let currentAccounts = structuredClone(blockedList.accounts);
+    let currentAccountsInit = structuredClone(blockedList.accounts);
+    let currentAccounts = currentAccountsInit;
     let quotaBehavior = 'validation_url';
+    let quotaExtraDelayMs = 0;
+    let quotaNextBehaviors = [];
     let quotaCallCount = 0;
     const oauthCalls = [];
 
@@ -3718,8 +3721,11 @@ async function runSuiteA() {
       hubStatus: async () => ({ hubs: [], running_cascades: [], primary_user_status: null }),
       refreshQuotas: async (id) => {
         quotaCallCount++;
-        await new Promise((r) => setTimeout(r, 15));
-        if (quotaBehavior === 'validation_url') {
+        const behaviorForThisCall =
+          quotaNextBehaviors.length > 0 ? quotaNextBehaviors.shift() : quotaBehavior;
+        const delayMs = 15 + quotaExtraDelayMs;
+        await new Promise((r) => setTimeout(r, delayMs));
+        if (behaviorForThisCall === 'validation_url') {
           return {
             results: [
               {
@@ -3732,13 +3738,13 @@ async function runSuiteA() {
             ],
           };
         }
-        if (quotaBehavior === 'unlocked') {
+        if (behaviorForThisCall === 'unlocked') {
           currentAccounts = currentAccounts.map((a) =>
             a.id === id ? { ...a, validation_blocked: false, validation_url: undefined, quota: { is_forbidden: false, last_updated: 1_700_000_050, groups: [] } } : a,
           );
           return { results: [{ account_id: id, email: 'verify.me@gmail.com', ok: true }] };
         }
-        if (quotaBehavior === 'invalid_grant') {
+        if (behaviorForThisCall === 'invalid_grant') {
           return {
             results: [
               {
@@ -3750,7 +3756,7 @@ async function runSuiteA() {
             ],
           };
         }
-        if (quotaBehavior === 'appeal_url') {
+        if (behaviorForThisCall === 'appeal_url') {
           return {
             results: [
               {
@@ -3763,7 +3769,7 @@ async function runSuiteA() {
             ],
           };
         }
-        if (quotaBehavior === 'phishing_url') {
+        if (behaviorForThisCall === 'phishing_url') {
           currentAccounts = currentAccounts.map((a) =>
             a.id === id ? { ...a, validation_url: 'https://evil.example/phish' } : a,
           );
@@ -4040,6 +4046,132 @@ async function runSuiteA() {
         ctx.infoMessages.filter((m) => m.startsWith('Account verified:')).length,
         1,
         'Concurrent focus + explicit Verify click must emit strictly 1 verified notification',
+      );
+
+      // VARIANT_V3A: Unfocused-window ['Refresh Status'] toast CTA clicked at t=10ms -> strictly 1 refreshQuotas & 1 toast
+      currentAccounts = currentAccounts.map((a) =>
+        a.id === 'acc-val-01'
+          ? {
+              ...a,
+              validation_blocked: true,
+              validation_url: validGoogleVerifyUrl,
+              active_on: [],
+              quota: { is_forbidden: true, last_updated: 1_700_000_000, groups: [] },
+            }
+          : a,
+      );
+      await verifyCtrl.refreshState(false);
+      let resolveRefreshCta10ms;
+      ctx.setNextInfoResponse(
+        () =>
+          new Promise((resolve) => {
+            resolveRefreshCta10ms = resolve;
+          }),
+      );
+      quotaBehavior = 'validation_url';
+      await verifyCtrl.verifyOrReauthAccount('acc-val-01');
+      assert.equal(typeof resolveRefreshCta10ms, 'function', 'Verification toast must attach interactive CTA handler');
+      await new Promise((r) => setTimeout(r, 180));
+      verifyCtrl.handleWindowStateChange({ focused: false });
+      quotaBehavior = 'unlocked';
+      quotaCallCount = 0;
+      ctx.infoMessages.length = 0;
+      verifyCtrl.handleWindowStateChange({ focused: true });
+      await new Promise((r) => setTimeout(r, 10));
+      resolveRefreshCta10ms('Refresh Status');
+      await new Promise((r) => setTimeout(r, 220));
+      assert.equal(
+        quotaCallCount,
+        1,
+        'Refresh Status CTA clicked during 120ms focus debounce must coalesce to strictly 1 refreshQuotas call',
+      );
+      assert.equal(
+        ctx.infoMessages.filter((m) => m.startsWith('Account verified:')).length,
+        1,
+        'Refresh Status CTA at t=10ms + window focus must emit strictly 1 verified toast',
+      );
+
+      // VARIANT_V3A2: ['Refresh Status'] toast CTA clicked at t=160ms while focus re-check (started at t=120ms) is in flight -> strictly 1 toast
+      currentAccounts = currentAccounts.map((a) =>
+        a.id === 'acc-val-01'
+          ? {
+              ...a,
+              validation_blocked: true,
+              validation_url: validGoogleVerifyUrl,
+              active_on: [],
+              quota: { is_forbidden: true, last_updated: 1_700_000_000, groups: [] },
+            }
+          : a,
+      );
+      await verifyCtrl.refreshState(false);
+      let resolveRefreshCta160ms;
+      ctx.setNextInfoResponse(
+        () =>
+          new Promise((resolve) => {
+            resolveRefreshCta160ms = resolve;
+          }),
+      );
+      quotaExtraDelayMs = 0;
+      quotaBehavior = 'validation_url';
+      await verifyCtrl.verifyOrReauthAccount('acc-val-01');
+      await new Promise((r) => setTimeout(r, 180));
+      verifyCtrl.handleWindowStateChange({ focused: false });
+      // Ensure >2000ms throttle window from prior focus check does not defer t=120ms focus check
+      verifyCtrl.lastFocusVerifyAt = 0;
+      quotaExtraDelayMs = 90;
+      quotaBehavior = 'unlocked';
+      ctx.infoMessages.length = 0;
+      verifyCtrl.handleWindowStateChange({ focused: true });
+      await new Promise((r) => setTimeout(r, 160));
+      resolveRefreshCta160ms('Refresh Status');
+      await new Promise((r) => setTimeout(r, 260));
+      quotaExtraDelayMs = 0;
+      assert.equal(
+        ctx.infoMessages.filter((m) => m.startsWith('Account verified:')).length,
+        1,
+        `Concurrent in-flight focus recheck + Refresh Status CTA at t=160ms must emit strictly 1 verified toast, got: ${JSON.stringify(ctx.infoMessages)}`,
+      );
+
+      // VARIANT_V3B: Window focus arriving while background postVerifyWatch check (`allowFollowup=false`) is already in flight
+      // must queue immediate replay instead of dropping the focus signal!
+      currentAccounts = currentAccounts.map((a) =>
+        a.id === 'acc-val-01'
+          ? {
+              ...a,
+              validation_blocked: true,
+              validation_url: validGoogleVerifyUrl,
+              active_on: [],
+              quota: { is_forbidden: true, last_updated: 1_700_000_000, groups: [] },
+            }
+          : a,
+      );
+      await verifyCtrl.refreshState(false);
+      quotaExtraDelayMs = 0;
+      quotaBehavior = 'validation_url';
+      await verifyCtrl.verifyOrReauthAccount('acc-val-01');
+      await new Promise((r) => setTimeout(r, 180));
+      verifyCtrl.handleWindowStateChange({ focused: false });
+      ctx.infoMessages.length = 0;
+      // Call #1 (in-flight background watch before QR finished) returns `validation_url`; Call #2 (queued focus replay) returns `unlocked`
+      quotaNextBehaviors = ['validation_url', 'unlocked'];
+      quotaExtraDelayMs = 170;
+      const bgWatchPromise = verifyCtrl.recheckPendingVerificationsOnFocus(false);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(verifyCtrl.focusVerifyInFlight, true, 'Background watch check must be in flight when focus arrives');
+      verifyCtrl.handleWindowStateChange({ focused: true });
+      await bgWatchPromise;
+      await new Promise((r) => setTimeout(r, 320));
+      quotaExtraDelayMs = 0;
+      quotaNextBehaviors = [];
+      assert.equal(
+        verifyCtrl.findAccount('acc-val-01')?.validation_blocked,
+        false,
+        'Focus event arriving during in-flight background watch must replay and unlock account automatically',
+      );
+      assert.equal(
+        ctx.infoMessages.filter((m) => m === 'Account verified: verify.me@gmail.com is ready on Standby.').length,
+        1,
+        `Queued focus replay after in-flight watch must emit Standby verified notification, got: ${JSON.stringify(ctx.infoMessages)}`,
       );
 
       // 3e. Banned account with appeal_url opens appeal URL without OAuth loop

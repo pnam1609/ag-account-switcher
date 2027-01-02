@@ -111,6 +111,7 @@ const FOCUS_VERIFY_DEBOUNCE_MS = 120;
 const FOCUS_VERIFY_THROTTLE_MS = 2_000;
 const FOCUS_VERIFY_FOLLOWUP_PROD_MS = 5_000;
 const FOCUS_VERIFY_FOLLOWUP_SANDBOX_MS = 750;
+const VERIFIED_TOAST_DEDUP_MS = 1_500;
 const POST_VERIFY_BACKGROUND_POLL_DELAYS_MS = [10_000, 15_000, 20_000, 30_000] as const;
 let exportWriteSeq = 0;
 
@@ -159,7 +160,10 @@ export class SwitcherController implements vscode.Disposable {
   private oauthInFlight = false;
   private readonly verifyInFlight = new Set<string>();
   private readonly pendingBrowserVerifyAt = new Map<string, number>();
+  private readonly lastVerifiedToastAt = new Map<string, number>();
   private focusVerifyInFlight = false;
+  private focusVerifyPendingFollowup = false;
+  private focusVerifyQueuedAfterInFlight = false;
   private lastFocusVerifyAt = 0;
   private isBusy = false;
   private vaultMutationEpoch = 0;
@@ -470,6 +474,11 @@ export class SwitcherController implements vscode.Disposable {
 
       this.lastAppliedRefreshSeq = applySeq;
       this.lastList = list;
+      for (const acc of list.accounts) {
+        if (acc.validation_blocked || acc.banned || acc.quota?.is_forbidden) {
+          this.lastVerifiedToastAt.delete(acc.id);
+        }
+      }
       if (!this.focusVerifyInFlight) {
         this.pruneResolvedPendingVerifications(list);
       }
@@ -737,6 +746,7 @@ export class SwitcherController implements vscode.Disposable {
     try {
       await this.runVaultMutation(() => this.core.removeAccount(account.id));
       this.clearPendingBrowserVerification(account.id);
+      this.lastVerifiedToastAt.delete(account.id);
       await this.config.saveMuteMap(withoutMutedAccount(this.config.getMuteMap(), account.id));
       if (fallbackAccount) {
         delegatedToSwitch = true;
@@ -972,6 +982,7 @@ export class SwitcherController implements vscode.Disposable {
         clearTimeout(this.focusVerifyFollowupTimer);
         this.focusVerifyFollowupTimer = undefined;
       }
+      this.focusVerifyPendingFollowup = false;
       return;
     }
     if (this.pendingBrowserVerifyAt.size === 0) {
@@ -988,13 +999,16 @@ export class SwitcherController implements vscode.Disposable {
 
   private markPendingBrowserVerification(accountId: string): void {
     if (this.disposed || !accountId) return;
+    this.lastVerifiedToastAt.delete(accountId);
     this.pendingBrowserVerifyAt.set(accountId, Date.now());
     this.postVerifyWatchStep = 0;
     this.schedulePostVerifyBackgroundWatch();
   }
 
   private clearPendingBrowserVerification(accountId: string): void {
-    this.pendingBrowserVerifyAt.delete(accountId);
+    if (accountId) {
+      this.pendingBrowserVerifyAt.delete(accountId);
+    }
     if (this.pendingBrowserVerifyAt.size === 0) {
       if (this.focusVerifyDebounceTimer) {
         clearTimeout(this.focusVerifyDebounceTimer);
@@ -1009,6 +1023,8 @@ export class SwitcherController implements vscode.Disposable {
         this.postVerifyWatchTimer = undefined;
       }
       this.postVerifyWatchStep = 0;
+      this.focusVerifyPendingFollowup = false;
+      this.focusVerifyQueuedAfterInFlight = false;
     }
   }
 
@@ -1016,6 +1032,9 @@ export class SwitcherController implements vscode.Disposable {
     if (this.pendingBrowserVerifyAt.size === 0) return;
     const now = Date.now();
     for (const [id, startedAt] of this.pendingBrowserVerifyAt) {
+      if (this.verifyInFlight.has(id)) {
+        continue;
+      }
       if (now - startedAt > PENDING_BROWSER_VERIFY_TTL_MS) {
         this.pendingBrowserVerifyAt.delete(id);
         continue;
@@ -1026,20 +1045,18 @@ export class SwitcherController implements vscode.Disposable {
       }
     }
     if (this.pendingBrowserVerifyAt.size === 0) {
-      if (this.focusVerifyFollowupTimer) {
-        clearTimeout(this.focusVerifyFollowupTimer);
-        this.focusVerifyFollowupTimer = undefined;
-      }
-      if (this.postVerifyWatchTimer) {
-        clearTimeout(this.postVerifyWatchTimer);
-        this.postVerifyWatchTimer = undefined;
-      }
-      this.postVerifyWatchStep = 0;
+      this.clearPendingBrowserVerification('');
     }
   }
 
   private showAccountVerifiedNotification(account: AccountView): void {
     if (this.disposed) return;
+    const now = Date.now();
+    const prevAt = this.lastVerifiedToastAt.get(account.id);
+    if (prevAt !== undefined && now - prevAt < VERIFIED_TOAST_DEDUP_MS) {
+      return;
+    }
+    this.lastVerifiedToastAt.set(account.id, now);
     if (this.isAccountActive(account)) {
       void vscode.window.showInformationMessage(
         `Account verified: ${account.email} is now active.`,
@@ -1064,17 +1081,52 @@ export class SwitcherController implements vscode.Disposable {
   }
 
   private async handleVerificationRefreshAction(accountId: string): Promise<void> {
-    await this.refreshState(true, accountId);
-    if (this.disposed) return;
-    const refreshed = this.findAccount(accountId);
-    if (!refreshed) return;
-    if (!refreshed.validation_blocked && !refreshed.banned && !refreshed.quota?.is_forbidden) {
-      this.clearPendingBrowserVerification(refreshed.id);
-      this.showAccountVerifiedNotification(refreshed);
+    if (this.disposed || this.verifyInFlight.has(accountId)) {
+      return;
+    }
+    const wasPending = this.pendingBrowserVerifyAt.has(accountId);
+    this.verifyInFlight.add(accountId);
+    try {
+      let refreshOk = false;
+      try {
+        const report = await this.runVaultMutation(
+          () => this.core.refreshQuotas(accountId),
+          { bumpEpoch: false },
+        );
+        const item = report.results.find((r) => r.account_id === accountId);
+        refreshOk = item?.ok === true;
+      } catch (err) {
+        this.logError('Verification status refresh failed', err);
+      }
+      if (this.disposed) return;
+      await this.refreshState(false);
+      if (this.disposed) return;
+      const refreshed = this.findAccount(accountId);
+      if (!refreshed) {
+        this.clearPendingBrowserVerification(accountId);
+        return;
+      }
+      const isUnlocked =
+        refreshOk ||
+        (!refreshed.validation_blocked &&
+          !refreshed.banned &&
+          !refreshed.quota?.is_forbidden);
+      if (isUnlocked) {
+        const claimed = this.pendingBrowserVerifyAt.delete(refreshed.id);
+        this.clearPendingBrowserVerification(refreshed.id);
+        if (!wasPending || claimed) {
+          this.showAccountVerifiedNotification(refreshed);
+        }
+      }
+    } finally {
+      this.verifyInFlight.delete(accountId);
     }
   }
 
-  private scheduleFocusVerifyFollowup(): void {
+  private scheduleFocusVerifyFollowup(carryFollowup = false): void {
+    if (carryFollowup) {
+      this.focusVerifyPendingFollowup = true;
+    }
     if (
       this.disposed ||
       this.pendingBrowserVerifyAt.size === 0 ||
@@ -1088,7 +1140,9 @@ export class SwitcherController implements vscode.Disposable {
     this.focusVerifyFollowupTimer = setTimeout(() => {
       this.focusVerifyFollowupTimer = undefined;
       if (this.disposed) return;
-      void this.recheckPendingVerificationsOnFocus(false);
+      const nextAllowFollowup = this.focusVerifyPendingFollowup;
+      this.focusVerifyPendingFollowup = false;
+      void this.recheckPendingVerificationsOnFocus(nextAllowFollowup);
     }, delayMs);
   }
 
@@ -1115,35 +1169,60 @@ export class SwitcherController implements vscode.Disposable {
     }, delayMs);
   }
 
-  private async recheckPendingVerificationsOnFocus(allowFollowup: boolean): Promise<void> {
+  private async recheckPendingVerificationsOnFocus(
+    allowFollowup: boolean,
+    bypassThrottle = false,
+  ): Promise<void> {
     if (this.disposed || this.pendingBrowserVerifyAt.size === 0) return;
+
+    if (this.focusVerifyInFlight) {
+      if (allowFollowup) {
+        this.focusVerifyPendingFollowup = true;
+      }
+      this.focusVerifyQueuedAfterInFlight = true;
+      return;
+    }
+
+    if (this.isBusy) {
+      this.scheduleFocusVerifyFollowup(allowFollowup);
+      return;
+    }
 
     const now = Date.now();
     const candidateIds: string[] = [];
     for (const [id, startedAt] of this.pendingBrowserVerifyAt) {
+      if (this.verifyInFlight.has(id)) {
+        continue;
+      }
       if (now - startedAt > PENDING_BROWSER_VERIFY_TTL_MS) {
         this.pendingBrowserVerifyAt.delete(id);
         continue;
       }
       const acc = this.findAccount(id);
-      if (!acc || (!acc.validation_blocked && !acc.banned)) {
+      if (!acc || (!acc.validation_blocked && !acc.banned && !acc.quota?.is_forbidden)) {
         this.pendingBrowserVerifyAt.delete(id);
         continue;
       }
-      if (
-        now - startedAt >= PENDING_VERIFY_MIN_AGE_FOR_FOCUS_MS &&
-        !this.verifyInFlight.has(id)
-      ) {
+      if (now - startedAt >= PENDING_VERIFY_MIN_AGE_FOR_FOCUS_MS) {
         candidateIds.push(id);
       }
     }
 
-    if (candidateIds.length === 0 || this.isBusy || this.focusVerifyInFlight) {
+    if (this.pendingBrowserVerifyAt.size === 0) {
+      this.clearPendingBrowserVerification('');
       return;
     }
 
-    if (allowFollowup && now - this.lastFocusVerifyAt < FOCUS_VERIFY_THROTTLE_MS) {
-      this.scheduleFocusVerifyFollowup();
+    if (candidateIds.length === 0) {
+      return;
+    }
+
+    if (
+      !bypassThrottle &&
+      allowFollowup &&
+      now - this.lastFocusVerifyAt < FOCUS_VERIFY_THROTTLE_MS
+    ) {
+      this.scheduleFocusVerifyFollowup(false);
       return;
     }
 
@@ -1180,6 +1259,9 @@ export class SwitcherController implements vscode.Disposable {
       if (this.disposed) return;
 
       for (const id of candidateIds) {
+        if (this.verifyInFlight.has(id)) {
+          continue;
+        }
         const refreshed = this.findAccount(id);
         if (!refreshed) {
           this.clearPendingBrowserVerification(id);
@@ -1193,7 +1275,7 @@ export class SwitcherController implements vscode.Disposable {
         if (unlocked) {
           const claimed = this.pendingBrowserVerifyAt.delete(id);
           this.clearPendingBrowserVerification(id);
-          if (claimed && !this.verifyInFlight.has(id)) {
+          if (claimed) {
             appendSafeLog(
               this.output,
               `[Verify] Account ${refreshed.email} verified automatically on window focus.`,
@@ -1205,13 +1287,25 @@ export class SwitcherController implements vscode.Disposable {
 
       if (
         allowFollowup &&
+        !this.focusVerifyQueuedAfterInFlight &&
         !this.disposed &&
         this.pendingBrowserVerifyAt.size > 0
       ) {
-        this.scheduleFocusVerifyFollowup();
+        this.scheduleFocusVerifyFollowup(false);
       }
     } finally {
       this.focusVerifyInFlight = false;
+      const replayNow = this.focusVerifyQueuedAfterInFlight;
+      const carryFollowup = this.focusVerifyPendingFollowup;
+      this.focusVerifyQueuedAfterInFlight = false;
+      this.focusVerifyPendingFollowup = false;
+      if (!this.disposed && this.pendingBrowserVerifyAt.size > 0) {
+        if (replayNow) {
+          void this.recheckPendingVerificationsOnFocus(carryFollowup, true);
+        } else if (carryFollowup) {
+          this.scheduleFocusVerifyFollowup(false);
+        }
+      }
     }
   }
 
@@ -1778,6 +1872,9 @@ export class SwitcherController implements vscode.Disposable {
     this.disposed = true;
     this.verifyInFlight.clear();
     this.pendingBrowserVerifyAt.clear();
+    this.lastVerifiedToastAt.clear();
+    this.focusVerifyPendingFollowup = false;
+    this.focusVerifyQueuedAfterInFlight = false;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
