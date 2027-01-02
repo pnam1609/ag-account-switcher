@@ -35,23 +35,25 @@ export const PURE_DOCS_PATH_PATTERN =
 
 const PURE_DOCS_PATH_RE = new RegExp(PURE_DOCS_PATH_PATTERN);
 const MD_INLINE_IMAGE_RE =
-  /!\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|((?:\\.|[^()#\s\\]|\((?:\\.|[^()#\s\\])*\))+)(?:#(?:\\.|[^)\s\\]|\((?:\\.|[^)\s\\])*\))*)?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+  /(?<!(?<!\\)(?:\\\\)*\\)!\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|((?:\\.|[^()#\s\\]|\((?:\\.|[^()#\s\\])*\))+)(?:#(?:\\.|[^)\s\\]|\((?:\\.|[^)\s\\])*\))*)?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
 const MD_INLINE_LINK_RE =
-  /\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|((?:\\.|[^()#\s\\]|\((?:\\.|[^()#\s\\])*\))+)(?:#(?:\\.|[^)\s\\]|\((?:\\.|[^)\s\\])*\))*)?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+  /(?<!(?<!\\)(?:\\\\)*\\)\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|((?:\\.|[^()#\s\\]|\((?:\\.|[^()#\s\\])*\))+)(?:#(?:\\.|[^)\s\\]|\((?:\\.|[^)\s\\])*\))*)?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
 const MD_REF_DEF_RE =
-  /^[ \t]{0,3}\[(?!\^)(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])+\]:[ \t]*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^#\s]+)(?:#[^\s]*)?)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm;
-const HTML_LINK_OR_IMG_TAG_RE = /<(?:a|img)\b[^>]*>/gi;
+  /^[ \t]{0,3}\[(?!\^)(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])+\]:[ \t]*(?:\r?\n[ \t]*)?(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^#\s]+)(?:#[^\s]*)?)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm;
+const HTML_LINK_OR_IMG_TAG_RE = /<(?:a|img)\b(?:"[^"]*"|'[^']*'|[^>"'])*>/gi;
 const HTML_HREF_OR_SRC_ATTR_RE =
   /(?:^|\s)(?:href|src)\s*=\s*(?:"([^"#\r\n]*)(?:#[^"\r\n]*)?"|'([^'#\r\n]*)(?:#[^'\r\n]*)?'|([^\s>"'#]+)(?:#[^\s>"']*)?)/gi;
+const HTML_COMMENT_OR_INLINE_CODE_RE =
+  /<!--[\s\S]*?-->|(?<![`])(`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n)[\s\S])*?(?<![`])\1(?!`)/g;
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
 /**
  * Strip fenced code blocks (3+ backticks or tildes, honoring CommonMark §4.5
  * backtick-free backtick-fence info strings and fence length so 4-backtick
- * carousels properly enclose 3-backtick inner blocks), HTML comments, and
- * paragraph-scoped CommonMark §6.1 exact-length inline code spans (including
- * multi-line inline spans within a paragraph) so illustrative snippets inside
- * code examples are not parsed as live repository links.
+ * carousels properly enclose 3-backtick inner blocks) and then scan HTML
+ * comments and paragraph-bounded CommonMark §6.1 inline code spans in a single
+ * left-to-right pass so `` `<!--` `` inside inline code never pairs with a
+ * later `-->` across paragraphs.
  */
 export function stripMarkdownCodeBlocksAndSpans(markdown) {
   const keptLines = [];
@@ -81,11 +83,11 @@ export function stripMarkdownCodeBlocksAndSpans(markdown) {
     }
   }
 
-  const withoutFencesOrComments = keptLines.join('\r\n').replace(/<!--[\s\S]*?-->/g, '');
-  return withoutFencesOrComments
-    .split(/\r?\n[ \t]*\r?\n/)
-    .map((paragraph) => paragraph.replace(/(?<![`])(`+)(?!`)[\s\S]*?(?<![`])\1(?!`)/g, 'code'))
-    .join('\r\n\r\n');
+  return keptLines
+    .join('\r\n')
+    .replace(HTML_COMMENT_OR_INLINE_CODE_RE, (match, backticks) =>
+      backticks ? 'code' : /\r?\n[ \t]*\r?\n/.test(match) ? '\r\n\r\n' : '',
+    );
 }
 
 /**
@@ -404,7 +406,22 @@ export function verifyDocsFastGate(repoRoot = defaultRepoRoot, options = {}) {
     throw new Error(`SKILL.md line cap violations: ${skillSizeViolations.join(', ')}`);
   }
 
-  // 4. Exact case-sensitive relative Markdown link check across docs, .agents, and root/extension docs
+  // 4. Dual-Changelog & Dual-License parity (CQL-005)
+  const rootChangelogPath = path.join(root, 'CHANGELOG.md');
+  const extChangelogPath = path.join(extDir, 'CHANGELOG.md');
+  if (!existsExactCase(rootChangelogPath) || !existsExactCase(extChangelogPath)) {
+    throw new Error('Both CHANGELOG.md and extension/CHANGELOG.md must exist with exact casing');
+  }
+  const rootChangelog = fs.readFileSync(rootChangelogPath, 'utf8').replace(/\r\n/g, '\n');
+  const extChangelog = fs.readFileSync(extChangelogPath, 'utf8').replace(/\r\n/g, '\n');
+  if (rootChangelog !== extChangelog) {
+    throw new Error('CHANGELOG.md and extension/CHANGELOG.md must remain identical (update both files together)');
+  }
+  if (!/^## \[Unreleased\]\s*$/m.test(rootChangelog)) {
+    throw new Error('CHANGELOG.md must contain a "## [Unreleased]" section for upcoming develop changes');
+  }
+
+  // 5. Exact case-sensitive relative Markdown link check across docs, .agents, changelogs, and root/extension docs
   const extReadmePath = path.join(extDir, 'README.md');
   if (!existsExactCase(extReadmePath)) {
     throw new Error('extension/README.md must exist with exact casing');
@@ -420,6 +437,8 @@ export function verifyDocsFastGate(repoRoot = defaultRepoRoot, options = {}) {
     ...issueTemplateMdFiles,
     path.join(root, 'README.md'),
     extReadmePath,
+    rootChangelogPath,
+    extChangelogPath,
     path.join(root, 'CONTRIBUTING.md'),
     path.join(root, 'SECURITY.md'),
     path.join(root, 'AGENTS.md'),
@@ -427,7 +446,7 @@ export function verifyDocsFastGate(repoRoot = defaultRepoRoot, options = {}) {
   ];
 
   const brokenLinks = [];
-  const escapedExtReadmeLinks = [];
+  const escapedExtLinks = [];
   for (const mdFile of markdownFilesToAudit) {
     const cleanContent = stripMarkdownCodeBlocksAndSpans(fs.readFileSync(mdFile, 'utf8'));
     for (const extractedTarget of extractMarkdownLinkTargets(cleanContent)) {
@@ -438,12 +457,12 @@ export function verifyDocsFastGate(repoRoot = defaultRepoRoot, options = {}) {
       const target = rawTarget.startsWith('/')
         ? path.resolve(root, `.${rawTarget}`)
         : path.resolve(path.dirname(mdFile), rawTarget);
-      if (!existsExactCase(target)) {
+      if (rawTarget.includes('\\') || !existsExactCase(target)) {
         brokenLinks.push(`${path.relative(root, mdFile).replace(/\\/g, '/')} -> ${rawTarget}`);
-      } else if (mdFile === extReadmePath) {
+      } else if (mdFile === extReadmePath || mdFile === extChangelogPath) {
         const relToExt = path.relative(extDir, target);
         if (!relToExt || relToExt.startsWith('..') || path.isAbsolute(relToExt) || rawTarget.startsWith('/')) {
-          escapedExtReadmeLinks.push(`extension/README.md -> ${rawTarget}`);
+          escapedExtLinks.push(`${path.relative(root, mdFile).replace(/\\/g, '/')} -> ${rawTarget}`);
         }
       }
     }
@@ -451,25 +470,10 @@ export function verifyDocsFastGate(repoRoot = defaultRepoRoot, options = {}) {
   if (brokenLinks.length > 0) {
     throw new Error(`Broken or case-mismatched relative links: ${brokenLinks.join(', ')}`);
   }
-  if (escapedExtReadmeLinks.length > 0) {
+  if (escapedExtLinks.length > 0) {
     throw new Error(
-      `extension/README.md relative links must stay within packaged extension/ directory: ${escapedExtReadmeLinks.join(', ')}`,
+      `Packaged extension Markdown relative links must stay within packaged extension/ directory: ${escapedExtLinks.join(', ')}`,
     );
-  }
-
-  // 5. Dual-Changelog & Dual-License parity (CQL-005)
-  const rootChangelogPath = path.join(root, 'CHANGELOG.md');
-  const extChangelogPath = path.join(extDir, 'CHANGELOG.md');
-  if (!existsExactCase(rootChangelogPath) || !existsExactCase(extChangelogPath)) {
-    throw new Error('Both CHANGELOG.md and extension/CHANGELOG.md must exist with exact casing');
-  }
-  const rootChangelog = fs.readFileSync(rootChangelogPath, 'utf8').replace(/\r\n/g, '\n');
-  const extChangelog = fs.readFileSync(extChangelogPath, 'utf8').replace(/\r\n/g, '\n');
-  if (rootChangelog !== extChangelog) {
-    throw new Error('CHANGELOG.md and extension/CHANGELOG.md must remain identical (update both files together)');
-  }
-  if (!/^## \[Unreleased\]\s*$/m.test(rootChangelog)) {
-    throw new Error('CHANGELOG.md must contain a "## [Unreleased]" section for upcoming develop changes');
   }
 
   const rootLicensePath = path.join(root, 'LICENSE');

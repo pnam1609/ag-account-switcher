@@ -6156,8 +6156,11 @@ async function runSuiteA() {
     const markdownFilesToAudit = [
       ...allAgentFiles,
       ...walkFiles(path.join(repoRoot, 'docs'), (f) => f.endsWith('.md')),
+      ...walkFiles(path.join(repoRoot, '.github', 'ISSUE_TEMPLATE'), (f) => f.endsWith('.md')),
       path.join(repoRoot, 'README.md'),
       path.join(extDir, 'README.md'),
+      path.join(repoRoot, 'CHANGELOG.md'),
+      path.join(extDir, 'CHANGELOG.md'),
       path.join(repoRoot, 'CONTRIBUTING.md'),
       path.join(repoRoot, 'SECURITY.md'),
       path.join(repoRoot, 'AGENTS.md'),
@@ -6174,7 +6177,7 @@ async function runSuiteA() {
         const target = rawTarget.startsWith('/')
           ? path.resolve(repoRoot, `.${rawTarget}`)
           : path.resolve(path.dirname(mdFile), rawTarget);
-        if (!existsExactCase(target)) {
+        if (rawTarget.includes('\\') || !existsExactCase(target)) {
           brokenAgentLinks.push(`${path.relative(repoRoot, mdFile).replace(/\\/g, '/')} -> ${rawTarget}`);
         }
       }
@@ -6585,16 +6588,33 @@ async function runSuiteA() {
         'utf8',
       );
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
-      //   4i: Raw HTML `<a href>` and `<img src>` relative links are audited (and HTML comments ignored)
+      //   4i: Raw HTML `<a href>` and `<img src>` relative links are audited (including quoted `>` attributes, while HTML comments are ignored)
       seedFixture();
       fs.writeFileSync(
         path.join(tmpDocsRepo, 'README.md'),
-        '# Demo\n<!-- <img src="./docs/ignored.png"> -->\n<img src="./docs/MISSING.png" alt="hero">\n',
+        '# Demo\n<!-- <img src="./docs/ignored.png"> -->\n<img alt="RED -> GREEN" src="./docs/MISSING.png">\n',
         'utf8',
       );
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4j: `<!--` inside inline code span must NOT pair with a later `-->` comment and erase prose links between them
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\nUse `<!--` token.\n\nSee [Broken](./docs/GUIDE.md).\n\n<!-- footer -->\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4k: Windows backslash links (`docs\\guide.md`) and Dual-Changelog broken/VSIX-escaping relative links are rejected
+      seedFixture();
+      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Demo\nSee [Win](docs\\guide.md).\n', 'utf8');
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      seedFixture();
+      const escapedChangelog = '# Changelog\n\n## [Unreleased]\n- See [Guide](./docs/guide.md).\n';
+      fs.writeFileSync(path.join(tmpDocsRepo, 'CHANGELOG.md'), escapedChangelog, 'utf8');
+      fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'CHANGELOG.md'), escapedChangelog, 'utf8');
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
 
-      // Fault 5: extension/README.md relative link escaping outside extension/ (extensionless ../LICENSE, nested badge, balanced brackets, & HTML href)
+      // Fault 5: extension/README.md relative link escaping outside extension/ (extensionless ../LICENSE, nested badge, balanced brackets, & quoted-`>` HTML href)
       seedFixture();
       fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'README.md'), '# Ext\n[License](../LICENSE)\n', 'utf8');
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
@@ -6615,7 +6635,7 @@ async function runSuiteA() {
       seedFixture();
       fs.writeFileSync(
         path.join(tmpDocsRepo, 'extension', 'README.md'),
-        '# Ext\n<a href="../LICENSE">License</a>\n',
+        '# Ext\n<a title="Host -> Sidecar" href="../LICENSE">License</a>\n',
         'utf8',
       );
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
@@ -6643,17 +6663,27 @@ async function runSuiteA() {
       assert.deepEqual(collectChangedFiles(tmpDocsRepo), ['README.md']);
       assert.equal(classifyPrePushScope(collectChangedFiles(tmpDocsRepo), false).pureDocsOnly, true);
 
-      // 7b: Committed code-to-docs rename (`git mv core/src/main.rs docs/moved.md`) must include BOTH paths and trigger coreTouched
+      // 7b: Committed code-to-docs rename (`git mv core/src/main.rs docs/moved.md`) & non-HEAD pushedRevs (`--from-hook` localSha)
       execFileSync('git', ['checkout', '-b', 'topic'], { cwd: tmpDocsRepo, stdio: 'ignore' });
       execFileSync('git', ['checkout', '--', 'README.md'], { cwd: tmpDocsRepo, stdio: 'ignore' });
       execFileSync('git', ['mv', 'core/src/main.rs', 'docs/moved.md'], { cwd: tmpDocsRepo, stdio: 'ignore' });
       execFileSync('git', ['commit', '-m', 'rename code to docs'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      const topicSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpDocsRepo, encoding: 'utf8' }).trim();
       const renamePaths = collectChangedFiles(tmpDocsRepo).sort();
       assert.deepEqual(renamePaths, ['core/src/main.rs', 'docs/moved.md']);
       const renameScope = classifyPrePushScope(renamePaths, false);
       assert.equal(renameScope.pureDocsOnly, false);
       assert.equal(renameScope.coreTouched, true);
       assert.equal(renameScope.extOrGovernanceTouched, true);
+
+      // Even if HEAD sits on a pure-docs branch, passing `topicSha` in `pushedRevs` diffs `topicSha` (not `HEAD`)
+      execFileSync('git', ['checkout', '-b', 'docs-only', 'develop'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Pure docs branch\n', 'utf8');
+      execFileSync('git', ['add', 'README.md'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'docs only'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      assert.deepEqual(collectChangedFiles(tmpDocsRepo, [topicSha]).sort(), ['core/src/main.rs', 'docs/moved.md']);
+      assert.equal(classifyPrePushScope(collectChangedFiles(tmpDocsRepo, [topicSha]), false).coreTouched, true);
+      execFileSync('git', ['checkout', 'topic'], { cwd: tmpDocsRepo, stdio: 'ignore' });
 
       // 7c: Mixed docs + governance/config (`README.md` + `rust-toolchain.toml` or `.github/dependabot.yml`) never skips all gates
       const toolchainScope = classifyPrePushScope(['README.md', 'rust-toolchain.toml'], false);

@@ -53,7 +53,7 @@ function captureGitTrimmed(targetRoot, gitArgs) {
  *   - Missing base refs / unresolvable shallow `merge-base` / git command errors
  *     return `[]`, failing closed to `FULL` mode in `classifyPrePushScope`.
  */
-export function collectChangedFiles(targetRoot = defaultRepoRoot) {
+export function collectChangedFiles(targetRoot = defaultRepoRoot, pushedRevs = []) {
   const files = new Set();
   const baseCandidates = ['origin/develop', 'develop', 'origin/main'];
   let baseRef = '';
@@ -66,31 +66,56 @@ export function collectChangedFiles(targetRoot = defaultRepoRoot) {
   if (!baseRef) {
     return [];
   }
-  const mergeBase = captureGitTrimmed(targetRoot, ['merge-base', 'HEAD', baseRef]);
-  if (!mergeBase) {
+  const headSha = captureGitTrimmed(targetRoot, ['rev-parse', '--verify', 'HEAD']);
+  if (!headSha) {
     return [];
   }
-  const committed = captureGitRaw(targetRoot, ['diff', '--name-only', '--no-renames', '-z', `${mergeBase}...HEAD`]);
-  if (committed === null) {
-    return [];
+  const revsToDiff = Array.isArray(pushedRevs) && pushedRevs.length > 0 ? pushedRevs : ['HEAD'];
+  let includesHead = revsToDiff.includes('HEAD') || revsToDiff.includes(headSha);
+
+  for (const rev of revsToDiff) {
+    const resolvedRev = captureGitTrimmed(targetRoot, ['rev-parse', '--verify', `${rev}^{commit}`]);
+    if (!resolvedRev) {
+      return [];
+    }
+    if (resolvedRev === headSha) {
+      includesHead = true;
+    }
+    const mergeBase = captureGitTrimmed(targetRoot, ['merge-base', resolvedRev, baseRef]);
+    if (!mergeBase) {
+      return [];
+    }
+    const committed = captureGitRaw(targetRoot, [
+      'diff',
+      '--name-only',
+      '--no-renames',
+      '-z',
+      `${mergeBase}...${resolvedRev}`,
+    ]);
+    if (committed === null) {
+      return [];
+    }
+    for (const entry of committed.split('\0')) {
+      if (entry) files.add(entry.replace(/\\/g, '/'));
+    }
   }
-  for (const entry of committed.split('\0')) {
-    if (entry) files.add(entry.replace(/\\/g, '/'));
-  }
-  const uncommitted = captureGitRaw(targetRoot, ['status', '--porcelain=v1', '-z', '--no-renames']);
-  if (uncommitted === null) {
-    return [];
-  }
-  const porcelainEntries = uncommitted.split('\0');
-  for (let i = 0; i < porcelainEntries.length; i++) {
-    const entry = porcelainEntries[i];
-    if (entry.length <= 3) continue;
-    const xy = entry.slice(0, 2);
-    const rel = entry.slice(3).replace(/\\/g, '/');
-    if (rel) files.add(rel);
-    if ((xy[0] === 'R' || xy[0] === 'C') && i + 1 < porcelainEntries.length) {
-      const origRel = porcelainEntries[++i].replace(/\\/g, '/');
-      if (origRel) files.add(origRel);
+
+  if (includesHead) {
+    const uncommitted = captureGitRaw(targetRoot, ['status', '--porcelain=v1', '-z', '--no-renames']);
+    if (uncommitted === null) {
+      return [];
+    }
+    const porcelainEntries = uncommitted.split('\0');
+    for (let i = 0; i < porcelainEntries.length; i++) {
+      const entry = porcelainEntries[i];
+      if (entry.length <= 3) continue;
+      const xy = entry.slice(0, 2);
+      const rel = entry.slice(3).replace(/\\/g, '/');
+      if (rel) files.add(rel);
+      if ((xy[0] === 'R' || xy[0] === 'C') && i + 1 < porcelainEntries.length) {
+        const origRel = porcelainEntries[++i].replace(/\\/g, '/');
+        if (origRel) files.add(origRel);
+      }
     }
   }
   return Array.from(files);
@@ -198,7 +223,10 @@ function runMain() {
   }
 
   // 2. Determine Touched Scope (Smart Diff vs --full)
-  const changedFiles = forceFull ? [] : collectChangedFiles(repoRoot);
+  const pushedShas = updates
+    .map((upd) => upd.localSha)
+    .filter((sha) => Boolean(sha) && !zeroShaRe.test(sha));
+  const changedFiles = forceFull ? [] : collectChangedFiles(repoRoot, pushedShas);
   const { runAll, pureDocsOnly, coreTouched, extOrGovernanceTouched } = classifyPrePushScope(changedFiles, forceFull);
 
   const startMs = Date.now();
