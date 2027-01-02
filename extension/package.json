@@ -328,9 +328,9 @@
               "cache": 0.3
             },
             "haiku": {
-              "input": 0.8,
-              "output": 4,
-              "cache": 0.08
+              "input": 1,
+              "output": 5,
+              "cache": 0.1
             },
             "gemini-3-pro": {
               "input": 2,

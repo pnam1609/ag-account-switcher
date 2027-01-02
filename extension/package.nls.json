@@ -38,6 +38,6 @@
   "config.cliAutoEnableSharedServer.description": "Automatically configure \"sharedServer\": \"auto-start\" in ~/.gemini/antigravity-cli/settings.json (only when unset) so open agy CLI terminal sessions switch and auto-resume active turns with zero interruption.",
   "config.autoCaptureOnStartup.description": "Automatically capture currently signed-in local Antigravity credentials into ~/.antigravity-switcher/ on startup.",
   "config.liveExternalSync.description": "Immediately detect and sync account changes performed by external switchers or another editor window.",
-  "config.modelPricing.description": "Model pricing per 1M tokens for Activity & Cost Explorer estimation. Values: { input, output, cache }.",
+  "config.modelPricing.description": "Model pricing per 1M tokens for Activity & Cost Explorer estimation. Values: { input, output, cache, cacheWrite?, reasoning? }.",
   "config.diagnosticMode.description": "Enable verbose diagnostic logging in the AG Account Switcher Output Channel."
 }

@@ -100,7 +100,7 @@ Zero hardcoded UI chrome hex colors are allowed in extension CSS or TypeScript. 
 - **2×2 Hairline KPI Grid:** `Total Tokens` (with cache vs. I/O split), `Est. Cost` (with estimated cache savings), `Cache Hit` (%), and `API Turns` (with active thread count).
 - **Daily Volume Card:** Monochrome 7-bar rhythm chart with peak callout (`Peak 3.1M`).
 - **Model Families Card:** Proportional monochrome bars comparing `Gemini` vs. `Claude` token share.
-- **Full-Width Launcher:** `Open Activity & Cost Explorer ↗` (`antigravitySwitcher.openActivityExplorer`) opens an Editor WebviewPanel with sortable thread tables, per-model cost breakdown, and customizable pricing link.
+- **Full-Width Launcher:** `Open Activity & Cost Explorer ↗` (`antigravitySwitcher.openActivityExplorer`) opens an Editor WebviewPanel with sortable thread tables, per-model cost breakdown, customizable pricing link, and minimalist **`Export CSV`** & **`Export JSON`** ghost action buttons in the Explorer header (synced in Figma [`MKT-03 (51:650)`](https://www.figma.com/design/ANp5M7HamMj1mqgp3G7uiM?node-id=51-650)) backed by native `vscode.window.showSaveDialog` with secret-redacted titles.
 
 ---
 

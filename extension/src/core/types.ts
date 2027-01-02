@@ -59,6 +59,7 @@ export type ExtensionToWebviewMessage =
   | { snapshot: SidebarSnapshot; type: 'snapshot' };
 
 export type WebviewToExtensionMessage =
+  | { format: 'csv' | 'json'; type: 'exportActivity' }
   | { accountId: string; type: 'removeAccount' }
   | { ms: number; type: 'setPollInterval' }
   | { type: 'openActivityExplorer' }
@@ -134,6 +135,7 @@ export interface ActivitySummaryView {
   cacheSavedUsd: number;
   estimatedCostUsd: number;
   reasoningTokens: number;
+  cacheWriteTokens?: number;
   cacheTokens: number;
   outputTokens: number;
   inputTokens: number;
@@ -392,6 +394,8 @@ export interface CaptureSummary {
 }
 
 export interface QuotaRefreshItem {
+  retry_after_secs?: number;
+  cached?: boolean;
   appeal_url?: string;
   validation_url?: string;
   error?: string;
@@ -404,6 +408,7 @@ export interface QuotaRefreshItem {
 }
 
 export interface QuotaRefreshReport {
+  skipped_by_lease?: boolean;
   results: Array<QuotaRefreshItem>;
 }
 
