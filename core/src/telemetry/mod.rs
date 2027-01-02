@@ -7,7 +7,7 @@ use crate::domain::{
     QuotaBucket, QuotaGroup, QuotaSnapshot,
 };
 use crate::spec::{
-    build_hub_user_agent, CLOUDCODE_LOAD_ENDPOINTS, CLOUDCODE_MODELS_ENDPOINTS,
+    build_hub_user_agent_async, CLOUDCODE_LOAD_ENDPOINTS, CLOUDCODE_MODELS_ENDPOINTS,
     CLOUDCODE_QUOTA_SUMMARY_ENDPOINTS, CONSUMER_DEFAULT_PROJECT, CONSUMER_TRACK_HEADER,
     CONSUMER_TRACK_VALUE,
 };
@@ -265,22 +265,57 @@ pub async fn refresh_vault_quotas_with_endpoints_and_options(
     endpoints: &CloudCodeEndpoints<'_>,
     options: &QuotaRefreshOptions,
 ) -> Result<QuotaRefreshReport, String> {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(18))
-        .build()
-        .map_err(|e| format!("Failed creating HTTP client: {}", e))?;
+    enum RefreshPrep {
+        Empty,
+        SkippedByLease {
+            profiles: Vec<AccountProfile>,
+            backoffs: BTreeMap<String, i64>,
+        },
+        Ready {
+            profiles: Vec<AccountProfile>,
+            active_ids: HashSet<String>,
+            backoff_map: BTreeMap<String, i64>,
+        },
+    }
+
+    let now_dt = chrono::Utc::now();
+    let now_ms = now_dt.timestamp_millis();
+    let now_secs = now_dt.timestamp();
 
     let vault_root = vault.root().to_path_buf();
     let only_id = only_account_id.map(str::to_string);
     let passive = options.passive;
+    let interval_secs = options.poll_interval_secs;
     let explicit_active_id = options.active_account_id.clone();
 
-    let (profiles, active_ids) = tokio::task::spawn_blocking(move || {
-        let blocking_vault = Vault::open_at(vault_root)?;
+    let prep = tokio::task::spawn_blocking(move || -> Result<RefreshPrep, String> {
+        let blocking_vault = Vault::open_at(vault_root.clone())?;
         let list = match only_id.as_deref() {
             Some(id) => vec![blocking_vault.load_account(id)?],
             None => blocking_vault.list_accounts()?,
         };
+        if list.is_empty() {
+            return Ok(RefreshPrep::Empty);
+        }
+
+        // Acquire/check cross-window passive poll lease BEFORE expensive client probing
+        // (`sysinfo`, OS Keyring, SQLite reads) so skipped sibling windows stay O(1) lightweight.
+        let backoff_map = if passive && only_id.is_none() {
+            match try_acquire_passive_poll_lease(vault_root, now_ms, interval_secs)? {
+                PassiveLeaseAttempt::Skipped(backoffs) => {
+                    return Ok(RefreshPrep::SkippedByLease {
+                        profiles: list,
+                        backoffs,
+                    });
+                }
+                PassiveLeaseAttempt::Acquired(backoffs) => backoffs,
+            }
+        } else if passive {
+            load_backoff_map(vault_root, now_secs)?
+        } else {
+            BTreeMap::new()
+        };
+
         let mut active_set = HashSet::new();
         if let Some(id) = explicit_active_id {
             active_set.insert(id);
@@ -307,52 +342,43 @@ pub async fn refresh_vault_quotas_with_endpoints_and_options(
                 }
             }
         }
-        Ok::<_, String>((list, active_set))
+        Ok(RefreshPrep::Ready {
+            profiles: list,
+            active_ids: active_set,
+            backoff_map,
+        })
     })
     .await
     .map_err(|e| format!("Vault read worker task failed: {}", e))??;
 
-    if profiles.is_empty() {
-        return Ok(QuotaRefreshReport {
-            results: Vec::new(),
-            skipped_by_lease: false,
-        });
-    }
-
-    let now_dt = chrono::Utc::now();
-    let now_ms = now_dt.timestamp_millis();
-    let now_secs = now_dt.timestamp();
-
-    let backoff_map = if options.passive && only_account_id.is_none() {
-        let lease_root = vault.root().to_path_buf();
-        let interval_secs = options.poll_interval_secs;
-        let attempt = tokio::task::spawn_blocking(move || {
-            try_acquire_passive_poll_lease(lease_root, now_ms, interval_secs)
-        })
-        .await
-        .map_err(|e| format!("Poll lease worker task failed: {}", e))??;
-
-        match attempt {
-            PassiveLeaseAttempt::Skipped(backoffs) => {
-                let cached_results = profiles
-                    .iter()
-                    .map(|p| cached_result_for_profile(p, backoffs.get(&p.id).copied(), now_secs))
-                    .collect();
-                return Ok(QuotaRefreshReport {
-                    results: cached_results,
-                    skipped_by_lease: true,
-                });
-            }
-            PassiveLeaseAttempt::Acquired(backoffs) => backoffs,
+    let (profiles, active_ids, backoff_map) = match prep {
+        RefreshPrep::Empty => {
+            return Ok(QuotaRefreshReport {
+                results: Vec::new(),
+                skipped_by_lease: false,
+            });
         }
-    } else if options.passive {
-        let lease_root = vault.root().to_path_buf();
-        tokio::task::spawn_blocking(move || load_backoff_map(lease_root, now_secs))
-            .await
-            .map_err(|e| format!("Poll lease read worker task failed: {}", e))??
-    } else {
-        BTreeMap::new()
+        RefreshPrep::SkippedByLease { profiles, backoffs } => {
+            let cached_results = profiles
+                .iter()
+                .map(|p| cached_result_for_profile(p, backoffs.get(&p.id).copied(), now_secs))
+                .collect();
+            return Ok(QuotaRefreshReport {
+                results: cached_results,
+                skipped_by_lease: true,
+            });
+        }
+        RefreshPrep::Ready {
+            profiles,
+            active_ids,
+            backoff_map,
+        } => (profiles, active_ids, backoff_map),
     };
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(18))
+        .build()
+        .map_err(|e| format!("Failed creating HTTP client: {}", e))?;
 
     let owned_endpoints = Arc::new(OwnedCloudCodeEndpoints::from_borrowed(endpoints));
     let semaphore = Arc::new(Semaphore::new(MAX_QUOTA_REFRESH_CONCURRENCY));
@@ -1006,7 +1032,7 @@ async fn refresh_single_profile(
         };
     };
 
-    let ua = build_hub_user_agent();
+    let ua = build_hub_user_agent_async().await;
     let load_refs = endpoints.load_refs();
     let summary_refs = endpoints.summary_refs();
     let models_refs = endpoints.models_refs();

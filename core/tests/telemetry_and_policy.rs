@@ -2465,4 +2465,9 @@ async fn telemetry_elemental_pools_named_model_preservation_prod_endpoints_dynam
         "Expected bounded concurrency in 2..=3 across 6 accounts, observed max={}",
         observed_max
     );
+
+    // 6. Async User-Agent wrapper offloads cold detection safely and matches sync builder
+    let async_ua = ag_switcher_core::spec::build_hub_user_agent_async().await;
+    assert_eq!(async_ua, ag_switcher_core::spec::build_hub_user_agent());
+    assert!(async_ua.starts_with("antigravity/hub/"));
 }

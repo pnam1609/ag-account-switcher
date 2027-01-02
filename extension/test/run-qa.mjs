@@ -6941,6 +6941,78 @@ async function runSuiteA() {
     );
     assert.equal(haikuAgg.estimatedCostUsd, 2.5, 'Haiku default must use Claude Haiku 4.5 ($1/$5 + $1.25 cacheWrite)');
 
+    // 1b. Seam Test: extension/package.json `modelPricing.default` must match DEFAULT_RATES 1:1
+    // so startup `updateUserPricing()` leaves `explicitRateKeys` EMPTY and never shadows LiteLLM!
+    const pkgManifest = JSON.parse(fs.readFileSync(path.join(extDir, 'package.json'), 'utf8'));
+    const pkgPricingProp = pkgManifest.contributes.configuration.properties['antigravitySwitcher.modelPricing'];
+    const pkgDefaultPricing = pkgPricingProp.default;
+    assert.ok(
+      pkgPricingProp.description.includes('cacheWrite?') && pkgPricingProp.description.includes('reasoning?'),
+      'package.json modelPricing description must document optional cacheWrite? and reasoning? keys',
+    );
+    assert.deepEqual(
+      Object.keys(pkgDefaultPricing).sort(),
+      Object.keys(activityAggregator.DEFAULT_RATES).sort(),
+      'package.json modelPricing.default keys must match DEFAULT_RATES 1:1',
+    );
+    assert.deepEqual(
+      pkgDefaultPricing.haiku,
+      { input: 1, output: 5, cache: 0.1 },
+      'package.json default haiku rate must match Claude Haiku 4.5 ($1/$5/$0.1)',
+    );
+    const seamPricingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-pkg-pricing-seam-'));
+    const origSeamFetch = globalThis.fetch;
+    try {
+      const seamAct = new activityService.ActivityService(
+        { convCatalog: async () => ({ items: [] }) },
+        { fsPath: seamPricingDir },
+      );
+      seamAct.updateUserPricing(pkgDefaultPricing);
+      assert.equal(
+        seamAct.explicitRateKeys.size,
+        0,
+        `package.json defaults must leave explicitRateKeys empty, got: ${[...seamAct.explicitRateKeys].join(', ')}`,
+      );
+      // Confirm Haiku uses Claude Haiku 4.5 default ($1/$5) when LiteLLM is absent, and allows LiteLLM to override
+      const haikuDefaultRate = activityAggregator.resolvePricingRate(
+        'claude-haiku-4.5',
+        'Claude Haiku 4.5',
+        seamAct.rates,
+        seamAct.explicitRateKeys,
+      );
+      assert.equal(haikuDefaultRate.input, 1, 'Default Haiku input rate must be $1/1M');
+      assert.equal(haikuDefaultRate.output, 5, 'Default Haiku output rate must be $5/1M');
+
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          'claude-haiku-4.5': {
+            mode: 'chat',
+            input_cost_per_token: 0.0000015,
+            output_cost_per_token: 0.0000075,
+            cache_read_input_token_cost: 0.00000015,
+          },
+        }),
+      });
+      await litellmPricing.initPricingCatalog({ fsPath: seamPricingDir });
+      const haikuRemoteRate = activityAggregator.resolvePricingRate(
+        'claude-haiku-4.5',
+        'Claude Haiku 4.5',
+        seamAct.rates,
+        seamAct.explicitRateKeys,
+      );
+      assert.equal(
+        haikuRemoteRate.input,
+        1.5,
+        'package.json defaults must NOT shadow remote LiteLLM Haiku rates',
+      );
+    } finally {
+      globalThis.fetch = origSeamFetch;
+      litellmPricing.resetPricingCatalogForTests();
+      fs.rmSync(seamPricingDir, { recursive: true, force: true });
+    }
+
     // 2. LiteLLM collision fix (`gemini-3.1-pro` must NOT clobber `gemini-3-pro`) + offline disk cache hydration
     const tempPricingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-litellm-cache-'));
     const origFetch = globalThis.fetch;
@@ -7003,15 +7075,16 @@ async function runSuiteA() {
       fs.rmSync(tempPricingDir, { recursive: true, force: true });
     }
 
-    // 3. AccountCardBuilder `argon`, `haiku`, `gpt`, and `3Pro` non-collision alignment
+    // 3. Multi-Surface Live-Hub Pool Parity: Sidebar Card + SwitcherStatusBar + buildStreamlinedTooltip
+    // must classify Elemental `Argon (High)`, non-colliding `Gemini 3Pro`, and `Haiku 4.5` identically!
     const argonLocal = {
       userStatus: {
         email: 'argon@example.com',
         cascadeModelConfigData: {
           clientModelConfigs: [
-            { label: 'Gemini Argon', modelId: 'gemini-argon', quotaInfo: { remainingFraction: 0.42 } },
+            { label: 'Argon (High)', modelId: 'argon-high', quotaInfo: { remainingFraction: 0.42 } },
             { label: 'Gemini 3Pro', modelId: 'gemini-3pro', quotaInfo: { remainingFraction: 0.65 } },
-            { label: 'Claude Haiku 4.5', modelId: 'claude-haiku-4-5', quotaInfo: { remainingFraction: 0.19 } },
+            { label: 'Haiku 4.5', modelId: 'haiku-4-5', quotaInfo: { remainingFraction: 0.19 } },
           ],
         },
       },
@@ -7028,16 +7101,61 @@ async function runSuiteA() {
       last_used: Math.floor(Date.now() / 1000),
       quota: { last_updated: 1, is_forbidden: false, groups: [] },
     };
+    const argonList = {
+      clients: {
+        ide: { running: true, active_email: 'argon@example.com', active_account_id: 'acc-argon' },
+        classic: { running: false },
+        agy: { running: false },
+      },
+      accounts: [argonAcc],
+    };
     assert.equal(
       cardBuilder.resolveLiveActivePoolPct(argonAcc, argonLocal, Date.now(), 'gemini'),
       42,
-      'Gemini Argon must classify into Gemini pool',
+      'Argon (High) must classify into Gemini pool',
     );
     assert.equal(
       cardBuilder.resolveLiveActivePoolPct(argonAcc, argonLocal, Date.now(), 'claude'),
       19,
-      'Claude Haiku 4.5 must classify into Claude / 3P pool',
+      'Haiku 4.5 (without "claude" prefix) must classify into Claude / 3P pool',
     );
+    const argonCards = cardBuilder.buildAccountCardsFromRust({
+      activeEmailRaw: 'argon@example.com',
+      localData: argonLocal,
+      list: argonList,
+      localDataAt: Date.now(),
+    });
+    const heroGemini = argonCards[0]?.quotaGroups.find((g) => g.shortName === 'Gemini')?.fiveHour?.percentage;
+    const heroClaude = argonCards[0]?.quotaGroups.find((g) => g.shortName === 'Claude / 3P')?.fiveHour?.percentage;
+    assert.equal(heroGemini, 42, 'Sidebar Hero Card must display 42% Gemini for Argon (High)');
+    assert.equal(heroClaude, 19, 'Sidebar Hero Card must display 19% Claude / 3P for Haiku 4.5');
+
+    const tooltipGroups = ctx.mods.statusBarTooltip.resolveEffectiveQuotaGroups(argonAcc, argonLocal);
+    const ttGemini = tooltipGroups.find((g) => g.shortName === 'Gemini')?.fiveHour?.percentage;
+    const ttClaude = tooltipGroups.find((g) => g.shortName === 'Claude / 3P')?.fiveHour?.percentage;
+    assert.equal(ttGemini, 42, 'statusBarTooltip.resolveEffectiveQuotaGroups must extract 42% for Argon (High)');
+    assert.equal(ttClaude, 19, 'statusBarTooltip.resolveEffectiveQuotaGroups must extract 19% for Haiku 4.5');
+
+    const paritySb = new statusBar.SwitcherStatusBar();
+    try {
+      paritySb.setLocalData(argonLocal);
+      paritySb.update(argonList, 5);
+      const sbItem = ctx.statusBarItemsCreated.at(-1);
+      assert.ok(
+        sbItem.text.includes('5h: 42%'),
+        `SwitcherStatusBar must show "5h: 42%" for Argon (High), got: ${sbItem.text}`,
+      );
+      const parityMd = ctx.mods.statusBarTooltip.buildStreamlinedTooltip(argonAcc, argonList, 5, {
+        localData: argonLocal,
+      });
+      const svgMatch = /data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+)/.exec(parityMd.value);
+      assert.ok(svgMatch, 'Hover tooltip must embed rendered SVG meter');
+      const decodedSvg = Buffer.from(svgMatch[1], 'base64').toString('utf8');
+      assert.ok(decodedSvg.includes('42%'), 'Hover tooltip SVG must show 42% Gemini for Argon (High)');
+      assert.ok(decodedSvg.includes('19%'), 'Hover tooltip SVG must show 19% Claude / 3P for Haiku 4.5');
+    } finally {
+      paritySb.dispose();
+    }
 
     // 4. Jittered background polling bounds (±15%) + passive flag + dispose() zero-leak teardown
     assert.equal(switcherController.computeJitteredPollDelayMs(60_000, () => 0), 51_000);

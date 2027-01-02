@@ -265,3 +265,20 @@ pub fn build_hub_user_agent() -> String {
     let version = DETECTED_HUB_VERSION.get_or_init(detect_installed_hub_version);
     build_hub_user_agent_for_version(version)
 }
+
+/// Async-safe User-Agent builder that fast-paths once cached and offloads cold
+/// directory scans / Win32 version FFI onto `tokio::task::spawn_blocking` so
+/// Tokio worker threads are never blocked.
+pub async fn build_hub_user_agent_async() -> String {
+    if let Some(version) = DETECTED_HUB_VERSION.get() {
+        return build_hub_user_agent_for_version(version);
+    }
+    let version = tokio::task::spawn_blocking(|| {
+        DETECTED_HUB_VERSION
+            .get_or_init(detect_installed_hub_version)
+            .clone()
+    })
+    .await
+    .unwrap_or_else(|_| HUB_RELEASE_VERSION.to_string());
+    build_hub_user_agent_for_version(&version)
+}
