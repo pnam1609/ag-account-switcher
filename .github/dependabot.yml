@@ -11,6 +11,15 @@ updates:
     labels:
       - "dependencies"
       - "rust"
+    ignore:
+      # hkdf 0.13+ uses RustCrypto digest 0.11, which is trait-incompatible with
+      # aes-gcm 0.10 / argon2 0.5 (digest 0.10); remove when upgrading RustCrypto crates together.
+      - dependency-name: "hkdf"
+        versions: [">= 0.13.0"]
+      # sha2 0.11+ uses RustCrypto digest 0.11; remove when upgrading together with
+      # hkdf, aes-gcm, and argon2.
+      - dependency-name: "sha2"
+        versions: [">= 0.11.0"]
 
   - package-ecosystem: "npm"
     directory: "/extension"
@@ -23,6 +32,21 @@ updates:
     labels:
       - "dependencies"
       - "extension"
+    ignore:
+      # VS Code ^1.90.0 / Antigravity IDE Extension Host runs on Electron's embedded Node 20/22 runtime;
+      # keep @types/node pinned to 22.x so Node 24/26-only APIs cannot pass typecheck and fail at runtime.
+      # Remove when raising the minimum VS Code / Electron Node baseline.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+      # @vscode/test-electron 4.x requires Node >= 24.5, whereas CI/release workflows target Node 22 LTS.
+      # Remove once CI/release workflows upgrade to Node 24 LTS.
+      - dependency-name: "@vscode/test-electron"
+        versions: [">= 4.0.0"]
+      # TypeScript 6.x/7.x changes default compilerOptions.types discovery (defaulting to [])
+      # and fails tsc --noEmit until extension/tsconfig.json and extension/e2e/tsconfig.json are explicitly migrated.
+      # Remove after migrating both tsconfigs for TypeScript 6+.
+      - dependency-name: "typescript"
+        versions: [">= 6.0.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
