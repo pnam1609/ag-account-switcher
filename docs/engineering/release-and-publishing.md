@@ -42,7 +42,7 @@ npx --no-install vsce ls --no-dependencies
 ```
 
 Confirm that:
-- `dist/extension.js`, `dist/webview.js`, `media/icon.png`, `media/icon.svg`, `media/ag-icons.woff`, `package.nls.json`, `README.md`, `CHANGELOG.md`, `LICENSE`, and `bin/ag-switcher-core(.exe)` are present.
+- Only the 16 allowlisted runtime files are packaged: `package.json`, `package.nls.json`, `README.md`, `CHANGELOG.md`, `LICENSE`, `dist/extension.js`, `dist/webview.js`, `media/icon.png`, `media/icon.svg`, `media/ag-icons.woff`, `media/sidebar.css`, `media/explorer.css`, `media/walkthrough/01-connect-accounts.svg`, `media/walkthrough/02-proactive-autoswitch.svg`, `media/walkthrough/03-zero-interrupt-resume.svg`, and `bin/ag-switcher-core(.exe)` (or `bin/<platform>-<arch>/ag-switcher-core(.exe)` in Universal `.vsix`).
 - `src/`, `test/`, `e2e/`, `node_modules/`, `.env*`, and `*.map` are excluded (enforced by default-deny `extension/.vscodeignore`).
 
 ---

@@ -22,16 +22,16 @@ Run this gate **before** choosing fonts, spacing, icons, or CSS. Any violation b
 - **Hybrid Surface Contract:** Use native VS Code primitives for global editor integration (**1** `StatusBarItem` + Markdown Hover -> `QuickPick` -> `view/title` Menu -> Native Settings -> Notifications), paired with the Vanilla TS/CSS **2-Tab Sidebar `WebviewView` (`Accounts` & `Activity`, `[⋯]` card overflow menu with suppressed in-webview right-click popups)** and on-demand **Activity & Cost Explorer** Editor Panel.
 - **No Unjustified Webviews:** Never build custom Webviews for Settings, multi-step onboarding wizards, or promotions — route settings exclusively to VS Code Native Settings.
 - **Quiet Operate Minimalism & v2.3 Soft Semantic Colors:** Keep `92%` architectural neutrals (`1px` `--vscode-panel-border` / `--vscode-widget-border` hairlines) paired with `--vscode-charts-*` + `color-mix()` token-derived pastel tier pills (flattened to transparent in High Contrast), distinct Gemini blue vs Claude orange pool meters, and **color-by-exception** overrides (green active dot, amber `<= quotaAlertThreshold`, coral `0%`/banned/expired, and single `--vscode-button-background` control accent).
-- **Status Bar cap:** strictly **1** `StatusBarItem` (right-aligned contextual switcher with custom app logo font `$(ag-switcher-logo)` and compact email-free Gemini quota: `$(ag-switcher-logo) 5h: 94% · 7d: 88%`). Reserve `statusBarItem.warningBackground` / `errorBackground` strictly for actionable low-quota (`<= threshold`) or blocked/0% states.
+- **Status Bar cap:** strictly **1** `StatusBarItem` (right-aligned contextual switcher with custom app logo font `$(ag-switcher-logo)` and configurable `antigravitySwitcher.statusBarPool` — `auto`, `gemini`, `claude`, `both`, or `iconOnly` — automatically surfacing low/depleted Claude `C 5h: xx% · 7d: xx%` in `auto` + `any` mode so Claude-primary users never miss `0%`). Reserve `statusBarItem.warningBackground` / `errorBackground` strictly for actionable low-quota (`<= threshold`) or blocked/0% states.
 - **Notification restraint:** never spam `showInformationMessage` on background polls. Follow the VS Code notification decision tree: discreet progress -> Status Bar `$(sync~spin)`; routine completion -> brief single toast; recurring warning (low quota) -> deduplicated per account/window with cooldown and a `Do not show again` / silence path.
 
 ### 1.2 Narrow Sidebar Budget (`240px–360px`)
 Every Sidebar view (`WebviewView`) must work cleanly at **`240px` width**:
 - **Zero horizontal tablist scrolling:** `overflow-x: auto` on a tablist or segmented control is a **merge blocker**.
 - **Working-memory ceiling:** `<= 3–4` visual blocks/groups visible simultaneously (Cowan's `<= 4` rule). Never nest cards inside cards.
-- **Action budget:** **`1` Primary CTA + `More (⋯)`** overflow (and `<= 4` compact icon actions in the native View Title toolbar).
+- **Action budget:** **`1` Primary CTA + `More (⋯)`** overflow (and strictly **`2`** compact inline icon actions `+`/`↻` + `⋯` overflow in the native View Title toolbar so the header never crushes at `240px`).
 - **Say It Once:** never repeat identical account/quota text across adjacent regions (e.g., header restating row text, or duplicate in-webview action toolbars).
-- **Separate telemetry from detail:** keep standby account rows compact (`5h`/`7d` summary meters + `[⇄]` icon button), and push full Gemini & Claude `5h`/`7d` progress bars, active email/tier identity, and runtime status into the Active Hero Card or streamlined read-only Status Bar Hover Tooltip.
+- **Separate telemetry from detail:** keep standby account rows compact (optional `<= 24`-char **Account Label** + email, `5h`/`7d` summary meters + `[⇄]` / `[⋯]` buttons, with inline `#standbyFilterInput` rendered strictly when `>= 6` standbys exist), and push full Gemini & Claude `5h`/`7d` progress bars, burn-rate exhaustion ETA (`~Xm left at current pace`), active email/tier identity, and runtime status into the Active Hero Card or streamlined read-only Status Bar Hover Tooltip.
 
 ### 1.3 Dynamic Collection Hardening
 - **Never render unbounded `.map()` collections** of pills, channels, client badges, or per-model rows inline.
@@ -51,7 +51,7 @@ Every Sidebar view (`WebviewView`) must work cleanly at **`240px` width**:
 
 - **Active voice & specific verbs:** `"Switch to bob.pro@gmail.com"`, `"Capture Current Account"`, `"Remove Account"` — never generic `"OK"`, `"Continue"`, or `"Submit"`. Use `…` for commands requesting input/confirmation and loading labels (`"Switching…"`).
 - **Actionable errors:** state *what failed*, *why* (no raw error codes as primary text), and *next recovery step* (e.g., retry or open logs).
-- **Context menu order:** group related actions together (`1_switch`, `2_manage`, `3_danger`), keep inline hover actions duplicated in the context menu, and always place destructive actions (`Remove Account`) **last** with verb-named confirmation.
+- **Card `[⋯]` & context menu order:** group related actions together (`Add OAuth Channel` with `Unified 2.40+ · Enterprise` sublabel, `Set Label…`, `Copy Refresh Token`, and destructive `Delete Account` **last** with verb-named confirmation), and keep `view/title` groups ordered (`navigation@1..2`, `1_accounts`, `3_panels`, `5_backup`, `6_settings`).
 - **Empty states teach action:** explain why `~/.antigravity-switcher/` is empty and present **1 primary button** + concise secondary links (avoid a wall of 3+ competing primary buttons).
 
 ## 4. On-Demand References (Load Only What You Need)

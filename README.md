@@ -87,7 +87,7 @@ No Rust or build tools are required to use **AG Account Switcher** — prebuilt 
 </p>
 
 - **Pool-Aware Status Bar, Burn-Rate Hover & 1-Keystroke Failover**: Single right-aligned Status Bar item using the custom app logo (`$(ag-switcher-logo)`), configurable via `antigravitySwitcher.statusBarPool` (`auto`, `gemini`, `claude`, `both`, or `iconOnly` — automatically surfacing low/depleted Claude in `auto` + `any` mode so Claude-primary users never miss `0%`). Hovering opens a read-only 4-theme tooltip with vector `5h`/`7d` progress bars for **Gemini** and **Claude / 3P**, reset timers, and a subtle burn-rate ETA (`~42m left at current pace`) when a window is pacing to exhaust before reset. Rotate to the healthiest standby account in 1 keystroke (`Ctrl+Alt+Shift+A` / `Cmd+Alt+Shift+A`) or share safe bug reports via **`Copy Redacted Diagnostic Report`** / **`Report Issue (Redacted Diagnostics)…`**.
-- **Activity & Cost Explorer**: Inspect token volume, estimated cost, cache hit ratio, daily rhythm charts, and model-family distribution (`24h` / `7d` / `30d` / `All`) inside the `Activity` tab or full-width Editor Explorer.
+- **Activity & Cost Explorer**: Inspect token volume, estimated cost (with Elemental model pricing parity & offline LiteLLM cache), cache hit ratio, daily rhythm charts, model-family distribution, and **CSV/JSON export** (`24h` / `7d` / `30d` / `All`) inside the `Activity` tab or full-width Editor Explorer.
 - **Cross-Platform Native Rust Core (6 Targets + Standalone CLI Archives)**: Prebuilt zero-dependency sidecars (with bundled `rusqlite`, `rustls-tls`, single-threaded Tokio runtime, and `panic = "abort"` release optimization) for `win32-x64`, `win32-arm64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, and `linux-arm64`, shipped as platform `.vsix` bundles, a Universal `.vsix`, and standalone CLI archives with `SHA256SUMS.txt` and Sigstore SLSA provenance attestations.
 
 <p align="center">
@@ -181,7 +181,7 @@ node scripts/verify-pre-push.mjs --full
 | [docs/architecture/ui-design-system.md](./docs/architecture/ui-design-system.md) | *Quiet Operate Minimalism* 2-Tab Design System, Figma links, `--vscode-*` 4-theme token matrix, `240px` layout, and CSP spec |
 | [docs/architecture/interop-protocol.md](./docs/architecture/interop-protocol.md) | Clean-room external interoperability, OAuth tracks, `go-keyring` slots, `prost` schema, and sidecar CLI JSON specification |
 | [docs/architecture/adr/README.md](./docs/architecture/adr/README.md) | Architecture Decision Records (`ADR-0001`..`ADR-0003`) explaining key system design trade-offs |
-| [docs/engineering/testing-and-qa.md](./docs/engineering/testing-and-qa.md) | 5-layer verification pyramid, 6 modular QA test-case suites (`TC-*`), pre-push gate, and 3-OS release smoke runbook |
+| [docs/engineering/testing-and-qa.md](./docs/engineering/testing-and-qa.md) | 6-layer verification pyramid, 6 modular QA test-case suites (`TC-*`), pre-push gate, and 3-OS release smoke runbook |
 | [docs/engineering/release-and-publishing.md](./docs/engineering/release-and-publishing.md) | 6-target + Universal `.vsix` & standalone CLI release pipeline, `SHA256SUMS.txt` + SLSA provenance verification, and automated VS Code Marketplace & Open VSX publishing |
 | [extension/README.md](./extension/README.md) | Marketplace storefront documentation (Quick Start, Commands, and Settings reference) |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Development setup, engineering & MIT licensing standards, and PR checklist |
