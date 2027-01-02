@@ -51,7 +51,7 @@ No Rust or build tools are required to use **AG Account Switcher** — prebuilt 
 
 - **VS Code:** Install from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=pnam1609.ag-account-switcher)
 - **Antigravity IDE / VSCodium / Forks:** Install from the [Open VSX Registry](https://open-vsx.org/extension/pnam1609/ag-account-switcher)
-- **Offline `.vsix`:** Download platform-specific or Universal packages from [GitHub Releases](https://github.com/pnam1609/ag-account-switcher/releases)
+- **Offline `.vsix` & Standalone CLI Archives:** Download platform-specific `.vsix`, Universal `.vsix`, or standalone CLI archives (`ag-switcher-cli-<target>-<version>.zip` / `.tar.gz`) from [GitHub Releases](https://github.com/pnam1609/ag-account-switcher/releases), verifiable with both `SHA256SUMS.txt` and Sigstore SLSA Build L3 provenance (`gh attestation verify <file> --owner pnam1609`)
 
 ---
 
@@ -81,7 +81,7 @@ No Rust or build tools are required to use **AG Account Switcher** — prebuilt 
 
 - **Glanceable Status Bar & Hover Tooltip**: Single right-aligned Status Bar item using the custom app logo (`$(ag-switcher-logo)`) and compact email-free Gemini quota format (`5h: 94% · 7d: 88%`). Hovering opens a read-only, 4-theme tooltip with active account identity, tier badge, vector `5h`/`7d` progress bars for **Gemini** and **Claude / 3P** with reset timers, and a compact status summary (`Auto-Switch · Clients`).
 - **Activity & Cost Explorer**: Inspect token volume, estimated cost, cache hit ratio, daily rhythm charts, and model-family distribution (`24h` / `7d` / `30d` / `All`) inside the `Activity` tab or full-width Editor Explorer.
-- **Cross-Platform Native Rust Core (6 Targets)**: Prebuilt zero-dependency sidecars (with bundled `rusqlite` and `rustls-tls`) for `win32-x64`, `win32-arm64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, and `linux-arm64`, plus a Universal `.vsix` package.
+- **Cross-Platform Native Rust Core (6 Targets + Standalone CLI Archives)**: Prebuilt zero-dependency sidecars (with bundled `rusqlite`, `rustls-tls`, single-threaded Tokio runtime, and `panic = "abort"` release optimization) for `win32-x64`, `win32-arm64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, and `linux-arm64`, shipped as platform `.vsix` bundles, a Universal `.vsix`, and standalone CLI archives with `SHA256SUMS.txt` and Sigstore SLSA provenance attestations.
 
 <p align="center">
   <img src="./docs/images/marketplace-activity-explorer.png" width="100%" alt="Activity & Cost Explorer Full Editor Panel" />
@@ -175,7 +175,7 @@ node scripts/verify-pre-push.mjs --full
 | [docs/architecture/interop-protocol.md](./docs/architecture/interop-protocol.md) | Clean-room external interoperability, OAuth tracks, `go-keyring` slots, `prost` schema, and sidecar CLI JSON specification |
 | [docs/architecture/adr/README.md](./docs/architecture/adr/README.md) | Architecture Decision Records (`ADR-0001`..`ADR-0003`) explaining key system design trade-offs |
 | [docs/engineering/testing-and-qa.md](./docs/engineering/testing-and-qa.md) | 5-layer verification pyramid, 6 modular QA test-case suites (`TC-*`), pre-push gate, and 3-OS release smoke runbook |
-| [docs/engineering/release-and-publishing.md](./docs/engineering/release-and-publishing.md) | 6-target + Universal `.vsix` build pipeline, `SHA256SUMS.txt` verification, and automated VS Code Marketplace & Open VSX publishing |
+| [docs/engineering/release-and-publishing.md](./docs/engineering/release-and-publishing.md) | 6-target + Universal `.vsix` & standalone CLI release pipeline, `SHA256SUMS.txt` + SLSA provenance verification, and automated VS Code Marketplace & Open VSX publishing |
 | [extension/README.md](./extension/README.md) | Marketplace storefront documentation (Quick Start, Commands, and Settings reference) |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Development setup, engineering & MIT licensing standards, and PR checklist |
 | [SECURITY.md](./SECURITY.md) | Vulnerability reporting policy and complete threat model |
