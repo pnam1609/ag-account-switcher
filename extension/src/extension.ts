@@ -12,7 +12,7 @@ import { appendSafeLog, attachOutputChannel } from './utils/logger';
 
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel('AG Account Switcher');
-  attachOutputChannel(output);
+  const loggerAttachment = attachOutputChannel(output);
 
   const core = new CoreClient(context);
   const config = new ConfigStore(context);
@@ -41,12 +41,18 @@ export function activate(context: vscode.ExtensionContext): void {
       onAddAccountByToken: async () => {
         await vscode.commands.executeCommand('antigravitySwitcher.addAccountByToken');
       },
+      onImportBackup: async () => {
+        await vscode.commands.executeCommand('antigravitySwitcher.importBackup');
+      },
       onSwitchAccount: async (accountId) => {
         const account = controller.findAccount(accountId);
         if (account) await controller.runSwitch(account, false);
       },
       onReauthAccount: async (accountId) => {
         await controller.verifyOrReauthAccount(accountId);
+      },
+      onSetAccountLabel: async (accountId) => {
+        await vscode.commands.executeCommand('antigravitySwitcher.setAccountLabel', { accountId });
       },
       onAddAccountChannel: async (accountId) => {
         await vscode.commands.executeCommand('antigravitySwitcher.addAccountChannel', { accountId });
@@ -73,17 +79,24 @@ export function activate(context: vscode.ExtensionContext): void {
     (line) => appendSafeLog(output, line),
   );
 
-  const explorer = new ActivityExplorerPanel(context.extensionUri, {
-    onReady: async () => {
-      controller.pushSnapshots(true);
+  const explorer = new ActivityExplorerPanel(
+    context.extensionUri,
+    {
+      onReady: async () => {
+        controller.pushSnapshots(true);
+      },
+      onRefresh: async () => {
+        await controller.refreshActivity(undefined, true);
+      },
+      onSetActivityRange: async (range) => {
+        await controller.refreshActivity(range, false);
+      },
+      onExportActivity: async (format) => {
+        await controller.exportActivity(format);
+      },
     },
-    onRefresh: async () => {
-      await controller.refreshActivity(undefined, true);
-    },
-    onSetActivityRange: async (range) => {
-      await controller.refreshActivity(range, false);
-    },
-  });
+    (line) => appendSafeLog(output, line),
+  );
 
   controller = new SwitcherController(
     core,
@@ -101,7 +114,13 @@ export function activate(context: vscode.ExtensionContext): void {
     { webviewOptions: { retainContextWhenHidden: false } },
   );
 
+  const extensionVersion =
+    typeof (context.extension.packageJSON as { version?: unknown } | undefined)?.version === 'string'
+      ? ((context.extension.packageJSON as { version: string }).version)
+      : 'unknown';
+
   context.subscriptions.push(
+    loggerAttachment,
     output,
     statusBar,
     sidebar,
@@ -109,10 +128,10 @@ export function activate(context: vscode.ExtensionContext): void {
     controller,
     webviewRegistration,
     vscode.workspace.onDidChangeConfiguration((e) => controller.handleConfigurationChange(e)),
-    ...registerCommands(controller, context.extension.id),
+    ...registerCommands(controller, context.extension.id, extensionVersion),
   );
 
-  void initPricingCatalog().catch(() => undefined);
+  void initPricingCatalog(context.globalStorageUri).catch(() => undefined);
   void controller.initializeRuntime();
 }
 

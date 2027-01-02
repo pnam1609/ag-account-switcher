@@ -38,6 +38,9 @@ const POLL_OPTIONS: ReadonlyArray<{ ms: number; label: string }> = [
 
 const store = createInitialStore();
 const appEl = document.getElementById('app');
+let isRendering = false;
+let pointerDownInProgress = false;
+let isImeComposing = false;
 
 interface FocusBookmark {
   id?: string;
@@ -45,6 +48,10 @@ interface FocusBookmark {
   dataId?: string;
   dataTab?: string;
   dataRange?: string;
+  dataValue?: string;
+  dataFormat?: string;
+  selectionStart?: number | null;
+  selectionEnd?: number | null;
 }
 
 function captureFocusBookmark(): FocusBookmark | null {
@@ -58,6 +65,13 @@ function captureFocusBookmark(): FocusBookmark | null {
     dataId: active.dataset.id || undefined,
     dataTab: active.dataset.tab || undefined,
     dataRange: active.dataset.range || undefined,
+    dataValue:
+      active.dataset.value !== undefined && active.dataset.value !== ''
+        ? active.dataset.value
+        : undefined,
+    dataFormat: active.dataset.format || undefined,
+    selectionStart: active instanceof HTMLInputElement ? active.selectionStart : undefined,
+    selectionEnd: active instanceof HTMLInputElement ? active.selectionEnd : undefined,
   };
 }
 
@@ -72,10 +86,23 @@ function restoreFocusBookmark(bm: FocusBookmark | null): void {
     if (bm.dataId) selector += `[data-id="${CSS.escape(bm.dataId)}"]`;
     if (bm.dataTab) selector += `[data-tab="${CSS.escape(bm.dataTab)}"]`;
     if (bm.dataRange) selector += `[data-range="${CSS.escape(bm.dataRange)}"]`;
+    if (bm.dataValue !== undefined) selector += `[data-value="${CSS.escape(bm.dataValue)}"]`;
+    if (bm.dataFormat) selector += `[data-format="${CSS.escape(bm.dataFormat)}"]`;
     target = appEl.querySelector<HTMLElement>(selector);
   }
   if (target && !target.hasAttribute('disabled')) {
     target.focus({ preventScroll: true });
+    if (
+      target instanceof HTMLInputElement &&
+      typeof bm.selectionStart === 'number' &&
+      typeof bm.selectionEnd === 'number'
+    ) {
+      try {
+        target.setSelectionRange(bm.selectionStart, bm.selectionEnd);
+      } catch {
+        // Ignore non-selectable input types
+      }
+    }
   }
 }
 
@@ -152,54 +179,60 @@ function renderLoadingSkeleton(): string {
 function renderApp(): void {
   if (!appEl) return;
 
-  const prevScrollTop = Math.max(
-    window.scrollY || 0,
-    document.documentElement.scrollTop || 0,
-    document.body.scrollTop || 0,
-  );
-  const focusBookmark = captureFocusBookmark();
-  const prevDetails = appEl.querySelector<HTMLDetailsElement>('details.claude-compact-fold');
-  if (prevDetails) {
-    store.claudeFoldOpen = prevDetails.open;
-  }
+  isRendering = true;
+  try {
+    const prevScrollTop = Math.max(
+      window.scrollY || 0,
+      document.documentElement.scrollTop || 0,
+      document.body.scrollTop || 0,
+    );
+    const focusBookmark = captureFocusBookmark();
+    const prevDetails = appEl.querySelector<HTMLDetailsElement>('details.claude-compact-fold');
+    if (prevDetails) {
+      store.claudeFoldOpen = prevDetails.open;
+    }
 
-  const errorHtml = renderErrorBanner(store.snapshot.errorBanner);
+    const errorHtml = renderErrorBanner(store.snapshot.errorBanner);
 
-  if (store.surface === 'explorer') {
-    appEl.innerHTML =
-      `<main class="explorer-shell">` +
-      errorHtml +
-      renderActivityView(store.snapshot.activity, 'explorer', store.snapshot.lastUpdatedMs) +
-      `</main>`;
-  } else {
-    const bodyHtml =
-      store.loading && !store.hasHydrated
-        ? renderLoadingSkeleton()
-        : store.activeTab === 'accounts'
-          ? `<div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-accounts">` +
-            renderAccountsTab(store.snapshot, {
-              openAsMenu: store.openAsMenu,
-              openCardMenuId: store.openCardMenuId,
-              claudeFoldOpen: store.claudeFoldOpen,
-              expandedStandbyIds: store.expandedStandbyIds,
-            }) +
-            `</div>`
-          : `<div id="panel-activity" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-activity">` +
-            renderActivityView(store.snapshot.activity, 'sidebar', store.snapshot.lastUpdatedMs) +
-            `</div>`;
+    if (store.surface === 'explorer') {
+      appEl.innerHTML =
+        `<main class="explorer-shell${store.loading ? ' is-loading' : ''}">` +
+        errorHtml +
+        renderActivityView(store.snapshot.activity, 'explorer', store.snapshot.lastUpdatedMs) +
+        `</main>`;
+    } else {
+      const bodyHtml =
+        store.loading && !store.hasHydrated
+          ? renderLoadingSkeleton()
+          : store.activeTab === 'accounts'
+            ? `<div id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-accounts">` +
+              renderAccountsTab(store.snapshot, {
+                openAsMenu: store.openAsMenu,
+                openCardMenuId: store.openCardMenuId,
+                claudeFoldOpen: store.claudeFoldOpen,
+                expandedStandbyIds: store.expandedStandbyIds,
+                standbyFilter: store.standbyFilter,
+              }) +
+              `</div>`
+            : `<div id="panel-activity" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-activity">` +
+              renderActivityView(store.snapshot.activity, 'sidebar', store.snapshot.lastUpdatedMs) +
+              `</div>`;
 
-    appEl.innerHTML =
-      `<div class="sidebar-shell${store.loading ? ' is-loading' : ''}">` +
-      renderSegmentedTabs(store.activeTab) +
-      errorHtml +
-      `<main class="sidebar-main">${bodyHtml}</main>` +
-      renderFooter(store.snapshot) +
-      `</div>`;
-  }
+      appEl.innerHTML =
+        `<div class="sidebar-shell${store.loading ? ' is-loading' : ''}">` +
+        renderSegmentedTabs(store.activeTab) +
+        errorHtml +
+        `<main class="sidebar-main">${bodyHtml}</main>` +
+        renderFooter(store.snapshot) +
+        `</div>`;
+    }
 
-  restoreFocusBookmark(focusBookmark);
-  if (prevScrollTop > 0) {
-    window.scrollTo(0, prevScrollTop);
+    restoreFocusBookmark(focusBookmark);
+    if (prevScrollTop > 0) {
+      window.scrollTo(0, prevScrollTop);
+    }
+  } finally {
+    isRendering = false;
   }
 }
 
@@ -254,17 +287,79 @@ function setOpenCardMenu(nextCardId: string | null, returnFocus = false): void {
   }
 }
 
+function closeAsMenuInPlace(returnFocus = false): void {
+  const prevMenu = store.openAsMenu;
+  if (!prevMenu) return;
+  store.openAsMenu = null;
+  const btnId = prevMenu === 'threshold' ? 'asThresholdBtn' : 'asPoolBtn';
+  const menuId = prevMenu === 'threshold' ? 'asThresholdMenu' : 'asPoolMenu';
+  const btn = document.getElementById(btnId);
+  const menu = document.getElementById(menuId);
+  menu?.classList.add('hidden');
+  btn?.setAttribute('aria-expanded', 'false');
+  btn?.closest('.as-dropdown')?.classList.remove('is-open');
+  if (returnFocus) {
+    btn?.focus({ preventScroll: true });
+  }
+}
+
+function closeCardMenuInPlace(returnFocus = false): void {
+  const prevCardId = store.openCardMenuId;
+  if (!prevCardId) return;
+  store.openCardMenuId = null;
+  const menu = document.getElementById(`card-menu-${prevCardId}`);
+  const btn = appEl?.querySelector<HTMLElement>(
+    `.card-more-btn[data-id="${CSS.escape(prevCardId)}"]`,
+  );
+  menu?.classList.add('hidden');
+  btn?.setAttribute('aria-expanded', 'false');
+  btn?.closest('.hero-card, .standby-card')?.classList.remove('has-open-menu');
+  if (returnFocus) {
+    btn?.focus({ preventScroll: true });
+  }
+}
+
+function handleFocusIn(event: FocusEvent): void {
+  if (isRendering || pointerDownInProgress) return;
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  if (store.openAsMenu) {
+    const btnId = store.openAsMenu === 'threshold' ? 'asThresholdBtn' : 'asPoolBtn';
+    const openDropdown = document.getElementById(btnId)?.closest('.as-dropdown');
+    if (!openDropdown || target.closest('.as-dropdown') !== openDropdown) {
+      closeAsMenuInPlace(false);
+    }
+  }
+  if (store.openCardMenuId) {
+    const openWrap = document
+      .getElementById(`card-menu-${store.openCardMenuId}`)
+      ?.closest('.card-menu-wrap');
+    if (!openWrap || target.closest('.card-menu-wrap') !== openWrap) {
+      closeCardMenuInPlace(false);
+    }
+  }
+}
+
 function handleClick(event: MouseEvent): void {
   const rawTarget = event.target;
   if (!(rawTarget instanceof Element)) return;
 
-  // Close Auto-Switch dropdown menu when clicking outside
-  if (store.openAsMenu && !rawTarget.closest('.as-dropdown')) {
-    setOpenAsMenu(null);
+  // Close Auto-Switch dropdown menu when clicking outside (DOM-preserving so sibling button clicks stay intact)
+  if (store.openAsMenu) {
+    const btnId = store.openAsMenu === 'threshold' ? 'asThresholdBtn' : 'asPoolBtn';
+    const openDropdown = document.getElementById(btnId)?.closest('.as-dropdown');
+    if (!openDropdown || rawTarget.closest('.as-dropdown') !== openDropdown) {
+      closeAsMenuInPlace(false);
+    }
   }
   // Close Account card overflow menu when clicking outside
-  if (store.openCardMenuId && !rawTarget.closest('.card-menu-wrap')) {
-    setOpenCardMenu(null);
+  if (store.openCardMenuId) {
+    const openWrap = document
+      .getElementById(`card-menu-${store.openCardMenuId}`)
+      ?.closest('.card-menu-wrap');
+    if (!openWrap || rawTarget.closest('.card-menu-wrap') !== openWrap) {
+      closeCardMenuInPlace(false);
+    }
   }
 
   const actionEl = rawTarget.closest<HTMLElement>('[data-action]');
@@ -373,6 +468,27 @@ function handleClick(event: MouseEvent): void {
       }
       break;
     }
+    case 'set-account-label': {
+      const accountId = actionEl.dataset.id;
+      if (accountId) {
+        if (store.openCardMenuId) {
+          setOpenCardMenu(null, true);
+        }
+        postToHost({ type: 'setAccountLabel', accountId });
+        announceStatus('Opening account label input…');
+      }
+      break;
+    }
+    case 'clear-standby-filter': {
+      if (store.standbyFilter) {
+        store.standbyFilter = '';
+        persistStore(store);
+        renderApp();
+        document.getElementById('standbyFilterInput')?.focus({ preventScroll: true });
+        announceStatus('Account filter cleared');
+      }
+      break;
+    }
     case 'add-account-channel': {
       const accountId = actionEl.dataset.id;
       if (accountId) {
@@ -407,6 +523,10 @@ function handleClick(event: MouseEvent): void {
       postToHost({ type: 'addAccountByToken' });
       break;
     }
+    case 'import-backup': {
+      postToHost({ type: 'importBackup' });
+      break;
+    }
     case 'set-activity-range': {
       const range = actionEl.dataset.range;
       if (isValidActivityRange(range)) {
@@ -426,6 +546,14 @@ function handleClick(event: MouseEvent): void {
       postToHost({ type: 'openActivityExplorer' });
       break;
     }
+    case 'export-activity': {
+      const format = actionEl.dataset.format;
+      if (format === 'csv' || format === 'json') {
+        postToHost({ type: 'exportActivity', format });
+        announceStatus(`Exporting activity report as ${format.toUpperCase()}…`);
+      }
+      break;
+    }
     case 'refresh': {
       postToHost({ type: 'refresh' });
       announceStatus('Refreshing…');
@@ -437,6 +565,21 @@ function handleClick(event: MouseEvent): void {
       renderApp();
       break;
     }
+  }
+}
+
+function applyStandbyFilterInput(el: HTMLInputElement): void {
+  store.standbyFilter = el.value.slice(0, 80);
+  persistStore(store);
+  renderApp();
+}
+
+function handleInput(event: Event): void {
+  const el = event.target;
+  if (!(el instanceof HTMLInputElement)) return;
+  if (el.dataset.action === 'filter-standby') {
+    if (isImeComposing || (event as InputEvent).isComposing) return;
+    applyStandbyFilterInput(el);
   }
 }
 
@@ -465,6 +608,35 @@ function handleKeydown(event: KeyboardEvent): void {
       setOpenAsMenu(null, true);
       return;
     }
+    if (
+      event.target instanceof HTMLInputElement &&
+      event.target.dataset.action === 'filter-standby' &&
+      store.standbyFilter
+    ) {
+      event.preventDefault();
+      store.standbyFilter = '';
+      persistStore(store);
+      renderApp();
+      document.getElementById('standbyFilterInput')?.focus({ preventScroll: true });
+      return;
+    }
+  }
+
+  if (event.key === 'Tab') {
+    if (store.openCardMenuId) {
+      const openWrap = document
+        .getElementById(`card-menu-${store.openCardMenuId}`)
+        ?.closest('.card-menu-wrap');
+      const inside = event.target instanceof Element && Boolean(openWrap?.contains(event.target));
+      closeCardMenuInPlace(inside);
+    }
+    if (store.openAsMenu) {
+      const btnId = store.openAsMenu === 'threshold' ? 'asThresholdBtn' : 'asPoolBtn';
+      const openDrop = document.getElementById(btnId)?.closest('.as-dropdown');
+      const inside = event.target instanceof Element && Boolean(openDrop?.contains(event.target));
+      closeAsMenuInPlace(inside);
+    }
+    return;
   }
 
   const target = event.target;
@@ -546,7 +718,7 @@ function handleHostMessage(event: MessageEvent): void {
     case 'snapshot': {
       const incoming = msg.snapshot;
       if (!incoming) return;
-      if (incoming.errorBanner && incoming.errorBanner !== store.dismissedErrorBanner) {
+      if (!incoming.errorBanner || incoming.errorBanner !== store.dismissedErrorBanner) {
         store.dismissedErrorBanner = null;
       }
       if (
@@ -574,7 +746,7 @@ function handleHostMessage(event: MessageEvent): void {
     case 'loading': {
       store.loading = Boolean(msg.loading);
       if (store.hasHydrated) {
-        const shell = appEl?.querySelector('.sidebar-shell');
+        const shell = appEl?.querySelector('.sidebar-shell, .explorer-shell');
         shell?.classList.toggle('is-loading', store.loading);
       } else {
         renderApp();
@@ -595,11 +767,47 @@ function handleHostMessage(event: MessageEvent): void {
 }
 
 // Attach delegated listeners ONCE (zero listener leaks across re-renders)
+document.addEventListener(
+  'pointerdown',
+  () => {
+    pointerDownInProgress = true;
+  },
+  true,
+);
+document.addEventListener(
+  'pointerup',
+  () => {
+    pointerDownInProgress = false;
+  },
+  true,
+);
+document.addEventListener(
+  'pointercancel',
+  () => {
+    pointerDownInProgress = false;
+  },
+  true,
+);
+window.addEventListener('blur', () => {
+  pointerDownInProgress = false;
+});
 document.addEventListener('click', handleClick);
 document.addEventListener('keydown', handleKeydown);
+document.addEventListener('focusin', handleFocusIn);
 document.addEventListener('contextmenu', (event) => {
   event.preventDefault();
 });
+appEl?.addEventListener('compositionstart', () => {
+  isImeComposing = true;
+});
+appEl?.addEventListener('compositionend', (event) => {
+  isImeComposing = false;
+  const el = event.target;
+  if (el instanceof HTMLInputElement && el.dataset.action === 'filter-standby') {
+    applyStandbyFilterInput(el);
+  }
+});
+appEl?.addEventListener('input', handleInput);
 appEl?.addEventListener('change', handleChange);
 appEl?.addEventListener(
   'toggle',

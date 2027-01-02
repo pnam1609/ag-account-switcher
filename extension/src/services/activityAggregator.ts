@@ -10,12 +10,14 @@ import type {
   ActivityThreadItem,
 } from '../core/types';
 import { fmtShortDate, localDateKey } from '../shared/helpers';
+import { redactSecrets } from '../utils/redact';
 import { resolveLiteLlmPricing } from './litellmPricing';
 
 export interface PricingRate {
   input: number;
   output: number;
   cache: number;
+  cacheWrite?: number;
   reasoning: number;
 }
 
@@ -25,6 +27,7 @@ export interface TokenTurn {
   inp: number;
   out: number;
   cache: number;
+  cacheWrite?: number;
   reas: number;
   model: string;
   tsMs: number;
@@ -43,18 +46,18 @@ const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 export const DEFAULT_RATES: Record<string, PricingRate> = {
-  opus: { input: 5, output: 25, cache: 0.5, reasoning: 25 },
-  sonnet: { input: 3, output: 15, cache: 0.3, reasoning: 15 },
-  haiku: { input: 0.8, output: 4, cache: 0.08, reasoning: 4 },
-  'gemini-3-pro': { input: 2, output: 12, cache: 0.2, reasoning: 12 },
-  'gemini-3-flash': { input: 0.5, output: 3, cache: 0.05, reasoning: 3 },
-  'gemini-2-pro': { input: 1.25, output: 10, cache: 0.125, reasoning: 10 },
-  'gemini-2-flash': { input: 0.3, output: 2.5, cache: 0.03, reasoning: 2.5 },
-  'flash-lite': { input: 0.1, output: 0.4, cache: 0.01, reasoning: 0.4 },
-  'gpt-oss': { input: 2.5, output: 10, cache: 0.25, reasoning: 10 },
+  opus: { input: 5, output: 25, cache: 0.5, cacheWrite: 6.25, reasoning: 25 },
+  sonnet: { input: 3, output: 15, cache: 0.3, cacheWrite: 3.75, reasoning: 15 },
+  haiku: { input: 1, output: 5, cache: 0.1, cacheWrite: 1.25, reasoning: 5 },
+  'gemini-3-pro': { input: 2, output: 12, cache: 0.2, cacheWrite: 2.5, reasoning: 12 },
+  'gemini-3-flash': { input: 0.5, output: 3, cache: 0.05, cacheWrite: 0.625, reasoning: 3 },
+  'gemini-2-pro': { input: 1.25, output: 10, cache: 0.125, cacheWrite: 1.5625, reasoning: 10 },
+  'gemini-2-flash': { input: 0.3, output: 2.5, cache: 0.03, cacheWrite: 0.375, reasoning: 2.5 },
+  'flash-lite': { input: 0.1, output: 0.4, cache: 0.01, cacheWrite: 0.125, reasoning: 0.4 },
+  'gpt-oss': { input: 2.5, output: 10, cache: 0.25, cacheWrite: 3.125, reasoning: 10 },
 };
 
-const ZERO_RATE: PricingRate = { input: 0, output: 0, cache: 0, reasoning: 0 };
+const ZERO_RATE: PricingRate = { input: 0, output: 0, cache: 0, cacheWrite: 0, reasoning: 0 };
 
 const PLACEHOLDER_MODELS: Record<string, string> = {
   MODEL_PLACEHOLDER_M7: 'gemini-3-pro',
@@ -70,10 +73,29 @@ const PLACEHOLDER_MODELS: Record<string, string> = {
 };
 
 export function resolveRawModelId(raw: string): string {
-  return (
-    PLACEHOLDER_MODELS[raw] ??
-    raw.replace(/^MODEL_(?:GOOGLE|ANTHROPIC|OPENAI)_/i, '').toLowerCase().replace(/_/g, '-')
-  );
+  const mapped = PLACEHOLDER_MODELS[raw];
+  if (mapped) {
+    return mapped;
+  }
+  const normalized = raw
+    .trim()
+    .replace(/^MODEL_(?:GOOGLE|ANTHROPIC|OPENAI)_/i, '')
+    .toLowerCase()
+    .replace(/_/g, '-');
+  if (/^orchestrator\b/i.test(normalized)) {
+    if (normalized.includes('carbon')) return 'orchestrator-carbon';
+    if (normalized.includes('neon')) return 'orchestrator-neon';
+    if (normalized.includes('argon')) return 'orchestrator-argon';
+    if (normalized.includes('helium')) return 'orchestrator-helium';
+    if (normalized.includes('hydrogen')) return 'orchestrator-hydrogen';
+    return 'orchestrator';
+  }
+  if (/(?:^|[\s\-/(])neon(?:$|[\s\-/)])/i.test(normalized)) return 'gemini-4-neon';
+  if (/(?:^|[\s\-/(])carbon(?:$|[\s\-/)])/i.test(normalized)) return 'gemini-4-carbon';
+  if (/(?:^|[\s\-/(])argon(?:$|[\s\-/)])/i.test(normalized)) return 'gemini-argon';
+  if (/(?:^|[\s\-/(])helium(?:$|[\s\-/)])/i.test(normalized)) return 'gemini-helium';
+  if (/(?:^|[\s\-/(])hydrogen(?:$|[\s\-/)])/i.test(normalized)) return 'gemini-4-hydrogen';
+  return normalized;
 }
 
 export function classifyModel(raw: string): { displayName: string; family: 'gemini' | 'claude' | 'other' } {
@@ -84,6 +106,19 @@ export function classifyModel(raw: string): { displayName: string; family: 'gemi
     const sub = /opus/i.test(id) ? 'Opus' : /haiku/i.test(id) ? 'Haiku' : /sonnet/i.test(id) ? 'Sonnet' : '';
     return { displayName: `Claude${sub ? ` ${sub}` : ''}${ver}`.trim(), family: 'claude' };
   }
+  if (/orchestrator/i.test(id)) {
+    if (id.includes('carbon')) return { displayName: 'Orchestrator (Carbon)', family: 'gemini' };
+    if (id.includes('neon')) return { displayName: 'Orchestrator (Neon)', family: 'gemini' };
+    if (id.includes('argon')) return { displayName: 'Orchestrator (Argon)', family: 'gemini' };
+    if (id.includes('helium')) return { displayName: 'Orchestrator (Helium)', family: 'gemini' };
+    if (id.includes('hydrogen')) return { displayName: 'Orchestrator (Hydrogen)', family: 'gemini' };
+    return { displayName: 'Orchestrator', family: 'gemini' };
+  }
+  if (id.includes('neon')) return { displayName: 'Gemini Neon', family: 'gemini' };
+  if (id.includes('carbon')) return { displayName: 'Gemini Carbon', family: 'gemini' };
+  if (id.includes('argon')) return { displayName: 'Gemini Argon', family: 'gemini' };
+  if (id.includes('helium')) return { displayName: 'Gemini Helium', family: 'gemini' };
+  if (id.includes('hydrogen')) return { displayName: 'Gemini Hydrogen', family: 'gemini' };
   if (/gemini/i.test(id)) {
     const sub = /flash[-\s]?lite/i.test(id) ? 'Flash Lite' : /flash/i.test(id) ? 'Flash' : /pro/i.test(id) ? 'Pro' : '';
     return { displayName: `Gemini${ver}${sub ? ` ${sub}` : ''}`.trim(), family: 'gemini' };
@@ -97,9 +132,20 @@ function matchPricingFamilyKey(lower: string): string | null {
   if (lower.includes('opus')) return 'opus';
   if (lower.includes('haiku')) return 'haiku';
   if (lower.includes('sonnet')) return 'sonnet';
-  if (lower.includes('flash-lite') || lower.includes('flash lite')) return 'flash-lite';
+  if (lower.includes('hydrogen') || lower.includes('flash-lite') || lower.includes('flash lite')) {
+    return 'flash-lite';
+  }
+  if (lower.includes('helium')) return 'gemini-3-flash';
   const is25 = lower.includes('2.5') || lower.includes('2_5');
   if (lower.includes('flash')) return is25 ? 'gemini-2-flash' : 'gemini-3-flash';
+  if (
+    lower.includes('neon') ||
+    lower.includes('carbon') ||
+    lower.includes('argon') ||
+    lower.includes('orchestrator')
+  ) {
+    return 'gemini-3-pro';
+  }
   if (lower.includes('gemini') || lower.includes('pro')) return is25 ? 'gemini-2-pro' : 'gemini-3-pro';
   if (lower.includes('gpt')) return 'gpt-oss';
   return null;
@@ -116,7 +162,16 @@ export function resolvePricingRate(
   if (lower.includes('checkpoint')) return ZERO_RATE;
 
   // 1. Explicit user `antigravitySwitcher.modelPricing` overrides ALWAYS win over remote LiteLLM catalog
-  const directKey = [modelId.toLowerCase(), displayName.toLowerCase()].find((k) => rates[k] !== undefined);
+  const modelIdLower = modelId.toLowerCase();
+  const displayLower = displayName.toLowerCase();
+  const rawLower = rawModel.trim().toLowerCase();
+  const directKey = [
+    rawLower,
+    modelIdLower,
+    displayLower,
+    modelIdLower.replace(/(\d+)-(\d+)(?!-)/, '$1.$2'),
+    displayLower.replace(/\s+/g, '-'),
+  ].find((k) => k.length > 0 && rates[k] !== undefined);
   const familyKey = matchPricingFamilyKey(lower);
   if (directKey && (!DEFAULT_RATES[directKey] || explicitUserKeys?.has(directKey))) {
     return rates[directKey];
@@ -128,7 +183,8 @@ export function resolvePricingRate(
       ? explicitUserKeys.has(familyKey)
       : DEFAULT_RATES[familyKey]?.input !== rates[familyKey].input ||
         DEFAULT_RATES[familyKey]?.output !== rates[familyKey].output ||
-        DEFAULT_RATES[familyKey]?.cache !== rates[familyKey].cache)
+        DEFAULT_RATES[familyKey]?.cache !== rates[familyKey].cache ||
+        DEFAULT_RATES[familyKey]?.cacheWrite !== rates[familyKey].cacheWrite)
   ) {
     return rates[familyKey];
   }
@@ -140,6 +196,7 @@ export function resolvePricingRate(
       input: lite.inputCostPerToken * 1e6,
       output: lite.outputCostPerToken * 1e6,
       cache: (lite.cacheReadCostPerToken ?? lite.inputCostPerToken * 0.1) * 1e6,
+      cacheWrite: (lite.cacheWriteCostPerToken ?? lite.inputCostPerToken * 1.25) * 1e6,
       reasoning: (lite.reasoningCostPerToken ?? lite.outputCostPerToken) * 1e6,
     };
   }
@@ -171,6 +228,7 @@ export function aggregateActivity(
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheTokens = 0;
+  let cacheWriteTokens = 0;
   let reasoningTokens = 0;
   let estimatedCostUsd = 0;
   let cacheSavedUsd = 0;
@@ -191,13 +249,22 @@ export function aggregateActivity(
       if (cutoffMs > 0 && t.tsMs < cutoffMs) continue;
       const { displayName, family } = classifyModel(t.model);
       const rate = resolvePricingRate(t.model, displayName, rates, explicitUserKeys);
-      const costUsd = (t.inp * rate.input + t.out * rate.output + t.cache * rate.cache + t.reas * rate.reasoning) / 1e6;
+      const cw = t.cacheWrite ?? 0;
+      const cacheWriteRate = rate.cacheWrite ?? rate.input * 1.25;
+      const costUsd =
+        (t.inp * rate.input +
+          t.out * rate.output +
+          t.cache * rate.cache +
+          cw * cacheWriteRate +
+          t.reas * rate.reasoning) /
+        1e6;
       const savedUsd = Math.max(0, (t.cache * (rate.input - rate.cache)) / 1e6);
-      const total = t.inp + t.out + t.cache + t.reas;
+      const total = t.inp + t.out + t.cache + cw + t.reas;
 
       inputTokens += t.inp;
       outputTokens += t.out;
       cacheTokens += t.cache;
+      cacheWriteTokens += cw;
       reasoningTokens += t.reas;
       estimatedCostUsd += costUsd;
       cacheSavedUsd += savedUsd;
@@ -244,7 +311,7 @@ export function aggregateActivity(
     }
   }
 
-  const totalTokens = inputTokens + outputTokens + cacheTokens + reasoningTokens;
+  const totalTokens = inputTokens + outputTokens + cacheTokens + cacheWriteTokens + reasoningTokens;
   const models = [...modelMap.values()]
     .map((m) => ({
       ...m,
@@ -255,6 +322,7 @@ export function aggregateActivity(
 
   threads.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   const { buckets, dateLabel } = buildBuckets(range, filteredTurns, now);
+  const promptTokens = inputTokens + cacheWriteTokens + cacheTokens;
 
   return {
     range,
@@ -263,10 +331,11 @@ export function aggregateActivity(
     inputTokens,
     outputTokens,
     cacheTokens,
+    cacheWriteTokens,
     reasoningTokens,
     estimatedCostUsd: roundUsd(estimatedCostUsd),
     cacheSavedUsd: roundUsd(cacheSavedUsd),
-    cacheHitPct: inputTokens + cacheTokens > 0 ? Math.round((cacheTokens / (inputTokens + cacheTokens)) * 100) : 0,
+    cacheHitPct: promptTokens > 0 ? Math.round((cacheTokens / promptTokens) * 100) : 0,
     apiTurns,
     activeThreads: threads.length,
     buckets,
@@ -363,7 +432,7 @@ function emptyBucket(label: string, fullLabel: string, isCurrent: boolean): Acti
 }
 
 function addToBucket(b: ActivityBucketPoint, t: TokenTurn & { costUsd: number }): void {
-  b.tokens += t.inp + t.out + t.cache + t.reas;
+  b.tokens += t.inp + t.out + t.cache + (t.cacheWrite ?? 0) + t.reas;
   b.inputTokens += t.inp;
   b.outputTokens += t.out;
   b.cacheTokens += t.cache;
@@ -378,4 +447,179 @@ function startOfDay(tsMs: number): number {
 
 function roundUsd(v: number): number {
   return Math.round(v * 10_000) / 10_000;
+}
+
+function sanitizeExportText(raw: string): string {
+  const redacted = redactSecrets(raw || '');
+  return redacted.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
+}
+
+function csvCell(value: string | number | undefined | null): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '0';
+  }
+  let text = sanitizeExportText(value).replace(/\r?\n/g, ' ');
+  // Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab)
+  if (/^[=+\-@\t]/.test(text)) {
+    text = `'${text}`;
+  }
+  if (text.includes(',') || text.includes('"')) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+  return text;
+}
+
+/**
+ * Serializes an `ActivitySummaryView` to a secret-redacted JSON export payload
+ * suitable for saving via VS Code's native save dialog.
+ */
+export function buildActivityExportJson(
+  summary: ActivitySummaryView,
+  exportedAt = new Date(),
+): string {
+  const payload = {
+    schema: 'ag-account-switcher-activity-v1',
+    exportedAt: exportedAt.toISOString(),
+    range: summary.range,
+    dateLabel: sanitizeExportText(summary.dateLabel),
+    summary: {
+      totalTokens: summary.totalTokens,
+      inputTokens: summary.inputTokens,
+      outputTokens: summary.outputTokens,
+      cacheTokens: summary.cacheTokens,
+      cacheWriteTokens: summary.cacheWriteTokens ?? 0,
+      reasoningTokens: summary.reasoningTokens,
+      estimatedCostUsd: summary.estimatedCostUsd,
+      cacheSavedUsd: summary.cacheSavedUsd,
+      cacheHitPct: summary.cacheHitPct,
+      apiTurns: summary.apiTurns,
+      activeThreads: summary.activeThreads,
+    },
+    models: summary.models.map((m) => ({
+      displayName: sanitizeExportText(m.displayName),
+      family: m.family,
+      tokens: m.tokens,
+      inputTokens: m.inputTokens,
+      outputTokens: m.outputTokens,
+      cacheTokens: m.cacheTokens,
+      percentage: m.percentage,
+      costUsd: m.costUsd,
+      turns: m.turns,
+    })),
+    buckets: summary.buckets.map((b) => ({
+      label: sanitizeExportText(b.label),
+      fullLabel: sanitizeExportText(b.fullLabel),
+      tokens: b.tokens,
+      inputTokens: b.inputTokens,
+      outputTokens: b.outputTokens,
+      cacheTokens: b.cacheTokens,
+      costUsd: b.costUsd,
+      turns: b.turns,
+    })),
+    recentThreads: summary.recentThreads.map((t) => ({
+      id: sanitizeExportText(t.id),
+      title: sanitizeExportText(t.title),
+      primaryModel: sanitizeExportText(t.primaryModel),
+      turns: t.turns,
+      tokens: t.tokens,
+      costUsd: t.costUsd,
+      updatedAtIso:
+        typeof t.updatedAtMs === 'number' && Number.isFinite(t.updatedAtMs) && t.updatedAtMs > 0
+          ? new Date(t.updatedAtMs).toISOString()
+          : '',
+    })),
+  };
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+/**
+ * Serializes an `ActivitySummaryView` to RFC 4180 CSV with secret-redacted titles
+ * and spreadsheet formula-injection neutralization.
+ */
+export function buildActivityExportCsv(summary: ActivitySummaryView): string {
+  const rows: string[] = [
+    'section,label,family_or_model,turns,tokens,input_tokens,output_tokens,cache_tokens,estimated_cost_usd,share_pct,updated_at',
+    [
+      'summary',
+      summary.dateLabel || summary.range,
+      summary.range,
+      summary.apiTurns,
+      summary.totalTokens,
+      summary.inputTokens,
+      summary.outputTokens,
+      summary.cacheTokens,
+      summary.estimatedCostUsd,
+      summary.cacheHitPct,
+      '',
+    ]
+      .map(csvCell)
+      .join(','),
+  ];
+
+  for (const m of summary.models) {
+    rows.push(
+      [
+        'model',
+        m.displayName,
+        m.family,
+        m.turns,
+        m.tokens,
+        m.inputTokens,
+        m.outputTokens,
+        m.cacheTokens,
+        m.costUsd,
+        m.percentage,
+        '',
+      ]
+        .map(csvCell)
+        .join(','),
+    );
+  }
+
+  for (const b of summary.buckets) {
+    rows.push(
+      [
+        'bucket',
+        b.fullLabel || b.label,
+        summary.range,
+        b.turns,
+        b.tokens,
+        b.inputTokens,
+        b.outputTokens,
+        b.cacheTokens,
+        b.costUsd,
+        '',
+        '',
+      ]
+        .map(csvCell)
+        .join(','),
+    );
+  }
+
+  for (const t of summary.recentThreads) {
+    const updatedAt =
+      typeof t.updatedAtMs === 'number' && Number.isFinite(t.updatedAtMs) && t.updatedAtMs > 0
+        ? new Date(t.updatedAtMs).toISOString()
+        : '';
+    rows.push(
+      [
+        'thread',
+        t.title,
+        t.primaryModel,
+        t.turns,
+        t.tokens,
+        '',
+        '',
+        '',
+        t.costUsd,
+        '',
+        updatedAt,
+      ]
+        .map(csvCell)
+        .join(','),
+    );
+  }
+
+  return `${rows.join('\n')}\n`;
 }

@@ -17,6 +17,10 @@ import { MockGoogleCloudServer } from './mock-google-server';
 
 export const EXT_ROOT_DIR = path.resolve(__dirname, '..', '..');
 export const REPO_ROOT_DIR = path.resolve(EXT_ROOT_DIR, '..');
+const EXT_PACKAGE_JSON = JSON.parse(
+  fs.readFileSync(path.join(EXT_ROOT_DIR, 'package.json'), 'utf8'),
+) as { publisher: string; name: string };
+export const EXT_STORAGE_ID = `${EXT_PACKAGE_JSON.publisher}.${EXT_PACKAGE_JSON.name}`;
 const COMPANION_EXT_DIR = path.join(__dirname, 'mock-antigravity-companion');
 
 function loadLocalE2eEnvFile(): void {
@@ -151,6 +155,8 @@ export interface PortableProfileSeed {
   accessToken?: string;
   expiresAtOffsetSec?: number;
   tier?: string;
+  tierId?: string;
+  emptyPaidTier?: boolean;
   gemini5h?: number;
   gemini7d?: number;
   claude5h?: number;
@@ -350,7 +356,7 @@ export class WorkbenchTestController {
         this.session.userDataDir,
         'User',
         'globalStorage',
-        'antigravity-Tools.ag-account-switcher',
+        EXT_STORAGE_ID,
         'activity-cache-v2.json',
       ),
     );
@@ -536,6 +542,8 @@ export class WorkbenchTestController {
         email: p.email,
         name: p.displayName || p.email.split('@')[0],
         tier: p.tier ?? 'Google AI Pro',
+        tierId: p.tierId,
+        emptyPaidTier: p.emptyPaidTier,
         projectId: `e2e-proj-${idx + 1}`,
         gemini5h: p.gemini5h ?? 0.85,
         gemini7d: p.gemini7d ?? 0.9,

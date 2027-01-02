@@ -1,6 +1,6 @@
 //! Failover account selection policy with anti-oscillation hysteresis.
 
-use crate::domain::{fraction_to_pct, AccountProfile, QuotaSnapshot};
+use crate::domain::{fraction_to_pct, is_claude_pool_signature, AccountProfile, QuotaSnapshot};
 use crate::protocol::FallbackRecommendation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,15 +68,23 @@ fn extract_pool_windows(
     (short_win, long_win)
 }
 
-fn plan_tier_priority(tier: Option<&str>) -> i32 {
-    let lower = tier.unwrap_or_default().to_ascii_lowercase();
-    if lower.contains("ultra") {
+pub(crate) fn plan_tier_priority(tier: Option<&str>, tier_id: Option<&str>) -> i32 {
+    let lower = format!(
+        "{} {}",
+        tier_id.unwrap_or_default(),
+        tier.unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    if crate::domain::contains_standalone_token(&lower, "ultra") {
         40
-    } else if lower.contains("enterprise") || lower.contains("team") {
+    } else if lower.contains("enterprise")
+        || lower.contains("workspace")
+        || crate::domain::contains_standalone_token(&lower, "team")
+    {
         30
-    } else if lower.contains("pro") {
+    } else if crate::domain::contains_standalone_token(&lower, "pro") {
         20
-    } else if lower.contains("plus") {
+    } else if crate::domain::contains_standalone_token(&lower, "plus") {
         10
     } else {
         0
@@ -97,7 +105,10 @@ fn score_profile_for_pool(
 
     let (gem_5h, gem_7d) = extract_pool_windows(snap, false);
     let (cla_5h, cla_7d) = extract_pool_windows(snap, true);
-    let plan_rank = plan_tier_priority(snap.subscription_tier.as_deref());
+    let plan_rank = plan_tier_priority(
+        snap.subscription_tier.as_deref(),
+        snap.subscription_tier_id.as_deref(),
+    );
 
     match pool {
         MonitoredQuotaPool::GeminiPool => Some(CandidateRank {
@@ -145,16 +156,8 @@ fn score_profile_for_pool(
                 "{} {}",
                 entry.model_id,
                 entry.display_name.as_deref().unwrap_or_default()
-            )
-            .to_ascii_lowercase();
-            let is_claude_family = sig.contains("claude")
-                || sig.contains("anthropic")
-                || sig.contains("3p")
-                || sig.contains("third")
-                || sig.contains("sonnet")
-                || sig.contains("opus")
-                || sig.contains("haiku")
-                || sig.contains("gpt");
+            );
+            let is_claude_family = is_claude_pool_signature(&sig);
             let (reserve_7d, secondary_5h) = if is_claude_family {
                 (cla_7d.unwrap_or(100), gem_5h.unwrap_or(0))
             } else {
@@ -301,6 +304,8 @@ mod tests {
             email: email.into(),
             display_name: None,
             project_id: None,
+            tier_checked_at: None,
+            tier_id_checked: false,
             preferred_track: GrantTrack::Unified,
             grants,
             telemetry: None,
@@ -317,6 +322,7 @@ mod tests {
                 }],
                 models: vec![],
                 subscription_tier: Some("Pro".into()),
+                subscription_tier_id: None,
                 last_updated: 1_700_000_000,
                 is_forbidden: false,
                 forbidden_reason: None,

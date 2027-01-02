@@ -6,6 +6,7 @@ import type * as vscode from 'vscode';
 import type {
   ActiveClientsStatus,
   AutoSwitchPoolMode,
+  BackupExportReport,
   CaptureSummary,
   ConversationCatalogResponse,
   CopyTokenResponse,
@@ -36,6 +37,17 @@ export interface OAuthLoginHandle {
   promise: Promise<OAuthLoginResult>;
   submitManualInput(rawInput: string): void;
   cancel(): void;
+}
+
+const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
+const MAX_STDERR_BYTES = 256 * 1024;
+
+function appendCappedStderr(current: string, chunk: string): string {
+  const combined = current + chunk;
+  if (combined.length <= MAX_STDERR_BYTES) {
+    return combined;
+  }
+  return combined.slice(combined.length - MAX_STDERR_BYTES);
 }
 
 export class CoreClient {
@@ -90,11 +102,22 @@ export class CoreClient {
         ['--json', ...args],
         {
           timeout: timeoutMs,
-          maxBuffer: 4 * 1024 * 1024,
+          maxBuffer: MAX_STDOUT_BYTES,
           windowsHide: true,
         },
         (error, stdout, stderr) => {
-          if (error && (error.killed || Boolean(error.signal))) {
+          if (error && (error as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+            const detail = redactSecrets(stderr.trim() || error.message);
+            reject(
+              new CoreError(
+                'CORE_BUFFER_EXCEEDED',
+                `Core command exceeded output buffer limit: ${detail}`,
+              ),
+            );
+            return;
+          }
+
+          if (error && error.killed && error.signal === 'SIGTERM') {
             const detail = redactSecrets(stderr.trim() || error.message);
             reject(
               new CoreError(
@@ -223,8 +246,29 @@ export class CoreClient {
     return this.execJson<SwitchResponse>(args, 45_000);
   }
 
-  public refreshQuotas(accountId?: string): Promise<QuotaRefreshReport> {
-    const args = accountId ? ['quota', '--id', accountId] : ['quota'];
+  public refreshQuotas(
+    accountId?: string,
+    options?: {
+      passive?: boolean;
+      pollIntervalSecs?: number;
+      threshold?: number;
+    },
+  ): Promise<QuotaRefreshReport> {
+    const args = ['quota'];
+    if (accountId) {
+      args.push('--id', accountId);
+    }
+    if (options?.passive) {
+      args.push('--passive');
+      if (options.pollIntervalSecs !== undefined && Number.isFinite(options.pollIntervalSecs)) {
+        const clampedInterval = Math.max(30, Math.min(3600, Math.round(options.pollIntervalSecs)));
+        args.push('--poll-interval', String(clampedInterval));
+      }
+      if (options.threshold !== undefined && Number.isFinite(options.threshold)) {
+        const clampedThreshold = Math.max(0, Math.min(50, Math.round(options.threshold)));
+        args.push('--threshold', String(clampedThreshold));
+      }
+    }
     return this.execJson<QuotaRefreshReport>(args, 60_000);
   }
 
@@ -258,30 +302,51 @@ export class CoreClient {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
+      child.stdin?.on('error', () => undefined);
 
-      let stdout = '';
+      const stdoutChunks: Buffer[] = [];
+      let stdoutBytes = 0;
       let stderr = '';
       let settled = false;
 
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
+          child.stdin?.destroy();
           child.kill();
           reject(new CoreError('CORE_TIMEOUT', 'Timed out while verifying token.'));
         }
       }, 45_000);
 
       child.stdout?.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
+        if (settled) {
+          return;
+        }
+        stdoutBytes += chunk.byteLength;
+        if (stdoutBytes > MAX_STDOUT_BYTES) {
+          settled = true;
+          clearTimeout(timer);
+          child.stdin?.destroy();
+          child.kill();
+          reject(
+            new CoreError(
+              'CORE_BUFFER_EXCEEDED',
+              `add-token exceeded ${MAX_STDOUT_BYTES} byte stdout limit.`,
+            ),
+          );
+          return;
+        }
+        stdoutChunks.push(chunk);
       });
       child.stderr?.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
+        stderr = appendCappedStderr(stderr, chunk.toString('utf8'));
       });
 
       child.on('error', (err) => {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          child.stdin?.destroy();
           reject(new CoreError('CORE_SPAWN_FAILED', redactSecrets(err.message)));
         }
       });
@@ -293,7 +358,7 @@ export class CoreClient {
         settled = true;
         clearTimeout(timer);
 
-        const trimmed = stdout.trim();
+        const trimmed = Buffer.concat(stdoutChunks).toString('utf8').trim();
         if (trimmed.length > 0) {
           try {
             const env = JSON.parse(trimmed) as ResponseEnvelope<OAuthLoginResult>;
@@ -341,19 +406,24 @@ export class CoreClient {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    child.stdin?.on('error', () => undefined);
 
     let settled = false;
     let stderrBuf = '';
     let rl: readline.Interface | undefined;
 
-    const cleanupStreams = () => {
+    const cleanupStreams = (destroyStdin = false) => {
       if (rl) {
         rl.close();
         rl = undefined;
       }
       if (child.stdin && !child.stdin.destroyed) {
         try {
-          child.stdin.end();
+          if (destroyStdin) {
+            child.stdin.destroy();
+          } else {
+            child.stdin.end();
+          }
         } catch {
           // Ignore broken pipe if child already exited
         }
@@ -377,7 +447,7 @@ export class CoreClient {
       };
 
       child.stderr?.on('data', (chunk: Buffer) => {
-        stderrBuf += chunk.toString('utf8');
+        stderrBuf = appendCappedStderr(stderrBuf, chunk.toString('utf8'));
       });
 
       if (child.stdout) {
@@ -427,7 +497,7 @@ export class CoreClient {
         }
       },
       cancel() {
-        cleanupStreams();
+        cleanupStreams(true);
         if (!child.killed) {
           child.kill();
         }
@@ -435,11 +505,131 @@ export class CoreClient {
     };
   }
 
-  public exportBackup(outPath: string): Promise<{ path: string; count: number }> {
-    return this.execJson<{ path: string; count: number }>(['export-backup', '--out', outPath], 15_000);
+  private execJsonWithStdin<T>(
+    args: string[],
+    stdinPayload: string | undefined,
+    timeoutMs: number,
+    timeoutMessage: string,
+  ): Promise<T> {
+    this.ensureBinaryExists();
+
+    return new Promise<T>((resolve, reject) => {
+      const child = spawn(this.binaryPath, ['--json', ...args], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      child.stdin?.on('error', () => undefined);
+
+      const stdoutChunks: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderr = '';
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          child.stdin?.destroy();
+          child.kill();
+          reject(new CoreError('CORE_TIMEOUT', timeoutMessage));
+        }
+      }, timeoutMs);
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (settled) {
+          return;
+        }
+        stdoutBytes += chunk.byteLength;
+        if (stdoutBytes > MAX_STDOUT_BYTES) {
+          settled = true;
+          clearTimeout(timer);
+          child.stdin?.destroy();
+          child.kill();
+          reject(
+            new CoreError(
+              'CORE_BUFFER_EXCEEDED',
+              `Core command exceeded ${MAX_STDOUT_BYTES} byte stdout limit.`,
+            ),
+          );
+          return;
+        }
+        stdoutChunks.push(chunk);
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr = appendCappedStderr(stderr, chunk.toString('utf8'));
+      });
+
+      child.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          child.stdin?.destroy();
+          reject(new CoreError('CORE_SPAWN_FAILED', redactSecrets(err.message)));
+        }
+      });
+
+      child.on('close', (code) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+
+        const trimmed = Buffer.concat(stdoutChunks).toString('utf8').trim();
+        if (trimmed.length > 0) {
+          try {
+            const env = JSON.parse(trimmed) as ResponseEnvelope<T>;
+            if (env.ok && env.data !== undefined) {
+              resolve(env.data);
+              return;
+            }
+            if (env.error) {
+              reject(new CoreError(env.error.code, redactSecrets(env.error.message)));
+              return;
+            }
+          } catch {
+            // Fall through below
+          }
+        }
+        reject(
+          new CoreError(
+            'CORE_EXEC_FAILED',
+            redactSecrets(stderr.trim()) || `${args[0] ?? 'core'} exited with code ${code}`,
+          ),
+        );
+      });
+
+      if (stdinPayload !== undefined) {
+        child.stdin?.end(stdinPayload);
+      } else {
+        child.stdin?.end();
+      }
+    });
   }
 
-  public importBackup(inPath: string): Promise<ImportSummary> {
-    return this.execJson<ImportSummary>(['import-backup', '--in', inPath], 20_000);
+  /**
+   * Export an Argon2id + AES-256-GCM encrypted portable backup archive.
+   * Passes the passphrase exclusively over child stdin so it never appears in OS process argv.
+   */
+  public exportBackup(outPath: string, passphrase: string): Promise<BackupExportReport> {
+    return this.execJsonWithStdin<BackupExportReport>(
+      ['export-backup', '--out', outPath],
+      JSON.stringify({ passphrase }),
+      30_000,
+      'Timed out while encrypting account backup.',
+    );
+  }
+
+  /**
+   * Import an encrypted (`v3`) or legacy (`v2`) portable backup archive.
+   * Passes any decryption passphrase exclusively over child stdin (never in OS process argv).
+   */
+  public importBackup(inPath: string, passphrase?: string): Promise<ImportSummary> {
+    const payload = passphrase !== undefined ? JSON.stringify({ passphrase }) : undefined;
+    return this.execJsonWithStdin<ImportSummary>(
+      ['import-backup', '--in', inPath],
+      payload,
+      30_000,
+      'Timed out while importing account backup.',
+    );
   }
 }

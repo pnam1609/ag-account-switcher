@@ -3,9 +3,9 @@
 use crate::codec::extract_email_from_jwt;
 use crate::domain::{AccountProfile, GrantTrack, OAuthGrant};
 use crate::spec::{
-    build_hub_user_agent, CONSUMER_OAUTH_SCOPES, ENTERPRISE_FLEXIBLE_SCOPES, GO_KEYRING_B64_PREFIX,
-    OAUTH_EXPIRY_SAFETY_MARGIN_SECS, PUBLIC_STANDARD_CLIENT_ID, PUBLIC_STANDARD_CLIENT_SECRET,
-    PUBLIC_UNIFIED_GCP_CLIENT_ID, PUBLIC_UNIFIED_GCP_CLIENT_SECRET,
+    build_hub_user_agent_async, CONSUMER_OAUTH_SCOPES, ENTERPRISE_FLEXIBLE_SCOPES,
+    GO_KEYRING_B64_PREFIX, OAUTH_EXPIRY_SAFETY_MARGIN_SECS, PUBLIC_STANDARD_CLIENT_ID,
+    PUBLIC_STANDARD_CLIENT_SECRET, PUBLIC_UNIFIED_GCP_CLIENT_ID, PUBLIC_UNIFIED_GCP_CLIENT_SECRET,
 };
 use crate::utils::redact::redact_secrets;
 use base64::{
@@ -265,9 +265,10 @@ async fn exchange_authorization_code_at(
         ("code_verifier", pkce_verifier),
     ];
 
+    let ua = build_hub_user_agent_async().await;
     let resp = http
         .post(token_endpoint)
-        .header(reqwest::header::USER_AGENT, build_hub_user_agent())
+        .header(reqwest::header::USER_AGENT, ua)
         .form(&form)
         .send()
         .await
@@ -787,9 +788,10 @@ async fn exchange_refresh_token_once(
         ("grant_type", "refresh_token"),
     ];
 
+    let ua = build_hub_user_agent_async().await;
     let resp = http
         .post(token_endpoint)
-        .header(reqwest::header::USER_AGENT, build_hub_user_agent())
+        .header(reqwest::header::USER_AGENT, ua)
         .form(&params)
         .send()
         .await
@@ -839,10 +841,11 @@ async fn resolve_identity_at(
     access_token: &str,
     id_token: Option<&str>,
 ) -> (Option<String>, Option<String>) {
+    let ua = build_hub_user_agent_async().await;
     if let Ok(resp) = http
         .get(userinfo_endpoint)
         .bearer_auth(access_token)
-        .header(reqwest::header::USER_AGENT, build_hub_user_agent())
+        .header(reqwest::header::USER_AGENT, ua)
         .send()
         .await
     {
@@ -888,7 +891,7 @@ async fn discover_cloudcode_project_at(
     access_token: &str,
 ) -> Option<String> {
     let payload = json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
-    let ua = build_hub_user_agent();
+    let ua = build_hub_user_agent_async().await;
 
     for endpoint in load_endpoints {
         let Ok(resp) = http
@@ -1259,6 +1262,8 @@ mod tests {
             email: "redact@example.com".to_string(),
             display_name: None,
             project_id: None,
+            tier_checked_at: None,
+            tier_id_checked: false,
             preferred_track: GrantTrack::Unified,
             grants,
             telemetry: None,

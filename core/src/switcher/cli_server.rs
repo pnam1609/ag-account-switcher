@@ -4,9 +4,7 @@
 use crate::domain::AccountProfile;
 use crate::protocol::ClientSwitchOutcome;
 use crate::switcher::{cascade_resume, hub_rpc};
-use crate::targets::keyring_store::{
-    write_gemini_fallback_files, write_standard_slot, write_unified_slot,
-};
+use crate::targets::keyring_store::sync_shared_host_credentials;
 use crate::targets::runtime_probe;
 use reqwest::Client;
 use serde::Deserialize;
@@ -16,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::Pid;
 
 const LS_SERVICE_PATH: &str = "/exa.language_server_pb.LanguageServerService";
 const CLI_RPC_TIMEOUT_MS: u64 = 2_500;
@@ -32,6 +30,7 @@ pub struct DiscoveredCliServer {
     pub csrf_token: String,
     pub version: Option<String>,
     pub exe_path: Option<PathBuf>,
+    pub is_remote_control: bool,
 }
 
 impl fmt::Debug for DiscoveredCliServer {
@@ -43,11 +42,20 @@ impl fmt::Debug for DiscoveredCliServer {
             .field("csrf_token", &"[REDACTED]")
             .field("version", &self.version)
             .field("exe_path", &self.exe_path)
+            .field("is_remote_control", &self.is_remote_control)
             .finish()
     }
 }
 
 impl DiscoveredCliServer {
+    pub fn respawn_args(&self) -> &'static [&'static str] {
+        if self.is_remote_control {
+            &["remote-control", "start"]
+        } else {
+            &["server", "start"]
+        }
+    }
+
     pub fn endpoint_url(&self, method: &str) -> Option<String> {
         if self.http_port > 0 {
             Some(format!(
@@ -125,6 +133,53 @@ fn is_verified_cli_server_process(proc_name: &str, cmd: &[String], is_sandboxed:
         == runtime_probe::AgyProcessRole::CliSharedServerDaemon
 }
 
+/// Returns `true` when a live CLI daemon's command line (`cmd` includes `argv[0]`) was started
+/// in `agy remote-control` mode so `Case 1` daemon restarts preserve `remote-control start`
+/// instead of downgrading to plain `server start`.
+pub fn is_remote_control_cli_server_cmd(cmd: &[String], is_sandboxed: bool) -> bool {
+    let args = cmd.get(1..).unwrap_or(&[]);
+    if is_sandboxed
+        && args.iter().any(|a| a == "--ag-fake-cli-server")
+        && args
+            .iter()
+            .any(|a| a == "--ag-fake-remote-control" || a.eq_ignore_ascii_case("remote-control"))
+    {
+        return true;
+    }
+
+    let opt_end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut idx = 0usize;
+    while idx < opt_end {
+        let lower = args[idx].trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "--log-file"
+                | "-p"
+                | "--prompt"
+                | "-m"
+                | "--model"
+                | "--config"
+                | "--workspace"
+                | "--cwd"
+                | "--dir"
+                | "--profile"
+                | "--file"
+                | "-f"
+                | "--port"
+                | "--host"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if lower.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return lower == "remote-control";
+    }
+    false
+}
+
 fn parse_cli_discovery_file(path: &Path) -> Option<DiscoveredCliServer> {
     let raw = fs::read_to_string(path).ok()?;
     let doc: CliServerJsonDoc = serde_json::from_str(&raw).ok()?;
@@ -148,11 +203,13 @@ fn parse_cli_discovery_file(path: &Path) -> Option<DiscoveredCliServer> {
         csrf_token: doc.csrf_token,
         version: doc.version.or(doc.ls_version),
         exe_path,
+        is_remote_control: false,
     })
 }
 
-/// Discover a live `agy server` shared local CLI daemon from `~/.gemini/antigravity-cli/daemon/cli-server.json`
-/// (or `cli_*.json`), verifying PID liveness against `sysinfo`.
+/// Discover a live `agy server` or `agy remote-control` shared local CLI daemon from
+/// `~/.gemini/antigravity-cli/daemon/cli-server.json` (or `cli_*.json`), verifying only the
+/// parsed candidate PIDs via targeted `ProcessesToUpdate::Some`.
 pub fn discover_live_cli_server() -> Option<DiscoveredCliServer> {
     let dir = cli_daemon_dir()?;
     discover_live_cli_server_in_dir(&dir, true)
@@ -193,24 +250,22 @@ pub fn discover_live_cli_server_in_dir(
         return candidates.into_iter().next();
     }
 
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        ProcessRefreshKind::new()
-            .with_exe(UpdateKind::OnlyIfNotSet)
-            .with_cmd(UpdateKind::OnlyIfNotSet),
-    );
+    let candidate_pids: Vec<u32> = candidates.iter().map(|c| c.pid).collect();
+    let sys = runtime_probe::refresh_targeted_pids(&candidate_pids);
 
     let is_sandboxed = crate::sandbox::is_sandboxed();
-    candidates.into_iter().find(|cand| {
-        sys.process(Pid::from_u32(cand.pid)).is_some_and(|p| {
-            let cmd: Vec<String> = p
-                .cmd()
-                .iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
-            is_verified_cli_server_process(&p.name().to_string_lossy(), &cmd, is_sandboxed)
-        })
+    candidates.into_iter().find_map(|mut cand| {
+        let p = sys.process(Pid::from_u32(cand.pid))?;
+        let cmd: Vec<String> = p
+            .cmd()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        if !is_verified_cli_server_process(&p.name().to_string_lossy(), &cmd, is_sandboxed) {
+            return None;
+        }
+        cand.is_remote_control = is_remote_control_cli_server_cmd(&cmd, is_sandboxed);
+        Some(cand)
     })
 }
 
@@ -264,7 +319,7 @@ pub trait CliServerSwitchOps: Send + Sync {
     fn resolve_agy_executable(&self, hint_exe: Option<&Path>) -> Option<PathBuf>;
     fn terminate_cli_server_pid(&self, pid: u32);
     fn preserve_cli_cascades(&self, cascade_ids: &[String]) -> Result<usize, String>;
-    fn respawn_cli_server(&self, agy_exe: &Path) -> Result<(), String>;
+    fn respawn_cli_server(&self, agy_exe: &Path, launch_args: &[&str]) -> Result<(), String>;
     fn wait_for_new_cli_server(&self, old_pid: u32, max_wait: Duration) -> bool;
 }
 
@@ -274,10 +329,7 @@ struct ProductionCliServerSwitchOps {
 
 impl CliServerSwitchOps for ProductionCliServerSwitchOps {
     fn write_credentials(&self) -> Result<(), String> {
-        write_unified_slot(&self.profile, true)?;
-        write_standard_slot(&self.profile)?;
-        write_gemini_fallback_files(&self.profile)?;
-        Ok(())
+        sync_shared_host_credentials(&self.profile)
     }
 
     fn resolve_agy_executable(&self, hint_exe: Option<&Path>) -> Option<PathBuf> {
@@ -292,8 +344,8 @@ impl CliServerSwitchOps for ProductionCliServerSwitchOps {
         cascade_resume::preserve_cli_interrupted_cascades(cascade_ids)
     }
 
-    fn respawn_cli_server(&self, agy_exe: &Path) -> Result<(), String> {
-        runtime_probe::spawn_agy_cli_server_start(agy_exe)
+    fn respawn_cli_server(&self, agy_exe: &Path, launch_args: &[&str]) -> Result<(), String> {
+        runtime_probe::spawn_agy_cli_server_start_with_args(agy_exe, launch_args)
     }
 
     fn wait_for_new_cli_server(&self, old_pid: u32, max_wait: Duration) -> bool {
@@ -444,6 +496,7 @@ pub async fn hot_switch_cli_server_with_ops(
     // Verify `agy` binary exists BEFORE terminating the running daemon so we never strand open terminals!
     let old_pid = server.pid;
     let hint_exe = server.exe_path.clone();
+    let respawn_args = server.respawn_args();
     let target_email_owned = target_email.to_string();
     let ops_recycle = ops.clone();
 
@@ -468,7 +521,7 @@ pub async fn hot_switch_cli_server_with_ops(
             0
         };
 
-        ops_recycle.respawn_cli_server(&agy_exe)?;
+        ops_recycle.respawn_cli_server(&agy_exe, respawn_args)?;
         let respawn_confirmed = ops_recycle.wait_for_new_cli_server(
             old_pid,
             Duration::from_millis(CLI_RESPAWN_DISCOVERY_WAIT_MS),
@@ -621,6 +674,7 @@ mod tests {
         preserved_cascades: Mutex<Vec<Vec<String>>>,
         preserve_override: Option<usize>,
         respawned_exes: Mutex<Vec<PathBuf>>,
+        respawned_args: Mutex<Vec<Vec<String>>>,
         wait_respawn_override: Option<bool>,
     }
 
@@ -646,11 +700,15 @@ mod tests {
             Ok(self.preserve_override.unwrap_or(cascade_ids.len()))
         }
 
-        fn respawn_cli_server(&self, agy_exe: &Path) -> Result<(), String> {
+        fn respawn_cli_server(&self, agy_exe: &Path, launch_args: &[&str]) -> Result<(), String> {
             self.respawned_exes
                 .lock()
                 .unwrap()
                 .push(agy_exe.to_path_buf());
+            self.respawned_args
+                .lock()
+                .unwrap()
+                .push(launch_args.iter().map(|s| (*s).to_string()).collect());
             Ok(())
         }
 
@@ -711,6 +769,7 @@ mod tests {
             csrf_token: "csrf-1".into(),
             version: Some("1.6.7".into()),
             exe_path: None,
+            is_remote_control: false,
         };
         let ops_same = Arc::new(RecordingCliOps {
             resolved_exe: Some(PathBuf::from("/usr/bin/agy")),
@@ -796,6 +855,7 @@ mod tests {
             csrf_token: "csrf-act".into(),
             version: Some("1.6.7".into()),
             exe_path: Some(PathBuf::from("/opt/homebrew/bin/agy")),
+            is_remote_control: false,
         };
 
         // 1. Missing binary -> MUST NOT kill running CLI server PID!
@@ -871,6 +931,7 @@ mod tests {
             csrf_token: "csrf-err".into(),
             version: Some("1.6.7".into()),
             exe_path: Some(PathBuf::from("/usr/local/bin/agy")),
+            is_remote_control: false,
         };
         let ops = Arc::new(RecordingCliOps {
             resolved_exe: Some(PathBuf::from("/usr/local/bin/agy")),
@@ -908,6 +969,7 @@ mod tests {
             csrf_token: "csrf-wait".into(),
             version: Some("1.6.7".into()),
             exe_path: Some(PathBuf::from("/usr/local/bin/agy")),
+            is_remote_control: false,
         };
 
         let ops_active_pending = Arc::new(RecordingCliOps {
@@ -1019,6 +1081,144 @@ mod tests {
             &["pwsh.exe".into(), "server".into()],
             false
         ));
+        // `agy remote-control` (`v1.6.0+`) daemon accepted; management & `--no-server` rejected
+        assert!(is_verified_cli_server_process(
+            "agy",
+            &[
+                "/usr/local/bin/agy".into(),
+                "remote-control".into(),
+                "start".into()
+            ],
+            false
+        ));
+        assert!(is_verified_cli_server_process(
+            "agy",
+            &[
+                "/usr/local/bin/agy".into(),
+                "remote-control".into(),
+                "serve".into()
+            ],
+            false
+        ));
+        assert!(!is_verified_cli_server_process(
+            "agy",
+            &[
+                "/usr/local/bin/agy".into(),
+                "remote-control".into(),
+                "status".into()
+            ],
+            false
+        ));
+        assert!(!is_verified_cli_server_process(
+            "agy",
+            &[
+                "/usr/local/bin/agy".into(),
+                "--no-server".into(),
+                "remote-control".into(),
+                "start".into()
+            ],
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn remote_control_mode_detection_and_case1_respawn_preserves_remote_control_start() {
+        assert!(is_remote_control_cli_server_cmd(
+            &[
+                "/usr/bin/agy".into(),
+                "remote-control".into(),
+                "start".into()
+            ],
+            false
+        ));
+        assert!(is_remote_control_cli_server_cmd(
+            &[
+                "/usr/bin/agy".into(),
+                "--port".into(),
+                "9000".into(),
+                "remote-control".into(),
+                "run".into()
+            ],
+            false
+        ));
+        assert!(!is_remote_control_cli_server_cmd(
+            &["/usr/bin/agy".into(), "server".into(), "run".into()],
+            false
+        ));
+        assert!(!is_remote_control_cli_server_cmd(
+            &[
+                "/usr/bin/agy".into(),
+                "--prompt".into(),
+                "remote-control".into()
+            ],
+            false
+        ));
+        assert!(!is_remote_control_cli_server_cmd(
+            &[
+                "/usr/bin/agy".into(),
+                "run".into(),
+                "--".into(),
+                "remote-control".into()
+            ],
+            false
+        ));
+
+        let cid = "rc-turn-1111-2222-3333-444455556666";
+        let (port_rc, counters_rc) =
+            spawn_mock_cli_server("old@gmail.com", Some("new@gmail.com"), Some(cid)).await;
+        let srv_rc = DiscoveredCliServer {
+            pid: 9401,
+            http_port: port_rc,
+            https_port: 0,
+            csrf_token: "csrf-rc".into(),
+            version: Some("1.6.9".into()),
+            exe_path: Some(PathBuf::from("/usr/local/bin/agy")),
+            is_remote_control: true,
+        };
+        assert_eq!(srv_rc.respawn_args(), &["remote-control", "start"]);
+
+        let ops_rc = Arc::new(RecordingCliOps {
+            resolved_exe: Some(PathBuf::from("/usr/local/bin/agy")),
+            ..Default::default()
+        });
+        let out_rc = hot_switch_cli_server_with_ops(
+            &srv_rc,
+            "new@gmail.com",
+            true,
+            Duration::from_millis(120),
+            ops_rc.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_rc.mode, "hub_reconnected");
+        assert_eq!(counters_rc.auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *ops_rc.respawned_args.lock().unwrap(),
+            vec![vec!["remote-control".to_string(), "start".to_string()]]
+        );
+
+        // Standard `agy server` mode continues respawning with `server start`
+        let srv_std = DiscoveredCliServer {
+            is_remote_control: false,
+            ..srv_rc
+        };
+        let ops_std = Arc::new(RecordingCliOps {
+            resolved_exe: Some(PathBuf::from("/usr/local/bin/agy")),
+            ..Default::default()
+        });
+        let _ = hot_switch_cli_server_with_ops(
+            &srv_std,
+            "new@gmail.com",
+            true,
+            Duration::from_millis(120),
+            ops_std.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *ops_std.respawned_args.lock().unwrap(),
+            vec![vec!["server".to_string(), "start".to_string()]]
+        );
     }
 
     #[test]
@@ -1031,6 +1231,7 @@ mod tests {
             csrf_token: secret.into(),
             version: Some("1.6.7".into()),
             exe_path: Some(PathBuf::from("/usr/local/bin/agy")),
+            is_remote_control: false,
         };
         let dbg_srv = format!("{:?}", srv);
         assert!(!dbg_srv.contains(secret));

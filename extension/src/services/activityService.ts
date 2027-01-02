@@ -25,6 +25,7 @@ const CACHE_FILE = 'activity-cache-v2.json';
 const CACHE_VERSION = 2;
 const LS_CONCURRENCY = 6;
 const MAX_PAGES = 20;
+let cacheWriteSeq = 0;
 
 interface ActivityCacheFile {
   version: number;
@@ -38,6 +39,8 @@ export class ActivityService {
   private rates: Record<string, PricingRate> = { ...DEFAULT_RATES };
   private explicitRateKeys = new Set<string>();
   private refreshInFlight: Promise<void> | null = null;
+  private refreshInFlightForce = false;
+  private pendingForceScan: ServerInfo | null = null;
   private lastSyncError: string | null = null;
 
   constructor(
@@ -48,24 +51,32 @@ export class ActivityService {
   }
 
   public updateUserPricing(
-    overrides: Record<string, { input?: number; output?: number; cache?: number; reasoning?: number }> | undefined,
+    overrides:
+      | Record<
+          string,
+          { input?: number; output?: number; cache?: number; cacheWrite?: number; reasoning?: number }
+        >
+      | undefined,
   ): void {
     this.rates = { ...DEFAULT_RATES };
     this.explicitRateKeys.clear();
     if (!overrides) return;
     const isValidNonNeg = (n: unknown): n is number =>
       typeof n === 'number' && Number.isFinite(n) && n >= 0;
-    for (const [k, v] of Object.entries(overrides)) {
-      if (!v || !isValidNonNeg(v.input)) continue;
+    for (const [rawKey, v] of Object.entries(overrides)) {
+      const k = rawKey.trim().toLowerCase();
+      if (!k || !v || !isValidNonNeg(v.input)) continue;
       const base = this.rates[k] ?? DEFAULT_RATES.sonnet;
       const out = isValidNonNeg(v.output) ? v.output : base.output;
       const cache = isValidNonNeg(v.cache) ? v.cache : base.cache;
+      const cacheWrite = isValidNonNeg(v.cacheWrite) ? v.cacheWrite : v.input * 1.25;
       const reasoning = isValidNonNeg(v.reasoning) ? v.reasoning : out;
       const def = DEFAULT_RATES[k];
       const nextRate: PricingRate = {
         input: v.input,
         output: out,
         cache,
+        cacheWrite,
         reasoning,
       };
       this.rates[k] = nextRate;
@@ -74,6 +85,7 @@ export class ActivityService {
         def.input !== nextRate.input ||
         def.output !== nextRate.output ||
         def.cache !== nextRate.cache ||
+        def.cacheWrite !== nextRate.cacheWrite ||
         (def.reasoning !== undefined && def.reasoning !== nextRate.reasoning)
       ) {
         this.explicitRateKeys.add(k);
@@ -122,28 +134,55 @@ export class ActivityService {
   }
 
   private async saveCache(): Promise<void> {
+    let tmp: string | null = null;
     try {
       await fs.mkdir(this.globalStorageUri.fsPath, { recursive: true });
-      const tmp = `${this.cachePath}.tmp`;
+      tmp = `${this.cachePath}.tmp.${process.pid}.${Date.now()}.${++cacheWriteSeq}`;
       const payload: ActivityCacheFile = { version: CACHE_VERSION, convos: this.convos };
       await fs.writeFile(tmp, JSON.stringify(payload), 'utf8');
       await fs.rename(tmp, this.cachePath);
     } catch (err) {
+      if (tmp) {
+        await fs.unlink(tmp).catch(() => undefined);
+      }
       log.warn('Failed saving activity cache:', err);
     }
   }
 
   private async syncFromSources(serverInfo: ServerInfo, forceScan: boolean): Promise<void> {
     if (this.refreshInFlight) {
+      if (forceScan && !this.refreshInFlightForce) {
+        this.pendingForceScan = serverInfo;
+      }
       await this.refreshInFlight;
       return;
     }
-    this.refreshInFlight = this.runSync(serverInfo, forceScan);
-    try {
-      await this.refreshInFlight;
-    } finally {
-      this.refreshInFlight = null;
-    }
+
+    const runLoop = async (): Promise<void> => {
+      let currentServer: ServerInfo | null = serverInfo;
+      let currentForce = forceScan;
+      while (currentServer) {
+        this.refreshInFlightForce = currentForce;
+        await this.runSync(currentServer, currentForce);
+        if (this.pendingForceScan) {
+          currentServer = this.pendingForceScan;
+          this.pendingForceScan = null;
+          currentForce = true;
+        } else {
+          currentServer = null;
+        }
+      }
+    };
+
+    const job = runLoop().finally(() => {
+      if (this.refreshInFlight === job) {
+        this.refreshInFlight = null;
+        this.refreshInFlightForce = false;
+        this.pendingForceScan = null;
+      }
+    });
+    this.refreshInFlight = job;
+    await job;
   }
 
   private async runSync(serverInfo: ServerInfo, forceScan: boolean): Promise<void> {
@@ -274,7 +313,7 @@ export class ActivityService {
     const add = (turn: TokenTurn) => {
       const key = turn.rid
         ? `r:${turn.rid}`
-        : `${turn.inp}:${turn.out}:${turn.cache}:${turn.reas}:${Math.floor(turn.tsMs / 1000)}`;
+        : `${turn.inp}:${turn.out}:${turn.cache}:${turn.cacheWrite ?? 0}:${turn.reas}:${Math.floor(turn.tsMs / 1000)}`;
       const prev = byKey.get(key);
       if (!prev || (prev.src !== 'm' && turn.src === 'm')) {
         byKey.set(key, prev ? { ...turn, model: turn.model || prev.model, tsMs: turn.tsMs || prev.tsMs } : turn);
@@ -341,9 +380,30 @@ function parseUsageTurn(
   const inp = num(usage.inputTokens ?? usage.input_tokens);
   const out = num(usage.outputTokens ?? usage.output_tokens ?? usage.responseOutputTokens ?? usage.response_output_tokens);
   const cache = num(usage.cacheReadTokens ?? usage.cache_read_tokens);
+  const cacheWrite = num(
+    usage.cacheCreationTokens ??
+      usage.cache_creation_tokens ??
+      usage.cacheCreationInputTokens ??
+      usage.cache_creation_input_tokens ??
+      usage.cacheWriteTokens ??
+      usage.cache_write_tokens,
+  );
   const reas = num(usage.reasoningTokens ?? usage.reasoning_tokens ?? usage.thinkingOutputTokens ?? usage.thinking_output_tokens);
-  if (inp === 0 && out === 0 && cache === 0 && reas === 0) return null;
-  return { rid: str(usage.responseId ?? usage.response_id) || undefined, src, inp, out, cache, reas, model: model || 'Unknown', tsMs };
+  if (inp === 0 && out === 0 && cache === 0 && cacheWrite === 0 && reas === 0) return null;
+  const turn: TokenTurn = {
+    rid: str(usage.responseId ?? usage.response_id) || undefined,
+    src,
+    inp,
+    out,
+    cache,
+    reas,
+    model: model || 'Unknown',
+    tsMs,
+  };
+  if (cacheWrite > 0) {
+    turn.cacheWrite = cacheWrite;
+  }
+  return turn;
 }
 
 async function runPool<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {

@@ -10,6 +10,7 @@
 export type TransportProtocol = 'http' | 'https';
 export type ActivityRange = 'all' | '30d' | '7d' | '24h';
 export type AutoSwitchPoolMode = 'claude' | 'gemini' | 'any';
+export type StatusBarPoolMode = 'auto' | 'gemini' | 'claude' | 'both' | 'iconOnly';
 export type ModelFamily = 'other' | 'claude' | 'gemini';
 export type SidebarTabId = 'activity' | 'accounts';
 export type QuotaWindowKind = 'weekly' | '5h' | string;
@@ -59,15 +60,18 @@ export type ExtensionToWebviewMessage =
   | { snapshot: SidebarSnapshot; type: 'snapshot' };
 
 export type WebviewToExtensionMessage =
+  | { format: 'csv' | 'json'; type: 'exportActivity' }
   | { accountId: string; type: 'removeAccount' }
   | { ms: number; type: 'setPollInterval' }
   | { type: 'openActivityExplorer' }
   | { range: ActivityRange; type: 'setActivityRange' }
+  | { accountId: string; type: 'setAccountLabel' }
   | { accountId: string; type: 'addAccountChannel' }
   | { accountId: string; type: 'copyAccountToken' }
   | { patch: Partial<AutoSwitchConfigView>; type: 'updateAutoSwitch' }
   | { accountId: string; type: 'reauthAccount' }
   | { accountId: string; type: 'switchAccount' }
+  | { type: 'importBackup' }
   | { type: 'addAccountByToken' }
   | { type: 'addAccount' }
   | { type: 'captureCurrent' }
@@ -133,6 +137,7 @@ export interface ActivitySummaryView {
   cacheSavedUsd: number;
   estimatedCostUsd: number;
   reasoningTokens: number;
+  cacheWriteTokens?: number;
   cacheTokens: number;
   outputTokens: number;
   inputTokens: number;
@@ -229,6 +234,7 @@ export interface AccountCard extends AccountTierIdentity, AccountLifecycleFlags 
   resetTime: string;
   quotaGroups?: Array<QuotaSummaryGroup>;
   trackingId?: string;
+  label?: string;
   name?: string;
   email: string;
   id: string;
@@ -274,7 +280,7 @@ export interface ActiveClientsStatus {
 
 export interface QuotaBucket {
   display_name?: string;
-  reset_time: string;
+  reset_time?: string;
   remaining_fraction: number;
   window: string;
   bucket_id: string;
@@ -291,13 +297,14 @@ export interface QuotaView {
   is_forbidden: boolean;
   last_updated: number;
   subscription_tier?: string | null;
+  subscription_tier_id?: string | null;
   gemini_pct?: number | null;
   claude_pct?: number | null;
 }
 
 export interface AccountView {
   last_used: number;
-  quota?: QuotaView;
+  quota?: QuotaView | null;
   active_on: Array<string>;
   appeal_url?: string;
   validation_url?: string;
@@ -306,7 +313,7 @@ export interface AccountView {
   disabled: boolean;
   has_device_profile: boolean;
   channels: Array<string>;
-  name?: string;
+  name?: string | null;
   email: string;
   id: string;
 }
@@ -391,19 +398,29 @@ export interface CaptureSummary {
 }
 
 export interface QuotaRefreshItem {
+  retry_after_secs?: number;
+  cached?: boolean;
   appeal_url?: string;
   validation_url?: string;
   error?: string;
-  subscription_tier?: string;
-  gemini_pct?: number;
-  claude_pct?: number;
+  subscription_tier?: string | null;
+  subscription_tier_id?: string | null;
+  gemini_pct?: number | null;
+  claude_pct?: number | null;
   ok: boolean;
   email: string;
   account_id: string;
 }
 
 export interface QuotaRefreshReport {
+  skipped_by_lease?: boolean;
   results: Array<QuotaRefreshItem>;
+}
+
+export interface BackupExportReport {
+  encrypted?: boolean;
+  count: number;
+  path: string;
 }
 
 export interface ImportSummary {

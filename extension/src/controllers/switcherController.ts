@@ -1,3 +1,6 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
   AUTO_SWITCH_COOLDOWN_MS,
@@ -24,8 +27,13 @@ import type {
 import {
   buildAccountCardsFromRust,
   convertRustGroupsToSummary,
+  isTerminalOAuthRefreshReason,
   resolveLiveActivePoolPct,
 } from '../services/accountCardBuilder';
+import {
+  buildActivityExportCsv,
+  buildActivityExportJson,
+} from '../services/activityAggregator';
 import { ActivityService } from '../services/activityService';
 import { errorMessage, pickGeminiQuotaGroup } from '../shared/helpers';
 import {
@@ -36,9 +44,9 @@ import {
 import { ActivityExplorerPanel } from '../ui/activityExplorerPanel';
 import { SidebarProvider } from '../ui/sidebarProvider';
 import { pickPrimaryActiveAccount, SwitcherStatusBar } from '../ui/statusBar';
-import { appendSafeLog } from '../utils/logger';
+import { appendSafeLog, getRecentDiagnosticLogs } from '../utils/logger';
 import { openExternalUrl, writeClipboardText } from '../utils/sandboxEnv';
-import { redactSecrets } from '../utils/redact';
+import { redactDiagnosticReport, redactSecrets } from '../utils/redact';
 import { ConfigStore } from './configStore';
 
 function scoreAccountPct(value: number | undefined): number {
@@ -46,7 +54,9 @@ function scoreAccountPct(value: number | undefined): number {
 }
 
 function isAccountBlockedForFallback(account: AccountView): boolean {
-  return Boolean(account.banned || account.validation_blocked || account.quota?.is_forbidden);
+  return Boolean(
+    account.disabled || account.banned || account.validation_blocked || account.quota?.is_forbidden,
+  );
 }
 
 /**
@@ -93,18 +103,53 @@ export function pickFallbackAccountAfterDelete(
   return scored[0]?.account;
 }
 
+const VAULT_SUPPRESS_GRACE_MS = 1_500;
+const POLL_JITTER_FRACTION = 0.15;
+let exportWriteSeq = 0;
+
+/**
+ * Applies `±15%` random jitter to a background polling interval so multiple open IDE windows
+ * desynchronize upstream polling timers instead of thundering-herding `cloudcode-pa`.
+ */
+export function computeJitteredPollDelayMs(
+  baseMs: number,
+  randomFn: () => number = Math.random,
+): number {
+  const safeBase = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 60_000;
+  const raw = randomFn();
+  const clampedRand = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.5;
+  const factor = 1 - POLL_JITTER_FRACTION + clampedRand * (POLL_JITTER_FRACTION * 2);
+  return Math.max(1_000, Math.round(safeBase * factor));
+}
+
+interface RefreshStateOptions {
+  allowClearLocalDataWhileBusy?: boolean;
+  deferAutoCheck?: boolean;
+  passive?: boolean;
+}
+
 export class SwitcherController implements vscode.Disposable {
   private readonly externalWatcher: ExternalSyncWatcher;
 
   private pollTimer: NodeJS.Timeout | undefined;
   private reconnectVerifyTimer: NodeJS.Timeout | undefined;
   private refreshInFlight: Promise<ListResponse | null> | null = null;
+  private refreshInFlightEpoch = -1;
+  private quotaRefreshInFlight: Promise<ListResponse | null> | null = null;
+  private quotaRefreshInFlightTarget: string | null = null;
+  private quotaRefreshInFlightPassive = false;
+  private quotaRefreshInFlightEpoch = -1;
+  private pendingQuotaRefresh: { accountId: string | null; passive: boolean } | null = null;
+  private nextRefreshSeq = 0;
+  private lastAppliedRefreshSeq = 0;
   private activityInFlight: Promise<void> | null = null;
   private autoCheckInFlight = false;
   private autoCheckPending = false;
+  private oauthInFlight = false;
   private readonly verifyInFlight = new Set<string>();
   private isBusy = false;
   private vaultMutationEpoch = 0;
+  private watcherPauseDepth = 0;
   private lastAutoSwitchAt = 0;
   private lastLowQuotaPromptAt = 0;
   private reloadPromptShown = false;
@@ -134,6 +179,7 @@ export class SwitcherController implements vscode.Disposable {
     public readonly output: vscode.OutputChannel,
   ) {
     this.statusBar.setAutoSwitchConfig(this.config.getAutoSwitchConfig());
+    this.statusBar.setStatusBarPool(this.config.getStatusBarPool());
 
     this.externalWatcher = new ExternalSyncWatcher(
       core,
@@ -146,6 +192,10 @@ export class SwitcherController implements vscode.Disposable {
 
   public getLastList(): ListResponse | null {
     return this.lastList;
+  }
+
+  public getLastLocalData(): LocalQuotaData | null {
+    return this.lastLocalData;
   }
 
   public findAccount(accountId: string | undefined): AccountView | undefined {
@@ -177,6 +227,7 @@ export class SwitcherController implements vscode.Disposable {
       activeEmailRaw: activeEmail,
       switchingAccountId: this.switchingAccountId,
       pendingEmailRaw: this.pendingSwitchEmail,
+      accountLabels: this.config.getAccountLabels(),
     });
     return {
       accountCards,
@@ -199,56 +250,211 @@ export class SwitcherController implements vscode.Disposable {
     }
   }
 
+  /**
+   * Serializes vault mutation epoch fencing and ref-counted ExternalSyncWatcher vault-event
+   * suppression around every vault-mutating sidecar call (`S6-01`, `S6-04`, `S6-R2-01`).
+   */
+  public async runVaultMutation<T>(
+    fn: () => Promise<T>,
+    options?: { bumpEpoch?: boolean },
+  ): Promise<T> {
+    const bumpEpoch = options?.bumpEpoch !== false;
+    if (bumpEpoch) {
+      this.vaultMutationEpoch++;
+    }
+    this.externalWatcher.beginVaultSuppression();
+    try {
+      return await fn();
+    } finally {
+      if (bumpEpoch) {
+        this.vaultMutationEpoch++;
+      }
+      this.externalWatcher.endVaultSuppression(VAULT_SUPPRESS_GRACE_MS);
+    }
+  }
+
+  private pauseExternalWatcher(): void {
+    this.watcherPauseDepth++;
+    if (this.watcherPauseDepth === 1) {
+      this.externalWatcher.setPaused(true);
+    }
+  }
+
+  private resumeExternalWatcher(): void {
+    if (this.watcherPauseDepth <= 0) {
+      this.watcherPauseDepth = 0;
+      return;
+    }
+    this.watcherPauseDepth--;
+    if (this.watcherPauseDepth === 0) {
+      this.externalWatcher.setPaused(false);
+    }
+  }
+
   public async refreshState(
     fetchFreshQuota = false,
     quotaAccountId?: string,
+    passive = false,
   ): Promise<ListResponse | null> {
-    if (!fetchFreshQuota && this.refreshInFlight) {
-      return this.refreshInFlight;
+    return this.refreshStateInternal(fetchFreshQuota, quotaAccountId, passive ? { passive: true } : undefined);
+  }
+
+  private async refreshStateInternal(
+    fetchFreshQuota: boolean,
+    quotaAccountId?: string,
+    options?: RefreshStateOptions,
+  ): Promise<ListResponse | null> {
+    if (this.disposed) {
+      return this.lastList;
     }
 
-    const work = this.executeRefreshState(fetchFreshQuota, quotaAccountId);
     if (!fetchFreshQuota) {
+      const canReuseInFlight =
+        this.refreshInFlight &&
+        this.refreshInFlightEpoch === this.vaultMutationEpoch &&
+        !options?.allowClearLocalDataWhileBusy;
+      if (canReuseInFlight) {
+        return this.refreshInFlight;
+      }
+
+      const epochAtStart = this.vaultMutationEpoch;
+      const work = this.executeRefreshState(false, undefined, options);
       this.refreshInFlight = work;
-    }
-    try {
-      return await work;
-    } finally {
-      if (this.refreshInFlight === work) {
-        this.refreshInFlight = null;
+      this.refreshInFlightEpoch = epochAtStart;
+      try {
+        return await work;
+      } finally {
+        if (this.refreshInFlight === work) {
+          this.refreshInFlight = null;
+          this.refreshInFlightEpoch = -1;
+        }
       }
     }
+
+    const reqTarget = quotaAccountId ?? null;
+    const reqPassive = Boolean(options?.passive);
+    if (this.quotaRefreshInFlight) {
+      const sameEpoch = this.quotaRefreshInFlightEpoch === this.vaultMutationEpoch;
+      const modeCovered = reqPassive || !this.quotaRefreshInFlightPassive;
+      const coveredByInFlight =
+        sameEpoch &&
+        modeCovered &&
+        (this.quotaRefreshInFlightTarget === null ||
+          this.quotaRefreshInFlightTarget === reqTarget);
+      if (!coveredByInFlight) {
+        if (!this.pendingQuotaRefresh) {
+          this.pendingQuotaRefresh = { accountId: reqTarget, passive: reqPassive };
+        } else {
+          if (this.pendingQuotaRefresh.accountId !== reqTarget) {
+            this.pendingQuotaRefresh.accountId = null;
+          }
+          // Explicit manual refresh always upgrades any queued passive refresh
+          this.pendingQuotaRefresh.passive = this.pendingQuotaRefresh.passive && reqPassive;
+        }
+      }
+      return this.quotaRefreshInFlight;
+    }
+
+    const runQuotaLoop = async (): Promise<ListResponse | null> => {
+      let currentReq: { accountId: string | null; passive: boolean } | undefined = {
+        accountId: reqTarget,
+        passive: reqPassive,
+      };
+      let latestResult: ListResponse | null = this.lastList;
+      while (currentReq !== undefined && !this.disposed) {
+        this.quotaRefreshInFlightTarget = currentReq.accountId;
+        this.quotaRefreshInFlightPassive = currentReq.passive;
+        this.quotaRefreshInFlightEpoch = this.vaultMutationEpoch;
+        latestResult = await this.executeRefreshState(
+          true,
+          currentReq.accountId ?? undefined,
+          { ...options, passive: currentReq.passive },
+        );
+        if (this.pendingQuotaRefresh && !this.disposed) {
+          currentReq = this.pendingQuotaRefresh;
+          this.pendingQuotaRefresh = null;
+        } else {
+          currentReq = undefined;
+        }
+      }
+      return latestResult;
+    };
+
+    const job = runQuotaLoop().finally(() => {
+      if (this.quotaRefreshInFlight === job) {
+        this.quotaRefreshInFlight = null;
+        this.quotaRefreshInFlightTarget = null;
+        this.quotaRefreshInFlightPassive = false;
+        this.quotaRefreshInFlightEpoch = -1;
+        this.pendingQuotaRefresh = null;
+      }
+    });
+    this.quotaRefreshInFlight = job;
+    return job;
   }
 
   private async executeRefreshState(
     fetchFreshQuota: boolean,
     quotaAccountId?: string,
+    options?: RefreshStateOptions,
   ): Promise<ListResponse | null> {
     const startEpoch = this.vaultMutationEpoch;
     const threshold = this.config.getQuotaAlertThreshold();
 
     if (fetchFreshQuota) {
-      this.externalWatcher.suppressVaultEvents(2_000);
+      const passive = Boolean(options?.passive);
+      const pollIntervalSecs = Math.round(this.config.getPollIntervalMs() / 1_000);
       try {
-        const report = await this.core.refreshQuotas(quotaAccountId);
-        this.externalWatcher.suppressVaultEvents(1_500);
-        const okCount = report.results.filter((r) => r.ok).length;
-        appendSafeLog(this.output, `[Quota] Refreshed ${okCount}/${report.results.length} account(s).`);
+        const report = await this.runVaultMutation(
+          () =>
+            passive
+              ? this.core.refreshQuotas(quotaAccountId, {
+                  passive: true,
+                  pollIntervalSecs,
+                  threshold,
+                })
+              : this.core.refreshQuotas(quotaAccountId),
+          { bumpEpoch: false },
+        );
+        if (report.skipped_by_lease) {
+          appendSafeLog(
+            this.output,
+            '[Quota] Passive poll skipped (covered by active sibling window lease).',
+          );
+        } else {
+          const okCount = report.results.filter((r) => r.ok).length;
+          const cachedCount = report.results.filter((r) => r.cached).length;
+          const cachedNote = cachedCount > 0 ? ` (${cachedCount} cached)` : '';
+          appendSafeLog(
+            this.output,
+            `[Quota] Refreshed ${okCount}/${report.results.length} account(s)${cachedNote}.`,
+          );
+        }
       } catch (quotaErr) {
         this.logError('Quota refresh failed; displaying cached vault state', quotaErr);
       }
+
+      if (this.disposed || this.vaultMutationEpoch !== startEpoch) {
+        return this.lastList;
+      }
     }
 
+    const applySeq = ++this.nextRefreshSeq;
     try {
       const [list, hubStatus] = await Promise.all([
         this.core.list(),
         this.core.hubStatus(this.config.getWorkspaceDir()).catch(() => null),
       ]);
 
-      if (this.vaultMutationEpoch !== startEpoch) {
+      if (
+        this.disposed ||
+        this.vaultMutationEpoch !== startEpoch ||
+        applySeq < this.lastAppliedRefreshSeq
+      ) {
         return this.lastList;
       }
 
+      this.lastAppliedRefreshSeq = applySeq;
       this.lastList = list;
       this.lastErrorBanner = null;
       this.lastUpdatedMs = Date.now();
@@ -259,7 +465,7 @@ export class SwitcherController implements vscode.Disposable {
           this.lastLocalData = hubStatus.primary_user_status;
           this.lastLocalDataAt = Date.now();
           this.statusBar.setLocalData(this.lastLocalData);
-        } else if (!this.isBusy) {
+        } else if (!this.isBusy || options?.allowClearLocalDataWhileBusy) {
           this.lastLocalData = null;
           this.lastLocalDataAt = 0;
           this.statusBar.setLocalData(null);
@@ -269,9 +475,18 @@ export class SwitcherController implements vscode.Disposable {
       this.externalWatcher.syncBaseline(list.clients);
       this.statusBar.update(list, threshold, this.preferredDisplayTarget);
       this.pushSnapshots();
-      void this.checkAutoSwitchAndAlert(list);
+      if (!options?.deferAutoCheck) {
+        void this.checkAutoSwitchAndAlert(list);
+      }
       return list;
     } catch (err) {
+      if (
+        this.disposed ||
+        this.vaultMutationEpoch !== startEpoch ||
+        applySeq < this.lastAppliedRefreshSeq
+      ) {
+        return this.lastList;
+      }
       this.logError('Failed to refresh switcher state', err);
       this.lastErrorBanner = formatErrorBanner(err);
       this.statusBar.update(this.lastList, threshold, this.preferredDisplayTarget);
@@ -332,7 +547,16 @@ export class SwitcherController implements vscode.Disposable {
     }
 
     this.isBusy = true;
-    await this.executeSwitchLocked(account, isAuto);
+    this.pauseExternalWatcher();
+    try {
+      await this.executeSwitchLocked(account, isAuto);
+    } finally {
+      this.isBusy = false;
+      this.resumeExternalWatcher();
+    }
+    if (!this.disposed && this.lastList) {
+      void this.checkAutoSwitchAndAlert(this.lastList);
+    }
   }
 
   private async executeSwitchLocked(
@@ -350,19 +574,20 @@ export class SwitcherController implements vscode.Disposable {
       this.lastLocalDataAt = 0;
       this.statusBar.setLocalData(null);
     }
-    this.externalWatcher.setPaused(true);
     this.preferredDisplayTarget = undefined;
 
     this.statusBar.setLoading('Switching…');
     this.pushSnapshots();
 
     try {
-      const res = await this.core.switchAccount(
-        account.id,
-        this.config.getSyncWsl(),
-        isAuto,
-        process.pid,
-        this.config.getCliAutoEnableSharedServer(),
+      const res = await this.runVaultMutation(() =>
+        this.core.switchAccount(
+          account.id,
+          this.config.getSyncWsl(),
+          isAuto,
+          process.pid,
+          this.config.getCliAutoEnableSharedServer(),
+        ),
       );
       if (isAuto) {
         this.lastAutoSwitchAt = Date.now();
@@ -395,12 +620,13 @@ export class SwitcherController implements vscode.Disposable {
         this.handleCommandError(`Switch failed for ${account.email}`, err);
       }
     } finally {
-      this.isBusy = false;
       this.switchingAccountId = null;
       this.pendingSwitchEmail = '';
       this.reconnectHandledDuringSwitch = false;
-      await this.refreshState(false);
-      this.externalWatcher.setPaused(false);
+      await this.refreshStateInternal(false, undefined, {
+        allowClearLocalDataWhileBusy: true,
+        deferAutoCheck: true,
+      });
     }
   }
 
@@ -419,6 +645,7 @@ export class SwitcherController implements vscode.Disposable {
   }
 
   private async triggerAntigravityReconnect(): Promise<void> {
+    if (this.disposed) return;
     const agExt = vscode.extensions?.getExtension?.('google.google-antigravity') as
       | { isActive?: boolean; exports?: { port?: number } }
       | undefined;
@@ -434,10 +661,12 @@ export class SwitcherController implements vscode.Disposable {
     // `m.refresh()` never reuses a dying port and immediately clears "Couldn't load this view".
     if (hasLivePortGetter && agExt?.exports?.port !== undefined) {
       const deadline = Date.now() + 300;
-      while (agExt.exports?.port !== undefined && Date.now() < deadline) {
+      while (!this.disposed && agExt.exports?.port !== undefined && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
     }
+
+    if (this.disposed) return;
 
     try {
       await vscode.commands.executeCommand('antigravity.reconnect');
@@ -446,12 +675,15 @@ export class SwitcherController implements vscode.Disposable {
       return;
     }
 
+    if (this.disposed) return;
+
     if (hasLivePortGetter) {
       if (this.reconnectVerifyTimer) {
         clearTimeout(this.reconnectVerifyTimer);
       }
       this.reconnectVerifyTimer = setTimeout(() => {
         this.reconnectVerifyTimer = undefined;
+        if (this.disposed) return;
         if (agExt?.isActive && agExt.exports?.port === undefined) {
           void Promise.resolve(vscode.commands.executeCommand('antigravity.reconnect')).catch(
             () => undefined,
@@ -475,8 +707,7 @@ export class SwitcherController implements vscode.Disposable {
     }
 
     this.isBusy = true;
-    this.externalWatcher.setPaused(true);
-    this.vaultMutationEpoch++;
+    this.pauseExternalWatcher();
     if (
       this.lastLocalData?.userStatus?.email &&
       this.lastLocalData.userStatus.email.toLowerCase() === account.email.toLowerCase()
@@ -487,13 +718,16 @@ export class SwitcherController implements vscode.Disposable {
     }
     let delegatedToSwitch = false;
     try {
-      await this.core.removeAccount(account.id);
+      await this.runVaultMutation(() => this.core.removeAccount(account.id));
       await this.config.saveMuteMap(withoutMutedAccount(this.config.getMuteMap(), account.id));
       if (fallbackAccount) {
         delegatedToSwitch = true;
         await this.executeSwitchLocked(fallbackAccount, false);
       } else {
-        const refreshed = await this.refreshState(false);
+        const refreshed = await this.refreshStateInternal(false, undefined, {
+          allowClearLocalDataWhileBusy: true,
+          deferAutoCheck: true,
+        });
         if (refreshed) {
           this.externalWatcher.syncBaseline(refreshed.clients);
         }
@@ -501,11 +735,17 @@ export class SwitcherController implements vscode.Disposable {
     } catch (err) {
       this.handleCommandError('Remove account failed', err);
       if (!delegatedToSwitch) {
-        await this.refreshState(false);
+        await this.refreshStateInternal(false, undefined, {
+          allowClearLocalDataWhileBusy: true,
+          deferAutoCheck: true,
+        });
       }
     } finally {
       this.isBusy = false;
-      this.externalWatcher.setPaused(false);
+      this.resumeExternalWatcher();
+    }
+    if (!this.disposed && this.lastList) {
+      void this.checkAutoSwitchAndAlert(this.lastList);
     }
   }
 
@@ -556,14 +796,13 @@ export class SwitcherController implements vscode.Disposable {
           cancellable: false,
         },
         async () => {
-          this.externalWatcher.suppressVaultEvents(800);
           try {
-            const report = await this.core.refreshQuotas(account.id);
+            const report = await this.runVaultMutation(() =>
+              this.core.refreshQuotas(account.id),
+            );
             refreshItem = report.results.find((r) => r.account_id === account.id);
           } catch (err) {
             this.logError(`Account status check failed for ${account.email}`, err);
-          } finally {
-            this.externalWatcher.suppressVaultEvents(450);
           }
           if (!this.disposed) {
             await this.refreshState(false);
@@ -704,67 +943,123 @@ export class SwitcherController implements vscode.Disposable {
     channel: 'standard' | 'unified' | 'gcp',
     accountId?: string,
   ): Promise<void> {
-    await vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        title: `Antigravity OAuth (${channel}): Waiting for browser authorization…`,
-        cancellable: true,
-      },
-      async (progress, token) => {
-        let authUrlReceived = '';
-        const handle = this.core.startOAuthLogin(channel, accountId, (evt) => {
-          authUrlReceived = evt.auth_url;
-          appendSafeLog(this.output, `[OAuth] Opening authorization URL (${evt.channel})…`);
-          void openExternalUrl(evt.auth_url);
-          progress.report({
-            message: 'Browser opened. Complete sign-in, or use Paste URL if on Remote/SSH.',
+    if (this.disposed) return;
+    if (this.oauthInFlight) {
+      void vscode.window.showInformationMessage('Google OAuth sign-in is already in progress…');
+      return;
+    }
+
+    this.oauthInFlight = true;
+    try {
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: `Antigravity OAuth (${channel}): Waiting for browser authorization…`,
+          cancellable: true,
+        },
+        async (progress, token) => {
+          let authUrlReceived = '';
+          const handle = this.core.startOAuthLogin(channel, accountId, (evt) => {
+            if (this.disposed) return;
+            authUrlReceived = evt.auth_url;
+            appendSafeLog(this.output, `[OAuth] Opening authorization URL (${evt.channel})…`);
+            void openExternalUrl(evt.auth_url);
+            progress.report({
+              message: 'Browser opened. Complete sign-in, or use Paste URL if on Remote/SSH.',
+            });
+
+            void vscode.window
+              .showInformationMessage(
+                'Complete Google sign-in in your browser. Running over Remote/SSH?',
+                'Copy Auth URL',
+                'Paste Callback URL',
+              )
+              .then(async (choice) => {
+                if (this.disposed) return;
+                if (choice === 'Copy Auth URL' && authUrlReceived) {
+                  await writeClipboardText(authUrlReceived);
+                  void vscode.window.showInformationMessage('Authorization URL copied to clipboard.');
+                } else if (choice === 'Paste Callback URL') {
+                  const raw = await vscode.window.showInputBox({
+                    title: 'Paste OAuth Callback URL',
+                    prompt:
+                      'Paste the full http://127.0.0.1:.../oauth-callback?code=...&state=... URL from your browser',
+                    ignoreFocusOut: true,
+                  });
+                  if (raw?.trim()) {
+                    handle.submitManualInput(raw.trim());
+                  }
+                }
+              });
           });
 
-          void vscode.window
-            .showInformationMessage(
-              'Complete Google sign-in in your browser. Running over Remote/SSH?',
-              'Copy Auth URL',
-              'Paste Callback URL',
-            )
-            .then(async (choice) => {
-              if (choice === 'Copy Auth URL' && authUrlReceived) {
-                await writeClipboardText(authUrlReceived);
-                void vscode.window.showInformationMessage('Authorization URL copied to clipboard.');
-              } else if (choice === 'Paste Callback URL') {
-                const raw = await vscode.window.showInputBox({
-                  title: 'Paste OAuth Callback URL',
-                  prompt:
-                    'Paste the full http://127.0.0.1:.../oauth-callback?code=...&state=... URL from your browser',
-                  ignoreFocusOut: true,
-                });
-                if (raw?.trim()) {
-                  handle.submitManualInput(raw.trim());
-                }
-              }
-            });
-        });
+          const cancelSub = token.onCancellationRequested(() => handle.cancel());
 
-        token.onCancellationRequested(() => handle.cancel());
-
-        try {
-          const res = await handle.promise;
-          void vscode.window.showInformationMessage(
-            `${res.created ? 'Added' : 'Updated'} Antigravity account: ${res.account.email} (${res.account.channels.join('+')}).`,
-          );
-          await this.refreshState(true);
-        } catch (err) {
-          if (!token.isCancellationRequested) {
-            this.handleCommandError('OAuth login failed', err);
+          try {
+            const res = await this.runVaultMutation(() => handle.promise);
+            if (this.disposed) return;
+            void vscode.window.showInformationMessage(
+              `${res.created ? 'Added' : 'Updated'} Antigravity account: ${res.account.email} (${res.account.channels.join('+')}).`,
+            );
+            await this.refreshState(true);
+          } catch (err) {
+            if (!token.isCancellationRequested && !this.disposed) {
+              this.handleCommandError('OAuth login failed', err);
+            }
+          } finally {
+            cancelSub.dispose();
           }
-        }
-      },
-    );
+        },
+      );
+    } finally {
+      this.oauthInFlight = false;
+    }
   }
 
   public openActivityExplorer(): void {
     this.explorer.show(this.buildSnapshot());
     if (!this.lastActivity) {
       void this.refreshActivity(this.currentActivityRange, false);
+    }
+  }
+
+  public async exportActivity(format: 'csv' | 'json'): Promise<void> {
+    if (this.disposed) return;
+    const activity =
+      this.lastActivity ?? this.activityService.getCachedSummary(this.currentActivityRange, false);
+    if (!activity || (activity.totalTokens === 0 && activity.apiTurns === 0)) {
+      void vscode.window.showInformationMessage(
+        'No activity data available to export for the selected time range.',
+      );
+      return;
+    }
+
+    const defaultDir = this.config.getWorkspaceDir() || os.homedir();
+    const defaultName = `antigravity-activity-${activity.range}.${format}`;
+    const target = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.file(path.join(defaultDir, defaultName)),
+      filters: format === 'csv' ? { CSV: ['csv'] } : { JSON: ['json'] },
+    });
+    if (!target || this.disposed) return;
+
+    const content =
+      format === 'csv' ? buildActivityExportCsv(activity) : buildActivityExportJson(activity);
+    const outPath = target.fsPath;
+    const tmpPath = `${outPath}.tmp.${process.pid}.${Date.now()}.${++exportWriteSeq}`;
+    try {
+      await fs.mkdir(path.dirname(outPath), { recursive: true });
+      await fs.writeFile(tmpPath, content, 'utf8');
+      await fs.rename(tmpPath, outPath);
+      appendSafeLog(
+        this.output,
+        `[Activity] Exported ${format.toUpperCase()} (${activity.range}) to ${outPath}`,
+      );
+      void vscode.window.showInformationMessage(
+        `Exported Activity & Cost report (${format.toUpperCase()}) to ${outPath}.`,
+      );
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => undefined);
+      this.handleCommandError(`Export activity (${format.toUpperCase()}) failed`, err);
     }
   }
 
@@ -807,6 +1102,12 @@ export class SwitcherController implements vscode.Disposable {
       }
       void this.evaluateImmediateAutoSwitchPolicy();
     }
+    if (e.affectsConfiguration('antigravitySwitcher.statusBarPool')) {
+      this.statusBar.setStatusBarPool(this.config.getStatusBarPool());
+    }
+    if (e.affectsConfiguration('antigravitySwitcher.accountLabels')) {
+      this.pushSnapshots(true);
+    }
     if (e.affectsConfiguration('antigravitySwitcher.modelPricing')) {
       this.activityService.updateUserPricing(this.config.getModelPricing());
       if (this.lastActivity) {
@@ -844,11 +1145,9 @@ export class SwitcherController implements vscode.Disposable {
       this.schedulePolling();
 
       if (this.config.isAutoCaptureOnStartupEnabled()) {
-        this.externalWatcher.suppressVaultEvents(2_000);
         try {
-          const cap = await this.core.captureCurrent(true);
+          const cap = await this.runVaultMutation(() => this.core.captureCurrent(true));
           if (this.disposed) return;
-          this.externalWatcher.suppressVaultEvents(1_500);
           if (cap.captured.length > 0) {
             appendSafeLog(
               this.output,
@@ -862,7 +1161,7 @@ export class SwitcherController implements vscode.Disposable {
       }
 
       if (this.disposed) return;
-      await this.refreshState(true);
+      await this.refreshState(true, undefined, true);
       if (this.disposed) return;
       void this.refreshActivity(this.currentActivityRange, false);
     } catch (err) {
@@ -880,22 +1179,129 @@ export class SwitcherController implements vscode.Disposable {
   public handleCommandError(prefix: string, err: unknown): void {
     this.logError(prefix, err);
     const msg = redactSecrets(errorMessage(err));
-    void vscode.window.showErrorMessage(`${prefix}: ${msg}`, 'Show Output').then((btn) => {
-      if (btn === 'Show Output') this.output.show(true);
+    void Promise.resolve(
+      vscode.window.showErrorMessage(`${prefix}: ${msg}`, 'Copy Diagnostics', 'Show Output'),
+    ).then((btn) => {
+      if (btn === 'Copy Diagnostics') {
+        void vscode.commands.executeCommand('antigravitySwitcher.copyDiagnostics');
+      } else if (btn === 'Show Output') {
+        this.output.show(true);
+      }
     });
+  }
+
+  public async buildDiagnosticReport(extensionVersion = 'unknown'): Promise<string> {
+    const [pingRes, listRes, hubRes] = await Promise.all([
+      typeof this.core.ping === 'function'
+        ? this.core.ping(false).catch(() => null)
+        : Promise.resolve(null),
+      this.lastList
+        ? Promise.resolve(this.lastList)
+        : typeof this.core.list === 'function'
+          ? this.core.list().catch(() => null)
+          : Promise.resolve(null),
+      this.lastHubStatus
+        ? Promise.resolve(this.lastHubStatus)
+        : typeof this.core.hubStatus === 'function'
+          ? this.core.hubStatus(this.config.getWorkspaceDir()).catch(() => null)
+          : Promise.resolve(null),
+    ]);
+
+    const accounts = listRes?.accounts ?? [];
+    const totalAccounts = accounts.length;
+    const blockedAccounts = accounts.filter((a) =>
+      Boolean(a.disabled || a.banned || a.validation_blocked || a.quota?.is_forbidden),
+    ).length;
+    const healthyAccounts = Math.max(0, totalAccounts - blockedAccounts);
+
+    const clients = listRes?.clients;
+    const runningClients: string[] = [];
+    if (clients?.ide?.running) runningClients.push('ide');
+    if (clients?.classic?.running) runningClients.push('desktop');
+    if (clients?.agy?.running) runningClients.push('agy');
+
+    const hubCount = hubRes?.hubs?.length ?? 0;
+    const runningCascades = hubRes?.running_cascades?.length ?? 0;
+    const autoCfg = this.config.getAutoSwitchConfig();
+    const statusBarPool = this.config.getStatusBarPool();
+    const pollSeconds = Math.round(this.config.getPollIntervalMs() / 1000);
+    const syncWsl = this.config.getSyncWsl();
+    const cliSharedServer = this.config.getCliAutoEnableSharedServer();
+    const remoteName = vscode.env.remoteName || 'local';
+    const hostVersion = typeof vscode.version === 'string' && vscode.version ? vscode.version : 'unknown';
+    const coreSummary = pingRes
+      ? `v${pingRes.version} (${pingRes.os}/${pingRes.arch})`
+      : 'unavailable';
+
+    const recentLogs = getRecentDiagnosticLogs(40);
+    const logBlock =
+      recentLogs.length > 0 ? recentLogs.join('\n') : '(no recent diagnostic log entries)';
+
+    const rawReport = [
+      '### AG Account Switcher — Redacted Diagnostic Report',
+      '',
+      '- **OS / Arch:** `' + `${process.platform} (${process.arch}) · ${os.release()}` + '`',
+      '- **Host Editor:** `' + `${vscode.env.appName} ${hostVersion}` + '`',
+      '- **Remote:** `' + remoteName + '`',
+      '- **Extension / Core:** `' + `v${extensionVersion}` + '` / `' + coreSummary + '`',
+      '- **Vault Accounts (anonymized):** `total=' +
+        totalAccounts +
+        ', healthy=' +
+        healthyAccounts +
+        ', blocked=' +
+        blockedAccounts +
+        '`',
+      '- **Live Clients & Hubs:** `runningClients=' +
+        runningClients.length +
+        ' (' +
+        (runningClients.length > 0 ? runningClients.join(', ') : 'none') +
+        '), hubs=' +
+        hubCount +
+        ', runningCascades=' +
+        runningCascades +
+        '`',
+      '- **Active Settings:** `' +
+        `autoSwitchEnabled=${autoCfg.enabled}, autoSwitchPool=${autoCfg.pool}, statusBarPool=${statusBarPool}, quotaAlertThreshold=${autoCfg.threshold}, pollIntervalSeconds=${pollSeconds}, syncWsl=${syncWsl}, cliAutoEnableSharedServer=${cliSharedServer}` +
+        '`',
+      '',
+      '#### Recent Logs (last ' + recentLogs.length + ' lines, redacted)',
+      '```text',
+      logBlock,
+      '```',
+    ].join('\n');
+
+    const workspaceDirs = (vscode.workspace.workspaceFolders ?? [])
+      .map((f) => f.uri.fsPath)
+      .filter(Boolean);
+    const primaryWs = this.config.getWorkspaceDir();
+    if (primaryWs && !workspaceDirs.includes(primaryWs)) {
+      workspaceDirs.push(primaryWs);
+    }
+
+    return redactDiagnosticReport(rawReport, { workspaceDirs });
   }
 
   private schedulePolling(): void {
     if (this.pollTimer) {
-      clearInterval(this.pollTimer);
+      clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
     }
     if (this.disposed) return;
-    this.pollTimer = setInterval(() => {
-      if (!this.isBusy && !this.disposed) {
-        void this.refreshState(true);
-      }
-    }, this.config.getPollIntervalMs());
+    const delayMs = computeJitteredPollDelayMs(this.config.getPollIntervalMs());
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = undefined;
+      if (this.disposed) return;
+      const runTick = async () => {
+        if (!this.isBusy && !this.disposed) {
+          await this.refreshState(true, undefined, true);
+        }
+      };
+      void runTick().finally(() => {
+        if (!this.disposed) {
+          this.schedulePolling();
+        }
+      });
+    }, delayMs);
   }
 
   private async evaluateImmediateAutoSwitchPolicy(): Promise<void> {
@@ -929,6 +1335,7 @@ export class SwitcherController implements vscode.Disposable {
     this.autoCheckInFlight = true;
     this.autoCheckPending = false;
     try {
+      const startEpoch = this.vaultMutationEpoch;
       const cfg = this.config.getAutoSwitchConfig();
       const liveActivePct = resolveLiveActivePoolPct(
         active,
@@ -952,6 +1359,16 @@ export class SwitcherController implements vscode.Disposable {
 
       if (this.disposed || this.isBusy) return;
 
+      const latestCfg = this.config.getAutoSwitchConfig();
+      if (
+        this.vaultMutationEpoch !== startEpoch ||
+        latestCfg.threshold !== cfg.threshold ||
+        latestCfg.pool !== cfg.pool
+      ) {
+        this.autoCheckPending = true;
+        return;
+      }
+
       const activeUnhealthy = Boolean(
         active.disabled ||
           active.banned ||
@@ -959,7 +1376,7 @@ export class SwitcherController implements vscode.Disposable {
           active.quota?.is_forbidden,
       );
 
-      if (!activeUnhealthy && rec.active_pct != null && rec.active_pct > cfg.threshold) {
+      if (!activeUnhealthy && rec.active_pct != null && rec.active_pct > latestCfg.threshold) {
         const existingMutes = this.config.getMuteMap();
         if (active.id in existingMutes) {
           await this.config.saveMuteMap(withoutMutedAccount(existingMutes, active.id));
@@ -971,10 +1388,10 @@ export class SwitcherController implements vscode.Disposable {
         return;
       }
 
-      const bestAlternative = state.accounts.find((a) => a.id === rec.candidate_id);
+      const liveList = this.lastList ?? state;
+      const bestAlternative = liveList.accounts.find((a) => a.id === rec.candidate_id);
       if (!bestAlternative) return;
 
-      const latestCfg = this.config.getAutoSwitchConfig();
       if (latestCfg.enabled) {
         if (Date.now() - this.lastAutoSwitchAt < AUTO_SWITCH_COOLDOWN_MS) return;
         this.lastAutoSwitchAt = Date.now();
@@ -1001,7 +1418,9 @@ export class SwitcherController implements vscode.Disposable {
       ).then(async (picked) => {
         if (this.disposed || this.isBusy) return;
         if (picked === actionLabel) {
-          await this.runSwitch(bestAlternative, false);
+          const liveTarget = this.findAccount(bestAlternative.id);
+          if (!liveTarget) return;
+          await this.runSwitch(liveTarget, false);
         } else if (picked === muteLabel) {
           await this.config.saveMuteMap(withMutedAccount(this.config.getMuteMap(), active));
           appendSafeLog(
@@ -1020,28 +1439,31 @@ export class SwitcherController implements vscode.Disposable {
   }
 
   private async handleExternalSync(evt: ExternalSyncEvent): Promise<void> {
-    if (this.isBusy) return;
+    if (this.disposed || this.isBusy) return;
     if (evt.changedTargets.includes('ide')) this.preferredDisplayTarget = 'ide';
     else if (evt.changedTargets.includes('agy')) this.preferredDisplayTarget = 'agy';
     else if (evt.changedTargets.includes('classic')) this.preferredDisplayTarget = 'classic';
 
     const listBeforeCapture = await this.refreshState(false);
+    if (this.disposed || this.isBusy) return;
 
     if (evt.hasUncapturedActive && this.config.isAutoCaptureOnStartupEnabled()) {
-      this.externalWatcher.suppressVaultEvents(2_000);
       try {
-        const cap = await this.core.captureCurrent(true);
-        this.externalWatcher.suppressVaultEvents(1_500);
+        const cap = await this.runVaultMutation(() => this.core.captureCurrent(true));
+        if (this.disposed || this.isBusy) return;
         if (cap.captured.length > 0) {
           const emails = [...new Set(cap.captured.map((c) => c.email))].join(', ');
           appendSafeLog(this.output, `[LiveSync] Auto-captured external account(s): ${emails}`);
-          await this.refreshState(true, cap.captured[0]?.account_id);
+          const uniqueIds = [...new Set(cap.captured.map((c) => c.account_id).filter(Boolean))];
+          await this.refreshState(true, uniqueIds.length === 1 ? uniqueIds[0] : undefined);
           return;
         }
       } catch (err) {
         this.logError('Live external auto-capture failed', err);
       }
     }
+
+    if (this.disposed || this.isBusy) return;
 
     if (listBeforeCapture && evt.changedTargets.length > 0) {
       const newlyActive = pickPrimaryActiveAccount(
@@ -1061,13 +1483,12 @@ export class SwitcherController implements vscode.Disposable {
 
   private pickServerInfo(hs: HubStatusResponse | null): ServerInfo | null {
     if (!hs || hs.hubs.length === 0) return null;
-    const wsNorm = this.config.getWorkspaceDir()?.replace(/\\/g, '/').toLowerCase();
+    const wsDir = this.config.getWorkspaceDir();
+    const wsNorm = normalizeWorkspacePath(wsDir);
     const matched =
       (wsNorm
-        ? hs.hubs.find((h) => {
-            const d = h.workspace_dir?.replace(/\\/g, '/').toLowerCase();
-            return Boolean(d && (d === wsNorm || d.startsWith(wsNorm) || wsNorm.startsWith(d)));
-          })
+        ? hs.hubs.find((h) => normalizeWorkspacePath(h.workspace_dir) === wsNorm) ??
+          hs.hubs.find((h) => isWorkspacePathMatch(h.workspace_dir, wsDir))
         : undefined) ?? hs.hubs[0];
     return {
       port: matched.port,
@@ -1081,7 +1502,7 @@ export class SwitcherController implements vscode.Disposable {
     this.disposed = true;
     this.verifyInFlight.clear();
     if (this.pollTimer) {
-      clearInterval(this.pollTimer);
+      clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
     }
     if (this.reconnectVerifyTimer) {
@@ -1131,17 +1552,31 @@ export function resolvePreferredOAuthChannel(
   return 'standard';
 }
 
+export function normalizeWorkspacePath(raw?: string | null): string {
+  if (!raw) return '';
+  let norm = raw.trim().replace(/\\/g, '/').toLowerCase();
+  while (norm.length > 1 && norm.endsWith('/') && !/^[a-z]:\/$/.test(norm)) {
+    norm = norm.slice(0, -1);
+  }
+  return norm;
+}
+
+export function isWorkspacePathMatch(aRaw?: string | null, bRaw?: string | null): boolean {
+  const a = normalizeWorkspacePath(aRaw);
+  const b = normalizeWorkspacePath(bRaw);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const aPrefix = a.endsWith('/') ? a : `${a}/`;
+  const bPrefix = b.endsWith('/') ? b : `${b}/`;
+  return a.startsWith(bPrefix) || b.startsWith(aPrefix);
+}
+
 export function looksLikeOAuthTokenRefreshFailure(errorText?: string | null): boolean {
   if (!errorText) return false;
+  if (isTerminalOAuthRefreshReason(errorText)) return true;
   const lower = errorText.toLowerCase();
   return (
-    lower.includes('invalid_grant') ||
-    lower.includes('token has been expired or revoked') ||
     lower.includes('token refresh failed') ||
-    lower.includes('unauthorized_client') ||
-    lower.includes('invalid_client') ||
-    lower.includes('token endpoint rejected grant (400)') ||
-    lower.includes('token endpoint rejected grant (401)') ||
     lower.includes('http 400') ||
     lower.includes('http 401')
   );

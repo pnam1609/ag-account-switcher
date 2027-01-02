@@ -58,6 +58,10 @@
   --ag-positive: var(--vscode-charts-green, var(--vscode-testing-iconPassed));
   --ag-hero-bg: color-mix(in srgb, var(--vscode-testing-iconPassed) 4%, var(--ag-bg-card-active));
   --ag-hero-border: color-mix(in srgb, var(--vscode-testing-iconPassed) 36%, var(--ag-border-strong));
+  --ag-hero-blocked-bg: color-mix(in srgb, var(--ag-error) 5%, var(--ag-bg-card-active));
+  --ag-hero-blocked-border: color-mix(in srgb, var(--ag-error) 42%, var(--ag-border-strong));
+  --ag-standby-blocked-border: color-mix(in srgb, var(--ag-error) 36%, var(--ag-border-subtle));
+  --ag-standby-blocked-hover-border: color-mix(in srgb, var(--ag-error) 52%, var(--ag-border-strong));
   --ag-tier-ultra: var(--vscode-charts-purple, var(--vscode-textLink-foreground));
   --ag-tier-pro: var(--vscode-charts-blue, var(--vscode-textLink-foreground));
   --ag-tier-plus: var(--vscode-charts-green, var(--vscode-testing-iconPassed));
@@ -136,7 +140,8 @@ body.vscode-high-contrast-light {
 }
 
 button,
-select {
+select,
+input {
   font-family: inherit;
   color: inherit;
 }
@@ -532,6 +537,11 @@ body.ag-theme-recalc {
   padding: 11px 11px 12px;
 }
 
+.hero-card.is-blocked {
+  background: var(--ag-hero-blocked-bg);
+  border-color: var(--ag-hero-blocked-border);
+}
+
 .hero-header {
   display: flex;
   align-items: center;
@@ -551,6 +561,29 @@ body.ag-theme-recalc {
   background: var(--ag-error);
 }
 
+.acct-identity {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  line-height: 1.25;
+}
+
+.acct-label {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ag-fg-primary);
+}
+
+.hero-label {
+  font-size: 12px;
+}
+
 .acct-email {
   min-width: 0;
   overflow: hidden;
@@ -561,10 +594,23 @@ body.ag-theme-recalc {
   color: var(--ag-fg-primary);
 }
 
+.acct-email.is-sub {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--ag-fg-muted);
+}
+
 .hero-email {
   flex: 1 1 auto;
   font-size: 12px;
   font-weight: 600;
+}
+
+.hero-email.is-sub {
+  flex: 0 1 auto;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--ag-fg-muted);
 }
 
 .tier-pill {
@@ -820,6 +866,12 @@ body.ag-theme-recalc {
   background: var(--ag-warn);
 }
 
+.pool-gemini .bar-fill.is-depleted,
+.pool-claude .bar-fill.is-depleted,
+.bar-fill.is-depleted {
+  background: var(--ag-error);
+}
+
 .meter-pct {
   font-size: 10.5px;
   font-family: var(--ag-font-mono);
@@ -846,6 +898,12 @@ body.ag-theme-recalc {
 .meter-reset.is-low,
 .fold-meta.is-low {
   color: var(--ag-warn);
+}
+
+.meter-pct.is-depleted,
+.meter-reset.is-depleted,
+.fold-meta.is-depleted {
+  color: var(--ag-error);
 }
 
 .hero-status-line {
@@ -934,6 +992,59 @@ body.ag-theme-recalc {
   gap: 6px;
 }
 
+.standby-filter-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  width: 100%;
+}
+
+.standby-filter-input {
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 24px 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ag-border-subtle);
+  background: var(--vscode-input-background, var(--ag-bg-recessed));
+  color: var(--vscode-input-foreground, var(--ag-fg-primary));
+  font-size: 11px;
+  line-height: 1.2;
+  transition: border-color 140ms ease;
+}
+
+.standby-filter-input::placeholder {
+  color: var(--vscode-input-placeholderForeground, var(--ag-fg-muted));
+}
+
+.standby-filter-input:hover {
+  border-color: var(--ag-border-strong);
+}
+
+.standby-filter-input:focus {
+  outline: none;
+  border-color: var(--ag-focus);
+}
+
+.standby-filter-clear {
+  position: absolute;
+  right: 2px;
+  width: 20px;
+  height: 20px;
+}
+
+.standby-filter-empty {
+  padding: 10px 8px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--ag-fg-muted);
+  border-radius: 8px;
+  border: 1px solid var(--ag-border-subtle);
+  background: var(--ag-bg-card);
+}
+
 .section-hdr {
   display: flex;
   align-items: center;
@@ -968,6 +1079,14 @@ body.ag-theme-recalc {
   border-color: var(--ag-border-strong);
 }
 
+.standby-card.is-blocked {
+  border-color: var(--ag-standby-blocked-border);
+}
+
+.standby-card.is-blocked:hover {
+  border-color: var(--ag-standby-blocked-hover-border);
+}
+
 .standby-top {
   display: flex;
   align-items: center;
@@ -982,6 +1101,7 @@ body.ag-theme-recalc {
   gap: 5px;
   flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
   padding: 2px 2px 2px 0;
   border: 1px solid transparent;
   border-radius: 4px;
@@ -1202,6 +1322,41 @@ body.ag-theme-recalc {
   border-color: var(--ag-border-strong);
 }
 
+.em-utility-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 4px;
+  margin-top: 10px;
+  max-width: 100%;
+}
+
+.em-link-btn {
+  appearance: none;
+  padding: 2px 5px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-textLink-foreground, var(--ag-fg-muted));
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.em-link-btn:not(:disabled):hover {
+  background: var(--ag-hover);
+  color: var(--vscode-textLink-activeForeground, var(--ag-fg-primary));
+  text-decoration: underline;
+}
+
+.em-link-sep {
+  color: var(--ag-fg-muted);
+  font-size: 10.5px;
+  user-select: none;
+}
+
 /* ─── Activity View (Sidebar Tab 2 & Shared Explorer Primitives) ─── */
 
 .activity-range-bar {
@@ -1329,6 +1484,10 @@ body.ag-theme-recalc {
 }
 
 /* Soft Semantic Vertical Bar Chart */
+.chart-card {
+  overflow: hidden;
+}
+
 .vol-bars {
   display: grid;
   grid-auto-flow: column;
@@ -1341,12 +1500,28 @@ body.ag-theme-recalc {
   gap: 3px;
 }
 
+.vol-bars.is-ultra-dense {
+  gap: 2px;
+}
+
 .vol-col {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 5px;
   min-width: 0;
+}
+
+.vol-col:first-child {
+  align-items: flex-start;
+}
+
+.vol-col:last-child {
+  align-items: flex-end;
+}
+
+.vol-col:only-child {
+  align-items: center;
 }
 
 .vol-well {
@@ -1644,6 +1819,10 @@ body.ag-theme-recalc {
     gap: 4px;
   }
 
+  .standby-card.is-pending .tier-pill {
+    display: none;
+  }
+
   .standby-actions {
     gap: 3px;
   }
@@ -1686,6 +1865,7 @@ body.ag-theme-recalc {
 :is(
   button,
   select,
+  input,
   summary,
   [tabindex]
 ):focus-visible {
@@ -1703,6 +1883,10 @@ body.vscode-high-contrast .ag-root {
   --ag-border-strong: var(--vscode-contrastBorder, var(--vscode-widget-border));
   --ag-hero-bg: var(--vscode-editor-background);
   --ag-hero-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-hero-blocked-bg: var(--vscode-editor-background);
+  --ag-hero-blocked-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-standby-blocked-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-standby-blocked-hover-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
   --ag-tier-default-bg: transparent;
   --ag-tier-ultra-bg: transparent;
   --ag-tier-pro-bg: transparent;
@@ -1726,6 +1910,10 @@ body.vscode-high-contrast-light .ag-root {
   --ag-border-strong: var(--vscode-contrastBorder, var(--vscode-widget-border));
   --ag-hero-bg: var(--vscode-editor-background);
   --ag-hero-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-hero-blocked-bg: var(--vscode-editor-background);
+  --ag-hero-blocked-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-standby-blocked-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
+  --ag-standby-blocked-hover-border: var(--vscode-contrastBorder, var(--vscode-widget-border));
   --ag-tier-default-bg: transparent;
   --ag-tier-ultra-bg: transparent;
   --ag-tier-pro-bg: transparent;
@@ -1770,6 +1958,8 @@ body.vscode-high-contrast
     .card-menu,
     .hero-card,
     .standby-card,
+    .standby-filter-input,
+    .standby-filter-empty,
     .empty-state,
     .kpi-card,
     .panel-card,
@@ -1785,6 +1975,7 @@ body.vscode-high-contrast
     .card-icon-btn,
     .swap-btn,
     .pill-btn,
+    .btn-primary,
     .btn-quiet
   ),
 body.vscode-high-contrast-light
@@ -1795,6 +1986,8 @@ body.vscode-high-contrast-light
     .card-menu,
     .hero-card,
     .standby-card,
+    .standby-filter-input,
+    .standby-filter-empty,
     .empty-state,
     .kpi-card,
     .panel-card,
@@ -1810,6 +2003,7 @@ body.vscode-high-contrast-light
     .card-icon-btn,
     .swap-btn,
     .pill-btn,
+    .btn-primary,
     .btn-quiet
   ) {
   box-shadow: none;
@@ -1830,6 +2024,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light)
     .pill-btn,
     .btn-primary,
     .btn-quiet,
+    .em-link-btn,
     .range-chip,
     .overflow-link-btn,
     .explorer-cta,
@@ -1861,6 +2056,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light)
   :is(
     button,
     select,
+    input,
     summary,
     [tabindex]
   ):focus-visible {

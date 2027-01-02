@@ -1,7 +1,9 @@
 use ag_switcher_core::activity;
 use ag_switcher_core::auth;
-use ag_switcher_core::domain::GrantTrack;
-use ag_switcher_core::policy::{select_failover_candidate_with_live_pct, MonitoredQuotaPool};
+use ag_switcher_core::domain::{AccountProfile, GrantTrack};
+use ag_switcher_core::policy::{
+    select_failover_candidate, select_failover_candidate_with_live_pct, MonitoredQuotaPool,
+};
 use ag_switcher_core::protocol::{
     AccountView, CopyTokenResponse, ListResponse, PingResponse, ResponseEnvelope,
 };
@@ -10,12 +12,14 @@ use ag_switcher_core::targets;
 use ag_switcher_core::telemetry;
 use ag_switcher_core::utils::clipboard::{copy_account_token_with_sink, copy_text_to_clipboard};
 use ag_switcher_core::utils::redact::redact_secrets;
-use ag_switcher_core::vault::Vault;
-use serde::Serialize;
-use std::io::{Read, Write};
-use std::path::Path;
+use ag_switcher_core::vault::cipher::BackupPassphrase;
+use ag_switcher_core::vault::{ArchiveError, Vault};
+use serde::{Deserialize, Serialize};
+use std::io::{IsTerminal, Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 fn main() -> ExitCode {
     init_logging();
@@ -23,7 +27,7 @@ fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let json_mode = raw_args.iter().any(|a| a == "--json");
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
@@ -81,8 +85,8 @@ async fn async_main(raw_args: &[String], json_mode: bool) -> ExitCode {
         "capture" => handle_capture(cmd_args, json_mode).await,
         "switch" => handle_switch(cmd_args, json_mode).await,
         "quota" => handle_quota(cmd_args, json_mode).await,
-        "export-backup" => handle_export_backup(cmd_args, json_mode),
-        "import-backup" => handle_import_backup(cmd_args, json_mode),
+        "export-backup" => handle_export_backup(cmd_args, json_mode).await,
+        "import-backup" => handle_import_backup(cmd_args, json_mode).await,
         other => emit_error(
             json_mode,
             "UNKNOWN_COMMAND",
@@ -636,11 +640,62 @@ fn handle_conv_catalog(json_mode: bool) -> ExitCode {
     }
 }
 
+fn extract_switch_target_selector<'a>(args: &'a [&'a str]) -> Result<Option<&'a str>, String> {
+    match lookup_flag_value(args, "--id") {
+        FlagValue::Present(val) => return Ok(Some(val)),
+        FlagValue::MissingValue => {
+            return Err("Missing value for --id <account_id|email>".to_string());
+        }
+        FlagValue::Absent => {}
+    }
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx];
+        if matches!(arg, "--host-pid" | "--threshold" | "--pool" | "--min-gain") {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return Ok(Some(arg));
+    }
+    Ok(None)
+}
+
+fn resolve_switch_account_id(
+    profiles: &[AccountProfile],
+    selector: &str,
+) -> Result<String, String> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err("Missing account ID or email.".to_string());
+    }
+    if let Some(exact_id) = profiles.iter().find(|p| p.id == trimmed) {
+        return Ok(exact_id.id.clone());
+    }
+    let email_matches: Vec<&AccountProfile> = profiles
+        .iter()
+        .filter(|p| p.email.eq_ignore_ascii_case(trimmed))
+        .collect();
+    match email_matches.as_slice() {
+        [single] => Ok(single.id.clone()),
+        [] => Err(format!("Account '{}' not found by ID or email.", trimmed)),
+        many => {
+            let ids: Vec<&str> = many.iter().map(|p| p.id.as_str()).collect();
+            Err(format!(
+                "Ambiguous email '{}': matched {} accounts ({}). Specify the exact account ID instead.",
+                trimmed,
+                many.len(),
+                ids.join(", ")
+            ))
+        }
+    }
+}
+
 async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
-    let id = match required_flag_or_positional(args, "--id", "<account_id>") {
-        Ok(id) => id,
-        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
-    };
     if args
         .iter()
         .any(|&a| a == "--targets" || a.starts_with("--targets="))
@@ -674,15 +729,112 @@ async fn handle_switch(args: &[&str], json_mode: bool) -> ExitCode {
             );
         }
     };
+    let pool_arg = match optional_flag_value(args, "--pool") {
+        Ok(v) => v,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
+    let threshold: i32 = match lookup_flag_value(args, "--threshold") {
+        FlagValue::Absent => 5,
+        FlagValue::Present(raw) => match raw.parse::<i32>() {
+            Ok(val) => val.clamp(0, 100),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --threshold (expected integer 0..100)",
+                );
+            }
+        },
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --threshold (expected integer 0..100)",
+            );
+        }
+    };
+    let min_gain: i32 = match lookup_flag_value(args, "--min-gain") {
+        FlagValue::Absent => 10,
+        FlagValue::Present(raw) => match raw.parse::<i32>() {
+            Ok(val) => val.clamp(0, 100),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --min-gain (expected integer 0..100)",
+                );
+            }
+        },
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --min-gain (expected integer 0..100)",
+            );
+        }
+    };
+
+    let target_selector = match extract_switch_target_selector(args) {
+        Ok(sel) => sel,
+        Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
+    };
+    if target_selector.is_none() && !is_auto {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "Missing required --id <account_id|email> (or pass --auto)",
+        );
+    }
 
     let vault = match Vault::open_default() {
         Ok(v) => v,
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
     };
 
+    let resolved_id = if let Some(selector) = target_selector {
+        let profiles = match vault.list_accounts() {
+            Ok(list) => list,
+            Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
+        };
+        // Exact profile ID matches go straight through (keeping Extension Host `--id <id> --auto`
+        // semantics 100% unchanged); otherwise resolve exact case-insensitive email match.
+        match resolve_switch_account_id(&profiles, selector) {
+            Ok(id) => id,
+            Err(msg) => return emit_error(json_mode, "SWITCH_FAILED", &msg),
+        }
+    } else {
+        // Standalone `ag-switcher-core switch --auto` (without `--id`): evaluate failover policy
+        // (defaults: threshold 5, pool Any, min_gain 10, excluding current active account).
+        let profiles = match vault.list_accounts() {
+            Ok(list) => list,
+            Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
+        };
+        let tombstones = vault.suppressed_fingerprints();
+        let clients = targets::detect_clients_status_with_profiles(&profiles, &tombstones);
+        let active_id = clients
+            .ide
+            .active_account_id
+            .or(clients.classic.active_account_id)
+            .or(clients.agy.active_account_id)
+            .or_else(|| vault.last_active_account_id());
+        let pool = MonitoredQuotaPool::from_arg(pool_arg);
+        let rec =
+            select_failover_candidate(&profiles, active_id.as_deref(), &pool, threshold, min_gain);
+        match (rec.should_switch, rec.candidate_id) {
+            (true, Some(cand_id)) => cand_id,
+            _ => {
+                return emit_error(
+                    json_mode,
+                    "NO_FAILOVER_CANDIDATE",
+                    &format!("Auto-switch skipped: {}", rec.reason),
+                );
+            }
+        }
+    };
+
     match targets::execute_account_switch_with_options(
         &vault,
-        id,
+        &resolved_id,
         sync_wsl,
         is_auto,
         initiator_host_pid,
@@ -708,11 +860,87 @@ async fn handle_quota(args: &[&str], json_mode: bool) -> ExitCode {
         Ok(v) => v,
         Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
+    let passive = args.contains(&"--passive");
+    let poll_interval_secs: u64 = match lookup_flag_value(args, "--poll-interval") {
+        FlagValue::Absent => 60,
+        FlagValue::Present(raw) => match raw.parse::<u64>() {
+            Ok(val) => val.clamp(30, 3600),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --poll-interval (expected integer 30..3600)",
+                );
+            }
+        },
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --poll-interval (expected integer 30..3600)",
+            );
+        }
+    };
+    let failover_threshold_pct: i32 = match lookup_flag_value(args, "--threshold") {
+        FlagValue::Absent => 5,
+        FlagValue::Present(raw) => match raw.parse::<i32>() {
+            Ok(val) => val.clamp(0, 50),
+            Err(_) => {
+                return emit_error(
+                    json_mode,
+                    "INVALID_ARGS",
+                    "Invalid --threshold (expected integer 0..50)",
+                );
+            }
+        },
+        FlagValue::MissingValue => {
+            return emit_error(
+                json_mode,
+                "INVALID_ARGS",
+                "Missing value for --threshold (expected integer 0..50)",
+            );
+        }
+    };
+
+    // Reject unknown flags on `quota`
+    let mut skip_next = false;
+    for &arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(arg, "--id" | "--poll-interval" | "--threshold") {
+            skip_next = true;
+            continue;
+        }
+        if arg == "--passive"
+            || arg.starts_with("--id=")
+            || arg.starts_with("--poll-interval=")
+            || arg.starts_with("--threshold=")
+        {
+            continue;
+        }
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            &format!(
+                "Unknown quota option '{}'. Supported: --id <id> --passive --poll-interval <secs> --threshold <pct>",
+                arg
+            ),
+        );
+    }
+
     let vault = match Vault::open_default() {
         Ok(v) => v,
         Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
     };
-    match telemetry::refresh_vault_quotas(&vault, target_id).await {
+    let options = telemetry::QuotaRefreshOptions {
+        passive,
+        poll_interval_secs,
+        active_account_id: None,
+        failover_threshold_pct,
+    };
+    match telemetry::refresh_vault_quotas_with_options(&vault, target_id, &options).await {
         Ok(report) => emit_ok(json_mode, &report, |r| {
             if r.results.is_empty() {
                 "No accounts to refresh.".to_string()
@@ -720,9 +948,10 @@ async fn handle_quota(args: &[&str], json_mode: bool) -> ExitCode {
                 r.results
                     .iter()
                     .map(|item| {
+                        let cached_suffix = if item.cached { " [cached]" } else { "" };
                         if item.ok {
                             format!(
-                                "- {}: Claude {}% | Gemini {}%{}",
+                                "- {}: Claude {}% | Gemini {}%{}{}",
                                 item.email,
                                 item.claude_pct
                                     .map(|v| v.to_string())
@@ -733,13 +962,15 @@ async fn handle_quota(args: &[&str], json_mode: bool) -> ExitCode {
                                 item.subscription_tier
                                     .as_deref()
                                     .map(|t| format!(" ({})", t))
-                                    .unwrap_or_default()
+                                    .unwrap_or_default(),
+                                cached_suffix
                             )
                         } else {
                             format!(
-                                "- {}: ERROR ({})",
+                                "- {}: ERROR ({}){}",
                                 item.email,
-                                item.error.as_deref().unwrap_or("unknown")
+                                item.error.as_deref().unwrap_or("unknown"),
+                                cached_suffix
                             )
                         }
                     })
@@ -783,40 +1014,138 @@ fn handle_copy_token(args: &[&str], json_mode: bool) -> ExitCode {
     }
 }
 
-fn handle_export_backup(args: &[&str], json_mode: bool) -> ExitCode {
+#[derive(Deserialize)]
+struct StdinPassphrasePayload {
+    passphrase: Option<String>,
+}
+
+fn read_passphrase_from_stdin() -> Result<Option<BackupPassphrase>, String> {
+    if std::io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    const MAX_STDIN_PASSPHRASE_BYTES: u64 = 64 * 1024;
+    let mut raw_bytes = Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .take(MAX_STDIN_PASSPHRASE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("Failed reading passphrase from stdin: {}", e))?;
+    if raw_bytes.len() as u64 > MAX_STDIN_PASSPHRASE_BYTES {
+        return Err("Passphrase payload on stdin exceeds maximum allowed size (64 KiB).".into());
+    }
+    let text = Zeroizing::new(
+        String::from_utf8(std::mem::take(&mut *raw_bytes))
+            .map_err(|_| "Passphrase payload on stdin is not valid UTF-8.".to_string())?,
+    );
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let parsed: StdinPassphrasePayload = serde_json::from_str(text.trim()).map_err(|_| {
+        "Invalid JSON passphrase payload on stdin (expected {\"passphrase\":\"...\"}).".to_string()
+    })?;
+    Ok(parsed.passphrase.map(BackupPassphrase::new))
+}
+
+enum BackupOpError {
+    InvalidArgs(String),
+    Vault(String),
+    Archive(ArchiveError),
+}
+
+async fn handle_export_backup(args: &[&str], json_mode: bool) -> ExitCode {
+    if args
+        .iter()
+        .any(|&a| a == "--passphrase" || a.starts_with("--passphrase="))
+    {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "Passing --passphrase via CLI arguments is disallowed for security; pass {\"passphrase\":\"...\"} via stdin instead.",
+        );
+    }
     let out_path = match required_flag_or_positional(args, "--out", "<path>") {
-        Ok(p) => p,
+        Ok(p) => PathBuf::from(p),
         Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
-    let vault = match Vault::open_default() {
-        Ok(v) => v,
-        Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
-    };
-    match vault.export_archive(Path::new(out_path)) {
+    let result = tokio::task::spawn_blocking(move || {
+        let passphrase = match read_passphrase_from_stdin().map_err(BackupOpError::InvalidArgs)? {
+            Some(pass) => pass,
+            None => BackupPassphrase::new(String::new()),
+        };
+        let vault = Vault::open_default().map_err(BackupOpError::Vault)?;
+        vault
+            .export_archive(&out_path, &passphrase)
+            .map_err(BackupOpError::Archive)
+    })
+    .await
+    .map_err(|e| {
+        BackupOpError::Archive(ArchiveError::IoOrFormat(format!(
+            "Export task failed: {}",
+            e
+        )))
+    })
+    .and_then(|inner| inner);
+    match result {
         Ok(summary) => emit_ok(json_mode, &summary, |s| {
-            format!("Exported {} account(s) to {}", s.count, s.path)
+            format!("Exported {} encrypted account(s) to {}", s.count, s.path)
         }),
-        Err(e) => emit_error(json_mode, "EXPORT_FAILED", &e),
+        Err(BackupOpError::InvalidArgs(msg)) => emit_error(json_mode, "INVALID_ARGS", &msg),
+        Err(BackupOpError::Vault(msg)) => emit_error(json_mode, "VAULT_ERROR", &msg),
+        Err(BackupOpError::Archive(ArchiveError::WeakPassphrase(msg))) => {
+            emit_error(json_mode, "WEAK_PASSPHRASE", &msg)
+        }
+        Err(BackupOpError::Archive(e)) => emit_error(json_mode, "EXPORT_FAILED", e.message()),
     }
 }
 
-fn handle_import_backup(args: &[&str], json_mode: bool) -> ExitCode {
+async fn handle_import_backup(args: &[&str], json_mode: bool) -> ExitCode {
+    if args
+        .iter()
+        .any(|&a| a == "--passphrase" || a.starts_with("--passphrase="))
+    {
+        return emit_error(
+            json_mode,
+            "INVALID_ARGS",
+            "Passing --passphrase via CLI arguments is disallowed for security; pass {\"passphrase\":\"...\"} via stdin instead.",
+        );
+    }
     let in_path = match required_flag_or_positional(args, "--in", "<path>") {
-        Ok(p) => p,
+        Ok(p) => PathBuf::from(p),
         Err(msg) => return emit_error(json_mode, "INVALID_ARGS", &msg),
     };
-    let vault = match Vault::open_default() {
-        Ok(v) => v,
-        Err(e) => return emit_error(json_mode, "VAULT_ERROR", &e),
-    };
-    match vault.import_archive(Path::new(in_path)) {
+    let result = tokio::task::spawn_blocking(move || {
+        let passphrase_opt = read_passphrase_from_stdin().map_err(BackupOpError::InvalidArgs)?;
+        let vault = Vault::open_default().map_err(BackupOpError::Vault)?;
+        vault
+            .import_archive(&in_path, passphrase_opt.as_ref())
+            .map_err(BackupOpError::Archive)
+    })
+    .await
+    .map_err(|e| {
+        BackupOpError::Archive(ArchiveError::IoOrFormat(format!(
+            "Import task failed: {}",
+            e
+        )))
+    })
+    .and_then(|inner| inner);
+    match result {
         Ok(summary) => emit_ok(json_mode, &summary, |s| {
             format!(
                 "Restored {} new, merged {} existing, skipped {} from backup",
                 s.imported, s.merged, s.skipped
             )
         }),
-        Err(e) => emit_error(json_mode, "IMPORT_FAILED", &e),
+        Err(BackupOpError::InvalidArgs(msg)) => emit_error(json_mode, "INVALID_ARGS", &msg),
+        Err(BackupOpError::Vault(msg)) => emit_error(json_mode, "VAULT_ERROR", &msg),
+        Err(BackupOpError::Archive(ArchiveError::PassphraseRequired(msg))) => {
+            emit_error(json_mode, "PASSPHRASE_REQUIRED", &msg)
+        }
+        Err(BackupOpError::Archive(ArchiveError::InvalidPassphrase(msg))) => {
+            emit_error(json_mode, "INVALID_PASSPHRASE", &msg)
+        }
+        Err(BackupOpError::Archive(ArchiveError::WeakPassphrase(msg))) => {
+            emit_error(json_mode, "WEAK_PASSPHRASE", &msg)
+        }
+        Err(BackupOpError::Archive(e)) => emit_error(json_mode, "IMPORT_FAILED", e.message()),
     }
 }
 
@@ -919,13 +1248,109 @@ fn print_help() {
            capture            Capture active account(s) from local IDE / Desktop / Keyring\n\
            oauth-login        Authenticate via Google OAuth PKCE (Standard / Unified / GCP)\n\
            add-token          Add or merge an account using a refresh_token or JSON payload (stdin)\n\
-           switch             1-Click Sync All (in-place Hub Hot-Reconnect, sibling sync & WSL)\n\
-           quota              Fetch fresh Claude & Gemini quota percentages\n\
+           switch             1-Click Sync All (<id|email>, --id <id|email>, or --auto failover; Hub Hot-Reconnect & WSL)\n\
+           quota              Fetch fresh Claude & Gemini quota percentages (--passive for tiered background polling)\n\
            conv-catalog       List local conversations and resolved titles from SQLite / brain artifacts\n\
            copy-token         Copy an account's refresh token directly to the OS clipboard (--id <id>)\n\
            remove             Remove an account from the vault (--id <id>)\n\
-           export-backup      Export backup archive\n\
-           import-backup      Import backup archive",
+           export-backup      Export Argon2id + AES-256-GCM encrypted backup (--out <path>, passphrase via stdin)\n\
+           import-backup      Import encrypted v3 or legacy v2 backup (--in <path>, passphrase via stdin)",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ag_switcher_core::domain::OAuthGrant;
+    use std::collections::BTreeMap;
+
+    fn mk_prof(id: &str, email: &str) -> AccountProfile {
+        let mut grants = BTreeMap::new();
+        grants.insert(
+            GrantTrack::Unified,
+            OAuthGrant {
+                access_token: "ya29.test".into(),
+                refresh_token: format!("1//0g_{}", id),
+                expires_in: 3600,
+                expires_at: 1_950_000_000,
+                token_type: "Bearer".into(),
+                id_token: None,
+            },
+        );
+        AccountProfile {
+            id: id.into(),
+            email: email.into(),
+            display_name: None,
+            project_id: None,
+            preferred_track: GrantTrack::Unified,
+            grants,
+            telemetry: None,
+            quota: None,
+            disabled: false,
+            banned: false,
+            validation_blocked: false,
+            validation_url: None,
+            appeal_url: None,
+            tier_checked_at: None,
+            tier_id_checked: false,
+            created_at: 1,
+            last_used: 1,
+        }
+    }
+
+    #[test]
+    fn extract_switch_target_selector_handles_flag_positional_and_auto_modes() {
+        assert_eq!(
+            extract_switch_target_selector(&["--id", "acc-1", "--auto"]).unwrap(),
+            Some("acc-1")
+        );
+        assert_eq!(
+            extract_switch_target_selector(&["--id=alice@example.com"]).unwrap(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            extract_switch_target_selector(&["--sync-wsl", "alice@example.com"]).unwrap(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            extract_switch_target_selector(&["--host-pid", "4242", "alice@example.com"]).unwrap(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            extract_switch_target_selector(&["--auto", "--sync-wsl"]).unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_switch_target_selector(&["--auto", "--threshold", "10", "--pool", "gemini"])
+                .unwrap(),
+            None
+        );
+        assert!(extract_switch_target_selector(&["--id"]).is_err());
+    }
+
+    #[test]
+    fn resolve_switch_account_id_prefers_exact_id_then_unique_email_and_rejects_ambiguous() {
+        let profiles = vec![
+            mk_prof("acc-1", "alice@example.com"),
+            mk_prof("acc-2", "dup@example.com"),
+            mk_prof("acc-3", "DUP@example.com"),
+        ];
+
+        assert_eq!(
+            resolve_switch_account_id(&profiles, "acc-2").unwrap(),
+            "acc-2"
+        );
+        assert_eq!(
+            resolve_switch_account_id(&profiles, "ALICE@EXAMPLE.COM").unwrap(),
+            "acc-1"
+        );
+
+        let amb = resolve_switch_account_id(&profiles, "dup@example.com").unwrap_err();
+        assert!(amb.contains("Ambiguous email"));
+        assert!(amb.contains("acc-2") && amb.contains("acc-3"));
+
+        let miss = resolve_switch_account_id(&profiles, "missing@example.com").unwrap_err();
+        assert!(miss.contains("not found by ID or email"));
+    }
 }

@@ -14,8 +14,8 @@
  *     (`STARTF_USESTDHANDLES`). Electron renders full DOM, focus, and PNG screenshots in the
  *     background while 0 windows, 0 taskbar icons, and 0 focus changes ever touch the user's screen.
  *   - Linux (when `!AG_E2E_HEADED` and `xvfb-run` is available): wraps Playwright in `xvfb-run -a`.
- *   - macOS / CI / `AG_E2E_HEADED=1`: invokes `npx playwright test` directly (with `app.dock.hide()`
- *     applied automatically by `vscode-harness.ts` on local macOS).
+ *   - macOS / CI / `AG_E2E_HEADED=1` / `--headed`: invokes Playwright CLI directly via `node`
+ *     (`shell: false`, with `app.dock.hide()` applied automatically by `vscode-harness.ts` on local macOS).
  *
  * CRLF-safe: uses `/\r?\n/` exclusively (never raw `.split('\n')`).
  */
@@ -27,7 +27,17 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const extDir = path.resolve(__dirname, '..', 'extension');
-const extraArgs = process.argv.slice(2);
+const playwrightCliJs = path.join(extDir, 'node_modules', '@playwright', 'test', 'cli.js');
+const rawArgs = process.argv.slice(2);
+let headedFlag = false;
+const extraArgs = [];
+for (const arg of rawArgs) {
+  if (arg === '--headed') {
+    headedFlag = true;
+  } else {
+    extraArgs.push(arg);
+  }
+}
 
 const WIN32_HIDDEN_DESKTOP_PS1 = `
 $ErrorActionPreference = 'Stop'
@@ -189,20 +199,23 @@ function hasCommandOnPath(bin) {
   return res.status === 0;
 }
 
+const isCI = Boolean(process.env.CI);
+const isHeaded = headedFlag || Boolean(process.env.AG_E2E_HEADED);
+
 function runDirectPlaywright(envOverrides = {}) {
-  const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-  const res = spawnSync(npxBin, ['playwright', 'test', ...extraArgs], {
+  const res = spawnSync(process.execPath, [playwrightCliJs, 'test', ...extraArgs], {
     cwd: extDir,
-    env: { ...process.env, ...envOverrides },
+    env: {
+      ...process.env,
+      ...(isHeaded ? { AG_E2E_HEADED: '1' } : {}),
+      ...envOverrides,
+    },
     stdio: 'inherit',
-    shell: process.platform === 'win32',
-    windowsHide: !process.env.AG_E2E_HEADED,
+    shell: false,
+    windowsHide: !isHeaded,
   });
   process.exit(res.status ?? 1);
 }
-
-const isCI = Boolean(process.env.CI);
-const isHeaded = Boolean(process.env.AG_E2E_HEADED);
 
 if (
   process.platform === 'win32' &&
@@ -211,10 +224,9 @@ if (
   process.env.AG_E2E_IN_HIDDEN_DESKTOP !== '1'
 ) {
   const deskName = `ag_e2e_hidden_${process.pid}`;
-  const cliJs = path.join(extDir, 'node_modules', '@playwright', 'test', 'cli.js');
   const innerCmd = [
     quoteWinArg(process.execPath),
-    quoteWinArg(cliJs),
+    quoteWinArg(playwrightCliJs),
     'test',
     ...extraArgs.map(quoteWinArg),
   ].join(' ');
@@ -252,11 +264,19 @@ if (
 ) {
   const res = spawnSync(
     'xvfb-run',
-    ['-a', '--server-args=-screen 0 1440x900x24', 'npx', 'playwright', 'test', ...extraArgs],
+    [
+      '-a',
+      '--server-args=-screen 0 1440x900x24',
+      process.execPath,
+      playwrightCliJs,
+      'test',
+      ...extraArgs,
+    ],
     {
       cwd: extDir,
       env: { ...process.env, AG_E2E_IN_XVFB: '1' },
       stdio: 'inherit',
+      shell: false,
     },
   );
   process.exit(res.status ?? 1);

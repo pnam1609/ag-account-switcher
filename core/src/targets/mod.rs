@@ -14,17 +14,17 @@ use crate::switcher::{cli_server, hub_rpc};
 use crate::targets::keyring_store::{
     ensure_cli_shared_server_auto_start, read_gemini_file_grant, read_gemini_unified_file_grant,
     read_standard_slot, read_standard_slot_for_capture, read_unified_slot,
-    read_unified_slot_for_capture, write_gemini_fallback_files, write_standard_slot,
-    write_unified_slot, DiscoveredExternalGrant,
+    read_unified_slot_for_capture, sync_shared_host_credentials, DiscoveredExternalGrant,
 };
 use crate::targets::runtime_probe::{
-    await_language_server_respawn, is_any_agy_cli_running, is_client_running,
-    is_standalone_agy_cli_active, is_unmanaged_standalone_agy_cli_active, query_client_semver,
-    terminate_client_language_servers, DetectedBinaryRole,
+    await_language_server_respawn, is_any_agy_cli_running_in_snapshot, is_client_running,
+    is_client_running_in_snapshot, is_standalone_agy_cli_active,
+    is_unmanaged_standalone_agy_cli_active_in_snapshot, query_client_semver_in_snapshot,
+    terminate_client_language_servers, DetectedBinaryRole, ProcessEntriesSnapshot,
 };
 use crate::targets::vscdb_store::{
-    read_grant_from_client_vscdb, stage_profile_in_vscdb, sync_offline_onboarding_stores,
-    sync_telemetry_storage_json, StorageClientKind,
+    read_grant_from_client_vscdb, stage_profile_in_vscdb,
+    sync_offline_onboarding_stores_with_snapshot, sync_telemetry_storage_json, StorageClientKind,
 };
 use crate::targets::wsl_bridge::{
     check_wsl_agy_safety_async, sync_credentials_to_wsl_with_options_async, WslCliSafety,
@@ -32,6 +32,7 @@ use crate::targets::wsl_bridge::{
 use crate::vault::Vault;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapturedSessionEntry {
@@ -67,14 +68,12 @@ pub struct IdeClientAdapter;
 pub struct DesktopClientAdapter;
 pub struct AgyCliAdapter;
 
-fn sync_shared_host_credentials(profile: &AccountProfile) -> Result<(), String> {
-    write_unified_slot(profile, true)?;
-    write_standard_slot(profile)?;
-    write_gemini_fallback_files(profile)
-}
-
 impl IdeClientAdapter {
-    fn stage_offline_client_storage(&self, profile: &AccountProfile) {
+    fn stage_offline_client_storage(
+        &self,
+        profile: &AccountProfile,
+        process_snapshot: Option<&ProcessEntriesSnapshot>,
+    ) {
         if let Some(ref ids) = profile.telemetry {
             if let Err(err) = sync_telemetry_storage_json(StorageClientKind::AntigravityIde, ids) {
                 tracing::warn!(
@@ -89,7 +88,11 @@ impl IdeClientAdapter {
                 "Failed staging offline IDE state.vscdb"
             );
         }
-        sync_offline_onboarding_stores(&profile.email, profile.uses_gcp_tos());
+        sync_offline_onboarding_stores_with_snapshot(
+            &profile.email,
+            profile.uses_gcp_tos(),
+            process_snapshot,
+        );
     }
 
     fn apply_switch_with_shared_sync(
@@ -97,11 +100,15 @@ impl IdeClientAdapter {
         profile: &AccountProfile,
         hub_handled: bool,
         shared_creds_synced: bool,
+        process_snapshot: Option<&ProcessEntriesSnapshot>,
     ) -> Result<ClientSwitchOutcome, String> {
-        let running = is_client_running(DetectedBinaryRole::AntigravityIde);
+        let running = match process_snapshot {
+            Some(snap) => is_client_running_in_snapshot(snap, DetectedBinaryRole::AntigravityIde),
+            None => is_client_running(DetectedBinaryRole::AntigravityIde),
+        };
 
         if !running {
-            self.stage_offline_client_storage(profile);
+            self.stage_offline_client_storage(profile, process_snapshot);
             if !shared_creds_synced {
                 sync_shared_host_credentials(profile)?;
             }
@@ -161,8 +168,9 @@ impl ClientTarget for IdeClientAdapter {
         profile: &AccountProfile,
         _force_unified: bool,
     ) -> Result<(), String> {
-        if !is_client_running(DetectedBinaryRole::AntigravityIde) {
-            self.stage_offline_client_storage(profile);
+        let snap = ProcessEntriesSnapshot::capture();
+        if !is_client_running_in_snapshot(&snap, DetectedBinaryRole::AntigravityIde) {
+            self.stage_offline_client_storage(profile, Some(&snap));
         }
         sync_shared_host_credentials(profile)
     }
@@ -172,12 +180,16 @@ impl ClientTarget for IdeClientAdapter {
         profile: &AccountProfile,
         hub_handled: bool,
     ) -> Result<ClientSwitchOutcome, String> {
-        self.apply_switch_with_shared_sync(profile, hub_handled, hub_handled)
+        self.apply_switch_with_shared_sync(profile, hub_handled, hub_handled, None)
     }
 }
 
 impl DesktopClientAdapter {
-    fn stage_offline_client_storage(&self, profile: &AccountProfile) {
+    fn stage_offline_client_storage(
+        &self,
+        profile: &AccountProfile,
+        process_snapshot: Option<&ProcessEntriesSnapshot>,
+    ) {
         if let Some(ref ids) = profile.telemetry {
             if let Err(err) = sync_telemetry_storage_json(StorageClientKind::DesktopApp, ids) {
                 tracing::warn!(
@@ -192,18 +204,26 @@ impl DesktopClientAdapter {
                 "Failed staging offline Desktop state.vscdb"
             );
         }
-        sync_offline_onboarding_stores(&profile.email, profile.uses_gcp_tos());
+        sync_offline_onboarding_stores_with_snapshot(
+            &profile.email,
+            profile.uses_gcp_tos(),
+            process_snapshot,
+        );
     }
 
     fn apply_switch_with_shared_sync(
         &self,
         profile: &AccountProfile,
         shared_creds_synced: bool,
+        process_snapshot: Option<&ProcessEntriesSnapshot>,
     ) -> Result<ClientSwitchOutcome, String> {
-        let running = is_client_running(DetectedBinaryRole::DesktopApp);
+        let running = match process_snapshot {
+            Some(snap) => is_client_running_in_snapshot(snap, DetectedBinaryRole::DesktopApp),
+            None => is_client_running(DetectedBinaryRole::DesktopApp),
+        };
 
         if !running {
-            self.stage_offline_client_storage(profile);
+            self.stage_offline_client_storage(profile, process_snapshot);
             if !shared_creds_synced {
                 sync_shared_host_credentials(profile)?;
             }
@@ -255,8 +275,9 @@ impl ClientTarget for DesktopClientAdapter {
         profile: &AccountProfile,
         _force_unified: bool,
     ) -> Result<(), String> {
-        if !is_client_running(DetectedBinaryRole::DesktopApp) {
-            self.stage_offline_client_storage(profile);
+        let snap = ProcessEntriesSnapshot::capture();
+        if !is_client_running_in_snapshot(&snap, DetectedBinaryRole::DesktopApp) {
+            self.stage_offline_client_storage(profile, Some(&snap));
         }
         sync_shared_host_credentials(profile)
     }
@@ -266,7 +287,7 @@ impl ClientTarget for DesktopClientAdapter {
         profile: &AccountProfile,
         _hub_handled: bool,
     ) -> Result<ClientSwitchOutcome, String> {
-        self.apply_switch_with_shared_sync(profile, false)
+        self.apply_switch_with_shared_sync(profile, false, None)
     }
 }
 
@@ -275,11 +296,15 @@ impl AgyCliAdapter {
         &self,
         profile: &AccountProfile,
         shared_creds_synced: bool,
+        process_snapshot: Option<&ProcessEntriesSnapshot>,
     ) -> Result<ClientSwitchOutcome, String> {
         if !shared_creds_synced {
             self.stage_credentials(profile, false)?;
         }
-        let cli_busy = is_standalone_agy_cli_active();
+        let cli_busy = match process_snapshot {
+            Some(snap) => is_unmanaged_standalone_agy_cli_active_in_snapshot(snap),
+            None => is_standalone_agy_cli_active(),
+        };
         Ok(ClientSwitchOutcome {
             target: "agy".to_string(),
             mode: "credentials_only".to_string(),
@@ -311,7 +336,7 @@ impl ClientTarget for AgyCliAdapter {
         profile: &AccountProfile,
         _hub_handled: bool,
     ) -> Result<ClientSwitchOutcome, String> {
-        self.apply_switch_with_shared_sync(profile, false)
+        self.apply_switch_with_shared_sync(profile, false, None)
     }
 }
 
@@ -418,12 +443,17 @@ pub fn detect_clients_status_with_profiles(
     profiles: &[AccountProfile],
     tombstones: &HashSet<String>,
 ) -> ActiveClientsStatus {
-    let ide_running = is_client_running(DetectedBinaryRole::AntigravityIde);
-    let classic_running = is_client_running(DetectedBinaryRole::DesktopApp);
-    let agy_running = is_any_agy_cli_running();
+    // Capture ONE single-pass OS process table snapshot and reuse it across all 3 client running
+    // checks and both semver binary lookups (cutting 5 full OS `sysinfo` scans down to 1).
+    let snapshot = ProcessEntriesSnapshot::capture();
+    let ide_running = is_client_running_in_snapshot(&snapshot, DetectedBinaryRole::AntigravityIde);
+    let classic_running = is_client_running_in_snapshot(&snapshot, DetectedBinaryRole::DesktopApp);
+    let agy_running = is_any_agy_cli_running_in_snapshot(&snapshot);
 
-    let ide_ver = query_client_semver(DetectedBinaryRole::AntigravityIde, None);
-    let classic_ver = query_client_semver(DetectedBinaryRole::DesktopApp, None);
+    let ide_ver =
+        query_client_semver_in_snapshot(Some(&snapshot), DetectedBinaryRole::AntigravityIde, None);
+    let classic_ver =
+        query_client_semver_in_snapshot(Some(&snapshot), DetectedBinaryRole::DesktopApp, None);
 
     let uni_grant = read_unified_slot().ok().flatten();
     let std_grant = read_standard_slot(true).ok().flatten();
@@ -557,10 +587,20 @@ pub async fn execute_account_switch_with_options(
     initiator_host_pid: Option<u32>,
     cli_auto_shared_server: bool,
 ) -> Result<SwitchResponse, String> {
+    // Capture ONE single-pass OS process snapshot upfront and share it across fail-closed CLI
+    // safety checks, Hub host-tree classification, IDE/Desktop/CLI adapters, and offline `state.vscdb`
+    // editor guards (avoiding 5-7 redundant `ProcessesToUpdate::All` scans per switch).
+    let process_snapshot = Arc::new(
+        tokio::task::spawn_blocking(ProcessEntriesSnapshot::capture)
+            .await
+            .map_err(|e| format!("Process snapshot worker join error: {}", e))?,
+    );
+
+    let snap_for_safety = Arc::clone(&process_snapshot);
     verify_auto_switch_cli_safety_with(
         is_auto_switch,
         sync_wsl,
-        is_unmanaged_standalone_agy_cli_active,
+        move || is_unmanaged_standalone_agy_cli_active_in_snapshot(&snap_for_safety),
         check_wsl_agy_safety_async,
     )
     .await?;
@@ -581,13 +621,19 @@ pub async fn execute_account_switch_with_options(
 
     // Deduplicate OS Keyring (`Unified` + `Standard`) + `~/.gemini/*` writes to 1 shared sync
     // across all clients (`ide`, `classic`, `agy`):
-    // - When `!live_hubs.is_empty()`, `hot_reconnect_hubs` evaluates open IDE windows AND running
-    //   Antigravity Desktop (`AG App`) hubs in one coordinated pass (`Case 2` idle `GetAuthStatus`
-    //   vs `Case 1` staggered `cascade_resume`).
-    // - If no hub was alive (`mode == "credentials_only"`), write OS Keyring + `~/.gemini/*` once upfront.
+    // - When `!live_hubs.is_empty()`, `hot_reconnect_hubs_with_snapshot` evaluates open IDE windows
+    //   AND running Antigravity Desktop (`AG App`) hubs in one coordinated pass (`Case 2` idle
+    //   `GetAuthStatus` vs `Case 1` staggered `cascade_resume`) reusing `process_snapshot`.
+    // - If no hub was alive (`mode == "credentials_only"`), write `0600` `~/.gemini/*` + OS Keyring once upfront.
     let (ide_hub_handled, shared_creds_synced) = if !live_hubs.is_empty() {
-        let report =
-            hub_rpc::hot_reconnect_hubs(vault, &profile, &live_hubs, initiator_host_pid).await?;
+        let report = hub_rpc::hot_reconnect_hubs_with_snapshot(
+            vault,
+            &profile,
+            &live_hubs,
+            initiator_host_pid,
+            Some(Arc::clone(&process_snapshot)),
+        )
+        .await?;
 
         if report.outcome.mode == "credentials_only" {
             let profile_creds = profile.clone();
@@ -614,11 +660,13 @@ pub async fn execute_account_switch_with_options(
 
     {
         let profile_clone = profile.clone();
+        let snap_ide = Arc::clone(&process_snapshot);
         let outcome = tokio::task::spawn_blocking(move || {
             IdeClientAdapter.apply_switch_with_shared_sync(
                 &profile_clone,
                 ide_hub_handled,
                 shared_creds_synced,
+                Some(&snap_ide),
             )
         })
         .await
@@ -631,9 +679,13 @@ pub async fn execute_account_switch_with_options(
             outcomes.push(handled_desktop);
         } else {
             let profile_clone = profile.clone();
+            let snap_desktop = Arc::clone(&process_snapshot);
             let outcome = tokio::task::spawn_blocking(move || {
-                DesktopClientAdapter
-                    .apply_switch_with_shared_sync(&profile_clone, shared_creds_synced)
+                DesktopClientAdapter.apply_switch_with_shared_sync(
+                    &profile_clone,
+                    shared_creds_synced,
+                    Some(&snap_desktop),
+                )
             })
             .await
             .map_err(|e| format!("Desktop worker join error: {}", e))??;
@@ -649,8 +701,13 @@ pub async fn execute_account_switch_with_options(
             cli_server::hot_switch_cli_server(&profile, &server, shared_creds_synced).await?
         } else {
             let profile_clone = profile.clone();
+            let snap_cli = Arc::clone(&process_snapshot);
             tokio::task::spawn_blocking(move || {
-                AgyCliAdapter.apply_switch_with_shared_sync(&profile_clone, shared_creds_synced)
+                AgyCliAdapter.apply_switch_with_shared_sync(
+                    &profile_clone,
+                    shared_creds_synced,
+                    Some(&snap_cli),
+                )
             })
             .await
             .map_err(|e| format!("agy worker join error: {}", e))??
@@ -840,6 +897,8 @@ mod tests {
             email: email.to_string(),
             display_name: None,
             project_id: None,
+            tier_checked_at: None,
+            tier_id_checked: false,
             preferred_track: track,
             grants,
             telemetry: None,

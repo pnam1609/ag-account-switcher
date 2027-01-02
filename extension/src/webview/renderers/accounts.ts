@@ -15,6 +15,7 @@ import {
   clampPct,
   escHtml,
   formatCountdown,
+  isBucketDepleted,
   isBucketLow,
   normalizeTier,
   pickQuotaPools,
@@ -25,11 +26,13 @@ import {
   ICON_CHEVRON_DOWN_SM,
   ICON_CHEVRON_RIGHT,
   ICON_CLOCK,
+  ICON_CLOSE,
   ICON_ERROR,
   ICON_KEY,
   ICON_MORE,
   ICON_ORBIT,
   ICON_SWAP,
+  ICON_TAG,
   ICON_TRASH,
   ICON_WARN,
 } from '../icons';
@@ -48,6 +51,32 @@ export interface AccountsRenderOptions {
   openCardMenuId: string | null;
   claudeFoldOpen: boolean;
   expandedStandbyIds: ReadonlySet<string>;
+  standbyFilter: string;
+}
+
+const STANDBY_FILTER_MIN_COUNT = 6;
+
+function renderAccountIdentity(
+  email: string,
+  label: string | undefined,
+  variant: 'hero' | 'standby',
+): string {
+  const safeEmail = escHtml(email);
+  const cleanLabel = typeof label === 'string' ? label.trim() : '';
+  const emailCls = variant === 'hero' ? 'acct-email hero-email' : 'acct-email';
+  if (!cleanLabel) {
+    return `<span class="${emailCls}" translate="no" title="${safeEmail}">${safeEmail}</span>`;
+  }
+  const safeLabel = escHtml(cleanLabel);
+  const fullTitle = `${safeLabel} · ${safeEmail}`;
+  const labelCls = variant === 'hero' ? 'acct-label hero-label' : 'acct-label';
+  const wrapCls = variant === 'hero' ? 'acct-identity hero-identity' : 'acct-identity';
+  return (
+    `<span class="${wrapCls}" title="${fullTitle}">` +
+    `<span class="${labelCls}">${safeLabel}</span>` +
+    `<span class="${emailCls} is-sub" translate="no">${safeEmail}</span>` +
+    `</span>`
+  );
 }
 
 function renderCardMenuControl(
@@ -70,6 +99,9 @@ function renderCardMenuControl(
     `${ICON_CHANNEL}` +
     `<span class="card-menu-copy"><span class="card-menu-title">Add OAuth Channel</span><span class="card-menu-sub">Unified 2.40+ · Enterprise</span></span>` +
     `</button>` +
+    `<button type="button" class="card-menu-opt" role="menuitem" data-action="set-account-label" data-id="${safeTrackingId}">` +
+    `${ICON_TAG}<span>Set Label…</span>` +
+    `</button>` +
     `<button type="button" class="card-menu-opt" role="menuitem" data-action="copy-account-token" data-id="${safeTrackingId}">` +
     `${ICON_KEY}<span>Copy Refresh Token</span>` +
     `</button>` +
@@ -84,15 +116,33 @@ function renderCardMenuControl(
 function renderControlPod(
   autoSwitch: AutoSwitchConfigView,
   openAsMenu: AutoSwitchMenuKind | null,
+  accountCount: number,
 ): string {
   const activePoolLabel =
     POOL_OPTIONS.find((p) => p.value === autoSwitch.pool)?.label ?? 'Any';
 
   const thresholdOpen = openAsMenu === 'threshold';
   const poolOpen = openAsMenu === 'pool';
+  const isSingleAccountEnabled = accountCount === 1 && Boolean(autoSwitch.enabled);
+  const singleAccountTitleAttr = isSingleAccountEnabled
+    ? ` title="Add a standby account so Auto-Switch can rotate on low quota"`
+    : '';
+  const toggleAriaLabel = isSingleAccountEnabled
+    ? 'Enable Auto-Switch (add another account to enable rotation)'
+    : 'Enable Auto-Switch';
 
-  const thresholdOptsHtml = THRESHOLD_OPTIONS.map((v) => {
-    const selected = autoSwitch.threshold === v;
+  const currentThreshold =
+    typeof autoSwitch.threshold === 'number' && Number.isFinite(autoSwitch.threshold)
+      ? Math.max(0, Math.min(50, Math.round(autoSwitch.threshold)))
+      : 5;
+  const effectiveThresholds: number[] = THRESHOLD_OPTIONS.includes(
+    currentThreshold as (typeof THRESHOLD_OPTIONS)[number],
+  )
+    ? [...THRESHOLD_OPTIONS]
+    : [...THRESHOLD_OPTIONS, currentThreshold].sort((a, b) => a - b);
+
+  const thresholdOptsHtml = effectiveThresholds.map((v) => {
+    const selected = currentThreshold === v;
     return (
       `<button type="button" role="option" class="as-menu-opt tabular-nums${selected ? ' is-selected' : ''}" ` +
       `aria-selected="${selected ? 'true' : 'false'}" data-action="select-as-threshold" data-value="${v}">` +
@@ -114,10 +164,10 @@ function renderControlPod(
   }).join('');
 
   return (
-    `<section class="control-pod" aria-label="Auto-Switch Settings">` +
+    `<section class="control-pod" aria-label="Auto-Switch Settings" data-single-account="${accountCount === 1 ? 'true' : 'false'}">` +
     `<div class="pod-row">` +
-    `<div class="pod-left">` +
-    `<button type="button" role="switch" aria-checked="${autoSwitch.enabled ? 'true' : 'false'}" aria-label="Enable Auto-Switch" class="sw-toggle" data-action="toggle-autoswitch"></button>` +
+    `<div class="pod-left"${singleAccountTitleAttr}>` +
+    `<button type="button" role="switch" aria-checked="${autoSwitch.enabled ? 'true' : 'false'}" aria-label="${toggleAriaLabel}" class="sw-toggle" data-action="toggle-autoswitch"${singleAccountTitleAttr}></button>` +
     `<span class="pod-label">Auto-Switch</span>` +
     `</div>` +
     `<div class="pod-as-chips">` +
@@ -147,7 +197,9 @@ function renderWindowMeterRow(
 ): string {
   if (!bucket) return '';
   const pct = clampPct(bucket.percentage);
-  const low = kind === '5h' && isBucketLow(bucket, threshold);
+  const depleted = pct <= 0;
+  const low = !depleted && pct <= threshold;
+  const severityCls = depleted ? ' is-depleted' : low ? ' is-low' : '';
   const countdown = formatCountdown(bucket.resetTime);
   const resetDisplay = countdown || '—';
   const resetHint = countdown ? ` (resets in ${countdown})` : '';
@@ -159,10 +211,10 @@ function renderWindowMeterRow(
     `<div class="meter-row" title="${escHtml(tooltip)}">` +
     `<span class="meter-win tabular-nums">${ICON_CLOCK}<span>${kind}</span></span>` +
     `<div class="meter-track ${trackKindCls}" role="progressbar" aria-label="${escHtml(poolName)} ${kind} quota" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">` +
-    `<div class="bar-fill ${barKindCls} w-${pct}${low ? ' is-low' : ''}"></div>` +
+    `<div class="bar-fill ${barKindCls} w-${pct}${severityCls}"></div>` +
     `</div>` +
-    `<span class="meter-pct tabular-nums${low ? ' is-low' : ''}${kind === '7d' ? ' is-secondary' : ''}">${pct}%</span>` +
-    `<span class="meter-reset tabular-nums${low ? ' is-low' : ''}">${escHtml(resetDisplay)}</span>` +
+    `<span class="meter-pct tabular-nums${severityCls}${kind === '7d' ? ' is-secondary' : ''}">${pct}%</span>` +
+    `<span class="meter-reset tabular-nums${severityCls}">${escHtml(resetDisplay)}</span>` +
     `</div>`
   );
 }
@@ -193,7 +245,10 @@ function renderClaudeCompactFold(
 ): string {
   const fivePct = group.fiveHour ? clampPct(group.fiveHour.percentage) : null;
   const weekPct = group.weekly ? clampPct(group.weekly.percentage) : null;
-  const low = isBucketLow(group.fiveHour, threshold);
+  const depleted = isBucketDepleted(group.fiveHour) || isBucketDepleted(group.weekly);
+  const low =
+    !depleted && (isBucketLow(group.fiveHour, threshold) || isBucketLow(group.weekly, threshold));
+  const severityCls = depleted ? ' is-depleted' : low ? ' is-low' : '';
   const summaryParts: string[] = [];
   if (fivePct !== null) summaryParts.push(`5h ${fivePct}%`);
   if (weekPct !== null) summaryParts.push(`7d ${weekPct}%`);
@@ -207,7 +262,7 @@ function renderClaudeCompactFold(
     `<details class="claude-compact-fold pool-claude" data-fold="claude"${isOpen ? ' open' : ''}>` +
     `<summary class="claude-fold-summary">` +
     `<span class="fold-left">${ICON_CHEVRON_RIGHT}<span class="fold-name">Claude</span></span>` +
-    `<span class="fold-meta tabular-nums${low ? ' is-low' : ''}">${escHtml(summaryText)}</span>` +
+    `<span class="fold-meta tabular-nums${severityCls}">${escHtml(summaryText)}</span>` +
     `</summary>` +
     `<div class="claude-fold-body">${bodyRows}</div>` +
     `</details>`
@@ -258,8 +313,8 @@ function resolveBlockedPresentation(card: AccountCard): BlockedCardPresentation 
   return {
     fullText,
     shortText,
-    buttonLabel: 'Verify',
-    buttonAria: `Verify ${card.email}`,
+    buttonLabel: 'Re-auth',
+    buttonAria: `Re-authenticate ${card.email}`,
     buttonTitle: `Re-authenticate ${card.email}`,
   };
 }
@@ -325,7 +380,7 @@ function renderHeroCard(
     `<article class="hero-card${blockedUi ? ' is-blocked' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}" aria-label="Active account ${safeEmail}">` +
     `<div class="hero-header">` +
     `<span class="active-dot${blockedUi ? ' is-error' : ''}" aria-hidden="true" title="${blockedUi ? 'Active account needs attention' : 'Active account'}"></span>` +
-    `<span class="acct-email hero-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
+    renderAccountIdentity(card.email, card.label, 'hero') +
     `<span class="tier-pill tier-${tier.variant}" title="${escHtml(tier.tooltip)}">${escHtml(tier.label)}</span>` +
     rightMeta +
     `</div>` +
@@ -364,7 +419,7 @@ function renderStandbyCard(
       `<article class="standby-card is-blocked${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}">` +
       `<div class="standby-top">` +
       `<span class="lead-ico is-error">${ICON_ERROR}</span>` +
-      `<span class="acct-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
+      renderAccountIdentity(card.email, card.label, 'standby') +
       `<span class="tier-pill tier-${tier.variant}" title="${escHtml(tier.tooltip)}">${escHtml(tier.label)}</span>` +
       actionHtml +
       `</div>` +
@@ -377,9 +432,22 @@ function renderStandbyCard(
   }
 
   const { gemini, claude } = pickQuotaPools(card.quotaGroups);
-  const gLow = isBucketLow(gemini?.fiveHour, threshold);
-  const cLow = isBucketLow(claude?.fiveHour, threshold);
-  const anyLow = gLow || cLow;
+  const anyDepleted =
+    isBucketDepleted(gemini?.fiveHour) ||
+    isBucketDepleted(gemini?.weekly) ||
+    isBucketDepleted(claude?.fiveHour) ||
+    isBucketDepleted(claude?.weekly);
+  const anyLow =
+    !anyDepleted &&
+    (isBucketLow(gemini?.fiveHour, threshold) ||
+      isBucketLow(gemini?.weekly, threshold) ||
+      isBucketLow(claude?.fiveHour, threshold) ||
+      isBucketLow(claude?.weekly, threshold));
+  const leadSeverityHtml = anyDepleted
+    ? `<span class="lead-ico is-error" title="Quota depleted">${ICON_ERROR}</span>`
+    : anyLow
+      ? `<span class="lead-ico is-warn" title="Low quota">${ICON_WARN}</span>`
+      : '';
 
   let actionsHtml = '';
   if (safeTrackingId) {
@@ -420,12 +488,12 @@ function renderStandbyCard(
   }
 
   return (
-    `<article class="standby-card${isExpanded ? ' is-expanded' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}">` +
+    `<article class="standby-card${isExpanded ? ' is-expanded' : ''}${card.isPendingTarget ? ' is-pending' : ''}${menuOpen ? ' has-open-menu' : ''}" data-account-id="${safeId}">` +
     `<div class="standby-top">` +
     `<button type="button" class="standby-toggle-btn" data-action="toggle-standby-expand" data-id="${safeId}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-controls="${extraId}" title="${isExpanded ? 'Hide Claude 5h/7d quotas' : 'Show Claude 5h/7d quotas'}">` +
     `<span class="standby-chev">${ICON_CHEVRON_RIGHT}</span>` +
-    (anyLow ? `<span class="lead-ico is-warn" title="Low quota">${ICON_WARN}</span>` : '') +
-    `<span class="acct-email" translate="no" title="${safeEmail}">${safeEmail}</span>` +
+    leadSeverityHtml +
+    renderAccountIdentity(card.email, card.label, 'standby') +
     stateTag +
     `</button>` +
     `<span class="tier-pill tier-${tier.variant}" title="${escHtml(tier.tooltip)}">${escHtml(tier.label)}</span>` +
@@ -441,11 +509,15 @@ function renderEmptyState(): string {
     `<section class="empty-state" aria-label="No accounts configured">` +
     `<div class="em-emblem">${ICON_ORBIT}</div>` +
     `<h2 class="em-title">No Accounts Configured</h2>` +
-    `<p class="em-desc">Capture your signed-in Antigravity account or add accounts to monitor quotas and switch without interrupting chats.</p>` +
-    `<button type="button" class="btn-primary em-cta" data-action="capture-current">Capture Current Account</button>` +
+    `<p class="em-desc">Sign in with Google or capture a local Antigravity session to monitor quotas and switch without interrupting chats.</p>` +
+    `<button type="button" class="btn-primary em-cta" data-action="add-account">Add Account (Google OAuth)</button>` +
     `<div class="em-secondary-group">` +
-    `<button type="button" class="btn-quiet" data-action="add-account">Add Account (Google OAuth)</button>` +
-    `<button type="button" class="btn-quiet" data-action="add-account-by-token">Add Account by Token…</button>` +
+    `<button type="button" class="btn-quiet" data-action="capture-current">Capture Current Account</button>` +
+    `</div>` +
+    `<div class="em-utility-links">` +
+    `<button type="button" class="em-link-btn" data-action="add-account-by-token" aria-label="Add Account by Token…">Add by Token…</button>` +
+    `<span class="em-link-sep" aria-hidden="true">·</span>` +
+    `<button type="button" class="em-link-btn" data-action="import-backup" aria-label="Import Account Backup…">Import Backup…</button>` +
     `</div>` +
     `</section>`
   );
@@ -460,39 +532,68 @@ export function renderAccountsTab(
   const activeCard = cards.find((c) => c.isActive) ?? null;
   const standbyCards = activeCard ? cards.filter((c) => c !== activeCard) : cards;
 
-  const parts: string[] = [];
-  parts.push(renderControlPod(snapshot.autoSwitch, opts.openAsMenu));
-
   if (cards.length === 0) {
-    parts.push(renderEmptyState());
-  } else {
-    if (activeCard) {
-      parts.push(
-        renderHeroCard(activeCard, threshold, opts.claudeFoldOpen, opts.openCardMenuId),
-      );
-    }
+    return renderEmptyState();
+  }
 
-    if (standbyCards.length > 0) {
-      const standbyRows = standbyCards
-        .map((card) =>
-          renderStandbyCard(
-            card,
-            threshold,
-            opts.expandedStandbyIds.has(card.id),
-            opts.openCardMenuId,
-          ),
+  const parts: string[] = [];
+  parts.push(renderControlPod(snapshot.autoSwitch, opts.openAsMenu, cards.length));
+
+  if (activeCard) {
+    parts.push(
+      renderHeroCard(activeCard, threshold, opts.claudeFoldOpen, opts.openCardMenuId),
+    );
+  }
+
+  if (standbyCards.length > 0) {
+    const showFilter = standbyCards.length >= STANDBY_FILTER_MIN_COUNT;
+    const rawFilter = showFilter ? opts.standbyFilter : '';
+    const needle = rawFilter.trim().toLowerCase();
+    const visibleStandby = needle
+      ? standbyCards.filter(
+          (card) =>
+            card.email.toLowerCase().includes(needle) ||
+            (card.label ? card.label.toLowerCase().includes(needle) : false),
         )
-        .join('');
+      : standbyCards;
 
-      parts.push(
-        `<section class="standby-section" aria-label="Standby accounts">` +
-        `<div class="section-hdr">` +
-        `<span class="section-title tabular-nums">STANDBY · ${standbyCards.length}</span>` +
-        `</div>` +
-        `<div class="standby-list">${standbyRows}</div>` +
-        `</section>`,
-      );
-    }
+    const filterHtml = showFilter
+      ? `<div class="standby-filter-wrap">` +
+        `<input type="text" id="standbyFilterInput" class="standby-filter-input" data-action="filter-standby" ` +
+        `value="${escHtml(rawFilter)}" placeholder="Filter accounts…" aria-label="Filter standby accounts" spellcheck="false" autocomplete="off" />` +
+        (rawFilter
+          ? `<button type="button" class="icon-dismiss-btn standby-filter-clear" data-action="clear-standby-filter" aria-label="Clear account filter" title="Clear filter">${ICON_CLOSE}</button>`
+          : '') +
+        `</div>`
+      : '';
+
+    const standbyRows =
+      visibleStandby.length > 0
+        ? visibleStandby
+            .map((card) =>
+              renderStandbyCard(
+                card,
+                threshold,
+                opts.expandedStandbyIds.has(card.id),
+                opts.openCardMenuId,
+              ),
+            )
+            .join('')
+        : `<div class="standby-filter-empty">No matching accounts.</div>`;
+
+    const countText = needle
+      ? `STANDBY · ${visibleStandby.length} / ${standbyCards.length}`
+      : `STANDBY · ${standbyCards.length}`;
+
+    parts.push(
+      `<section class="standby-section" aria-label="Standby accounts">` +
+      filterHtml +
+      `<div class="section-hdr">` +
+      `<span class="section-title tabular-nums">${escHtml(countText)}</span>` +
+      `</div>` +
+      `<div class="standby-list">${standbyRows}</div>` +
+      `</section>`,
+    );
   }
 
   return parts.join('');

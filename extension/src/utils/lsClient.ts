@@ -13,6 +13,8 @@ type JsonPayload = Record<string, unknown>;
 
 const LOOPBACK_HOST = '127.0.0.1';
 const ERROR_SNIPPET_LIMIT = 200;
+const ERROR_REDACT_PREFIX_LIMIT = 2_048;
+const MAX_LS_RESPONSE_BYTES = 32 * 1024 * 1024;
 
 function resolveRpcPath(rpcMethod: string): string {
   return rpcMethod.startsWith('/') ? rpcMethod : `${LS_SERVICE_PATH}/${rpcMethod}`;
@@ -76,18 +78,32 @@ export function callLsJson(
 
     const req = requestFn(options, (response) => {
       const chunks: Buffer[] = [];
+      let totalBytes = 0;
       response.on('data', (piece: Buffer | string) => {
-        chunks.push(typeof piece === 'string' ? Buffer.from(piece, 'utf8') : piece);
+        if (settled) return;
+        const buf = typeof piece === 'string' ? Buffer.from(piece, 'utf8') : piece;
+        totalBytes += buf.byteLength;
+        if (totalBytes > MAX_LS_RESPONSE_BYTES) {
+          req.destroy();
+          finishReject(`${rpcMethod} response exceeded ${MAX_LS_RESPONSE_BYTES} byte limit`);
+          return;
+        }
+        chunks.push(buf);
       });
       response.on('error', (err) => finishReject(err.message));
       response.on('end', () => {
+        if (settled) return;
         const statusCode = response.statusCode ?? 0;
         const text = Buffer.concat(chunks).toString('utf8');
         if (statusCode >= 200 && statusCode < 300) {
           finishResolve(parseJsonSafely(text));
           return;
         }
-        finishReject(`${rpcMethod} HTTP ${statusCode}: ${text.slice(0, ERROR_SNIPPET_LIMIT)}`);
+        const safeSnippet = redactSecrets(text.slice(0, ERROR_REDACT_PREFIX_LIMIT)).slice(
+          0,
+          ERROR_SNIPPET_LIMIT,
+        );
+        finishReject(`${rpcMethod} HTTP ${statusCode}: ${safeSnippet}`);
       });
     });
 

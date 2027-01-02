@@ -4,20 +4,30 @@ import type {
   ActiveClientsStatus,
   AutoSwitchConfigView,
   ListResponse,
+  LocalQuotaData,
   QuotaSummaryGroup,
+  QuotaWindowBucket,
 } from '../core/types';
-import { convertRustGroupsToSummary } from '../services/accountCardBuilder';
+import {
+  convertRustGroupsToSummary,
+  GEMINI_FAMILY_RE,
+  INTERNAL_MODEL_RE,
+  resolveEffectiveTierIdentity,
+  THIRD_PARTY_RE,
+} from '../services/accountCardBuilder';
 import {
   escHtml,
   formatTierBadge,
   pickGeminiQuotaGroup,
   timeLeft,
+  type TierBadgeInfo,
   type TierVariant,
 } from '../shared/helpers';
 
 export interface StatusBarTooltipContext {
   autoSwitch?: AutoSwitchConfigView | null;
   themeKind?: vscode.ColorThemeKind;
+  localData?: LocalQuotaData | null;
 }
 
 export interface TierPillColors {
@@ -189,8 +199,82 @@ interface PoolMeterData {
   title: 'Gemini' | 'Claude / 3P';
   fivePct: number | null;
   fiveReset: string;
+  fivePace?: string;
   sevenPct: number | null;
   sevenReset: string;
+}
+
+const FIVE_HOUR_WINDOW_MINUTES = 300;
+const MIN_PACE_ELAPSED_MINUTES = 5;
+
+export interface WindowPaceEstimate {
+  etaMinutes: number;
+  label: string;
+}
+
+/**
+ * Projects time-to-exhaustion inside a rolling 5h (`300m`) quota window when
+ * remaining quota is strictly between `0%` and `100%`, `elapsedMin >= 5`,
+ * and the projected exhaustion occurs strictly before `resetTime`.
+ */
+export function computeWindowPaceEta(
+  remainingPct: number | null | undefined,
+  resetTime: string | null | undefined,
+  nowMs = Date.now(),
+): WindowPaceEstimate | null {
+  if (
+    typeof remainingPct !== 'number' ||
+    !Number.isFinite(remainingPct) ||
+    remainingPct <= 0 ||
+    remainingPct >= 100
+  ) {
+    return null;
+  }
+  const raw = typeof resetTime === 'string' ? resetTime.trim() : '';
+  if (!raw) return null;
+
+  const resetMs = Date.parse(raw);
+  if (Number.isNaN(resetMs)) return null;
+
+  const minutesUntilReset = (resetMs - nowMs) / 60_000;
+  if (
+    !Number.isFinite(minutesUntilReset) ||
+    minutesUntilReset <= 0 ||
+    minutesUntilReset > FIVE_HOUR_WINDOW_MINUTES
+  ) {
+    return null;
+  }
+
+  const elapsedMin = FIVE_HOUR_WINDOW_MINUTES - minutesUntilReset;
+  if (elapsedMin < MIN_PACE_ELAPSED_MINUTES) {
+    return null;
+  }
+
+  const usedPct = 100 - remainingPct;
+  const burnRatePerMin = usedPct / elapsedMin;
+  if (!Number.isFinite(burnRatePerMin) || burnRatePerMin <= 0) {
+    return null;
+  }
+
+  const etaMinutes = remainingPct / burnRatePerMin;
+  if (!Number.isFinite(etaMinutes) || etaMinutes >= minutesUntilReset) {
+    return null;
+  }
+
+  const roundedMin = Math.max(1, Math.round(etaMinutes));
+  let span: string;
+  if (roundedMin >= 60) {
+    const h = Math.floor(roundedMin / 60);
+    const m = roundedMin % 60;
+    span = m > 0 ? `${h}h ${m}m` : `${h}h`;
+  } else {
+    span = `${roundedMin}m`;
+  }
+
+  return {
+    etaMinutes,
+    label: `~${span} left at current pace`,
+  };
 }
 
 const UI_FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif";
@@ -211,37 +295,144 @@ function sanitizeSvgCountdown(raw: string): string {
   return cleaned.slice(0, 24);
 }
 
-function extractPoolMeters(account: AccountView): PoolMeterData[] {
-  const quota = account.quota;
-  if (!quota) return [];
+function formatTooltipCountdown(resetTime: string | null | undefined): string {
+  const raw = timeLeft(resetTime);
+  if (!raw || raw === 'Reset') return '';
+  return sanitizeSvgCountdown(raw);
+}
 
-  const groups: QuotaSummaryGroup[] = convertRustGroupsToSummary(quota.groups);
+function isMatchingHubAccount(account: AccountView, localData?: LocalQuotaData | null): boolean {
+  const hubEmail = localData?.userStatus?.email?.trim().toLowerCase();
+  if (!hubEmail) return false;
+  return hubEmail === account.email.trim().toLowerCase();
+}
+
+function retainLowestHubBucket(
+  existing: QuotaWindowBucket | undefined,
+  candidate: QuotaWindowBucket,
+): QuotaWindowBucket {
+  if (!existing || candidate.percentage < existing.percentage) {
+    return candidate;
+  }
+  return existing;
+}
+
+function extractLiveHubFallbackGroups(localData?: LocalQuotaData | null): QuotaSummaryGroup[] {
+  const modelConfigs = localData?.userStatus?.cascadeModelConfigData?.clientModelConfigs ?? [];
+  let geminiFiveHour: QuotaWindowBucket | undefined;
+  let thirdPartyFiveHour: QuotaWindowBucket | undefined;
+
+  for (const cfg of modelConfigs) {
+    const fraction = cfg.quotaInfo?.remainingFraction;
+    if (typeof fraction !== 'number' || !Number.isFinite(fraction)) continue;
+
+    const signature = [cfg.label, cfg.modelId, cfg.modelOrAlias?.model].filter(Boolean).join(' ');
+    if (INTERNAL_MODEL_RE.test(signature)) continue;
+
+    const percentage = Math.floor(Math.min(100, Math.max(0, fraction * 100 + 1e-6)));
+    const resetTime = cfg.quotaInfo?.resetTime ?? '';
+
+    if (THIRD_PARTY_RE.test(signature)) {
+      thirdPartyFiveHour = retainLowestHubBucket(thirdPartyFiveHour, {
+        bucketId: '3p-5h',
+        window: '5h',
+        percentage,
+        resetTime,
+      });
+    } else if (GEMINI_FAMILY_RE.test(signature)) {
+      geminiFiveHour = retainLowestHubBucket(geminiFiveHour, {
+        bucketId: 'gemini-5h',
+        window: '5h',
+        percentage,
+        resetTime,
+      });
+    }
+  }
+
+  const pools: QuotaSummaryGroup[] = [];
+  if (geminiFiveHour) {
+    pools.push({ shortName: 'Gemini', name: 'Gemini Models', fiveHour: geminiFiveHour });
+  }
+  if (thirdPartyFiveHour) {
+    pools.push({
+      shortName: 'Claude / 3P',
+      name: 'Claude and GPT models',
+      fiveHour: thirdPartyFiveHour,
+    });
+  }
+  return pools;
+}
+
+/**
+ * Resolves quota summary groups for an account, falling back to live `agy --hub`
+ * telemetry (`localData`) when stored `quota.groups` and scalar `gemini_pct`/`claude_pct`
+ * are absent and `localData.userStatus.email` matches `account.email`.
+ */
+export function resolveEffectiveQuotaGroups(
+  account: AccountView,
+  localData?: LocalQuotaData | null,
+): QuotaSummaryGroup[] {
+  const stored = convertRustGroupsToSummary(account.quota?.groups);
+  if (stored.length > 0) {
+    return stored;
+  }
+  if (account.quota?.gemini_pct != null || account.quota?.claude_pct != null) {
+    return [];
+  }
+  if (!isMatchingHubAccount(account, localData)) {
+    return [];
+  }
+  return extractLiveHubFallbackGroups(localData);
+}
+
+/**
+ * Resolves the effective tier badge for an account, preferring live `agy --hub`
+ * `userTier` when `localData.userStatus.email` matches `account.email`.
+ */
+export function resolveEffectiveTierBadge(
+  account: AccountView,
+  localData?: LocalQuotaData | null,
+): TierBadgeInfo | null {
+  const { tierName, tierId } = resolveEffectiveTierIdentity(account, localData);
+  return formatTierBadge(tierName, tierId);
+}
+
+function extractPoolMeters(
+  account: AccountView,
+  localData?: LocalQuotaData | null,
+): PoolMeterData[] {
+  const quota = account.quota;
+  const groups = resolveEffectiveQuotaGroups(account, localData);
   const gemini = pickGeminiQuotaGroup(groups);
   const claude = groups.find((g) => /claude|gpt|3p/i.test(g.shortName));
 
   const pools: PoolMeterData[] = [];
 
-  const g5 = gemini?.fiveHour?.percentage ?? quota.gemini_pct ?? null;
+  const g5 = gemini?.fiveHour?.percentage ?? quota?.gemini_pct ?? null;
   const g7 = gemini?.weekly?.percentage ?? null;
   if (g5 != null || g7 != null) {
+    const g5Clamped = g5 != null ? clampPct(g5) : null;
     pools.push({
       title: 'Gemini',
-      fivePct: g5 != null ? clampPct(g5) : null,
-      fiveReset: sanitizeSvgCountdown(timeLeft(gemini?.fiveHour?.resetTime)),
+      fivePct: g5Clamped,
+      fiveReset: formatTooltipCountdown(gemini?.fiveHour?.resetTime),
+      fivePace: computeWindowPaceEta(g5Clamped, gemini?.fiveHour?.resetTime)?.label ?? '',
       sevenPct: g7 != null ? clampPct(g7) : null,
-      sevenReset: sanitizeSvgCountdown(timeLeft(gemini?.weekly?.resetTime)),
+      sevenReset: formatTooltipCountdown(gemini?.weekly?.resetTime),
     });
   }
 
-  const c5 = claude?.fiveHour?.percentage ?? quota.claude_pct ?? null;
+  const c5 = claude?.fiveHour?.percentage ?? quota?.claude_pct ?? null;
   const c7 = claude?.weekly?.percentage ?? null;
   if (c5 != null || c7 != null) {
+    const c5Clamped = c5 != null ? clampPct(c5) : null;
     pools.push({
       title: 'Claude / 3P',
-      fivePct: c5 != null ? clampPct(c5) : null,
-      fiveReset: sanitizeSvgCountdown(timeLeft(claude?.fiveHour?.resetTime)),
+      fivePct: c5Clamped,
+      fiveReset: formatTooltipCountdown(claude?.fiveHour?.resetTime),
+      fivePace: computeWindowPaceEta(c5Clamped, claude?.fiveHour?.resetTime)?.label ?? '',
       sevenPct: c7 != null ? clampPct(c7) : null,
-      sevenReset: sanitizeSvgCountdown(timeLeft(claude?.weekly?.resetTime)),
+      sevenReset: formatTooltipCountdown(claude?.weekly?.resetTime),
     });
   }
 
@@ -321,12 +512,18 @@ export function buildUnifiedHoverCardSvg(opts: UnifiedCardOptions): {
   const pillColors = resolveTierPillColors(palette, opts.tierVariant);
   const pillW = Math.max(36, Math.round(tierText.length * 6.0 + 16));
   const pillX = rightX - pillW;
+  const emailX = leftX + 12;
+  const emailClipW = Math.max(40, pillX - emailX - 8);
   const maxEmailChars = Math.max(12, Math.floor((innerW - 12 - pillW - 12) / 6.7));
   const emailDisplay = sanitizeSvgText(opts.email, maxEmailChars);
+  const altEmailSafe = sanitizeSvgText(opts.email, 120);
 
+  svgParts.push(
+    `<defs><clipPath id="ag-email-clip"><rect x="${emailX}" y="${padTop}" width="${emailClipW}" height="18"/></clipPath></defs>`,
+  );
   svgParts.push(`<circle cx="${leftX + 3}" cy="${padTop + 9}" r="3" fill="${opts.dotColor}"/>`);
   svgParts.push(
-    `<text x="${leftX + 12}" y="${padTop + 13}" fill="${palette.fgPrimary}" font-family="${UI_FONT}" font-size="12" font-weight="600">${escHtml(emailDisplay)}</text>`,
+    `<text x="${emailX}" y="${padTop + 13}" clip-path="url(#ag-email-clip)" fill="${palette.fgPrimary}" font-family="${UI_FONT}" font-size="12" font-weight="600">${escHtml(emailDisplay)}</text>`,
   );
   svgParts.push(
     `<rect x="${pillX}" y="${padTop}" width="${pillW}" height="18" rx="4" fill="${pillColors.bg}" stroke="${pillColors.border}" stroke-width="1"/>`,
@@ -334,7 +531,7 @@ export function buildUnifiedHoverCardSvg(opts: UnifiedCardOptions): {
   svgParts.push(
     `<text x="${pillX + pillW / 2}" y="${padTop + 12.5}" text-anchor="middle" fill="${pillColors.fg}" font-family="${UI_FONT}" font-size="10" font-weight="500">${escHtml(tierText)}</text>`,
   );
-  altParts.push(`${opts.email} (${tierText})`);
+  altParts.push(`${altEmailSafe} (${tierText})`);
 
   // Divider 1 (12px below HeaderRow, 12px above body)
   let y = padTop + 18 + 12;
@@ -463,6 +660,17 @@ export function buildUnifiedHoverCardSvg(opts: UnifiedCardOptions): {
         y += 5;
       }
 
+      const paceLabel = p.fivePace ? sanitizeSvgText(p.fivePace, 44) : '';
+      if (paceLabel) {
+        y += 6;
+        const paceColor = isErr ? palette.err : isWarn ? palette.warn : palette.fgMuted;
+        svgParts.push(
+          `<text x="${leftX}" y="${y + 9.5}" fill="${paceColor}" font-family="${UI_FONT}" font-size="10" font-weight="400">${escHtml(paceLabel)}</text>`,
+        );
+        altSegs.push(paceLabel);
+        y += 12;
+      }
+
       altParts.push(`${p.title}: ${altSegs.join(', ')}`);
 
       if (idx < opts.pools.length - 1) {
@@ -554,7 +762,7 @@ export function buildStreamlinedTooltip(
   ctx?: StatusBarTooltipContext,
 ): vscode.MarkdownString {
   const palette = resolveTooltipPalette(ctx?.themeKind);
-  const tierBadge = formatTierBadge(account.quota?.subscription_tier);
+  const tierBadge = resolveEffectiveTierBadge(account, ctx?.localData);
   const tierLabel = tierBadge?.label || 'Free';
   const tierVariant = tierBadge?.variant ?? 'free';
   const isForbidden = Boolean(account.quota?.is_forbidden);
@@ -580,7 +788,7 @@ export function buildStreamlinedTooltip(
       color: palette.err,
     };
   } else {
-    pools = extractPoolMeters(account);
+    pools = extractPoolMeters(account, ctx?.localData);
   }
 
   const card = buildUnifiedHoverCardSvg({

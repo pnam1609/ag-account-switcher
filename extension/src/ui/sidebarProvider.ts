@@ -7,7 +7,8 @@ import type {
   SidebarSnapshot,
   WebviewToExtensionMessage,
 } from '../core/types';
-import { isRecord } from '../shared/helpers';
+import { errorMessage, isRecord } from '../shared/helpers';
+import { redactSecrets } from '../utils/redact';
 
 export interface SidebarActions {
   onReady(): Promise<void>;
@@ -15,8 +16,10 @@ export interface SidebarActions {
   onCaptureCurrent(): Promise<void>;
   onAddAccount(): Promise<void>;
   onAddAccountByToken(): Promise<void>;
+  onImportBackup(): Promise<void>;
   onSwitchAccount(accountId: string): Promise<void>;
   onReauthAccount(accountId: string): Promise<void>;
+  onSetAccountLabel(accountId: string): Promise<void>;
   onAddAccountChannel(accountId: string): Promise<void>;
   onCopyAccountToken(accountId: string): Promise<void>;
   onRemoveAccount(accountId: string): Promise<void>;
@@ -39,10 +42,12 @@ export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMe
     case 'captureCurrent':
     case 'addAccount':
     case 'addAccountByToken':
+    case 'importBackup':
     case 'openActivityExplorer':
       return true;
     case 'switchAccount':
     case 'reauthAccount':
+    case 'setAccountLabel':
     case 'addAccountChannel':
     case 'copyAccountToken':
     case 'removeAccount':
@@ -53,6 +58,8 @@ export function isValidWebviewMessage(raw: unknown): raw is WebviewToExtensionMe
       );
     case 'setActivityRange':
       return typeof raw.range === 'string' && VALID_RANGES.has(raw.range as ActivityRange);
+    case 'exportActivity':
+      return raw.format === 'csv' || raw.format === 'json';
     case 'setPollInterval':
       return (
         typeof raw.ms === 'number' &&
@@ -153,7 +160,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
 
     webviewView.webview.onDidReceiveMessage(
       (raw: unknown) => {
-        void this.handleMessage(raw);
+        void this.handleMessage(raw).catch((err) => this.logActionError('message', err));
       },
       undefined,
       this.viewDisposables,
@@ -163,7 +170,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       () => {
         if (webviewView.visible) {
           this.postSnapshot(true);
-          void this.actions.onRefresh();
+          void this.actions.onRefresh().catch((err) => this.logActionError('refresh', err));
         }
       },
       undefined,
@@ -204,7 +211,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     if (!this.view || (!force && !this.view.visible)) {
       return;
     }
-    void this.view.webview.postMessage(msg);
+    void Promise.resolve(this.view.webview.postMessage(msg)).catch(() => undefined);
+  }
+
+  private logActionError(context: string, err: unknown): void {
+    this.onLog?.(`[Webview] Unhandled ${context} error: ${redactSecrets(errorMessage(err))}`);
   }
 
   private async handleMessage(raw: unknown): Promise<void> {
@@ -228,11 +239,17 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       case 'addAccountByToken':
         await this.actions.onAddAccountByToken();
         break;
+      case 'importBackup':
+        await this.actions.onImportBackup();
+        break;
       case 'switchAccount':
         await this.actions.onSwitchAccount(raw.accountId);
         break;
       case 'reauthAccount':
         await this.actions.onReauthAccount(raw.accountId);
+        break;
+      case 'setAccountLabel':
+        await this.actions.onSetAccountLabel(raw.accountId);
         break;
       case 'addAccountChannel':
         await this.actions.onAddAccountChannel(raw.accountId);

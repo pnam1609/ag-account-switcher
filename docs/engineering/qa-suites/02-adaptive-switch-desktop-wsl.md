@@ -53,27 +53,43 @@ Covers `core/src/switcher/{hub_rpc,cli_server,cascade_resume}.rs`, `core/src/tar
 - **Trigger:** Rapid concurrent switch calls + peer `.reconnect-peers.json` broadcast while `google.google-antigravity` `exports.port` drains to `undefined`.
 - **Expected Invariants:** At most `1` concurrent sidecar switch runs; `antigravity.reconnect` executes at `0ms` backoff after old port drains; `0` occurrences of `workbench.action.quit` exist anywhere in source.
 
-## `TC-SWT-008` — Fail-Closed WSL2 Unmanaged CLI Guard & Single-Pass `stdin` Credential Bundle (Chaos Tour 3.4)
+## `TC-SWT-008` — Fail-Closed Concurrent Multi-Distro WSL2 CLI Guard, `agy remote-control` Parity & Single-Pass `stdin` Bundle (Chaos Tour 3.4)
 - **Tier:** `[AI-AUTO]` · **OS:** Windows + WSL2
 - **Automated In:** `core/src/targets/wsl_bridge.rs::tests`, `core/src/targets/runtime_probe.rs::tests`, & `extension/test/run-qa.mjs`
-- **Trigger:** Decode UTF-16LE `wsl -l` output containing `docker-desktop*`, build `6`-record `WslSyncBundle` across `Standard`/`Unified`/dual profiles (including `auto_enable_cli_shared_server`), and trigger `--auto` switch across shared-server (`cli-server.json` + `auto-start`), unmanaged (`--no-server`), and `Unverifiable` WSL/host states.
-- **Expected Invariants:** Filters container distros, passes zero secrets in `wsl.exe` `argv`, syncs/deletes all 4 `*-unified-session` markers, non-destructively merges `"sharedServer": "auto-start"` when unset, allows Auto-Switch for managed `Shared Server` CLI sessions, and aborts Auto-Switch fail-closed on unmanaged/`--no-server` CLI or `Unverifiable` probe failure.
+- **Trigger:** Decode UTF-16LE `wsl -l` output containing `docker-desktop*`, build `6`-record `WslSyncBundle` across `Standard`/`Unified`/dual profiles (including `auto_enable_cli_shared_server`), fan out multi-distro probes/syncs concurrently via `tokio::task::JoinSet`, and classify `agy server`, `agy remote-control` (`start|run|serve|stop|status|restart`), unmanaged `--no-server`, and `Unverifiable` WSL/host states.
+- **Expected Invariants:** Filters container distros and never boots stopped distros; passes zero secrets in `wsl.exe` `argv`; syncs/deletes all 4 `*-unified-session` markers; allows Auto-Switch for managed `agy server` and `agy remote-control` daemons/admin commands on Host & WSL `PROC_SCAN_SH`; aggregates concurrent multi-distro probes fail-closed (`1 Active + 2 Idle => Active`, `1 Unverifiable + 2 Idle => Unverifiable`) in `O(max_distro)` wall-clock time; and aborts Auto-Switch fail-closed on unmanaged/`--no-server` CLI or `Unverifiable` probe failure.
 
-## `TC-SWT-009` — Zero-Interrupt `Antigravity Desktop` (`AG App` `v2.42+`) Exit-42 Hot-Restart Alongside IDE Hubs
+## `TC-SWT-009` — Zero-Interrupt `Antigravity Desktop` (`AG App` `v2.42+`) Exit-42 / Unix Graceful `SIGTERM` Hot-Restart Alongside IDE Hubs
 - **Tier:** `[AI-AUTO]` · **OS:** Windows, Linux, macOS
-- **Automated In:** `core/src/switcher/hub_rpc.rs::tests::desktop_ag_app_case2_idle_switches_alongside_ide_hubs`
+- **Automated In:** `core/src/switcher/hub_rpc.rs::tests::desktop_ag_app_case2_idle_switches_alongside_ide_hubs`, `core/src/targets/runtime_probe.rs::tests`, & `extension/e2e/specs/11-desktop-app-and-cli-shared-server.e2e.ts`
 - **Preconditions:** Running `AG App` (`HubHostKind::DesktopApp` child `language_server --subclient_type hub`) alongside open IDE windows (`HubHostKind::IdeWindow`).
 - **Trigger:** Execute switches across idle `AG App` (`0` running cascades) and active `AG App` (`>= 1` running cascades) alongside open IDE hubs (Sync All across all clients).
 - **Expected Invariants:**
   1. Idle `AG App` adopts Account B in-place via `GetAuthStatus` (`0` kills, `desktop_outcome.mode == "hot_switch_in_place"`).
-  2. Active `AG App` terminates via `terminate_desktop_hub_pid` (Win32 exit code `42` for `0ms` immediate respawn without crash-counter increment), coordinates staggered `RUNNING` resume checkpoints in `agyhub_summaries_proto.pb` & `conversation_summaries.db`, never leaks `AG App` PIDs into IDE `.reconnect-peers.json`, and skips redundant `DesktopClientAdapter` double-kills.
+  2. Active `AG App` terminates via `terminate_desktop_hub_pid` (Win32 exit code `42` for `0ms` immediate respawn without crash-counter increment; Unix graceful `SIGTERM` with bounded `400ms` exit poll before `SIGKILL` fallback so signal traps and SQLite/sockets flush cleanly), coordinates staggered `RUNNING` resume checkpoints in `agyhub_summaries_proto.pb` & `conversation_summaries.db`, never leaks `AG App` PIDs into IDE `.reconnect-peers.json`, and skips redundant `DesktopClientAdapter` double-kills.
 
-## `TC-SWT-010` — Zero-Interrupt `agy` CLI `Shared Server` (`cli-server.json`) Auto-Resume & Non-Clobbering `settings.json`
+## `TC-SWT-010` — Zero-Interrupt `agy` CLI `Shared Server` & `remote-control` (`cli-server.json`) Auto-Resume & Non-Clobbering `settings.json`
 - **Tier:** `[AI-AUTO]` / `[AI-SANDBOX]` · **OS:** Windows, Linux, macOS
 - **Automated In:** `core/src/switcher/cli_server.rs::tests`, `core/src/switcher/cascade_resume.rs::tests`, `core/src/targets/keyring_store.rs::tests`, & `core/tests/cli_contract.rs`
-- **Preconditions:** Isolated `AG_SWITCHER_GEMINI_DIR` sandbox with `antigravity-cli/settings.json` and mock loopback `cli-server.json` daemon.
-- **Trigger:** Run `ping --ensure-cli-shared-server` against missing/existing/explicit-`"off"`/malformed `settings.json`, then switch accounts across idle `cli-server.json` (`Case 2`), active-turn `cli-server.json` (`Case 1`), and missing `exePath` (`Case 1` fail-safe).
+- **Preconditions:** Isolated `AG_SWITCHER_GEMINI_DIR` sandbox with `antigravity-cli/settings.json` and mock loopback `cli-server.json` daemon (`agy server` or `agy remote-control start`).
+- **Trigger:** Run `ping --ensure-cli-shared-server` against missing/existing/explicit-`"off"`/malformed `settings.json`, then switch accounts across idle `cli-server.json` (`Case 2`), active-turn `cli-server.json` (`Case 1` in both `server` and `remote-control` modes), and missing `exePath` (`Case 1` fail-safe).
 - **Expected Invariants:**
   1. `ensure_cli_shared_server_auto_start` sets `"sharedServer": "auto-start"` only when `sharedServer` / `shared_server` is absent — never clobbering `"off"`, `"attach"`, sibling keys, or malformed JSON.
   2. Idle `cli-server.json` switches in-place via `GetAuthStatus` (`0` kills, `0` respawns).
-  3. Active-turn `cli-server.json` verifies `exePath` before force-terminating the daemon PID, stamps `RUNNING` into `jetbox_summaries_proto.pb` & `conversation_summaries.db`, and invokes `agy server start` so open terminal TUIs auto-reconnect and resume active turns.
+  3. Active-turn `cli-server.json` verifies `exePath` before force-terminating the daemon PID, stamps `RUNNING` into `jetbox_summaries_proto.pb` & `conversation_summaries.db`, and respawns with `agy remote-control start` when the live daemon ran in `remote-control` mode (otherwise `agy server start`) so open terminal TUIs auto-reconnect and resume active turns.
+
+## `TC-SWT-011` — Remote-SSH, Dev Containers & Codespaces Per-Window Extension Host Isolation
+- **Tier:** `[AI-AUTO]` · **OS:** Linux, Windows, macOS
+- **Automated In:** `core/src/targets/runtime_probe.rs::tests` & `core/src/switcher/hub_rpc.rs::tests`
+- **Preconditions:** Process tree simulating a shared headless remote multiplexer server (`node .../out/server-main.js` under `~/.vscode-server`, `~/.antigravity-server`, `~/.cursor-server`, `~/.windsurf-server`, `~/.vscodium-server`, or `/vscode/vscode-server`) parenting two independent Extension Host `node` windows (`--type=extensionHost` / `bootstrap-fork`), plus a `ptyHost` terminal child.
+- **Trigger:** Run `classify_hub_host_from_entries` and `hot_reconnect_hub_list` with Window 1 active (`Case 1`) and Window 2 idle (`Case 2`), or both active.
+- **Expected Invariants:**
+  1. Each Remote Extension Host window classifies as `HubHostKind::IdeWindow` with `window_host_pid` set strictly to that window's Extension Host PID (never the shared multiplexer PID).
+  2. `ptyHost` / `fileWatcher` / `server-main.js` hubs remain `HubHostKind::Standalone` and are never grouped with editor windows.
+  3. `.reconnect-peers.json` scopes `peer_root_pids` and `peer_tree_pids` strictly to `Case 1` remote windows so idle remote windows never receive collateral reconnect signals.
+
+## `TC-SWT-012` — Single-Pass `ProcessEntriesSnapshot`, Targeted PID Refresh, Linux Semver & Ergonomic CLI `switch`
+- **Tier:** `[AI-AUTO]` · **OS:** Windows, Linux, macOS
+- **Automated In:** `core/src/targets/runtime_probe.rs::tests`, `core/src/switcher/{hub_rpc,cli_server}.rs::tests`, & `core/tests/cli_contract.rs`
+- **Trigger:** Validate `ProcessEntriesSnapshot` parity across running-client / CLI / editor-folder checks, targeted `ProcessesToUpdate::Some` PID verification, Linux `<install_dir>/resources/app/package.json` semver reading (including `bin/` wrapper layout), and CLI `switch <email>`, `switch --id <email>`, ambiguous/missing email errors, and `switch --auto` (without `--id`).
+- **Expected Invariants:** Single-pass snapshot matches direct probes identically; Linux semver reads `resources/app/package.json` cleanly; `switch <email>` resolves exact ID then case-insensitive email; and `switch --auto` without `--id` selects and switches to the healthiest standby candidate via `policy::select_failover_candidate` (`threshold = 5`, `pool = Any`, `min_gain = 10`) while preserving exact `--id <id> --auto` Extension Host semantics.

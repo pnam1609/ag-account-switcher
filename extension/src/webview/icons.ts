@@ -11,6 +11,12 @@ export const ICON_KEY =
   '<path d="M9.6 6.4 11.1 7.9"/>' +
   '</svg>';
 
+export const ICON_TAG =
+  '<svg class="ico ico-14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M2.5 8.15V3.5a1 1 0 0 1 1-1h4.65a1 1 0 0 1 .71.29l4.85 4.86a1 1 0 0 1 0 1.41l-4.65 4.65a1 1 0 0 1-1.41 0L2.79 8.86a1 1 0 0 1-.29-.71Z"/>' +
+  '<circle cx="5.75" cy="5.75" r="0.9" fill="currentColor" stroke="none"/>' +
+  '</svg>';
+
 export const ICON_CHANNEL =
   '<svg class="ico ico-14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
   '<path d="M8 2.1 13.1 4.15v3.5c0 3.05-2.1 5.3-5.1 6.25-3-.95-5.1-3.2-5.1-6.25v-3.5L8 2.1Z"/>' +
@@ -93,6 +99,13 @@ export const ICON_REFRESH =
   '<svg class="ico ico-14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
   '<path d="M13.25 8a5.25 5.25 0 1 1-1.36-3.53L13.5 6.1"/>' +
   '<path d="M13.5 2.75V6.1h-3.35"/>' +
+  '</svg>';
+
+export const ICON_DOWNLOAD =
+  '<svg class="ico ico-13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M8 2.5v7.25"/>' +
+  '<path d="M5.25 7.25 8 10l2.75-2.75"/>' +
+  '<path d="M2.75 11.75v1a1 1 0 0 0 1 1h8.5a1 1 0 0 0 1-1v-1"/>' +
   '</svg>';
 
 export const ICON_ORBIT =

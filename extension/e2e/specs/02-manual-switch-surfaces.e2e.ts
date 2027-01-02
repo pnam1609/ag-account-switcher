@@ -74,13 +74,14 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
     await wb.saveEvidenceScreenshot('02-sidebar-swap-completed');
   });
 
-  e2e('opens native QuickPick on Status Bar click, pins Active first, sorts Standby by quota, and switches', async ({
+  e2e('opens native QuickPick on Status Bar click, pins Active first, sorts Standby by pool quota, treats active-healthy Enter as no-op, and switches', async ({
     wb,
     page,
     sidebar,
   }) => {
     const [alpha, beta, gamma] = DEFAULT_MOCK_ACCOUNTS;
-    // Seed with Gamma (44%) active so Standby has Alpha (92%) sorted above Beta (86%)
+    // Seed with Gamma (G 44% / C 35%) active; under default autoSwitchPool="any",
+    // Standby Beta (min(86, 89) = 86%) sorts above Alpha (min(92, 64) = 64%).
     await wb.seedAccounts(seedThreeStandardAccounts(), gamma.email);
 
     const statusBar = page.locator('.statusbar-item').filter({ hasText: '5h: 44% · 7d: 76%' }).first();
@@ -92,13 +93,25 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
 
     const rowTexts = await qpWidget.locator('.quick-input-list .monaco-list-row').allTextContents();
     const gammaIdx = rowTexts.findIndex((t) => t.includes(gamma.email));
-    const alphaIdx = rowTexts.findIndex((t) => t.includes(alpha.email));
     const betaIdx = rowTexts.findIndex((t) => t.includes(beta.email));
+    const alphaIdx = rowTexts.findIndex((t) => t.includes(alpha.email));
 
     expect(gammaIdx).toBeGreaterThanOrEqual(0);
-    expect(alphaIdx).toBeGreaterThan(gammaIdx);
-    expect(betaIdx).toBeGreaterThan(alphaIdx);
+    expect(betaIdx).toBeGreaterThan(gammaIdx);
+    expect(alphaIdx).toBeGreaterThan(betaIdx);
 
+    // Clicking already-active healthy Gamma closes QuickPick cleanly without switching
+    await qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: gamma.email })
+      .first()
+      .click();
+    await expect(qpWidget).toBeHidden();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(gamma.email);
+
+    // Re-open QuickPick and select Beta -> switches cleanly
+    await statusBar.click();
+    await expect(qpWidget).toBeVisible();
     await qpWidget
       .locator('.quick-input-list .monaco-list-row')
       .filter({ hasText: beta.email })
@@ -116,7 +129,7 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
     page,
     sidebar,
   }) => {
-    const [alpha] = DEFAULT_MOCK_ACCOUNTS;
+    const [alpha, beta] = DEFAULT_MOCK_ACCOUNTS;
     await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
 
     // 1. Verify default Cut/Copy/Paste context menu suppression lives on <body>, NOT account cards,
@@ -159,6 +172,17 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
     ).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(qpWidget).toBeHidden();
+
+    // 3. Open Standby Gamma `[⋯]` card menu and immediately click Standby Beta's `[⇄]` swap button
+    //    in 1 click: DOM-preserving close must dismiss the menu without swallowing the switch click.
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-gamma"] [data-action="toggle-card-menu"]')
+      .click();
+    await expect(sidebar.locator('#card-menu-acc-gamma')).toBeVisible();
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="switch-account"]')
+      .click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
   });
 
   e2e('synchronizes all clients together including sandboxed WSL credentials when active', async ({
@@ -391,5 +415,177 @@ e2e.describe('02 — Manual Switch Across Sidebar, Status Bar QuickPick, Card [�
     await cpRemovePromise;
     await expect(sidebar.locator('[data-account-id="acc-alpha"]')).toHaveCount(0);
     await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+  });
+
+  e2e('supports [⋯] -> Set Label… in Sidebar & QuickPick, 1-keystroke switchNextHealthy, and redacted copyDiagnostics', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha, beta, gamma] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(seedThreeStandardAccounts(), alpha.email);
+
+    // 1. Open Beta's [⋯] overflow menu -> click Set Label… -> submit "Work Main"
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="toggle-card-menu"]')
+      .click();
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-beta"] [data-action="set-account-label"]')
+      .click();
+
+    const inputBox = page.locator('.quick-input-widget input.input');
+    await expect(inputBox).toBeVisible();
+    await inputBox.fill('Work Main');
+    await page.keyboard.press('Enter');
+
+    await expect(
+      sidebar.locator('.standby-card[data-account-id="acc-beta"] .acct-label'),
+    ).toHaveText('Work Main');
+    await expect(
+      sidebar.locator('.standby-card[data-account-id="acc-beta"] .acct-email'),
+    ).toHaveText(beta.email);
+
+    // 2. Verify QuickPick shows "Work Main · <beta.email>" and Claude reset countdown
+    void wb.executeCommand('antigravitySwitcher.openQuickPick');
+    const qpWidget = page.locator('.quick-input-widget');
+    await expect(qpWidget).toBeVisible();
+    const betaQpRow = qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: `Work Main · ${beta.email}` })
+      .first();
+    await expect(betaQpRow).toBeVisible();
+    await expect(betaQpRow).toContainText('Claude 5h:');
+    await page.keyboard.press('Escape');
+    await expect(qpWidget).toBeHidden();
+
+    // 3. 1-keystroke switchNextHealthy rotates from Alpha to top healthy standby Beta (min(86,89)=86% > Gamma 35%)
+    await wb.executeCommand('antigravitySwitcher.switchNextHealthy');
+    await expect(sidebar.locator('.hero-card .hero-label')).toHaveText('Work Main');
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
+
+    // 4. copyDiagnostics writes strictly redacted Markdown report to sandbox clipboard with zero emails/tokens
+    await wb.executeCommand('antigravitySwitcher.copyDiagnostics');
+    await expect
+      .poll(() => wb.readSandboxClipboard())
+      .toContain('AG Account Switcher — Redacted Diagnostic Report');
+    const report = wb.readSandboxClipboard();
+    expect(report).toContain('total=3, healthy=3, blocked=0');
+    expect(report).toContain('statusBarPool=auto');
+    for (const acc of [alpha, beta, gamma]) {
+      expect(report).not.toContain(acc.email);
+      expect(report).not.toContain(acc.refreshToken);
+    }
+    expect(report).not.toMatch(/ya29\.[A-Za-z0-9._-]{6,}/);
+    expect(report).not.toMatch(/1\/\/[A-Za-z0-9._-]{6,}/);
+  });
+
+  e2e('persists subscription_tier_id from empty paidTier loadCodeAssist payload with Plus parity across Standby, QuickPick, Command Palette, Hero & Hover (and clears stale ID on downgrade)', async ({
+    wb,
+    page,
+    sidebar,
+  }) => {
+    const [alpha] = DEFAULT_MOCK_ACCOUNTS;
+    const plusEmail = 'plus.starter@gmail.com';
+    const plusRefresh = '1//0gE2EPlusRefreshTokenGoogleAIPlus44444444444';
+
+    // Seed Alpha (Ultra, active) + Plus (standby, authentic Google AI Plus payload:
+    // `paidTier: {}` + `currentTier: { id: "g1-plus-tier", name: "Antigravity Starter Quota" }`).
+    // Archive omits subscription_tier_id; `seedAccounts` runs `refreshAll` -> compiled Rust sidecar
+    // queries `MockGoogleCloudServer /v1internal:loadCodeAssist` and persists `g1-plus-tier`.
+    await wb.seedAccounts(
+      [
+        {
+          id: 'acc-alpha',
+          email: alpha.email,
+          refreshToken: alpha.refreshToken,
+          tier: alpha.tier,
+          tierId: 'g1-ultra-tier',
+          gemini5h: alpha.gemini5h,
+          gemini7d: alpha.gemini7d,
+          claude5h: alpha.claude5h,
+          claude7d: alpha.claude7d,
+        },
+        {
+          id: 'acc-plus',
+          email: plusEmail,
+          refreshToken: plusRefresh,
+          tier: 'Antigravity Starter Quota',
+          tierId: 'g1-plus-tier',
+          emptyPaidTier: true,
+          gemini5h: 0.94,
+          gemini7d: 0.96,
+          claude5h: 0.88,
+          claude7d: 0.92,
+        },
+      ],
+      alpha.email,
+    );
+
+    // 1. Standby Card in real Sidebar Webview renders `Plus` badge (NOT `Free`)
+    const standbyPlusBadge = sidebar.locator(
+      '.standby-card[data-account-id="acc-plus"] .tier-pill.tier-plus',
+    );
+    await expect(standbyPlusBadge).toBeVisible();
+    await expect(standbyPlusBadge).toHaveText('Plus');
+
+    // 2. Native Status Bar QuickPick displays `Plus` on standby row
+    void wb.executeCommand('antigravitySwitcher.openQuickPick');
+    const qpWidget = page.locator('.quick-input-widget');
+    await expect(qpWidget).toBeVisible();
+    const plusQpRow = qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: plusEmail })
+      .first();
+    await expect(plusQpRow).toBeVisible();
+    await expect(plusQpRow).toContainText('Plus · G 94% / 96%');
+    await page.keyboard.press('Escape');
+    await expect(qpWidget).toBeHidden();
+
+    // 3. Argumentless Command Palette picker (`copyAccountToken`) displays `Plus · Standby`
+    const cpPickPromise = wb.executeCommand('antigravitySwitcher.copyAccountToken');
+    await expect(qpWidget).toBeVisible();
+    const plusCpRow = qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: plusEmail })
+      .first();
+    await expect(plusCpRow).toContainText('Plus · Standby');
+    await page.keyboard.press('Escape');
+    await cpPickPromise;
+    await expect(qpWidget).toBeHidden();
+
+    // 4. Switch to Plus account -> Hero Card AND Status Bar Hover SVG both display `Plus`
+    await sidebar
+      .locator('.standby-card[data-account-id="acc-plus"] [data-action="switch-account"]')
+      .click();
+    await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(plusEmail);
+    await expect(sidebar.locator('.hero-card .tier-pill.tier-plus')).toHaveText('Plus');
+
+    const plusStatusBar = page
+      .locator('.statusbar-item')
+      .filter({ hasText: '5h: 94% · 7d: 96%' })
+      .first();
+    await expect(plusStatusBar).toBeVisible();
+    const plusHover = await wb.readStatusBarHoverSvg(plusStatusBar);
+    expect(plusHover.svg).toContain('>Plus<');
+
+    // 5. Downgrade upstream payload to `free-tier` + Refresh Quotas -> stale `g1-plus-tier` clears
+    //    atomically so Hero Card and QuickPick both switch cleanly to `Free`
+    wb.mockGoogle.updateQuotaByEmail(plusEmail, {
+      tier: 'Antigravity Starter Quota',
+      tierId: 'free-tier',
+      emptyPaidTier: true,
+    });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+    await expect(sidebar.locator('.hero-card .tier-pill.tier-free')).toHaveText('Free');
+
+    void wb.executeCommand('antigravitySwitcher.openQuickPick');
+    await expect(qpWidget).toBeVisible();
+    const downgradedQpRow = qpWidget
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: plusEmail })
+      .first();
+    await expect(downgradedQpRow).toContainText('Free · G 94% / 96%');
+    await page.keyboard.press('Escape');
+    await expect(qpWidget).toBeHidden();
   });
 });

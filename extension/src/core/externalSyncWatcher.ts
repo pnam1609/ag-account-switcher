@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { CoreClient } from './coreClient';
 import type { ActiveClientsStatus, ClientRuntimeStatus } from './types';
+import { appendSafeLog } from '../utils/logger';
 
 export type ClientTargetKey = 'ide' | 'classic' | 'agy';
 
@@ -55,7 +56,11 @@ export class ExternalSyncWatcher implements vscode.Disposable {
 
   private lastStatus: ActiveClientsStatus | null = null;
   private checkInFlight = false;
+  private pendingRecheck = false;
+  private started = false;
+  private disposed = false;
   private paused = false;
+  private vaultSuppressionDepth = 0;
   private suppressVaultUntilMs = 0;
   private pendingVaultChange = false;
   private lastHandledReconnectNonce = '';
@@ -70,9 +75,16 @@ export class ExternalSyncWatcher implements vscode.Disposable {
   ) {}
 
   public start(initialStatus?: ActiveClientsStatus): void {
+    if (this.disposed) {
+      return;
+    }
     if (initialStatus) {
       this.lastStatus = initialStatus;
     }
+    if (this.started) {
+      return;
+    }
+    this.started = true;
 
     this.attachFileWatchers();
     this.checkPeerReconnectSignal();
@@ -86,6 +98,9 @@ export class ExternalSyncWatcher implements vscode.Disposable {
 
     this.disposables.push(
       vscode.window.onDidChangeWindowState((state) => {
+        if (this.disposed) {
+          return;
+        }
         this.isFocused = state.focused;
         this.checkPeerReconnectSignal();
         this.rescheduleHeartbeat();
@@ -104,6 +119,17 @@ export class ExternalSyncWatcher implements vscode.Disposable {
 
   public setPaused(paused: boolean): void {
     this.paused = paused;
+  }
+
+  public beginVaultSuppression(): void {
+    this.vaultSuppressionDepth++;
+  }
+
+  public endVaultSuppression(graceMs = 1_500): void {
+    this.vaultSuppressionDepth = Math.max(0, this.vaultSuppressionDepth - 1);
+    if (this.vaultSuppressionDepth === 0) {
+      this.suppressVaultUntilMs = Date.now() + Math.max(0, graceMs);
+    }
   }
 
   public suppressVaultEvents(durationMs = 1_500): void {
@@ -137,6 +163,9 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     currentPid = process.pid,
     nowUnixSec = Math.floor(Date.now() / 1000),
   ): string | null {
+    if (this.disposed) {
+      return null;
+    }
     // Note: Intentionally NOT gated on `this.paused` so an initiator window waiting inside
     // `core.switchAccount(...)` during multi-window staggered Case 1 switch ALSO receives its
     // `idx = 0` `.reconnect-peers.json` signal at 0ms backoff (cancelling `1s / 3s / 9s` recovery
@@ -229,6 +258,9 @@ export class ExternalSyncWatcher implements vscode.Disposable {
           continue;
         }
         const watcher = fs.watch(target.dir, { persistent: false }, (_eventType, filename) => {
+          if (this.disposed) {
+            return;
+          }
           const nameStr = filename ? filename.toString() : '';
           if (
             target.isVaultRoot &&
@@ -250,7 +282,10 @@ export class ExternalSyncWatcher implements vscode.Disposable {
               return;
             }
           }
-          if (target.isVault && Date.now() < this.suppressVaultUntilMs) {
+          if (
+            target.isVault &&
+            (this.vaultSuppressionDepth > 0 || Date.now() < this.suppressVaultUntilMs)
+          ) {
             return;
           }
           this.scheduleCheck(FS_DEBOUNCE_MS, target.isVault);
@@ -270,8 +305,14 @@ export class ExternalSyncWatcher implements vscode.Disposable {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
     }
+    if (this.disposed) {
+      return;
+    }
     const interval = this.isFocused ? FOCUSED_HEARTBEAT_MS : UNFOCUSED_HEARTBEAT_MS;
     this.heartbeatTimer = setInterval(() => {
+      if (this.disposed) {
+        return;
+      }
       this.checkPeerReconnectSignal();
       if (this.isEnabled() && !this.paused) {
         void this.runCheck();
@@ -280,6 +321,9 @@ export class ExternalSyncWatcher implements vscode.Disposable {
   }
 
   private scheduleCheck(delayMs: number, vaultChanged: boolean): void {
+    if (this.disposed) {
+      return;
+    }
     if (vaultChanged) {
       this.pendingVaultChange = true;
     }
@@ -288,14 +332,23 @@ export class ExternalSyncWatcher implements vscode.Disposable {
     }
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = undefined;
+      if (this.disposed) {
+        return;
+      }
       void this.runCheck();
     }, delayMs);
   }
 
   private schedulePeerSignalRetries(): void {
+    if (this.disposed) {
+      return;
+    }
     for (const delayMs of PEER_SIGNAL_RETRY_DELAYS_MS) {
       const timer = setTimeout(() => {
         this.peerRetryTimers.delete(timer);
+        if (this.disposed) {
+          return;
+        }
         this.checkPeerReconnectSignal();
       }, delayMs);
       this.peerRetryTimers.add(timer);
@@ -303,8 +356,15 @@ export class ExternalSyncWatcher implements vscode.Disposable {
   }
 
   private async runCheck(): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
     this.checkPeerReconnectSignal();
-    if (this.checkInFlight || this.paused || !this.isEnabled()) {
+    if (this.paused || !this.isEnabled()) {
+      return;
+    }
+    if (this.checkInFlight) {
+      this.pendingRecheck = true;
       return;
     }
     this.checkInFlight = true;
@@ -313,6 +373,9 @@ export class ExternalSyncWatcher implements vscode.Disposable {
 
     try {
       const current = await this.core.status(true);
+      if (this.disposed || this.paused || !this.isEnabled()) {
+        return;
+      }
       const prev = this.lastStatus;
       this.lastStatus = current;
 
@@ -348,7 +411,8 @@ export class ExternalSyncWatcher implements vscode.Disposable {
         hasActiveTokenButNotInVault(current.agy);
 
       if (changedTargets.length > 0 || vaultChanged) {
-        this.output.appendLine(
+        appendSafeLog(
+          this.output,
           `[LiveSync] Detected external change (targets: ${changedTargets.join(',') || 'vault'}, uncaptured: ${hasUncapturedActive}).`,
         );
         await this.onExternalChange({
@@ -362,18 +426,33 @@ export class ExternalSyncWatcher implements vscode.Disposable {
       // Quietly ignore transient local read races during external switcher atomic writes
     } finally {
       this.checkInFlight = false;
+      if (this.pendingRecheck && !this.disposed) {
+        this.pendingRecheck = false;
+        if (!this.paused && this.isEnabled()) {
+          this.scheduleCheck(50, false);
+        }
+      }
     }
   }
 
   public dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this.pendingRecheck = false;
+    this.vaultSuppressionDepth = 0;
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
     }
     if (this.peerSignalTimer) {
       clearInterval(this.peerSignalTimer);
+      this.peerSignalTimer = undefined;
     }
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
     }
     for (const timer of this.peerRetryTimers) {
       clearTimeout(timer);
@@ -386,9 +465,11 @@ export class ExternalSyncWatcher implements vscode.Disposable {
         // Ignore close errors
       }
     }
+    this.watchers.length = 0;
     for (const d of this.disposables) {
       d.dispose();
     }
+    this.disposables.length = 0;
   }
 }
 

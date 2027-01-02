@@ -1,0 +1,347 @@
+name: Publish Marketplaces
+run-name: ${{ github.event_name == 'workflow_run' && format('Publish {0} (auto)', github.event.workflow_run.head_branch) || format('Publish {0} (manual)', inputs.tag || 'latest') }}
+
+on:
+  workflow_run:
+    workflows:
+      - Build & Release Multi-OS VSIX
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub Release tag to publish (e.g. v1.1.0; leave empty for latest release)"
+        type: string
+        required: false
+        default: ""
+      publish_vscode:
+        description: "Publish 6 platform VSIXs to VS Code Marketplace"
+        type: boolean
+        required: false
+        default: true
+      publish_openvsx:
+        description: "Publish 6 platform VSIXs to Open VSX (Antigravity Marketplace)"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-marketplaces-${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || inputs.tag || 'latest' }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-release:
+    name: Resolve GitHub Release Tag
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        startsWith(github.event.workflow_run.head_branch, 'v') &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Resolve & validate GitHub Release tag
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          UPSTREAM_REF: ${{ github.event.workflow_run.head_branch }}
+          PUB_VSCODE: ${{ github.event_name == 'workflow_run' || inputs.publish_vscode == true }}
+          PUB_OVSX: ${{ github.event_name == 'workflow_run' || inputs.publish_openvsx == true }}
+        run: |
+          set -euo pipefail
+          if [ "${PUB_VSCODE}" != "true" ] && [ "${PUB_OVSX}" != "true" ]; then
+            echo "::error::At least one marketplace target (publish_vscode or publish_openvsx) must be enabled."
+            exit 1
+          fi
+
+          TAG=""
+          if [ "${EVENT_NAME}" = "workflow_run" ]; then
+            TAG="${UPSTREAM_REF}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 1 --exclude-drafts --json tagName --jq '.[0].tagName')"
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '${TAG}'. Expected SemVer tag like v1.1.0."
+            exit 1
+          fi
+
+          RELEASE_META="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json tagName,isDraft,isPrerelease)"
+          IS_DRAFT="$(printf '%s' "${RELEASE_META}" | jq -r '.isDraft')"
+          IS_PRERELEASE="$(printf '%s' "${RELEASE_META}" | jq -r '.isPrerelease')"
+          if [ "${IS_DRAFT}" = "true" ]; then
+            echo "::error::GitHub Release '${TAG}' is still a draft. Publish the GitHub Release first."
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Marketplace Publish Plan"
+            echo "- **Release tag:** \`${TAG}\` (GitHub prerelease: \`${IS_PRERELEASE}\`)"
+            echo "- **VS Code Marketplace:** \`${PUB_VSCODE}\`"
+            echo "- **Open VSX (Antigravity):** \`${PUB_OVSX}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-vscode:
+    name: Publish to VS Code Marketplace
+    needs: resolve-release
+    if: >-
+      !cancelled() &&
+      needs.resolve-release.result == 'success' &&
+      (github.event_name == 'workflow_run' || inputs.publish_vscode == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout workflow commit for lockfile-pinned CLIs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install lockfile-pinned Marketplace CLIs
+        working-directory: extension
+        shell: bash
+        run: npm ci --ignore-scripts
+
+      - name: Download release VSIXs & verify SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir release-assets \
+            --pattern '*.vsix' \
+            --pattern 'SHA256SUMS.txt'
+          (
+            cd release-assets
+            sha256sum -c SHA256SUMS.txt --ignore-missing
+            ls -lh *.vsix
+          )
+
+      - name: Publish 6 platform VSIXs to VS Code Marketplace
+        shell: bash
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VSCE_PAT}" ]; then
+            echo "::error::VSCE_PAT secret is not configured in GitHub Secrets."
+            exit 1
+          fi
+
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            echo "::error::VS Code Marketplace rejects hyphenated SemVer prerelease versions ('${RELEASE_TAG}'). Use a numeric MAJOR.MINOR.PATCH version packaged with --pre-release, or dispatch with publish_vscode=false."
+            exit 1
+          fi
+
+          shopt -s nullglob
+          VSIXS=()
+          for vsix in release-assets/*.vsix; do
+            case "$vsix" in
+              *-universal-*.vsix) continue ;;
+            esac
+            base="$(basename "$vsix")"
+            if ! awk -v f="$base" '$2 == f || $2 == ("*" f) { found=1 } END { exit !found }' release-assets/SHA256SUMS.txt; then
+              echo "::error::VSIX '${base}' is not covered by SHA256SUMS.txt in release ${RELEASE_TAG}."
+              exit 1
+            fi
+            VSIXS+=("$vsix")
+          done
+          if [ "${#VSIXS[@]}" -ne 6 ]; then
+            echo "::error::Expected 6 platform VSIX packages for ${RELEASE_TAG}, found ${#VSIXS[@]}."
+            exit 1
+          fi
+
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "${LOG_FILE}"' EXIT
+
+          # VS Code Marketplace reads Microsoft.VisualStudio.Code.PreRelease directly from extension.vsixmanifest;
+          # never forward GitHub's mutable isPrerelease toggle as --pre-release (vsce throws if the VSIX was not packaged with --pre-release).
+          for attempt in 1 2 3; do
+            echo "VS Code Marketplace publish attempt ${attempt}/3 for ${RELEASE_TAG} (${#VSIXS[@]} platform VSIXs)..."
+            set +e
+            npx --prefix extension --no-install vsce publish --no-dependencies --skip-duplicate --packagePath "${VSIXS[@]}" 2>&1 | tee "${LOG_FILE}"
+            STATUS=${PIPESTATUS[0]}
+            set -e
+
+            if [ "${STATUS}" -eq 0 ]; then
+              {
+                echo "### VS Code Marketplace — Published \`${RELEASE_TAG}\`"
+                printf -- "- \`%s\`\n" "${VSIXS[@]}"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
+            if grep -Eiq '\((401|403)\)|\bstatus([[:space:]]+code)?[:[:space:]]*(401|403)\b|HTTP/[0-9.]+[[:space:]]+(401|403)\b|Unauthorized|Access Denied|Personal Access Token|TF400813|doesn'\''t support prerelease versions|not packaged as pre-release' "${LOG_FILE}"; then
+              echo "::error::VS Code Marketplace rejected publish for ${RELEASE_TAG} (auth, permissions, or manifest validation). Fix and re-run only this job."
+              exit 1
+            fi
+
+            if [ "${attempt}" -lt 3 ]; then
+              echo "::warning::VS Code Marketplace publish attempt ${attempt} failed transiently; retrying in 20s..."
+              sleep 20
+            fi
+          done
+
+          echo "::error::VS Code Marketplace publish failed after 3 attempts for ${RELEASE_TAG}."
+          exit 1
+
+  publish-openvsx:
+    name: Publish to Open VSX (Antigravity)
+    needs: resolve-release
+    if: >-
+      !cancelled() &&
+      needs.resolve-release.result == 'success' &&
+      (github.event_name == 'workflow_run' || inputs.publish_openvsx == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout workflow commit for lockfile-pinned CLIs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install lockfile-pinned Marketplace CLIs
+        working-directory: extension
+        shell: bash
+        run: npm ci --ignore-scripts
+
+      - name: Check Open VSX registry maintenance notice
+        shell: bash
+        run: |
+          set -euo pipefail
+          SETTINGS_JSON="$(curl -fsS --max-time 10 "https://open-vsx.org/api/-/settings" || true)"
+          if [ -n "${SETTINGS_JSON}" ]; then
+            BANNER_ENABLED="$(printf '%s' "${SETTINGS_JSON}" | jq -r '.bannerEnabled // false' 2>/dev/null || echo 'false')"
+            BANNER_MSG="$(printf '%s' "${SETTINGS_JSON}" | jq -r '(.bannerMessage // "") | gsub("[\r\n]+"; " ")' 2>/dev/null || echo '')"
+            if [ "${BANNER_ENABLED}" = "true" ] && [ -n "${BANNER_MSG}" ]; then
+              echo "::warning::Open VSX site banner is active: ${BANNER_MSG}"
+            fi
+          fi
+
+      - name: Download release VSIXs & verify SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir release-assets \
+            --pattern '*.vsix' \
+            --pattern 'SHA256SUMS.txt'
+          (
+            cd release-assets
+            sha256sum -c SHA256SUMS.txt --ignore-missing
+            ls -lh *.vsix
+          )
+
+      - name: Publish 6 platform VSIXs to Open VSX
+        shell: bash
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OVSX_PAT}" ]; then
+            echo "::error::OVSX_PAT secret is not configured in GitHub Secrets."
+            exit 1
+          fi
+
+          shopt -s nullglob
+          VSIXS=()
+          for vsix in release-assets/*.vsix; do
+            case "$vsix" in
+              *-universal-*.vsix) continue ;;
+            esac
+            base="$(basename "$vsix")"
+            if ! awk -v f="$base" '$2 == f || $2 == ("*" f) { found=1 } END { exit !found }' release-assets/SHA256SUMS.txt; then
+              echo "::error::VSIX '${base}' is not covered by SHA256SUMS.txt in release ${RELEASE_TAG}."
+              exit 1
+            fi
+            VSIXS+=("$vsix")
+          done
+          if [ "${#VSIXS[@]}" -ne 6 ]; then
+            echo "::error::Expected 6 platform VSIX packages for ${RELEASE_TAG}, found ${#VSIXS[@]}."
+            exit 1
+          fi
+
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "${LOG_FILE}"' EXIT
+
+          # Publish sequentially per VSIX: ovsx@1.5.0 fans out multiple --packagePath entries concurrently via Promise.allSettled,
+          # which can trigger Open VSX backend conflicts when creating a brand-new extension version across 6 target platforms.
+          for vsix in "${VSIXS[@]}"; do
+            published=0
+            for attempt in 1 2 3; do
+              echo "Open VSX publish attempt ${attempt}/3 for ${RELEASE_TAG}: ${vsix}..."
+              set +e
+              npx --prefix extension --no-install ovsx publish --skip-duplicate --packagePath "${vsix}" 2>&1 | tee "${LOG_FILE}"
+              STATUS=${PIPESTATUS[0]}
+              set -e
+
+              if [ "${STATUS}" -eq 0 ]; then
+                published=1
+                break
+              fi
+
+              if grep -Eiq 'Invalid access token|sign the publisher agreement|read-only mode|temporarily unavailable due to maintenance|Insufficient access rights|\((401|403)\)|\bstatus([[:space:]]+code)?[:[:space:]]*(401|403)\b|HTTP/[0-9.]+[[:space:]]+(401|403)\b' "${LOG_FILE}"; then
+                echo "::error::Open VSX rejected publish for ${RELEASE_TAG} (${vsix}) due to token, publisher agreement, or registry maintenance. Once resolved, re-run only this job."
+                exit 1
+              fi
+
+              if [ "${attempt}" -lt 3 ]; then
+                echo "::warning::Open VSX publish attempt ${attempt} for ${vsix} failed transiently; retrying in 20s..."
+                sleep 20
+              fi
+            done
+
+            if [ "${published}" -ne 1 ]; then
+              echo "::error::Open VSX publish failed after 3 attempts for ${RELEASE_TAG} (${vsix})."
+              exit 1
+            fi
+          done
+
+          {
+            echo "### Open VSX (Antigravity) — Published \`${RELEASE_TAG}\`"
+            printf -- "- \`%s\`\n" "${VSIXS[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"

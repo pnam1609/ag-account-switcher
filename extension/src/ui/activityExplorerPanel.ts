@@ -5,12 +5,15 @@ import type {
   ExtensionToWebviewMessage,
   SidebarSnapshot,
 } from '../core/types';
+import { errorMessage } from '../shared/helpers';
+import { redactSecrets } from '../utils/redact';
 import { isValidWebviewMessage } from './sidebarProvider';
 
 export interface ActivityExplorerActions {
   onReady(): Promise<void>;
   onRefresh(): Promise<void>;
   onSetActivityRange(range: ActivityRange): Promise<void>;
+  onExportActivity?(format: 'csv' | 'json'): Promise<void>;
 }
 
 /**
@@ -28,6 +31,7 @@ export class ActivityExplorerPanel implements vscode.Disposable {
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly actions: ActivityExplorerActions,
+    private readonly onLog?: (line: string) => void,
   ) {}
 
   public show(snapshot: SidebarSnapshot | null): void {
@@ -55,7 +59,7 @@ export class ActivityExplorerPanel implements vscode.Disposable {
 
     panel.webview.onDidReceiveMessage(
       (raw: unknown) => {
-        void this.handleMessage(raw);
+        void this.handleMessage(raw).catch((err) => this.logActionError('message', err));
       },
       undefined,
       this.panelDisposables,
@@ -84,6 +88,9 @@ export class ActivityExplorerPanel implements vscode.Disposable {
   }
 
   public setError(message: string | null): void {
+    if (this.latestSnapshot) {
+      this.latestSnapshot = { ...this.latestSnapshot, errorBanner: message };
+    }
     this.postMessage({ type: 'error', message });
   }
 
@@ -98,7 +105,11 @@ export class ActivityExplorerPanel implements vscode.Disposable {
 
   private postMessage(msg: ExtensionToWebviewMessage): void {
     if (!this.panel) return;
-    void this.panel.webview.postMessage(msg);
+    void Promise.resolve(this.panel.webview.postMessage(msg)).catch(() => undefined);
+  }
+
+  private logActionError(context: string, err: unknown): void {
+    this.onLog?.(`[Explorer] Unhandled ${context} error: ${redactSecrets(errorMessage(err))}`);
   }
 
   private async handleMessage(raw: unknown): Promise<void> {
@@ -115,6 +126,9 @@ export class ActivityExplorerPanel implements vscode.Disposable {
         break;
       case 'setActivityRange':
         await this.actions.onSetActivityRange(raw.range);
+        break;
+      case 'exportActivity':
+        await this.actions.onExportActivity?.(raw.format);
         break;
     }
   }

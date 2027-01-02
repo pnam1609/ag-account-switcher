@@ -26,7 +26,8 @@ extension/
         ├── 07-multi-window-and-concurrent-threads.e2e.ts
         ├── 08-antigravity-ide-host.e2e.ts
         ├── 09-degraded-states-and-closed-loop-recovery.e2e.ts
-        └── 10-oauth-pkce-multichannel-backup-and-settings.e2e.ts
+        ├── 10-oauth-pkce-multichannel-backup-and-settings.e2e.ts
+        └── 11-desktop-app-and-cli-shared-server.e2e.ts
 ```
 
 ## 2. Multi-Window & Cross-App Peer IDE Recipe (`wb.spawnPeerWorkbench`)
@@ -66,7 +67,7 @@ Never stub Google errors with synthetic one-line strings (`{"error":{"message":"
    - Route Extension Host external URL opens and clipboard writes (such as Remote/SSH OAuth `'Copy Auth URL'`) inside `extension/src/` through `AG_SWITCHER_SANDBOX_ROOT`-aware `openExternalUrl(uri)` and `writeClipboardText(text)` wrappers (matching `core/src/utils/clipboard.rs` -> `<sandbox>/clipboard.txt`) that record `{ url, ts }` into `<sandbox>/slots/<slot>/opened-urls.json` and clipboard text into `<sandbox>/clipboard.txt` without launching the host OS browser or polluting the host clipboard (note: VS Code's per-extension `vscode.env` object is isolated and non-writable across extensions, so companion monkey-patching cannot intercept it), AND ensure Extension Host `litellmPricing.ts` skips live GitHub `fetch()` when `AG_SWITCHER_SANDBOX_ROOT` is set.
    - Intercept the `127.0.0.1:<port>` `auth_url` emitted via `openExternal` (and test headless `'Copy Auth URL'` + `'Paste Callback URL'` toast actions), complete the loopback HTTP callback with valid `code` & `state`, attach a secondary OAuth channel via `addAccountChannel` (`Standard 1071006060591` + `Unified 884354919052`), and inspect `<sandbox>/keyring/*.wire` on switch to confirm unused slots write `"token": null`.
    - Drive `<sandbox>/runtime-state.json` to verify running `classic` Desktop (`classic_running: true` -> `mode: "hot_switch"` without mutating Desktop `state.vscdb`, plus simulated child `language_server` PID recycling) and fail-closed WSL Auto-Switch (`wsl_active_distro` & `wsl_unverifiable_reason`).
-   - Enable `"files.simpleDialog.enable": true` in isolated VS Code user settings so `antigravitySwitcher.exportBackup` and `antigravitySwitcher.importBackup` open VS Code's QuickInput path box (type target `<sandbox>/backup.json` + press `Enter`) instead of blocking on native OS file dialogs.
+   - Enable `"files.simpleDialog.enable": true` in isolated VS Code user settings so `antigravitySwitcher.exportBackup` and `antigravitySwitcher.importBackup` open VS Code's QuickInput path box (type target `<sandbox>/backup.json` + press `Enter`, followed by the passphrase InputBox for Argon2id `v3` encrypted archives — verifying `PASSPHRASE_REQUIRED` / `INVALID_PASSPHRASE` as well as passphrase-free legacy `v2` restore) instead of blocking on native OS file dialogs.
 
 ## 4. Running Live Free-Account Google E2E (`06-live-google-free-accounts.e2e.ts`)
 
