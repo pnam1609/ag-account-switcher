@@ -288,4 +288,50 @@ e2e.describe('03 — Auto-Switch Failover, Live Hub Override, Settings Parity, C
     await wb.executeCommand('antigravitySwitcher.refreshAll');
     await expect(sidebar.locator('.hero-card .hero-email')).toHaveText(beta.email);
   });
+
+  e2e('updates live VS Code Status Bar text and error state across statusBarPool modes ("claude", "both", "auto" Claude 0%, "iconOnly")', async ({
+    wb,
+    page,
+  }) => {
+    const [alpha] = DEFAULT_MOCK_ACCOUNTS;
+    await wb.seedAccounts(buildAutoSwitchProfiles(), alpha.email);
+
+    // 1. Default statusBarPool="auto" (healthy Gemini 92% / Claude 64%)
+    await expect(
+      page.locator('.statusbar-item').filter({ hasText: '5h: 92% · 7d: 88%' }).first(),
+    ).toBeVisible();
+
+    // 2. statusBarPool="claude" -> renders Claude 5h/7d
+    await wb.companionRpc('setSetting', { key: 'statusBarPool', value: 'claude' });
+    await expect(
+      page.locator('.statusbar-item').filter({ hasText: 'C 5h: 64% · 7d: 81%' }).first(),
+    ).toBeVisible();
+
+    // 3. statusBarPool="both" -> renders compact G/C 5h summary
+    await wb.companionRpc('setSetting', { key: 'statusBarPool', value: 'both' });
+    await expect(
+      page.locator('.statusbar-item').filter({ hasText: 'G 92% · C 64%' }).first(),
+    ).toBeVisible();
+
+    // 4. Claude drops to 0% while Gemini stays 92% under statusBarPool="auto" + autoSwitchPool="any"
+    //    -> surfaces C 5h: 0% · 7d: 81% with VS Code errorBackground (.error-kind)
+    wb.mockGoogle.updateQuotaByEmail(alpha.email, { gemini5h: 0.92, claude5h: 0 });
+    await wb.companionRpc('setSetting', { key: 'statusBarPool', value: 'auto' });
+    await wb.executeCommand('antigravitySwitcher.refreshAll');
+    const claudeZeroBar = page
+      .locator('.statusbar-item')
+      .filter({ hasText: 'C 5h: 0% · 7d: 81%' })
+      .first();
+    await expect(claudeZeroBar).toBeVisible();
+    await expect(claudeZeroBar).toHaveClass(/error-kind/);
+
+    // 5. statusBarPool="iconOnly" removes numeric metrics while preserving errorBackground
+    await wb.companionRpc('setSetting', { key: 'statusBarPool', value: 'iconOnly' });
+    await expect(
+      page.locator('.statusbar-item').filter({ hasText: 'C 5h: 0%' }),
+    ).toHaveCount(0);
+    await expect(
+      page.locator('.statusbar-item.error-kind').filter({ has: page.locator('.codicon-ag-switcher-logo') }).first(),
+    ).toBeVisible();
+  });
 });

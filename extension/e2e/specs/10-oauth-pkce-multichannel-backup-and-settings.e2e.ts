@@ -526,8 +526,17 @@ e2e.describe('10 — Interactive OAuth PKCE, Multi-Channel Grants, VLT-004 Keyri
     );
 
     // 1. Open native VS Code Settings UI and uncheck `cliAutoEnableSharedServer`
+    let verifiedOpenSettingsOnce = false;
     const openSharedServerCheckbox = async () => {
-      await wb.executeCommand('antigravitySwitcher.openSettings');
+      if (!verifiedOpenSettingsOnce) {
+        await wb.executeCommand('antigravitySwitcher.openSettings');
+        await expect(page.locator('.settings-editor')).toBeVisible();
+        verifiedOpenSettingsOnce = true;
+      }
+      await wb.executeCommand(
+        'workbench.action.openSettings',
+        'antigravitySwitcher.cliAutoEnableSharedServer',
+      );
       const settingsEditor = page.locator('.settings-editor');
       await expect(settingsEditor).toBeVisible();
       const sharedServerRow = settingsEditor

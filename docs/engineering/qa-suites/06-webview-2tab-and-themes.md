@@ -22,4 +22,13 @@ Covers `extension/src/ui/*`, `extension/src/webview/**`, `extension/media/{sideb
   2. Destroy and reload the Webview iframe (simulating `retainContextWhenHidden: false` sidebar hide/show) with pre-persisted `vscode.getState()` and zero host `postMessage` traffic.
 - **Expected Invariants:**
   1. Expanded `<details>` state and keyboard focus bookmark survive all `10` re-renders with `0` duplicate event listeners.
-  2. Frame 1 paints the cached active tab, accounts, and activity range synchronously from `vscode.getState()` with `0` console errors or uncaught page exceptions.
+  2. Frame 1 paints the cached active tab, accounts, standby filter query, and activity range synchronously from `vscode.getState()` with `0` console errors or uncaught page exceptions.
+
+## `TC-UIX-003` — Configurable Status Bar Pools, Hover Burn-Rate Pace, Account Labels & `>= 6` Standby Filter
+- **Tier:** `[AI-AUTO]` (Suite A + Headless Chromium CDP Suite B + Real VS Code Playwright E2E) · **OS:** Windows, Linux, macOS
+- **Automated In:** `extension/test/run-qa.mjs` (`PR 6 UX & Diagnostics (Suite A)` & `PR 6 UX (Suite B)`), `extension/e2e/specs/02-manual-switch-surfaces.e2e.ts`, and `extension/e2e/specs/03-autoswitch-and-alerts.e2e.ts`
+- **Trigger:** Cycle `statusBarPool` across `"auto"`, `"gemini"`, `"claude"`, `"both"`, and `"iconOnly"` (including Gemini `100%` + Claude `0%` under `"auto"` + `"any"`), render Hover Tooltip burn-rate pace (`elapsed >= 5m` exhausting before reset), label accounts via `[⋯] -> Set Label…` (including 24-char labels and `<img src=x onerror=...>` XSS payloads), exercise pool-aware QuickPick sorting (`claude`/`any`/`gemini`) + active-healthy Enter no-op, and test the `>= 6` standby inline filter across `240px`/`320px` and all 4 themes.
+- **Expected Invariants:**
+  1. `"auto"` + `"any"` surfaces `C 5h: 0% · 7d: ...` with `statusBarItem.errorBackground` whenever Claude is depleted/low even if Gemini is `100%`; `"both"` displays `G xx% · C xx%`; `"iconOnly"` keeps bare `$(ag-switcher-logo)` with pool-driven alert color.
+  2. Hover Tooltip pace line (`~Xm left at current pace`) renders only when `0 < pct < 100`, `elapsed >= 5m`, and projected exhaustion precedes `reset_time`, keeping `isTrusted = false` and XML escaping intact.
+  3. Account labels escape XSS safely with `scrollWidth <= clientWidth` at `240px` across all 4 themes; `[⋯] -> Set Label…` supports `ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape`; `#standbyFilterInput` renders strictly when `standbyCards.length >= 6`, filters by label/email, clears on `Escape`, and rehydrates from `vscode.getState()`.

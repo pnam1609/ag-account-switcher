@@ -8,12 +8,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Configurable Pool-Aware Status Bar (`antigravitySwitcher.statusBarPool`) & Hover Burn-Rate Pace Indicator:**
+  - Added `antigravitySwitcher.statusBarPool` (`"auto"`, `"gemini"`, `"claude"`, `"both"`, `"iconOnly"`, default `"auto"`): `"auto"` follows `autoSwitchPool` and automatically surfaces low/depleted Claude (`C 5h: xx% · 7d: xx%`) with warning/error backgrounds when monitoring `"any"`; `"both"` displays a compact dual-pool `G xx% · C xx%` readout; `"iconOnly"` shows only the custom logo with pool-driven alert state.
+  - Added a calm, single-line burn-rate pace indicator (`~Xm left at current pace`) inside the read-only 4-theme Status Bar Hover Tooltip whenever an active `5h` pool is projected to exhaust before its rolling reset window (`elapsed >= 5m`).
+- **Account Short Labels (`antigravitySwitcher.accountLabels`), Large-Vault Standby Filter & 1-Keystroke Instant Failover:**
+  - Added `antigravitySwitcher.accountLabels` (`<= 24` chars per account) and **`Antigravity: Set Account Label…`** (accessible from each card's **`[⋯]`** overflow menu and the Command Palette), displaying custom aliases cleanly on Active Hero cards, Standby cards, and searchable QuickPick rows.
+  - Added an automatic minimalist hairline filter input (`Filter accounts…`, persisted in Webview state) above `STANDBY · N` whenever `6` or more standby accounts are configured, keeping `1–5` account setups clutter-free.
+  - Added **`Antigravity: Switch to Next Healthy Account`** (`antigravitySwitcher.switchNextHealthy`, bound to `Ctrl+Alt+Shift+A` / `Cmd+Alt+Shift+A`) to rotate in one keystroke to the healthiest standby account for your monitored quota pool.
+- **1-Click Redacted Diagnostics & Issue Reporting (`copyDiagnostics` & `reportIssue`):**
+  - Added **`Antigravity: Copy Redacted Diagnostic Report`** and **`Antigravity: Report Issue (Redacted Diagnostics)…`** (registered in Command Palette and VS Code's `issue/reporter` menu) backed by a bounded `50`-entry redacted in-memory log ring buffer and PII/path/token scrubbing (`[EMAIL]`, `~`, `[WORKSPACE]`, `[REDACTED]`), plus a 1-click **`Copy Diagnostics`** button on error notifications.
 - **Activity & Cost Explorer CSV/JSON Export & Offline Pricing Cache:**
   - Added minimalist **Export CSV** and **Export JSON** buttons in the **Activity & Cost Explorer** header (backed by native VS Code Save Dialog, secret-redacted conversation titles, and CSV formula-injection neutralization).
   - Persisted the fetched LiteLLM model rate catalog to `globalStorageUri/litellm-pricing-cache.json` for instantaneous cold and offline startup, and added `cacheCreationTokens` (`cacheWrite`) cost accounting.
 - **Antigravity Elemental Model Support & Tiered Background Quota Polling:**
   - Mapped Antigravity's Elemental model codenames (`Neon`, `Carbon`, `Argon`, `Orchestrator (Carbon/Neon)`, `Helium`, and `Hydrogen`) across Activity cost aggregation, Rust quota pool classification, and live Hub telemetry (never falling back to `$0` for frontier Elemental models), and updated the default Haiku fallback rate to Claude Haiku 4.5 (`$1 / $5` per 1M tokens).
   - Added `quota --passive` tiered background polling with an atomic cross-window single-leader poll lease (`.quota-poll-lease.json`) paired with `±15%` background timer jitter, tiered standby refresh cadence (skipping blocked/forbidden accounts in passive mode, throttling unused `100%` standbys to `30m` and partial standbys to `15m`, and refreshing stale standbys on-demand pre-failover), a `24h` `loadCodeAssist` tier/project cache, bounded multi-account refresh concurrency (`<= 3`), and dynamic local `agy` release version detection in `User-Agent`.
+
+### Changed
+
+- **Pool-Aware QuickPick Ranking & Active-Account Enter No-Op:**
+  - Updated `Antigravity: Switch Account…` QuickPick standby sorting to follow `autoSwitchPool` (`"claude"` ranks by Claude `5h → 7d → Gemini 5h`; `"any"` ranks by `min(Gemini 5h, Claude 5h) → Gemini 5h`; `"gemini"` ranks by Gemini `5h → 7d → Claude 5h`), surfaced Claude reset countdowns alongside Gemini timers, and made pressing Enter on an already-active healthy account close QuickPick cleanly without re-running a switch.
 
 ### Fixed
 
