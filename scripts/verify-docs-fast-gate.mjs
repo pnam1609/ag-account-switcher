@@ -35,19 +35,23 @@ export const PURE_DOCS_PATH_PATTERN =
 
 const PURE_DOCS_PATH_RE = new RegExp(PURE_DOCS_PATH_PATTERN);
 const MD_INLINE_IMAGE_RE =
-  /!\[(?:\\.|[^\[\]\\])*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^)#\s]+)(?:#[^)\s]*)?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+  /!\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|((?:\\.|[^()#\s\\]|\((?:\\.|[^()#\s\\])*\))+)(?:#(?:\\.|[^)\s\\]|\((?:\\.|[^)\s\\])*\))*)?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
 const MD_INLINE_LINK_RE =
-  /\[(?:\\.|[^\[\]\\])*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^)#\s]+)(?:#[^)\s]*)?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+  /\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])*\]\(\s*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|((?:\\.|[^()#\s\\]|\((?:\\.|[^()#\s\\])*\))+)(?:#(?:\\.|[^)\s\\]|\((?:\\.|[^)\s\\])*\))*)?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
 const MD_REF_DEF_RE =
-  /^[ \t]{0,3}\[(?!\^)(?:\\.|[^\[\]\\])+\]:[ \t]*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^#\s]+)(?:#[^\s]*)?)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm;
+  /^[ \t]{0,3}\[(?!\^)(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])+\]:[ \t]*(?:<([^>#\r\n]+)(?:#[^>\r\n]*)?>|([^#\s]+)(?:#[^\s]*)?)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm;
+const HTML_LINK_OR_IMG_TAG_RE = /<(?:a|img)\b[^>]*>/gi;
+const HTML_HREF_OR_SRC_ATTR_RE =
+  /(?:^|\s)(?:href|src)\s*=\s*(?:"([^"#\r\n]*)(?:#[^"\r\n]*)?"|'([^'#\r\n]*)(?:#[^'\r\n]*)?'|([^\s>"'#]+)(?:#[^\s>"']*)?)/gi;
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
 /**
  * Strip fenced code blocks (3+ backticks or tildes, honoring CommonMark §4.5
  * backtick-free backtick-fence info strings and fence length so 4-backtick
- * carousels properly enclose 3-backtick inner blocks) and CommonMark §6.1
- * exact-length inline code spans so illustrative snippets inside code examples
- * are not parsed as live repository links.
+ * carousels properly enclose 3-backtick inner blocks), HTML comments, and
+ * paragraph-scoped CommonMark §6.1 exact-length inline code spans (including
+ * multi-line inline spans within a paragraph) so illustrative snippets inside
+ * code examples are not parsed as live repository links.
  */
 export function stripMarkdownCodeBlocksAndSpans(markdown) {
   const keptLines = [];
@@ -73,23 +77,29 @@ export function stripMarkdownCodeBlocksAndSpans(markdown) {
       }
     }
     if (!activeFenceChar) {
-      // CommonMark §6.1: match exact-length backtick runs so multi-backtick spans
-      // wrapping inner backticks (e.g. `` ` ``) never mispair across adjacent prose links.
-      keptLines.push(line.replace(/(?<![`])(`+)(?!`).*?(?<![`])\1(?!`)/g, 'code'));
+      keptLines.push(line);
     }
   }
-  return keptLines.join('\r\n');
+
+  const withoutFencesOrComments = keptLines.join('\r\n').replace(/<!--[\s\S]*?-->/g, '');
+  return withoutFencesOrComments
+    .split(/\r?\n[ \t]*\r?\n/)
+    .map((paragraph) => paragraph.replace(/(?<![`])(`+)(?!`)[\s\S]*?(?<![`])\1(?!`)/g, 'code'))
+    .join('\r\n\r\n');
 }
 
 /**
  * Extract all Markdown image, inline link (including nested clickable badge/image
- * links `[![Alt](img)](href)`), and reference-definition targets from stripped
- * Markdown content.
+ * links `[![Alt](img)](href)`, balanced brackets in labels, and balanced
+ * parentheses in destinations), reference-definition, and raw HTML `<a href>` /
+ * `<img src>` targets from stripped Markdown content.
  */
 export function extractMarkdownLinkTargets(cleanMarkdown) {
   const targets = [];
+  const normalizeTarget = (val) => String(val || '').trim().replace(/\\([()])/g, '$1');
+
   const withoutImages = cleanMarkdown.replace(MD_INLINE_IMAGE_RE, (_full, angleTarget, bareTarget) => {
-    const target = String(angleTarget || bareTarget || '').trim();
+    const target = normalizeTarget(angleTarget || bareTarget);
     if (target) targets.push(target);
     return 'img';
   });
@@ -97,15 +107,26 @@ export function extractMarkdownLinkTargets(cleanMarkdown) {
   MD_INLINE_LINK_RE.lastIndex = 0;
   let linkMatch;
   while ((linkMatch = MD_INLINE_LINK_RE.exec(withoutImages)) !== null) {
-    const target = String(linkMatch[1] || linkMatch[2] || '').trim();
+    const target = normalizeTarget(linkMatch[1] || linkMatch[2]);
     if (target) targets.push(target);
   }
 
   MD_REF_DEF_RE.lastIndex = 0;
   let refMatch;
   while ((refMatch = MD_REF_DEF_RE.exec(withoutImages)) !== null) {
-    const target = String(refMatch[1] || refMatch[2] || '').trim();
+    const target = normalizeTarget(refMatch[1] || refMatch[2]);
     if (target) targets.push(target);
+  }
+
+  HTML_LINK_OR_IMG_TAG_RE.lastIndex = 0;
+  let tagMatch;
+  while ((tagMatch = HTML_LINK_OR_IMG_TAG_RE.exec(withoutImages)) !== null) {
+    HTML_HREF_OR_SRC_ATTR_RE.lastIndex = 0;
+    let attrMatch;
+    while ((attrMatch = HTML_HREF_OR_SRC_ATTR_RE.exec(tagMatch[0])) !== null) {
+      const target = String(attrMatch[1] || attrMatch[2] || attrMatch[3] || '').trim();
+      if (target) targets.push(target);
+    }
   }
 
   return targets;

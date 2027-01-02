@@ -6568,8 +6568,33 @@ async function runSuiteA() {
         'utf8',
       );
       assert.equal(verifyDocsFastGate(tmpDocsRepo).skillsCount, 1);
+      //   4g: CommonMark §6.3 parenthesized destination (`./docs/arch_(v2).svg`) resolves without truncating at ')'
+      seedFixture();
+      fs.writeFileSync(path.join(tmpDocsRepo, 'docs', 'arch_(v2).svg'), '<svg/>', 'utf8');
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n![Arch](./docs/arch_(v2).svg)\n',
+        'utf8',
+      );
+      assert.equal(verifyDocsFastGate(tmpDocsRepo).skillsCount, 1);
+      //   4h: CommonMark §6.1 multi-line inline code spans must NOT cross-pair and erase live links between them
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n`span1\nend` and [Broken](./docs/GUIDE.md) and `span2\nend`\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
+      //   4i: Raw HTML `<a href>` and `<img src>` relative links are audited (and HTML comments ignored)
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'README.md'),
+        '# Demo\n<!-- <img src="./docs/ignored.png"> -->\n<img src="./docs/MISSING.png" alt="hero">\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Broken or case-mismatched relative links/);
 
-      // Fault 5: extension/README.md relative link escaping outside extension/ (extensionless ../LICENSE & nested badge link)
+      // Fault 5: extension/README.md relative link escaping outside extension/ (extensionless ../LICENSE, nested badge, balanced brackets, & HTML href)
       seedFixture();
       fs.writeFileSync(path.join(tmpDocsRepo, 'extension', 'README.md'), '# Ext\n[License](../LICENSE)\n', 'utf8');
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
@@ -6577,6 +6602,20 @@ async function runSuiteA() {
       fs.writeFileSync(
         path.join(tmpDocsRepo, 'extension', 'README.md'),
         '# Ext\n[![License](https://img.shields.io/badge/MIT-blue.svg)](../LICENSE)\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'extension', 'README.md'),
+        '# Ext\n[License [MIT]](../LICENSE)\n',
+        'utf8',
+      );
+      assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
+      seedFixture();
+      fs.writeFileSync(
+        path.join(tmpDocsRepo, 'extension', 'README.md'),
+        '# Ext\n<a href="../LICENSE">License</a>\n',
         'utf8',
       );
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /must stay within packaged extension\/ directory/);
@@ -6625,7 +6664,7 @@ async function runSuiteA() {
       assert.equal(dependabotScope.pureDocsOnly, false);
       assert.equal(dependabotScope.extOrGovernanceTouched, true);
 
-      // 7d: Git index mode 120000 symlink detection (`SUP-002`)
+      // 7d: Git index mode 120000 symlink detection (`SUP-002`) & fail-closed shallow/single-branch base resolution
       const blobSha = execFileSync('git', ['hash-object', '-w', '--stdin'], {
         cwd: tmpDocsRepo,
         input: '../LICENSE',
@@ -6636,6 +6675,16 @@ async function runSuiteA() {
         stdio: 'ignore',
       });
       assert.throws(() => verifyDocsFastGate(tmpDocsRepo), /Forbidden symlinks or gitlinks detected/);
+
+      // Single-branch repo lacking origin/develop, develop, and origin/main must return [] -> fail closed to FULL mode
+      execFileSync('git', ['branch', '-D', 'develop'], { cwd: tmpDocsRepo, stdio: 'ignore' });
+      fs.writeFileSync(path.join(tmpDocsRepo, 'README.md'), '# Dirty single-branch\n', 'utf8');
+      assert.deepEqual(collectChangedFiles(tmpDocsRepo), []);
+      const singleBranchScope = classifyPrePushScope(collectChangedFiles(tmpDocsRepo), false);
+      assert.equal(singleBranchScope.runAll, true);
+      assert.equal(singleBranchScope.pureDocsOnly, false);
+      assert.equal(singleBranchScope.coreTouched, true);
+      assert.equal(singleBranchScope.extOrGovernanceTouched, true);
 
       // 7e: Boundary checks (99 vs 100 PR files, 249 vs 250 /compare files, Windows backslash path, --classify-github-json CLI)
       assert.equal(isPureDocsOrGovernancePath('docs\\architecture\\overview.md'), true);

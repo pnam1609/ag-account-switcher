@@ -33,12 +33,13 @@ function captureGitRaw(targetRoot, gitArgs) {
       stdio: ['ignore', 'pipe', 'ignore'],
     });
   } catch {
-    return '';
+    return null;
   }
 }
 
 function captureGitTrimmed(targetRoot, gitArgs) {
-  return captureGitRaw(targetRoot, gitArgs).trim();
+  const out = captureGitRaw(targetRoot, gitArgs);
+  return out === null ? '' : out.trim();
 }
 
 /**
@@ -49,6 +50,8 @@ function captureGitTrimmed(targetRoot, gitArgs) {
  *     and never falsely enter `DOCS-FAST-GATE`.
  *   - Leading status spaces on unstaged porcelain lines (`" M README.md"`) are
  *     never stripped by `.trim()` before `slice(3)`.
+ *   - Missing base refs / unresolvable shallow `merge-base` / git command errors
+ *     return `[]`, failing closed to `FULL` mode in `classifyPrePushScope`.
  */
 export function collectChangedFiles(targetRoot = defaultRepoRoot) {
   const files = new Set();
@@ -60,16 +63,24 @@ export function collectChangedFiles(targetRoot = defaultRepoRoot) {
       break;
     }
   }
-  if (baseRef) {
-    const mergeBase = captureGitTrimmed(targetRoot, ['merge-base', 'HEAD', baseRef]);
-    if (mergeBase) {
-      const committed = captureGitRaw(targetRoot, ['diff', '--name-only', '--no-renames', '-z', `${mergeBase}...HEAD`]);
-      for (const entry of committed.split('\0')) {
-        if (entry) files.add(entry.replace(/\\/g, '/'));
-      }
-    }
+  if (!baseRef) {
+    return [];
+  }
+  const mergeBase = captureGitTrimmed(targetRoot, ['merge-base', 'HEAD', baseRef]);
+  if (!mergeBase) {
+    return [];
+  }
+  const committed = captureGitRaw(targetRoot, ['diff', '--name-only', '--no-renames', '-z', `${mergeBase}...HEAD`]);
+  if (committed === null) {
+    return [];
+  }
+  for (const entry of committed.split('\0')) {
+    if (entry) files.add(entry.replace(/\\/g, '/'));
   }
   const uncommitted = captureGitRaw(targetRoot, ['status', '--porcelain=v1', '-z', '--no-renames']);
+  if (uncommitted === null) {
+    return [];
+  }
   const porcelainEntries = uncommitted.split('\0');
   for (let i = 0; i < porcelainEntries.length; i++) {
     const entry = porcelainEntries[i];
